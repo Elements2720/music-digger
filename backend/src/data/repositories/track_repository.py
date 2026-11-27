@@ -84,12 +84,20 @@ class HybridTrackRepository(ITrackRepository):
         self._taste_vector_timestamp: dict[
             tuple[str, int, float, float, str], float
         ] = {}
+        self._analytics_cache: CatalogAnalytics | None = None
+        self._analytics_timestamp: float = 0.0
+        self._genres_cache: tuple[GenreStat, ...] | None = None
+        self._genres_timestamp: float = 0.0
 
     def _invalidate_taste_cache(self) -> None:
         self._taste_scores_cache.clear()
         self._taste_scores_timestamp.clear()
         self._taste_vector_cache.clear()
         self._taste_vector_timestamp.clear()
+        self._analytics_cache = None
+        self._analytics_timestamp = 0.0
+        self._genres_cache = None
+        self._genres_timestamp = 0.0
 
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         return await self._vectors.ensure_index_up_to_date(wait=wait)
@@ -316,6 +324,28 @@ class HybridTrackRepository(ITrackRepository):
     async def get_heard_ids(self) -> frozenset[str]:
         rows = await self._sqlite.fetchall("SELECT id FROM tracks WHERE is_heard = 1")
         return frozenset(str(row["id"]) for row in rows)
+
+    async def get_heard_ids_for(self, track_ids: Sequence[str]) -> frozenset[str]:
+        ids = list(dict.fromkeys(tid for tid in track_ids if tid))
+        if not ids:
+            return frozenset()
+        heard: set[str] = set()
+        for start in range(0, len(ids), 900):
+            chunk = ids[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND is_heard = 1",
+                tuple(chunk),
+            )
+            for row in rows:
+                heard.add(str(row["id"]))
+        return frozenset(heard)
+
+    async def count_heard(self) -> int:
+        row = await self._sqlite.fetchone(
+            "SELECT COUNT(*) AS total FROM tracks WHERE is_heard = 1"
+        )
+        return int(row["total"]) if row is not None else 0
 
     async def count(self) -> int:
         row = await self._sqlite.fetchone("SELECT COUNT(*) AS total FROM tracks")
@@ -957,21 +987,14 @@ class HybridTrackRepository(ITrackRepository):
             for tid, vec in vectors_map.items()
         }
 
-    async def list_artists_summary(
-        self,
+    @staticmethod
+    def _artist_filter_clauses(
         *,
         query: str | None = None,
         genre: str | None = None,
         source: str | None = None,
         min_year: int | None = None,
-        sort: str = "tracks_desc",
-        limit: int = 50,
-        offset: int = 0,
-        taste_mode: Literal["local", "liked", "both"] = "both",
-        liked_artist_keys: frozenset[str] = frozenset(),
-        liked_only: bool = False,
-    ) -> tuple[Sequence[ArtistSummary], int]:
-        """List artists summary with counts and genres, returning (artists, total_count)."""
+    ) -> tuple[list[str], list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if query and query.strip():
@@ -986,148 +1009,247 @@ class HybridTrackRepository(ITrackRepository):
         if min_year is not None:
             clauses.append("release_year >= ?")
             params.append(min_year)
+        return clauses, params
 
+    @staticmethod
+    def _split_sample_pair(encoded: Any) -> tuple[str | None, str | None]:
+        if not encoded:
+            return (None, None)
+        text = str(encoded)
+        if "\x1f" in text:
+            sample_id, sample_title = text.split("\x1f", 1)
+            return (sample_id or None, sample_title or None)
+        return (text or None, None)
+
+    @staticmethod
+    def _row_to_artist_summary(
+        row: Any,
+        *,
+        taste_scores: Mapping[str, float | None],
+        liked_artist_keys: frozenset[str],
+        artwork_url: str | None,
+    ) -> ArtistSummary:
+        artist_name = str(row["artist"])
+        norm_key = normalize_artist_key(artist_name)
+        genres_raw = row["genres_concat"] or ""
+        sources_raw = row["sources_concat"] or ""
+        sample_id, sample_title = HybridTrackRepository._split_sample_pair(
+            row["sample_pair"]
+        )
+        return ArtistSummary(
+            artist=artist_name,
+            track_count=int(row["track_count"] or 0),
+            embedded_count=int(row["embedded_count"] or 0),
+            genres=tuple(g for g in genres_raw.split(",") if g),
+            sources=tuple(s for s in sources_raw.split(",") if s),
+            sample_track_id=sample_id,
+            sample_track_title=sample_title,
+            year_min=int(row["year_min"]) if row["year_min"] is not None else None,
+            year_max=int(row["year_max"]) if row["year_max"] is not None else None,
+            taste_match_percent=taste_scores.get(artist_name),
+            artwork_url=artwork_url,
+            is_liked=norm_key in liked_artist_keys,
+        )
+
+    async def _lookup_artist_artwork(
+        self, artist_names: Sequence[str]
+    ) -> dict[str, str | None]:
+        artworks: dict[str, str | None] = {}
+        for artist_name in dict.fromkeys(n for n in artist_names if n):
+            row = await self._sqlite.fetchone(
+                """
+                SELECT artwork_url FROM tracks
+                WHERE artist = ? AND artwork_url IS NOT NULL
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (artist_name,),
+            )
+            artworks[artist_name] = (
+                str(row["artwork_url"])
+                if row is not None and row["artwork_url"]
+                else None
+            )
+        return artworks
+
+    def _get_warm_artist_taste_scores(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"],
+        liked_artist_keys: frozenset[str],
+    ) -> dict[str, float]:
+        cache_key = (mode, hash(liked_artist_keys))
+        cached = self._taste_scores_cache.get(cache_key)
+        cached_at = self._taste_scores_timestamp.get(cache_key, 0.0)
+        if cached is not None and (time.monotonic() - cached_at) < 300.0:
+            return cached[0]
+        return {}
+
+    async def list_artists_summary(
+        self,
+        *,
+        query: str | None = None,
+        genre: str | None = None,
+        source: str | None = None,
+        min_year: int | None = None,
+        sort: str = "tracks_desc",
+        limit: int = 50,
+        offset: int = 0,
+        taste_mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        liked_only: bool = False,
+        include_taste: bool = True,
+        include_artwork: bool = True,
+    ) -> tuple[Sequence[ArtistSummary], int]:
+        """List artists summary with counts and genres, returning (artists, total_count)."""
+        sort_aliases = {
+            "tracks": "tracks_desc",
+            "tracks_desc": "tracks_desc",
+            "taste": "taste_desc",
+            "taste_desc": "taste_desc",
+            "taste_asc": "taste_asc",
+            "name": "artist_asc",
+            "artist_asc": "artist_asc",
+            "embedded_desc": "embedded_desc",
+        }
+        canonical_sort = sort_aliases.get(sort, sort)
+        is_taste_sort = canonical_sort in ("taste_desc", "taste_asc")
+
+        if limit <= 0 or (liked_only and not liked_artist_keys):
+            return ((), 0)
+
+        clauses, params = self._artist_filter_clauses(
+            query=query, genre=genre, source=source, min_year=min_year
+        )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        count_sql = f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where}"
-        count_row = await self._sqlite.fetchone(count_sql, tuple(params))
-        total_artists = int(count_row["total"]) if count_row is not None else 0
-        if total_artists == 0 or limit <= 0:
-            return ((), total_artists)
+        total_artists = 0
+        if not liked_only:
+            count_sql = f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where}"
+            count_row = await self._sqlite.fetchone(count_sql, tuple(params))
+            total_artists = int(count_row["total"]) if count_row is not None else 0
+            if total_artists == 0:
+                return ((), 0)
 
-        taste_scores, _ = await self.get_artist_taste_scores(
-            mode=taste_mode, liked_artist_keys=liked_artist_keys
-        )
-        is_taste_sort = sort in ("taste_desc", "taste_asc")
+        if is_taste_sort or include_taste:
+            taste_scores, _ = await self.get_artist_taste_scores(
+                mode=taste_mode, liked_artist_keys=liked_artist_keys
+            )
+        else:
+            taste_scores = self._get_warm_artist_taste_scores(
+                mode=taste_mode, liked_artist_keys=liked_artist_keys
+            )
 
-        if sort == "artist_asc":
+        if canonical_sort == "artist_asc":
             order_by = "artist COLLATE NOCASE ASC"
-        elif sort == "embedded_desc":
+        elif canonical_sort == "embedded_desc":
             order_by = (
                 "embedded_count DESC, track_count DESC, artist COLLATE NOCASE ASC"
             )
-        else:  # "tracks_desc" or taste sort baseline
+        else:
             order_by = (
                 "track_count DESC, embedded_count DESC, artist COLLATE NOCASE ASC"
             )
 
         if is_taste_sort or liked_only:
-            summary_sql = f"""
+            lightweight_sql = f"""
             SELECT
                 artist,
                 COUNT(*) AS track_count,
-                SUM(is_embedded) AS embedded_count,
-                MIN(release_year) AS year_min,
-                MAX(release_year) AS year_max,
-                GROUP_CONCAT(DISTINCT genre) AS genres_concat,
-                GROUP_CONCAT(DISTINCT source) AS sources_concat,
-                MIN(id) AS sample_id,
-                MIN(title) AS sample_title,
-                (
-                    SELECT t2.artwork_url FROM tracks t2
-                    WHERE t2.artist = tracks.artist AND t2.artwork_url IS NOT NULL
-                    ORDER BY t2.updated_at DESC LIMIT 1
-                ) AS artwork_url
+                SUM(is_embedded) AS embedded_count
             FROM tracks
             {where}
             GROUP BY artist
             ORDER BY {order_by}
             """
-            rows = await self._sqlite.fetchall(summary_sql, tuple(params))
-        else:
-            summary_sql = f"""
-            SELECT
-                artist,
-                COUNT(*) AS track_count,
-                SUM(is_embedded) AS embedded_count,
-                MIN(release_year) AS year_min,
-                MAX(release_year) AS year_max,
-                GROUP_CONCAT(DISTINCT genre) AS genres_concat,
-                GROUP_CONCAT(DISTINCT source) AS sources_concat,
-                MIN(id) AS sample_id,
-                MIN(title) AS sample_title,
-                (
-                    SELECT t2.artwork_url FROM tracks t2
-                    WHERE t2.artist = tracks.artist AND t2.artwork_url IS NOT NULL
-                    ORDER BY t2.updated_at DESC LIMIT 1
-                ) AS artwork_url
-            FROM tracks
-            {where}
-            GROUP BY artist
-            ORDER BY {order_by}
-            LIMIT ? OFFSET ?
-            """
-            fetch_params = list(params)
-            fetch_params.extend([limit, offset])
-            rows = await self._sqlite.fetchall(summary_sql, tuple(fetch_params))
-
-        summaries: list[ArtistSummary] = []
-        for row in rows:
-            artist_name = str(row["artist"])
-            norm_key = normalize_artist_key(artist_name)
-            is_liked = norm_key in liked_artist_keys
-            if liked_only and not is_liked:
-                continue
-
-            genres_raw = row["genres_concat"] or ""
-            genres = tuple(g for g in genres_raw.split(",") if g)
-            sources_raw = row["sources_concat"] or ""
-            sources = tuple(s for s in sources_raw.split(",") if s)
-            taste_pct = taste_scores.get(artist_name)
-            summaries.append(
-                ArtistSummary(
-                    artist=artist_name,
-                    track_count=int(row["track_count"] or 0),
-                    embedded_count=int(row["embedded_count"] or 0),
-                    genres=genres,
-                    sources=sources,
-                    sample_track_id=str(row["sample_id"]) if row["sample_id"] else None,
-                    sample_track_title=str(row["sample_title"])
-                    if row["sample_title"]
-                    else None,
-                    year_min=int(row["year_min"])
-                    if row["year_min"] is not None
-                    else None,
-                    year_max=int(row["year_max"])
-                    if row["year_max"] is not None
-                    else None,
-                    taste_match_percent=taste_pct,
-                    artwork_url=row["artwork_url"],
-                    is_liked=is_liked,
-                )
+            raw_rows = await self._sqlite.fetchall(lightweight_sql, tuple(params))
+            filtered_rows = (
+                [
+                    r
+                    for r in raw_rows
+                    if normalize_artist_key(str(r["artist"])) in liked_artist_keys
+                ]
+                if liked_only
+                else list(raw_rows)
             )
+            if liked_only:
+                total_artists = len(filtered_rows)
+            if not filtered_rows:
+                return ((), total_artists)
 
-        if liked_only:
-            total_artists = len(summaries)
-
-        if is_taste_sort:
-            if sort == "taste_desc":
-                summaries.sort(
-                    key=lambda s: (
-                        s.taste_match_percent is not None,
-                        s.taste_match_percent or 0.0,
-                        s.track_count,
+            if canonical_sort == "taste_desc":
+                filtered_rows.sort(
+                    key=lambda r: (
+                        taste_scores.get(str(r["artist"])) is not None,
+                        taste_scores.get(str(r["artist"])) or 0.0,
+                        int(r["track_count"] or 0),
                     ),
                     reverse=True,
                 )
-            elif sort == "taste_asc":
-                summaries.sort(
-                    key=lambda s: (
-                        s.taste_match_percent is not None,
+            elif canonical_sort == "taste_asc":
+                filtered_rows.sort(
+                    key=lambda r: (
+                        taste_scores.get(str(r["artist"])) is not None,
                         -(
-                            s.taste_match_percent
-                            if s.taste_match_percent is not None
+                            taste_scores[str(r["artist"])]
+                            if taste_scores.get(str(r["artist"])) is not None
                             else 999.0
                         ),
-                        s.track_count,
+                        int(r["track_count"] or 0),
                     ),
                     reverse=True,
                 )
 
-        if is_taste_sort or liked_only:
-            summaries = summaries[offset : offset + limit]
+            sliced_names = [
+                str(r["artist"]) for r in filtered_rows[offset : offset + limit]
+            ]
+            if not sliced_names:
+                return ((), total_artists)
+            hydrated, _ = await self.list_artists_summary_by_names(
+                sliced_names,
+                genre=genre,
+                source=source,
+                min_year=min_year,
+                taste_scores=taste_scores,
+                liked_artist_keys=liked_artist_keys,
+                include_artwork=include_artwork,
+            )
+            return (hydrated, total_artists)
 
-        return (tuple(summaries), total_artists)
+        summary_sql = f"""
+        SELECT
+            artist,
+            COUNT(*) AS track_count,
+            SUM(is_embedded) AS embedded_count,
+            MIN(release_year) AS year_min,
+            MAX(release_year) AS year_max,
+            GROUP_CONCAT(DISTINCT genre) AS genres_concat,
+            GROUP_CONCAT(DISTINCT source) AS sources_concat,
+            MIN(id || char(31) || COALESCE(title, '')) AS sample_pair
+        FROM tracks
+        {where}
+        GROUP BY artist
+        ORDER BY {order_by}
+        LIMIT ? OFFSET ?
+        """
+        fetch_params = [*params, limit, offset]
+        rows = await self._sqlite.fetchall(summary_sql, tuple(fetch_params))
+        page_artists = [str(r["artist"]) for r in rows]
+        artworks = (
+            await self._lookup_artist_artwork(page_artists)
+            if include_artwork and page_artists
+            else {}
+        )
+        summaries = tuple(
+            self._row_to_artist_summary(
+                row,
+                taste_scores=taste_scores,
+                liked_artist_keys=liked_artist_keys,
+                artwork_url=artworks.get(str(row["artist"])),
+            )
+            for row in rows
+        )
+        return (summaries, total_artists)
 
     async def list_artists_summary_by_names(
         self,
@@ -1135,32 +1257,29 @@ class HybridTrackRepository(ITrackRepository):
         *,
         genre: str | None = None,
         source: str | None = None,
+        min_year: int | None = None,
         taste_scores: Mapping[str, float | None] | None = None,
         liked_artist_keys: frozenset[str] = frozenset(),
+        include_artwork: bool = False,
     ) -> tuple[Sequence[ArtistSummary], int]:
-        """Summaries for the given artist names only (no artwork subquery)."""
-        names = [name for name in {n for n in artist_names if n}]
-        clauses: list[str] = []
-        params: list[Any] = []
-        if genre and genre.strip():
-            clauses.append("LOWER(genre) = LOWER(?)")
-            params.append(genre.strip())
-        if source and source.strip():
-            clauses.append("source = ?")
-            params.append(source.strip())
+        """Summaries for the given artist names in caller order."""
+        ordered_names = list(dict.fromkeys(n for n in artist_names if n))
+        clauses, params = self._artist_filter_clauses(
+            genre=genre, source=source, min_year=min_year
+        )
         where_scope = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         count_row = await self._sqlite.fetchone(
             f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where_scope}",
             tuple(params),
         )
         total_in_scope = int(count_row["total"]) if count_row is not None else 0
-        if not names or total_in_scope == 0:
+        if not ordered_names or total_in_scope == 0:
             return ((), total_in_scope)
 
         scores = taste_scores or {}
-        summaries: list[ArtistSummary] = []
-        for start in range(0, len(names), 900):
-            chunk = names[start : start + 900]
+        rows_by_artist: dict[str, Any] = {}
+        for start in range(0, len(ordered_names), 900):
+            chunk = ordered_names[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             sql = f"""
             SELECT
@@ -1170,49 +1289,81 @@ class HybridTrackRepository(ITrackRepository):
                 MIN(release_year) AS year_min,
                 MAX(release_year) AS year_max,
                 GROUP_CONCAT(DISTINCT genre) AS genres_concat,
-                GROUP_CONCAT(DISTINCT source) AS sources_concat
+                GROUP_CONCAT(DISTINCT source) AS sources_concat,
+                MIN(id || char(31) || COALESCE(title, '')) AS sample_pair
             FROM tracks
             WHERE artist IN ({placeholders})
             """
             if clauses:
-                sql += f"AND {' AND '.join(clauses)} "
-            sql += (
-                "GROUP BY artist ORDER BY track_count DESC, artist COLLATE NOCASE ASC"
-            )
+                sql += f" AND {' AND '.join(clauses)} "
+            sql += " GROUP BY artist"
             rows = await self._sqlite.fetchall(sql, (*chunk, *params))
             for row in rows:
-                artist_name = str(row["artist"])
-                norm_key = normalize_artist_key(artist_name)
-                taste_pct = scores.get(artist_name)
-                genres = tuple(g for g in (row["genres_concat"] or "").split(",") if g)
-                sources = tuple(
-                    s for s in (row["sources_concat"] or "").split(",") if s
-                )
-                summaries.append(
-                    ArtistSummary(
-                        artist=artist_name,
-                        track_count=int(row["track_count"] or 0),
-                        embedded_count=int(row["embedded_count"] or 0),
-                        genres=genres,
-                        sources=sources,
-                        sample_track_id=None,
-                        sample_track_title=None,
-                        year_min=int(row["year_min"])
-                        if row["year_min"] is not None
-                        else None,
-                        year_max=int(row["year_max"])
-                        if row["year_max"] is not None
-                        else None,
-                        taste_match_percent=taste_pct,
-                        artwork_url=None,
-                        is_liked=norm_key in liked_artist_keys,
-                    )
-                )
+                rows_by_artist[str(row["artist"])] = row
 
-        return (tuple(summaries), total_in_scope)
+        present_names = [name for name in ordered_names if name in rows_by_artist]
+        artworks = (
+            await self._lookup_artist_artwork(present_names)
+            if include_artwork and present_names
+            else {}
+        )
+        summaries = tuple(
+            self._row_to_artist_summary(
+                rows_by_artist[name],
+                taste_scores=scores,
+                liked_artist_keys=liked_artist_keys,
+                artwork_url=artworks.get(name),
+            )
+            for name in present_names
+        )
+        return (summaries, total_in_scope)
+
+    async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
+        if limit <= 0:
+            return ()
+        now = time.monotonic()
+        if (
+            self._genres_cache is not None
+            and (now - self._genres_timestamp) < 300.0
+        ):
+            return self._genres_cache[:limit]
+
+        genre_rows = await self._sqlite.fetchall(
+            """
+            SELECT genre, COUNT(*) AS track_count, SUM(is_embedded) AS embedded_count
+            FROM tracks
+            WHERE genre IS NOT NULL AND TRIM(genre) != ''
+            GROUP BY genre
+            ORDER BY track_count DESC
+            LIMIT 500
+            """
+        )
+        genres = tuple(
+            GenreStat(
+                genre=str(r["genre"]),
+                track_count=int(r["track_count"] or 0),
+                embedded_count=int(r["embedded_count"] or 0),
+            )
+            for r in genre_rows
+        )
+        self._genres_cache = genres
+        self._genres_timestamp = time.monotonic()
+        return genres[:limit]
+
+    async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
+        if (
+            self._analytics_cache is not None
+            and (time.monotonic() - self._analytics_timestamp) < 300.0
+        ):
+            return self._analytics_cache
+        return None
 
     async def get_catalog_analytics(self) -> CatalogAnalytics:
         """Return high-level analytics and distributions across the catalog."""
+        cached = await self.get_cached_catalog_analytics()
+        if cached is not None:
+            return cached
+
         row = await self._sqlite.fetchone(
             """
             SELECT
@@ -1230,24 +1381,7 @@ class HybridTrackRepository(ITrackRepository):
         total_local = int(row["total_local"] or 0) if row else 0
         total_itunes = int(row["total_itunes"] or 0) if row else 0
 
-        genre_rows = await self._sqlite.fetchall(
-            """
-            SELECT genre, COUNT(*) AS track_count, SUM(is_embedded) AS embedded_count
-            FROM tracks
-            WHERE genre IS NOT NULL AND TRIM(genre) != ''
-            GROUP BY genre
-            ORDER BY track_count DESC
-            LIMIT 20
-            """
-        )
-        genres = tuple(
-            GenreStat(
-                genre=str(r["genre"]),
-                track_count=int(r["track_count"] or 0),
-                embedded_count=int(r["embedded_count"] or 0),
-            )
-            for r in genre_rows
-        )
+        genres = tuple(await self.get_top_genres(limit=20))
 
         bpm_rows = await self._sqlite.fetchall(
             """
@@ -1317,7 +1451,7 @@ class HybridTrackRepository(ITrackRepository):
             for r in key_rows
         )
 
-        return CatalogAnalytics(
+        analytics = CatalogAnalytics(
             total_tracks=total_tracks,
             total_embedded=total_embedded,
             total_artists=total_artists,
@@ -1329,6 +1463,9 @@ class HybridTrackRepository(ITrackRepository):
             sources=sources,
             top_keys=top_keys,
         )
+        self._analytics_cache = analytics
+        self._analytics_timestamp = time.monotonic()
+        return analytics
 
     @staticmethod
     async def _find_existing_id(connection: Any, row: dict[str, Any]) -> str | None:

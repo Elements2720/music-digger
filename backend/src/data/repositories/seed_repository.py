@@ -194,6 +194,37 @@ class SQLiteSeedRepository(ISeedRepository):
         row = await self._sqlite.fetchone("SELECT COUNT(*) AS total FROM seed_artists")
         return int(row["total"]) if row is not None else 0
 
+    async def get_dashboard_counts(self) -> dict[str, int]:
+        row = await self._sqlite.fetchone(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN status = 'fetched' THEN 1 ELSE 0 END) AS fetched,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN category = 'electronic' THEN 1 ELSE 0 END) AS electronic,
+                SUM(CASE WHEN category = 'general' THEN 1 ELSE 0 END) AS general
+            FROM seed_artists
+            """
+        )
+        if row is None:
+            return {
+                "total": 0,
+                "pending": 0,
+                "fetched": 0,
+                "failed": 0,
+                "electronic": 0,
+                "general": 0,
+            }
+        return {
+            "total": int(row["total"] or 0),
+            "pending": int(row["pending"] or 0),
+            "fetched": int(row["fetched"] or 0),
+            "failed": int(row["failed"] or 0),
+            "electronic": int(row["electronic"] or 0),
+            "general": int(row["general"] or 0),
+        }
+
     async def delete_by_name(self, name: str) -> bool:
         norm_name = normalize_seed_name(name)
         cursor = await self._sqlite.execute(

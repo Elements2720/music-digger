@@ -958,3 +958,135 @@ async def test_local_seeds_score_remote_only_artists_and_cap_per_artist(
     assert len(approx_hits) == 2
     assert approx_hits[0][1] >= approx_hits[1][1]
 
+
+async def test_taste_sort_preserves_order_applies_min_year_and_populates_sample(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track(
+                "local:seed",
+                artist="Local Seed",
+                source="local",
+                release_year=2022,
+                embedding=_axis_vector(0, 1.0),
+            ),
+            _track(
+                "itunes:m1",
+                title="Mid 1",
+                artist="Many Tracks",
+                release_year=2022,
+                embedding=_axis_vector(1, 0.9),
+            ),
+            _track(
+                "itunes:m2",
+                title="Mid 2",
+                artist="Many Tracks",
+                release_year=2022,
+                embedding=_axis_vector(1, 0.9),
+            ),
+            _track(
+                "itunes:m3",
+                title="Mid 3",
+                artist="Many Tracks",
+                release_year=2022,
+                embedding=_axis_vector(1, 0.9),
+            ),
+            _track(
+                "itunes:f_a",
+                title="Zebra Title",
+                artist="Top Taste",
+                release_year=2023,
+                artwork_url="https://art.test/top.jpg",
+                embedding=_axis_vector(0, 0.99),
+            ),
+            _track(
+                "itunes:f_b",
+                title="Alpha Title",
+                artist="Top Taste",
+                release_year=2023,
+                embedding=_axis_vector(0, 0.99),
+            ),
+            _track(
+                "itunes:f_old",
+                title="Old Track",
+                artist="Top Taste",
+                release_year=2010,
+                embedding=_axis_vector(0, 0.99),
+            ),
+        ]
+    )
+
+    summaries, total = await repository.list_artists_summary(
+        sort="taste_desc", min_year=2020, limit=10
+    )
+    assert total == 3
+    names = [s.artist for s in summaries]
+    assert names.index("Top Taste") < names.index("Many Tracks")
+
+    top = summaries[names.index("Top Taste")]
+    assert top.track_count == 2
+    assert top.artwork_url == "https://art.test/top.jpg"
+    # Sample track ID and title MUST come from the same row (never MIN(id) paired with MIN(title)).
+    assert (top.sample_track_id, top.sample_track_title) in {
+        ("itunes:f_a", "Zebra Title"),
+        ("itunes:f_b", "Alpha Title"),
+    }
+
+
+async def test_browse_include_taste_false_and_liked_only_skip_global_scoring(
+    repository: HybridTrackRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await repository.upsert_many(
+        [
+            _track(
+                f"itunes:{i}",
+                title=f"Track {i}",
+                artist=f"Artist {i:03d}",
+                genre="Techno",
+                embedding=_axis_vector(i % 4),
+            )
+            for i in range(65)
+        ]
+    )
+
+    async def fail_global(*args, **kwargs):
+        raise AssertionError("global taste scoring must not run during cold browse")
+
+    monkeypatch.setattr(repository, "get_artist_taste_scores", fail_global)
+
+    page, total = await repository.list_artists_summary(
+        sort="name", limit=60, include_taste=False
+    )
+    assert total == 65
+    assert len(page) == 60
+    assert page[0].artist == "Artist 000"
+    assert page[0].taste_match_percent is None
+
+    liked_page, liked_total = await repository.list_artists_summary(
+        sort="tracks",
+        liked_only=True,
+        liked_artist_keys=frozenset({"artist 001"}),
+        include_taste=False,
+    )
+    assert liked_total == 1
+    assert [s.artist for s in liked_page] == ["Artist 001"]
+
+    genres = await repository.get_top_genres(limit=10)
+    assert len(genres) == 1
+    assert genres[0].genre == "Techno"
+    assert genres[0].track_count == 65
+
+    assert await repository.get_cached_catalog_analytics() is None
+    analytics = await repository.get_catalog_analytics()
+    assert analytics.total_tracks == 65
+    assert await repository.get_cached_catalog_analytics() == analytics
+
+    await repository.set_heard("itunes:0", True)
+    await repository.set_heard("itunes:1", True)
+    assert await repository.count_heard() == 2
+    assert await repository.get_heard_ids_for(["itunes:0", "itunes:2"]) == frozenset(
+        {"itunes:0"}
+    )
+
+

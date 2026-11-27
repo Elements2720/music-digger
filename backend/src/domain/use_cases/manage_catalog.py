@@ -366,6 +366,7 @@ class ManageCatalog:
                 sort="tracks_desc",
                 limit=100_000,
                 offset=0,
+                include_artwork=False,
             )
 
         matched: list[ArtistSummary] = []

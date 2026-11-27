@@ -320,3 +320,34 @@ async def test_list_seeds_breakdown_and_purge(repository: SQLiteSeedRepository) 
     assert await repository.get_by_name("Random Crawl") is None
     assert await repository.get_by_name("Solomun") is not None
     assert await repository.get_by_name("ARTBAT") is not None
+
+
+async def test_get_dashboard_counts_single_query(
+    repository: SQLiteSeedRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("A1", 0.9, "electronic", status="pending", source="deezer"),
+            SeedArtist("A2", 0.8, "electronic", status="fetched", source="deezer"),
+            SeedArtist("A3", 0.7, "general", status="failed", source="crawl"),
+            SeedArtist("A4", 0.6, "general", status="pending", source="crawl"),
+        ]
+    )
+
+    async def fail_multi_query(*args, **kwargs):
+        raise AssertionError("get_dashboard_counts must use a single SQL query")
+
+    monkeypatch.setattr(repository, "count", fail_multi_query)
+    monkeypatch.setattr(repository, "count_by_status", fail_multi_query)
+    monkeypatch.setattr(repository, "count_by_category", fail_multi_query)
+
+    counts = await repository.get_dashboard_counts()
+    assert counts == {
+        "total": 4,
+        "pending": 2,
+        "fetched": 1,
+        "failed": 1,
+        "electronic": 2,
+        "general": 2,
+    }
+
