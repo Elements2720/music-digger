@@ -895,3 +895,66 @@ async def test_taste_ranking_filters_by_bpm_and_seed_artist(
     assert "itunes:match" in scores
     assert "itunes:fast" not in scores
 
+
+async def test_local_seeds_score_remote_only_artists_and_cap_per_artist(
+    repository: HybridTrackRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await repository.upsert_many(
+        [
+            _track(
+                "local:1",
+                artist="Local Only",
+                source="local",
+                local_path="/music/local1.mp3",
+                embedding=_axis_vector(0, 1.0),
+            ),
+            _track(
+                "itunes:r1",
+                title="One",
+                artist="Remote Artist",
+                source="itunes",
+                embedding=_axis_vector(0, 0.9),
+            ),
+            _track(
+                "itunes:r2",
+                title="Two",
+                artist="Remote Artist",
+                source="itunes",
+                embedding=_axis_vector(0, 0.85),
+            ),
+        ]
+    )
+
+    scores, seed_count = await repository.get_artist_taste_scores(mode="local")
+    assert seed_count == 1
+    assert "Remote Artist" in scores
+
+    capped = await repository.get_track_taste_ranking(mode="local", max_per_artist=1)
+    capped_tracks = await repository.get_many(list(capped))
+    assert sum(1 for t in capped_tracks if t.artist == "Remote Artist") == 1
+
+    subset_scores = await repository.get_artist_taste_scores_for_artists(
+        ["Remote Artist"], mode="local"
+    )
+    assert "Remote Artist" in subset_scores
+    assert "Local Only" not in subset_scores
+
+    exact_hits = await repository.find_taste_matches(
+        mode="local", limit=2, approx=False
+    )
+    assert len(exact_hits) == 2
+
+    def fail_full_scan(*args, **kwargs):
+        raise AssertionError("approx=True must not invoke the full-catalog scorer")
+
+    monkeypatch.setattr(
+        repository._vectors, "compute_similarity_to_seed_ids", fail_full_scan
+    )
+    monkeypatch.setattr(repository, "get_track_taste_ranking", fail_full_scan)
+
+    approx_hits = await repository.find_taste_matches(
+        mode="local", limit=2, approx=True
+    )
+    assert len(approx_hits) == 2
+    assert approx_hits[0][1] >= approx_hits[1][1]
+

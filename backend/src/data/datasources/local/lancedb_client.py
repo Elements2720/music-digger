@@ -204,6 +204,67 @@ class LanceDBClient:
             return None
         return tuple(float(value) for value in rows[0]["vector"])
 
+    async def compute_taste_vector(
+        self,
+        seed_track_ids: Sequence[str],
+        *,
+        weights: Mapping[str, float] | None = None,
+    ) -> tuple[float, ...] | None:
+        """Compute L2-normalized weighted mean vector for ``seed_track_ids``."""
+        if not seed_track_ids or await self.count() == 0:
+            return None
+        table = await self._ensure_table()
+        vec = await asyncio.to_thread(
+            self._compute_taste_vector_sync, table, seed_track_ids, weights
+        )
+        if vec is None:
+            return None
+        return tuple(float(v) for v in vec)
+
+    async def compute_similarity_to_vector(
+        self,
+        taste_vector: Sequence[float],
+        *,
+        batch_size: int = 2048,
+    ) -> dict[str, float]:
+        """Score every stored vector against a precomputed unit ``taste_vector``."""
+        if len(taste_vector) != self._vector_dimension or await self.count() == 0:
+            return {}
+        table = await self._ensure_table()
+        arr = np.asarray(taste_vector, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm <= 1e-9:
+            return {}
+        return await asyncio.to_thread(
+            self._scan_similarity_sync, table, arr / norm, batch_size
+        )
+
+    async def score_track_ids_against_vector(
+        self,
+        taste_vector: Sequence[float],
+        track_ids: Sequence[str],
+    ) -> dict[str, float]:
+        """Compute cosine similarity percent against ``taste_vector`` only for ``track_ids``."""
+        if not track_ids or len(taste_vector) != self._vector_dimension:
+            return {}
+        arr = np.asarray(taste_vector, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm <= 1e-9:
+            return {}
+        unit_vec = arr / norm
+        vectors_map = await self.get_vectors(track_ids)
+        if not vectors_map:
+            return {}
+        results: dict[str, float] = {}
+        for tid, raw_vec in vectors_map.items():
+            vec = np.asarray(raw_vec, dtype=np.float32)
+            v_norm = float(np.linalg.norm(vec))
+            if v_norm <= 1e-9:
+                continue
+            dot = float(np.dot(vec / v_norm, unit_vec))
+            results[tid] = round(max(0.0, min(1.0, dot)) * 100.0, 1)
+        return results
+
     async def compute_similarity_to_seed_ids(
         self,
         seed_track_ids: Sequence[str],
@@ -225,13 +286,12 @@ class LanceDBClient:
             self._compute_similarity_sync, table, seed_track_ids, weights, batch_size
         )
 
-    def _compute_similarity_sync(
+    def _compute_taste_vector_sync(
         self,
         table: Any,
         seed_track_ids: Sequence[str],
         weights: Mapping[str, float] | None,
-        batch_size: int,
-    ) -> dict[str, float]:
+    ) -> np.ndarray | None:
         lance_ds = table.to_lance()
         seed_vecs: list[list[float]] = []
         seed_weights: list[float] = []
@@ -254,7 +314,7 @@ class LanceDBClient:
                 continue
 
         if not seed_vecs:
-            return {}
+            return None
 
         arr = np.array(seed_vecs, dtype=np.float32)
         weight_arr = np.array(seed_weights, dtype=np.float32)
@@ -266,9 +326,28 @@ class LanceDBClient:
 
         norm = float(np.linalg.norm(mean_vec))
         if norm <= 1e-9:
-            return {}
-        taste_vec = mean_vec / norm
+            return None
+        return mean_vec / norm
 
+    def _compute_similarity_sync(
+        self,
+        table: Any,
+        seed_track_ids: Sequence[str],
+        weights: Mapping[str, float] | None,
+        batch_size: int,
+    ) -> dict[str, float]:
+        taste_vec = self._compute_taste_vector_sync(table, seed_track_ids, weights)
+        if taste_vec is None:
+            return {}
+        return self._scan_similarity_sync(table, taste_vec, batch_size)
+
+    @staticmethod
+    def _scan_similarity_sync(
+        table: Any,
+        taste_vec: np.ndarray,
+        batch_size: int,
+    ) -> dict[str, float]:
+        lance_ds = table.to_lance()
         results: dict[str, float] = {}
         scanner = lance_ds.scanner(columns=["id", "vector"], batch_size=batch_size)
         for record_batch in scanner.to_batches():
@@ -284,7 +363,6 @@ class LanceDBClient:
             for track_id, dot in zip(ids, dots, strict=False):
                 pct = round(float(max(0.0, min(1.0, dot))) * 100.0, 1)
                 results[str(track_id)] = pct
-
         return results
 
     async def get_vectors(

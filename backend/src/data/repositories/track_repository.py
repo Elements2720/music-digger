@@ -78,10 +78,18 @@ class HybridTrackRepository(ITrackRepository):
             tuple[str, int], tuple[dict[str, float], int]
         ] = {}
         self._taste_scores_timestamp: dict[tuple[str, int], float] = {}
+        self._taste_vector_cache: dict[
+            tuple[str, int, float, float, str], tuple[tuple[float, ...] | None, int]
+        ] = {}
+        self._taste_vector_timestamp: dict[
+            tuple[str, int, float, float, str], float
+        ] = {}
 
     def _invalidate_taste_cache(self) -> None:
         self._taste_scores_cache.clear()
         self._taste_scores_timestamp.clear()
+        self._taste_vector_cache.clear()
+        self._taste_vector_timestamp.clear()
 
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         return await self._vectors.ensure_index_up_to_date(wait=wait)
@@ -519,54 +527,104 @@ class HybridTrackRepository(ITrackRepository):
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
         seed_artist: str | None = None,
-    ) -> tuple[list[str], dict[str, float] | None, dict[str, str]]:
-        """Pick the embedded seed track IDs (and weights) for a taste mode.
-
-        Returns (seed_ids, weights, artist_by_track_id) over all embedded rows.
-        When ``seed_artist`` is provided, only embedded tracks matching that
-        normalized artist key are used as seeds.
-        ``liked_weight``/``local_weight`` only matter for ``mode="both"``; a track
-        that is both local and from a liked artist takes the liked weight.
-        """
-        embedded_rows = await self._sqlite.fetchall(
-            "SELECT id, artist, source FROM tracks WHERE is_embedded = 1"
-        )
-        if not embedded_rows:
-            return [], None, {}
-
-        artist_by_tid = {str(r["id"]): str(r["artist"]) for r in embedded_rows}
+    ) -> tuple[list[str], dict[str, float] | None]:
+        """Pick only the embedded seed track IDs (and weights) defining the taste profile."""
         if seed_artist is not None and seed_artist.strip():
             target_artist = normalize_artist_key(seed_artist)
+            embedded_rows = await self._sqlite.fetchall(
+                "SELECT id, artist FROM tracks WHERE is_embedded = 1"
+            )
             artist_ids = [
                 str(r["id"])
                 for r in embedded_rows
                 if normalize_artist_key(str(r["artist"])) == target_artist
             ]
-            return artist_ids, None, artist_by_tid
+            return artist_ids, None
 
-        local_ids: list[str] = []
-        liked_ids: list[str] = []
+        if mode == "local":
+            local_rows = await self._sqlite.fetchall(
+                "SELECT id FROM tracks WHERE is_embedded = 1 AND source = 'local'"
+            )
+            return [str(r["id"]) for r in local_rows], None
+
+        if mode == "liked":
+            if not liked_artist_keys:
+                return [], None
+            embedded_rows = await self._sqlite.fetchall(
+                "SELECT id, artist FROM tracks WHERE is_embedded = 1"
+            )
+            liked_ids = [
+                str(r["id"])
+                for r in embedded_rows
+                if normalize_artist_key(str(r["artist"])) in liked_artist_keys
+            ]
+            return liked_ids, None
+
+        # "both": combine local tracks + liked-artist tracks with weights.
+        if not liked_artist_keys:
+            local_rows = await self._sqlite.fetchall(
+                "SELECT id FROM tracks WHERE is_embedded = 1 AND source = 'local'"
+            )
+            local_ids = [str(r["id"]) for r in local_rows]
+            if not local_ids:
+                return [], None
+            return local_ids, {tid: local_weight for tid in local_ids}
+
+        embedded_rows = await self._sqlite.fetchall(
+            "SELECT id, artist, source FROM tracks WHERE is_embedded = 1"
+        )
+        weight_map: dict[str, float] = {}
         for r in embedded_rows:
             tid = str(r["id"])
             if r["source"] == "local":
-                local_ids.append(tid)
-            if (
-                liked_artist_keys
-                and normalize_artist_key(str(r["artist"])) in liked_artist_keys
-            ):
-                liked_ids.append(tid)
+                weight_map[tid] = local_weight
+            if normalize_artist_key(str(r["artist"])) in liked_artist_keys:
+                weight_map[tid] = liked_weight
+        return list(weight_map), weight_map if weight_map else None
 
-        if mode == "local":
-            return local_ids, None, artist_by_tid
-        if mode == "liked":
-            return liked_ids, None, artist_by_tid
-        # "both": liked seeds outweigh local-only seeds by default (2.0 vs 1.0).
-        weight_map: dict[str, float] = {}
-        for tid in local_ids:
-            weight_map[tid] = local_weight
-        for tid in liked_ids:
-            weight_map[tid] = liked_weight
-        return list(weight_map), weight_map if weight_map else None, artist_by_tid
+    async def _get_or_compute_taste_vector(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        liked_weight: float = 2.0,
+        local_weight: float = 1.0,
+        seed_artist: str | None = None,
+    ) -> tuple[tuple[float, ...] | None, int]:
+        """Return cached (L2-normalized taste centroid vector, seed_count)."""
+        clean_seed_artist = seed_artist.strip() if seed_artist else ""
+        cache_key = (
+            mode,
+            hash(liked_artist_keys),
+            float(liked_weight),
+            float(local_weight),
+            normalize_artist_key(clean_seed_artist) if clean_seed_artist else "",
+        )
+        now = time.monotonic()
+        if (
+            cache_key in self._taste_vector_cache
+            and (now - self._taste_vector_timestamp.get(cache_key, 0.0)) < 300.0
+        ):
+            return self._taste_vector_cache[cache_key]
+
+        seed_ids, weights = await self._select_taste_seed_ids(
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            liked_weight=liked_weight,
+            local_weight=local_weight,
+            seed_artist=seed_artist,
+        )
+        if not seed_ids:
+            result: tuple[tuple[float, ...] | None, int] = (None, 0)
+            self._taste_vector_cache[cache_key] = result
+            self._taste_vector_timestamp[cache_key] = now
+            return result
+
+        taste_vec = await self._vectors.compute_taste_vector(seed_ids, weights=weights)
+        result = (taste_vec, len(seed_ids))
+        self._taste_vector_cache[cache_key] = result
+        self._taste_vector_timestamp[cache_key] = now
+        return result
 
     async def get_track_taste_ranking(
         self,
@@ -599,18 +657,17 @@ class HybridTrackRepository(ITrackRepository):
             raise ValueError("max_per_artist must be >= 0")
         if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
             raise ValueError("bpm_min must be <= bpm_max")
-        seed_ids, weights, artist_by_tid = await self._select_taste_seed_ids(
+
+        taste_vec, _ = await self._get_or_compute_taste_vector(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
             liked_weight=liked_weight,
             local_weight=local_weight,
             seed_artist=seed_artist,
         )
-        if not seed_ids:
+        if taste_vec is None:
             return {}
-        scores = await self._vectors.compute_similarity_to_seed_ids(
-            seed_ids, weights=weights
-        )
+        scores = await self._vectors.compute_similarity_to_vector(taste_vec)
         if (
             (genre is None or not genre.strip())
             and (source is None or not source.strip())
@@ -638,11 +695,18 @@ class HybridTrackRepository(ITrackRepository):
             params.append(bpm_max)
         if exclude_local:
             clauses.append("source != 'local'")
+
+        select_cols = "id, artist" if max_per_artist > 0 else "id"
         candidate_rows = await self._sqlite.fetchall(
-            f"SELECT id FROM tracks WHERE {' AND '.join(clauses)}",
+            f"SELECT {select_cols} FROM tracks WHERE {' AND '.join(clauses)}",
             tuple(params),
         )
         candidates = {str(r["id"]) for r in candidate_rows}
+        artist_by_tid = (
+            {str(r["id"]): str(r["artist"]) for r in candidate_rows}
+            if max_per_artist > 0
+            else {}
+        )
         if hide_heard:
             candidates -= await self.get_heard_ids()
         ranked = [(tid, pct) for tid, pct in scores.items() if tid in candidates]
@@ -660,6 +724,115 @@ class HybridTrackRepository(ITrackRepository):
             capped[tid] = pct
         return capped
 
+    async def find_taste_matches(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        genre: str | None = None,
+        source: str | None = None,
+        liked_weight: float = 2.0,
+        local_weight: float = 1.0,
+        max_per_artist: int = 0,
+        hide_heard: bool = False,
+        exclude_local: bool = False,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        seed_artist: str | None = None,
+        limit: int = 50,
+        approx: bool = False,
+    ) -> Sequence[tuple[str, float]]:
+        """Return up to ``limit`` (track_id, similarity_percent) taste matches.
+
+        When ``approx=True`` (opt-in for Dashboard Top Picks), queries the
+        LanceDB vector index directly against the cached taste centroid instead
+        of scanning the entire catalog.
+        """
+        if liked_weight < 0.0 or local_weight < 0.0:
+            raise ValueError("taste weights must be >= 0")
+        if max_per_artist < 0:
+            raise ValueError("max_per_artist must be >= 0")
+        if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
+            raise ValueError("bpm_min must be <= bpm_max")
+        if limit <= 0:
+            return ()
+
+        if not approx:
+            scores = await self.get_track_taste_ranking(
+                mode=mode,
+                liked_artist_keys=liked_artist_keys,
+                genre=genre,
+                source=source,
+                liked_weight=liked_weight,
+                local_weight=local_weight,
+                max_per_artist=max_per_artist,
+                hide_heard=hide_heard,
+                exclude_local=exclude_local,
+                bpm_min=bpm_min,
+                bpm_max=bpm_max,
+                seed_artist=seed_artist,
+            )
+            ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+            return tuple(ordered[:limit])
+
+        taste_vec, _ = await self._get_or_compute_taste_vector(
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            liked_weight=liked_weight,
+            local_weight=local_weight,
+            seed_artist=seed_artist,
+        )
+        if taste_vec is None:
+            return ()
+
+        clean_genre = genre.strip() if genre and genre.strip() else None
+        clean_source = source.strip() if source and source.strip() else None
+        search_filter = SearchFilter(
+            limit=limit,
+            bpm_min=bpm_min,
+            bpm_max=bpm_max,
+            genre_filter=clean_genre,
+            exclude_heard=hide_heard,
+            source_filter=clean_source,
+        )
+        heard_ids = await self.get_heard_ids() if hide_heard else frozenset()
+        where = self._vector_where(search_filter, heard_ids)
+        needs_post_filter = bool(
+            clean_genre
+            or clean_source
+            or hide_heard
+            or exclude_local
+            or max_per_artist > 0
+        )
+        candidate_limit = (
+            min(1000, max(limit * 8, 200)) if needs_post_filter else limit
+        )
+        vector_matches = await self._vectors.search(
+            taste_vec, limit=candidate_limit, where=where
+        )
+        tracks = await self.get_many([m.track_id for m in vector_matches])
+        by_id = {t.id: t for t in tracks}
+        seen_per_artist: dict[str, int] = {}
+        results: list[tuple[str, float]] = []
+        for match in vector_matches:
+            track = by_id.get(match.track_id)
+            if track is None:
+                continue
+            if exclude_local and track.source == "local":
+                continue
+            if not search_filter.matches(track, heard_ids):
+                continue
+            if max_per_artist > 0:
+                akey = normalize_artist_key(track.artist)
+                if seen_per_artist.get(akey, 0) >= max_per_artist:
+                    continue
+                seen_per_artist[akey] = seen_per_artist.get(akey, 0) + 1
+            pct = round(max(0.0, min(1.0, match.similarity)) * 100.0, 1)
+            results.append((track.id, pct))
+            if len(results) >= limit:
+                break
+        return tuple(results)
+
     async def get_artist_taste_scores(
         self,
         *,
@@ -675,38 +848,102 @@ class HybridTrackRepository(ITrackRepository):
         ):
             return self._taste_scores_cache[cache_key]
 
-        seed_ids, weights, artist_by_tid = await self._select_taste_seed_ids(
+        taste_vec, seed_count = await self._get_or_compute_taste_vector(
             mode=mode, liked_artist_keys=liked_artist_keys
         )
-        if not seed_ids:
+        if taste_vec is None or seed_count == 0:
             result = ({}, 0)
             self._taste_scores_cache[cache_key] = result
             self._taste_scores_timestamp[cache_key] = now
             return result
 
-        track_scores = await self._vectors.compute_similarity_to_seed_ids(
-            seed_ids, weights=weights
-        )
+        track_scores = await self._vectors.compute_similarity_to_vector(taste_vec)
         if not track_scores:
-            result = ({}, len(seed_ids))
+            result = ({}, seed_count)
             self._taste_scores_cache[cache_key] = result
             self._taste_scores_timestamp[cache_key] = now
             return result
 
+        # Score ALL embedded tracks (including remote-only artists) independently
+        # of which tracks were chosen as taste seeds.
+        embedded_rows = await self._sqlite.fetchall(
+            "SELECT id, artist FROM tracks WHERE is_embedded = 1"
+        )
         artist_scores_accum: dict[str, list[float]] = {}
-        for tid, artist in artist_by_tid.items():
+        for r in embedded_rows:
+            tid = str(r["id"])
             if tid in track_scores:
-                artist_scores_accum.setdefault(artist, []).append(track_scores[tid])
+                artist_scores_accum.setdefault(str(r["artist"]), []).append(
+                    track_scores[tid]
+                )
 
         artist_taste_scores: dict[str, float] = {}
         for artist, scores in artist_scores_accum.items():
             if scores:
                 artist_taste_scores[artist] = round(sum(scores) / len(scores), 1)
 
-        result = (artist_taste_scores, len(seed_ids))
+        result = (artist_taste_scores, seed_count)
         self._taste_scores_cache[cache_key] = result
         self._taste_scores_timestamp[cache_key] = now
         return result
+
+    async def get_artist_taste_scores_for_artists(
+        self,
+        artist_names: Sequence[str],
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+    ) -> dict[str, float]:
+        """Compute taste scores only for ``artist_names`` without a full catalog scan."""
+        names = list(dict.fromkeys(a for a in artist_names if a))
+        if not names:
+            return {}
+
+        cache_key = (mode, hash(liked_artist_keys))
+        now = time.monotonic()
+        if (
+            cache_key in self._taste_scores_cache
+            and (now - self._taste_scores_timestamp.get(cache_key, 0.0)) < 300.0
+        ):
+            cached_scores, _ = self._taste_scores_cache[cache_key]
+            return {name: cached_scores[name] for name in names if name in cached_scores}
+
+        taste_vec, seed_count = await self._get_or_compute_taste_vector(
+            mode=mode, liked_artist_keys=liked_artist_keys
+        )
+        if taste_vec is None or seed_count == 0:
+            return {}
+
+        track_ids: list[str] = []
+        artist_by_tid: dict[str, str] = {}
+        for start in range(0, len(names), 500):
+            chunk = names[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND artist IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows:
+                tid = str(row["id"])
+                track_ids.append(tid)
+                artist_by_tid[tid] = str(row["artist"])
+
+        if not track_ids:
+            return {}
+
+        track_scores = await self._vectors.score_track_ids_against_vector(
+            taste_vec, track_ids
+        )
+        accum: dict[str, list[float]] = {}
+        for tid, pct in track_scores.items():
+            artist = artist_by_tid.get(tid)
+            if artist is not None:
+                accum.setdefault(artist, []).append(pct)
+        return {
+            artist: round(sum(vals) / len(vals), 1)
+            for artist, vals in accum.items()
+            if vals
+        }
 
     async def get_embeddings_map(
         self, track_ids: Sequence[str]
