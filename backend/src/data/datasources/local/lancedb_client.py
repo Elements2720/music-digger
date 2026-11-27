@@ -73,12 +73,14 @@ class LanceDBClient:
         vector_dimension: int = CLAP_DIMENSION,
         schema: Any | None = None,
         auto_index_on_upsert: bool = True,
+        read_only: bool = False,
     ) -> None:
         self._path = Path(db_path)
         self._table_name = table_name
         self._vector_dimension = vector_dimension
         self._schema = schema
         self._auto_index_on_upsert = auto_index_on_upsert
+        self._read_only = read_only
         self._db: Any | None = None
         self._table: Any | None = None
         self._maintenance_lock = asyncio.Lock()
@@ -97,6 +99,18 @@ class LanceDBClient:
     async def connect(self) -> None:
         """Open the database and prepare the table if it already exists."""
         if self._db is not None:
+            return
+        if self._read_only:
+            if not self._path.is_dir():
+                raise FileNotFoundError(f"LanceDB directory not found: {self._path}")
+            self._db = await asyncio.to_thread(lancedb.connect, str(self._path))
+            table_names = await asyncio.to_thread(self._list_tables)
+            if self._table_name not in table_names:
+                self._db = None
+                raise FileNotFoundError(
+                    f"LanceDB table {self._table_name!r} not found in {self._path}"
+                )
+            self._table = await asyncio.to_thread(self._db.open_table, self._table_name)
             return
         self._path.mkdir(parents=True, exist_ok=True)
         self._db = await asyncio.to_thread(lancedb.connect, str(self._path))
@@ -131,6 +145,8 @@ class LanceDBClient:
 
     async def upsert_many(self, rows: Sequence[dict[str, Any]]) -> int:
         """Insert or update vector rows keyed by ``id``."""
+        if self._read_only:
+            raise RuntimeError("LanceDBClient is opened in read-only mode")
         if not rows:
             return 0
         for row in rows:
@@ -538,6 +554,8 @@ class LanceDBClient:
 
     async def clear_all(self) -> None:
         """Drop the whole vector table; it is recreated empty on next use."""
+        if self._read_only:
+            raise RuntimeError("LanceDBClient is opened in read-only mode")
         if self._db is None:
             raise RuntimeError("LanceDBClient is not connected")
         if self._table is None:
@@ -550,6 +568,8 @@ class LanceDBClient:
 
     async def delete_ids(self, ids: Sequence[str]) -> int:
         """Delete the rows for ``ids``; returns how many were requested."""
+        if self._read_only:
+            raise RuntimeError("LanceDBClient is opened in read-only mode")
         if not ids or self._db is None:
             return 0
         if self._table is None:
@@ -703,6 +723,8 @@ class LanceDBClient:
             raise RuntimeError("LanceDBClient is not connected")
         if self._table is not None:
             return self._table
+        if self._read_only:
+            raise RuntimeError("LanceDBClient is opened in read-only mode")
         schema = self._schema or _build_track_vector_schema(self._vector_dimension)
         self._table = await asyncio.to_thread(
             self._db.create_table,

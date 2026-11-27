@@ -2323,4 +2323,118 @@ async def test_repair_missing_audio_features_dry_run_apply_and_idempotency(
     assert second.batches == 1
 
 
+async def test_repair_apply_preserves_concurrent_reindex_values_and_reports_actual_changes(
+    repository: HybridTrackRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between repair's read and write, newer BPM/key or de-indexing must not be clobbered."""
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:t1",
+                title="Reindexed Both",
+                artist="Art 1",
+                bpm=BPM(122.0),
+                key=CamelotKey("5A"),
+                embedding=_embedding(0.1),
+            ),
+            _track(
+                "itunes:t2",
+                title="Reindexed BPM Only",
+                artist="Art 2",
+                bpm=BPM(123.0),
+                key=CamelotKey("7A"),
+                embedding=_embedding(0.2),
+            ),
+            _track(
+                "itunes:t3",
+                title="Deindexed",
+                artist="Art 3",
+                bpm=BPM(124.0),
+                key=CamelotKey("8A"),
+                embedding=_embedding(0.3),
+            ),
+            _track(
+                "itunes:t4",
+                title="Still Missing",
+                artist="Art 4",
+                bpm=BPM(125.0),
+                key=CamelotKey("6A"),
+                embedding=_embedding(0.4),
+            ),
+        ]
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET bpm = NULL, camelot_key = NULL "
+        "WHERE id IN ('itunes:t1', 'itunes:t2', 'itunes:t3', 'itunes:t4')"
+    )
+
+    orig_get_meta = repository._vectors.get_track_metadata
+    interleaved = False
+
+    async def interleave_reindex_after_read(track_ids, *, batch_size=500):  # type: ignore[no-untyped-def]
+        nonlocal interleaved
+        meta = await orig_get_meta(track_ids, batch_size=batch_size)
+        if not interleaved:
+            interleaved = True
+            # 1) Full reindex supplies newer BPM/key for t1.
+            await repository.upsert_many(
+                [
+                    _track(
+                        "itunes:t1",
+                        title="Reindexed Both",
+                        artist="Art 1",
+                        bpm=BPM(134.0),
+                        key=CamelotKey("11A"),
+                        embedding=_embedding(0.9),
+                    )
+                ]
+            )
+            # 2) Partial update supplies newer BPM only for t2 (key stays missing).
+            await repository._sqlite.execute(
+                "UPDATE tracks SET bpm = 131.0 WHERE id = 'itunes:t2'"
+            )
+            # 3) Reset/de-index t3 so is_embedded becomes 0 before repair writes.
+            await repository._sqlite.execute(
+                "UPDATE tracks SET is_embedded = 0 WHERE id = 'itunes:t3'"
+            )
+        return meta
+
+    monkeypatch.setattr(
+        repository._vectors, "get_track_metadata", interleave_reindex_after_read
+    )
+
+    res = await repository.repair_missing_audio_features(apply=True, batch_size=10)
+    assert interleaved is True
+    assert res.dry_run is False
+    assert res.scanned == 4
+    assert res.repaired == 2  # t2 (key only) + t4 (bpm + key)
+    assert res.bpm_filled == 1  # t4 only
+    assert res.key_filled == 2  # t2 + t4
+    assert res.skipped_unrecoverable == 0
+
+    t1 = await repository._sqlite.fetchone(
+        "SELECT is_embedded, bpm, camelot_key FROM tracks WHERE id = 'itunes:t1'"
+    )
+    assert t1 is not None
+    assert (t1["is_embedded"], t1["bpm"], t1["camelot_key"]) == (1, 134.0, "11A")
+
+    t2 = await repository._sqlite.fetchone(
+        "SELECT is_embedded, bpm, camelot_key FROM tracks WHERE id = 'itunes:t2'"
+    )
+    assert t2 is not None
+    assert (t2["is_embedded"], t2["bpm"], t2["camelot_key"]) == (1, 131.0, "7A")
+
+    t3 = await repository._sqlite.fetchone(
+        "SELECT is_embedded, bpm, camelot_key FROM tracks WHERE id = 'itunes:t3'"
+    )
+    assert t3 is not None
+    assert (t3["is_embedded"], t3["bpm"], t3["camelot_key"]) == (0, None, None)
+
+    t4 = await repository._sqlite.fetchone(
+        "SELECT is_embedded, bpm, camelot_key FROM tracks WHERE id = 'itunes:t4'"
+    )
+    assert t4 is not None
+    assert (t4["is_embedded"], t4["bpm"], t4["camelot_key"]) == (1, 125.0, "6A")
+
+
 

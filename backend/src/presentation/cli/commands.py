@@ -6,6 +6,7 @@ import asyncio
 import os
 import time
 from collections.abc import Coroutine
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -21,7 +22,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from container import Container
+from container import Container, Settings
 from data.normalization import normalize_artist_key
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
@@ -396,16 +397,24 @@ def repair_features(
 ) -> None:
     """Backfill missing SQLite BPM/key on indexed tracks from LanceDB metadata."""
 
+    settings = Settings.from_env()
     if storage_dir is not None:
         resolved_dir = storage_dir.expanduser().resolve()
-        os.environ["STORAGE_DIR"] = str(resolved_dir)
-        os.environ["SQLITE_PATH"] = str(resolved_dir / "app.db")
-        os.environ["LANCEDB_PATH"] = str(resolved_dir / "lancedb")
+        settings = replace(
+            settings,
+            storage_dir=resolved_dir,
+            sqlite_path=resolved_dir / "app.db",
+            lancedb_path=resolved_dir / "lancedb",
+        )
+
+    console.print(f"[dim]SQLite:[/]  {settings.sqlite_path}", soft_wrap=True)
+    console.print(f"[dim]LanceDB:[/] {settings.lancedb_path}", soft_wrap=True)
 
     async def run() -> None:
-        async with Container() as container:
-            assert container.track_repository is not None
-            result = await container.track_repository.repair_missing_audio_features(
+        async with Container.open_track_repository(
+            settings, read_only=not apply
+        ) as track_repository:
+            result = await track_repository.repair_missing_audio_features(
                 apply=apply,
                 batch_size=batch_size,
             )

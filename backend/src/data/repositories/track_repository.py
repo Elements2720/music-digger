@@ -908,49 +908,113 @@ class HybridTrackRepository(ITrackRepository):
                 batch_ids, batch_size=batch_size
             )
 
-            updates: list[tuple[Any, Any, str]] = []
-            for row in rows:
-                tid = str(row["id"])
-                missing_bpm = self._is_missing_bpm(row["bpm"])
-                missing_key = self._is_missing_key(row["camelot_key"])
-                raw_pair = lance_meta.get(tid)
-                if raw_pair is None:
-                    skipped_unrecoverable += 1
-                    continue
+            if not apply:
+                for row in rows:
+                    tid = str(row["id"])
+                    missing_bpm = self._is_missing_bpm(row["bpm"])
+                    missing_key = self._is_missing_key(row["camelot_key"])
+                    raw_pair = lance_meta.get(tid)
+                    if raw_pair is None:
+                        skipped_unrecoverable += 1
+                        continue
+                    valid_bpm = (
+                        self._validate_lancedb_bpm(raw_pair[0])
+                        if missing_bpm
+                        else None
+                    )
+                    valid_key = (
+                        self._validate_lancedb_key(raw_pair[1])
+                        if missing_key
+                        else None
+                    )
+                    if valid_bpm is None and valid_key is None:
+                        skipped_unrecoverable += 1
+                        continue
+                    repaired += 1
+                    if valid_bpm is not None:
+                        bpm_filled += 1
+                    if valid_key is not None:
+                        key_filled += 1
+                continue
 
-                raw_bpm, raw_key = raw_pair
-                valid_bpm = (
-                    self._validate_lancedb_bpm(raw_bpm) if missing_bpm else None
-                )
-                valid_key = (
-                    self._validate_lancedb_key(raw_key) if missing_key else None
-                )
+            async with self._sqlite.transaction() as connection:
+                if hasattr(connection, "in_transaction") and not connection.in_transaction:
+                    await connection.execute("BEGIN IMMEDIATE")
 
-                if valid_bpm is None and valid_key is None:
-                    skipped_unrecoverable += 1
-                    continue
+                current_by_id: dict[str, Any] = {}
+                for start in range(0, len(batch_ids), 500):
+                    chunk = batch_ids[start : start + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    async with connection.execute(
+                        f"""
+                        SELECT id, is_embedded, bpm, camelot_key
+                        FROM tracks
+                        WHERE id IN ({placeholders})
+                        """,
+                        tuple(chunk),
+                    ) as cursor:
+                        for cur_row in await cursor.fetchall():
+                            current_by_id[str(cur_row["id"])] = cur_row
 
-                target_bpm = valid_bpm if valid_bpm is not None else row["bpm"]
-                target_key = valid_key if valid_key is not None else row["camelot_key"]
-                updates.append((target_bpm, target_key, tid))
-                repaired += 1
-                if valid_bpm is not None:
-                    bpm_filled += 1
-                if valid_key is not None:
-                    key_filled += 1
+                for tid in batch_ids:
+                    current = current_by_id.get(tid)
+                    if current is None or not bool(current["is_embedded"]):
+                        continue
+                    still_missing_bpm = self._is_missing_bpm(current["bpm"])
+                    still_missing_key = self._is_missing_key(current["camelot_key"])
+                    if not still_missing_bpm and not still_missing_key:
+                        continue
 
-            if apply and updates:
-                async with self._sqlite.transaction() as connection:
-                    await connection.executemany(
+                    raw_pair = lance_meta.get(tid)
+                    valid_bpm = (
+                        self._validate_lancedb_bpm(raw_pair[0])
+                        if raw_pair is not None and still_missing_bpm
+                        else None
+                    )
+                    valid_key = (
+                        self._validate_lancedb_key(raw_pair[1])
+                        if raw_pair is not None and still_missing_key
+                        else None
+                    )
+                    if valid_bpm is None and valid_key is None:
+                        skipped_unrecoverable += 1
+                        continue
+
+                    update_cursor = await connection.execute(
                         """
                         UPDATE tracks
-                        SET bpm = ?,
-                            camelot_key = ?,
+                        SET bpm = CASE
+                                WHEN (? IS NOT NULL AND (bpm IS NULL OR bpm = ''))
+                                THEN ? ELSE bpm
+                            END,
+                            camelot_key = CASE
+                                WHEN (? IS NOT NULL AND (camelot_key IS NULL OR TRIM(camelot_key) = ''))
+                                THEN ? ELSE camelot_key
+                            END,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = ?
+                          AND is_embedded = 1
+                          AND (
+                            (? IS NOT NULL AND (bpm IS NULL OR bpm = ''))
+                            OR (? IS NOT NULL AND (camelot_key IS NULL OR TRIM(camelot_key) = ''))
+                          )
                         """,
-                        updates,
+                        (
+                            valid_bpm,
+                            valid_bpm,
+                            valid_key,
+                            valid_key,
+                            tid,
+                            valid_bpm,
+                            valid_key,
+                        ),
                     )
+                    if update_cursor.rowcount == 1:
+                        repaired += 1
+                        if valid_bpm is not None:
+                            bpm_filled += 1
+                        if valid_key is not None:
+                            key_filled += 1
 
         if apply and repaired > 0:
             self._invalidate_taste_cache()

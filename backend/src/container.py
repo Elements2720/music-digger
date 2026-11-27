@@ -9,12 +9,14 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Self
 
 import httpx
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 from data.datasources.local.lancedb_client import SET_VECTOR_SCHEMA, LanceDBClient
 from data.datasources.local.local_library_scanner import LocalLibraryScanner
@@ -100,55 +102,48 @@ class Settings:
 
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> Settings:
-        """Load ``.env`` from the repository root and resolve paths."""
+        """Load ``.env`` from the repository root without mutating ``os.environ``."""
         root = (repo_root or REPOSITORY_ROOT).resolve()
-        storage_dir_overridden = "STORAGE_DIR" in os.environ
-        sqlite_path_overridden = "SQLITE_PATH" in os.environ
-        lancedb_path_overridden = "LANCEDB_PATH" in os.environ
-        load_dotenv(root / ".env", override=False)
+        raw_dotenv = dotenv_values(root / ".env")
+        dotenv_map: dict[str, str] = {
+            key: value for key, value in raw_dotenv.items() if value is not None
+        }
+        storage_dir_explicit = "STORAGE_DIR" in os.environ
 
         storage_dir = _resolve_path(
             root,
-            os.getenv("STORAGE_DIR", "./storage"),
+            _read_env("STORAGE_DIR", dotenv_map, "./storage") or "./storage",
         )
-        sqlite_path = _resolve_path(
+        sqlite_path = _resolve_storage_child(
             root,
-            (
-                os.environ["SQLITE_PATH"]
-                if sqlite_path_overridden
-                else (
-                    str(storage_dir / "app.db")
-                    if storage_dir_overridden
-                    else os.getenv("SQLITE_PATH", str(storage_dir / "app.db"))
-                )
-            ),
+            "SQLITE_PATH",
+            storage_dir / "app.db",
+            storage_dir_explicit=storage_dir_explicit,
+            dotenv_map=dotenv_map,
         )
-        lancedb_path = _resolve_path(
+        lancedb_path = _resolve_storage_child(
             root,
-            (
-                os.environ["LANCEDB_PATH"]
-                if lancedb_path_overridden
-                else (
-                    str(storage_dir / "lancedb")
-                    if storage_dir_overridden
-                    else os.getenv("LANCEDB_PATH", str(storage_dir / "lancedb"))
-                )
-            ),
+            "LANCEDB_PATH",
+            storage_dir / "lancedb",
+            storage_dir_explicit=storage_dir_explicit,
+            dotenv_map=dotenv_map,
         )
-        rate_limit = _env_int("ITUNES_RATE_LIMIT_PER_MINUTE", 18)
+        rate_limit = _env_int("ITUNES_RATE_LIMIT_PER_MINUTE", 18, dotenv_map)
         if rate_limit > 18:
             LOGGER.warning(
                 "ITUNES_RATE_LIMIT_PER_MINUTE=%s exceeds the hard 18/min ceiling; "
                 "clamping",
                 rate_limit,
             )
-        deezer_rate = _env_float("DEEZER_RATE_LIMIT_PER_SEC", 8.0)
+        deezer_rate = _env_float("DEEZER_RATE_LIMIT_PER_SEC", 8.0, dotenv_map)
         if deezer_rate > 8.0:
             LOGGER.warning(
                 "DEEZER_RATE_LIMIT_PER_SEC=%s exceeds the hard 8/sec ceiling; clamping",
                 deezer_rate,
             )
-        raw_clap_batch = os.getenv("CLAP_BATCH_SIZE", "auto").strip().lower()
+        raw_clap_batch = (
+            (_read_env("CLAP_BATCH_SIZE", dotenv_map, "auto") or "auto").strip().lower()
+        )
         clap_batch_size: int | Literal["auto"]
         if not raw_clap_batch or raw_clap_batch == "auto":
             clap_batch_size = "auto"
@@ -161,57 +156,76 @@ class Settings:
                     raw_clap_batch,
                 )
                 clap_batch_size = "auto"
-        cpu_workers = max(1, _env_int("ANALYSIS_MAX_WORKERS", 6))
-        preview_concurrency = max(1, _env_int("PREVIEW_CONCURRENCY", 16))
-        track_batch_size = max(1, _env_int("INDEX_TRACK_BATCH_SIZE", 16))
+        cpu_workers = max(1, _env_int("ANALYSIS_MAX_WORKERS", 6, dotenv_map))
+        preview_concurrency = max(1, _env_int("PREVIEW_CONCURRENCY", 16, dotenv_map))
+        track_batch_size = max(1, _env_int("INDEX_TRACK_BATCH_SIZE", 16, dotenv_map))
         # YouTube bot-gate bypass: a Netscape cookies.txt wins over the
         # browser name (mirrors yt-dlp's own --cookies precedence).
-        cookies_file_raw = os.getenv("YTDLP_COOKIES_FILE")
-        cookies_browser_raw = os.getenv("YTDLP_COOKIES_FROM_BROWSER")
+        cookies_file_raw = _read_env("YTDLP_COOKIES_FILE", dotenv_map)
+        cookies_browser_raw = _read_env("YTDLP_COOKIES_FROM_BROWSER", dotenv_map)
         return cls(
             repo_root=root,
             storage_dir=storage_dir,
             sqlite_path=sqlite_path,
             lancedb_path=lancedb_path,
-            llm_base_url=os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1"),
-            llm_api_key=os.getenv("LLM_API_KEY", "local"),
-            llm_fast_model=os.getenv("LLM_FAST_MODEL", "qwen2.5:7b-instruct"),
-            llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 120.0),
-            itunes_country=os.getenv("ITUNES_COUNTRY", "US").upper(),
+            llm_base_url=(
+                _read_env("LLM_BASE_URL", dotenv_map, "http://127.0.0.1:11434/v1")
+                or "http://127.0.0.1:11434/v1"
+            ),
+            llm_api_key=_read_env("LLM_API_KEY", dotenv_map, "local") or "local",
+            llm_fast_model=(
+                _read_env("LLM_FAST_MODEL", dotenv_map, "qwen2.5:7b-instruct")
+                or "qwen2.5:7b-instruct"
+            ),
+            llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 120.0, dotenv_map),
+            itunes_country=(_read_env("ITUNES_COUNTRY", dotenv_map, "US") or "US").upper(),
             itunes_rate_limit_per_minute=max(1, min(18, rate_limit)),
-            itunes_timeout_seconds=_env_float("ITUNES_TIMEOUT_SECONDS", 30.0),
+            itunes_timeout_seconds=_env_float("ITUNES_TIMEOUT_SECONDS", 30.0, dotenv_map),
             deezer_rate_limit_per_second=max(0.1, min(8.0, deezer_rate)),
-            deezer_timeout_seconds=_env_float("DEEZER_TIMEOUT_SECONDS", 30.0),
-            seed_crawl_max_depth=_env_int("SEED_CRAWL_MAX_DEPTH", 2),
-            catalog_electronic_ratio=_env_float("CATALOG_ELECTRONIC_RATIO", 0.75),
-            device=os.getenv("DEVICE", "cuda"),
-            clap_model_id=os.getenv("CLAP_MODEL_ID", "laion/clap-htsat-unfused"),
+            deezer_timeout_seconds=_env_float("DEEZER_TIMEOUT_SECONDS", 30.0, dotenv_map),
+            seed_crawl_max_depth=_env_int("SEED_CRAWL_MAX_DEPTH", 2, dotenv_map),
+            catalog_electronic_ratio=_env_float(
+                "CATALOG_ELECTRONIC_RATIO", 0.75, dotenv_map
+            ),
+            device=_read_env("DEVICE", dotenv_map, "cuda") or "cuda",
+            clap_model_id=(
+                _read_env("CLAP_MODEL_ID", dotenv_map, "laion/clap-htsat-unfused")
+                or "laion/clap-htsat-unfused"
+            ),
             clap_batch_size=clap_batch_size,
             cpu_workers=cpu_workers,
             preview_concurrency=preview_concurrency,
-            preview_timeout_seconds=_env_float("PREVIEW_TIMEOUT_SECONDS", 30.0),
-            ffmpeg_timeout_seconds=_env_float("FFMPEG_TIMEOUT_SECONDS", 60.0),
-            index_queue_maxsize=max(1, _env_int("INDEX_QUEUE_MAXSIZE", 64)),
-            set_cache_dir=_resolve_path(
+            preview_timeout_seconds=_env_float("PREVIEW_TIMEOUT_SECONDS", 30.0, dotenv_map),
+            ffmpeg_timeout_seconds=_env_float("FFMPEG_TIMEOUT_SECONDS", 60.0, dotenv_map),
+            index_queue_maxsize=max(1, _env_int("INDEX_QUEUE_MAXSIZE", 64, dotenv_map)),
+            set_cache_dir=_resolve_storage_child(
                 root,
-                os.getenv("SET_CACHE_DIR", str(storage_dir / "cache")),
+                "SET_CACHE_DIR",
+                storage_dir / "cache",
+                storage_dir_explicit=storage_dir_explicit,
+                dotenv_map=dotenv_map,
             ),
-            download_dir=_resolve_path(
+            download_dir=_resolve_storage_child(
                 root,
-                os.getenv("DOWNLOAD_DIR", str(storage_dir / "downloads")),
+                "DOWNLOAD_DIR",
+                storage_dir / "downloads",
+                storage_dir_explicit=storage_dir_explicit,
+                dotenv_map=dotenv_map,
             ),
-            amdl_base_url=os.getenv("AMDL_BASE_URL", "https://am-dl.pages.dev").rstrip(
-                "/"
-            ),
-            amdl_timeout_seconds=_env_float("AMDL_TIMEOUT_SECONDS", 60.0),
-            playwright_storage_dir=_resolve_path(
+            amdl_base_url=(
+                _read_env("AMDL_BASE_URL", dotenv_map, "https://am-dl.pages.dev")
+                or "https://am-dl.pages.dev"
+            ).rstrip("/"),
+            amdl_timeout_seconds=_env_float("AMDL_TIMEOUT_SECONDS", 60.0, dotenv_map),
+            playwright_storage_dir=_resolve_storage_child(
                 root,
-                os.getenv(
-                    "PLAYWRIGHT_STORAGE_DIR", str(storage_dir / "playwright_amdl")
-                ),
+                "PLAYWRIGHT_STORAGE_DIR",
+                storage_dir / "playwright_amdl",
+                storage_dir_explicit=storage_dir_explicit,
+                dotenv_map=dotenv_map,
             ),
             playwright_idle_timeout_seconds=_env_float(
-                "PLAYWRIGHT_IDLE_TIMEOUT_SECONDS", 120.0
+                "PLAYWRIGHT_IDLE_TIMEOUT_SECONDS", 120.0, dotenv_map
             ),
             ytdlp_cookies_file=(
                 _resolve_path(root, cookies_file_raw) if cookies_file_raw else None
@@ -223,6 +237,34 @@ class Settings:
         )
 
 
+def _read_env(
+    name: str,
+    dotenv_map: Mapping[str, str],
+    default: str | None = None,
+) -> str | None:
+    if name in os.environ:
+        return os.environ[name]
+    if name in dotenv_map:
+        return dotenv_map[name]
+    return default
+
+
+def _resolve_storage_child(
+    root: Path,
+    env_name: str,
+    default_path: Path,
+    *,
+    storage_dir_explicit: bool,
+    dotenv_map: Mapping[str, str],
+) -> Path:
+    if env_name in os.environ:
+        return _resolve_path(root, os.environ[env_name])
+    if storage_dir_explicit:
+        return _resolve_path(root, str(default_path))
+    raw = dotenv_map.get(env_name)
+    return _resolve_path(root, raw if raw is not None else str(default_path))
+
+
 def _resolve_path(root: Path, value: str) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -230,8 +272,12 @@ def _resolve_path(root: Path, value: str) -> Path:
     return path.resolve()
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
+def _env_int(
+    name: str,
+    default: int,
+    dotenv_map: Mapping[str, str] | None = None,
+) -> int:
+    raw = _read_env(name, dotenv_map or {})
     if raw is None:
         return default
     try:
@@ -240,8 +286,12 @@ def _env_int(name: str, default: int) -> int:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
+def _env_float(
+    name: str,
+    default: float,
+    dotenv_map: Mapping[str, str] | None = None,
+) -> float:
+    raw = _read_env(name, dotenv_map or {})
     if raw is None:
         return default
     try:
@@ -298,6 +348,42 @@ class Container:
 
     async def __aexit__(self, *exc_info: object) -> None:
         await self.close()
+
+    @classmethod
+    @asynccontextmanager
+    async def open_track_repository(
+        cls,
+        settings: Settings,
+        *,
+        read_only: bool = False,
+    ) -> AsyncIterator[HybridTrackRepository]:
+        """Open only SQLite + ``track_vectors`` LanceDB for maintenance/dry-run.
+
+        Both stores must already exist; missing paths or tables raise
+        ``FileNotFoundError`` without creating directories, files, or migrations.
+        """
+        if not settings.sqlite_path.is_file():
+            raise FileNotFoundError(
+                f"SQLite catalog database not found: {settings.sqlite_path}"
+            )
+        if not settings.lancedb_path.is_dir():
+            raise FileNotFoundError(
+                f"LanceDB vector directory not found: {settings.lancedb_path}"
+            )
+
+        sqlite = SQLiteClient(settings.sqlite_path, read_only=read_only)
+        vectors = LanceDBClient(
+            settings.lancedb_path,
+            auto_index_on_upsert=False,
+            read_only=True,
+        )
+        await sqlite.connect()
+        try:
+            await vectors.connect()
+            yield HybridTrackRepository(sqlite, vectors)
+        finally:
+            await vectors.close()
+            await sqlite.close()
 
     async def start(self) -> None:
         """Open storage, build adapters, and wire use cases."""

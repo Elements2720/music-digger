@@ -282,11 +282,20 @@ class SQLiteClient:
     databases keep a single shared connection under ``_lock``.
     """
 
-    def __init__(self, db_path: str | Path, *, read_pool_size: int = 2) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        read_pool_size: int = 2,
+        read_only: bool = False,
+    ) -> None:
         raw_path = str(db_path)
         self._is_memory = ":memory:" in raw_path or "mode=memory" in raw_path
+        if read_only and self._is_memory:
+            raise ValueError("read_only=True is not supported for :memory: databases")
         self._path = Path(db_path)
         self._read_pool_size = max(1, read_pool_size)
+        self._read_only = read_only
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
         self._read_pool: asyncio.Queue[aiosqlite.Connection] | None = None
@@ -323,9 +332,32 @@ class SQLiteClient:
             await connection.execute("PRAGMA query_only=ON")
 
     async def connect(self) -> None:
-        """Open the database, enable WAL, and create missing tables."""
+        """Open the database, enable WAL, and create missing tables unless read-only."""
         if self._connection is not None:
             return
+        if self._read_only:
+            if not self._path.is_file():
+                raise FileNotFoundError(f"SQLite database not found: {self._path}")
+            connection = await aiosqlite.connect(
+                f"file:{self._path.resolve()}?mode=ro",
+                uri=True,
+            )
+            connection.row_factory = aiosqlite.Row
+            self._connection = connection
+            try:
+                await self._configure_connection(connection, read_only=True)
+                async with connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks'"
+                ) as cursor:
+                    if await cursor.fetchone() is None:
+                        raise FileNotFoundError(
+                            f"SQLite database missing 'tracks' table: {self._path}"
+                        )
+            except BaseException:
+                await self.close()
+                raise
+            return
+
         if not self._is_memory:
             self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = await aiosqlite.connect(str(self._path))
@@ -388,6 +420,8 @@ class SQLiteClient:
         parameters: Sequence[Any] = (),
     ) -> aiosqlite.Cursor:
         """Execute one statement and commit."""
+        if self._read_only:
+            raise RuntimeError("SQLiteClient is opened in read-only mode")
         async with self._lock:
             cursor = await self.connection.execute(sql, tuple(parameters))
             await self.connection.commit()
@@ -399,6 +433,8 @@ class SQLiteClient:
         parameters: Sequence[Sequence[Any]],
     ) -> aiosqlite.Cursor:
         """Execute one statement for many parameter rows and commit."""
+        if self._read_only:
+            raise RuntimeError("SQLiteClient is opened in read-only mode")
         async with self._lock:
             cursor = await self.connection.executemany(sql, parameters)
             await self.connection.commit()
@@ -440,6 +476,8 @@ class SQLiteClient:
         ``commit()`` actually completed even if ``CancelledError`` arrived while
         commit was already executing.
         """
+        if self._read_only:
+            raise RuntimeError("SQLiteClient is opened in read-only mode")
         async with self._lock:
             connection = self.connection
             if outcome is not None:
