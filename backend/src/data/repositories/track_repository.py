@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -65,6 +67,8 @@ ON CONFLICT(id) DO UPDATE SET
 class HybridTrackRepository(ITrackRepository):
     """Coordinate relational metadata with the disk-backed vector index."""
 
+    LOGGER = logging.getLogger(__name__)
+
     def __init__(
         self,
         sqlite: SQLiteClient,
@@ -104,43 +108,141 @@ class HybridTrackRepository(ITrackRepository):
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         return await self._vectors.ensure_index_up_to_date(wait=wait)
 
+    async def _filter_blacklisted(self, tracks: Sequence[Track]) -> Sequence[Track]:
+        if self._blacklist is None:
+            return tracks
+        blocked_artists = await self._blacklist.get_blocked_artist_keys()
+        blocked_tracks = await self._blacklist.get_blocked_track_keys()
+        if not blocked_artists and not blocked_tracks:
+            return tracks
+        return tuple(
+            track
+            for track in tracks
+            if normalize_artist_key(track.artist) not in blocked_artists
+            and normalize_track_key(track.artist, track.title) not in blocked_tracks
+        )
+
+    async def _rollback_vector_write(
+        self,
+        fresh_ids: Sequence[str],
+        prior_rows: Sequence[dict[str, Any]],
+    ) -> None:
+        try:
+            if fresh_ids:
+                await self._vectors.delete_ids(fresh_ids)
+            if prior_rows:
+                await self._vectors.upsert_many(prior_rows)
+        except Exception:
+            self.LOGGER.warning(
+                "Compensating LanceDB rollback failed after SQLite error",
+                exc_info=True,
+            )
+
+    async def _commit_vectors_atomically(
+        self,
+        vector_entries: Sequence[tuple[Track, dict[str, Any], dict[str, Any] | None]],
+    ) -> None:
+        existing_meta = {
+            t.id: prior_meta
+            for t, _, prior_meta in vector_entries
+            if prior_meta is not None
+        }
+        fresh_ids = [
+            t.id for t, _, prior_meta in vector_entries if prior_meta is None
+        ]
+        prior_vectors = (
+            await self._vectors.get_vectors(list(existing_meta))
+            if existing_meta
+            else {}
+        )
+        prior_rows = [
+            {
+                "id": tid,
+                "bpm": existing_meta[tid]["bpm"],
+                "camelot_key": existing_meta[tid]["camelot_key"],
+                "genre": existing_meta[tid]["genre"],
+                "vector": list(vec),
+            }
+            for tid, vec in prior_vectors.items()
+        ]
+
+        await self._vectors.upsert_many(
+            [track_to_vector_row(t) for t, _, _ in vector_entries]
+        )
+
+        try:
+            async with self._sqlite.transaction() as connection:
+                for entry_track, final_row, _ in vector_entries:
+                    await connection.execute(
+                        """
+                        UPDATE tracks
+                        SET is_embedded = 1,
+                            bpm = ?,
+                            camelot_key = ?,
+                            index_failures = 0,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        (final_row["bpm"], final_row["camelot_key"], entry_track.id),
+                    )
+        except BaseException:
+            await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))
+            raise
+
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
         if not tracks:
             return 0
 
-        if self._blacklist is not None:
-            blocked_artists = await self._blacklist.get_blocked_artist_keys()
-            blocked_tracks = await self._blacklist.get_blocked_track_keys()
-            if blocked_artists or blocked_tracks:
-                filtered_tracks: list[Track] = []
-                for track in tracks:
-                    norm_artist = normalize_artist_key(track.artist)
-                    norm_track = normalize_track_key(track.artist, track.title)
-                    if norm_artist in blocked_artists or norm_track in blocked_tracks:
-                        continue
-                    filtered_tracks.append(track)
-                tracks = tuple(filtered_tracks)
-                if not tracks:
-                    return 0
+        tracks = await self._filter_blacklisted(tracks)
+        if not tracks:
+            return 0
 
-        vector_tracks: list[Track] = []
+        vector_entries: list[tuple[Track, dict[str, Any], dict[str, Any] | None]] = []
         async with self._sqlite.transaction() as connection:
             for track in tracks:
                 row = track_to_row(track)
                 existing_id = await self._find_existing_id(connection, row)
                 if existing_id is not None and existing_id != row["id"]:
                     row["id"] = existing_id
-                    if track.embedding is not None:
-                        vector_tracks.append(replace(track, id=existing_id))
-                elif track.embedding is not None:
-                    vector_tracks.append(track)
-                await connection.execute(_UPSERT_SQL, self._upsert_parameters(row))
+                    resolved_track = replace(track, id=existing_id)
+                else:
+                    resolved_track = track
 
-        if vector_tracks:
-            self._invalidate_taste_cache()
-            await self._vectors.upsert_many(
-                [track_to_vector_row(track) for track in vector_tracks]
-            )
+                if resolved_track.embedding is None:
+                    await connection.execute(_UPSERT_SQL, self._upsert_parameters(row))
+                    continue
+
+                async with connection.execute(
+                    "SELECT is_embedded, bpm, camelot_key, genre FROM tracks WHERE id = ?",
+                    (row["id"],),
+                ) as cursor:
+                    existing_row = await cursor.fetchone()
+                was_embedded = (
+                    bool(existing_row["is_embedded"])
+                    if existing_row is not None
+                    else False
+                )
+                prior_meta: dict[str, Any] | None = None
+                staged_row = dict(row)
+                staged_row["is_embedded"] = 1 if was_embedded else 0
+                if was_embedded and existing_row is not None:
+                    # Keep prior analyzed metadata intact until LanceDB + final commit both succeed.
+                    prior_meta = {
+                        "bpm": existing_row["bpm"],
+                        "camelot_key": existing_row["camelot_key"],
+                        "genre": existing_row["genre"],
+                    }
+                    staged_row["bpm"] = existing_row["bpm"]
+                    staged_row["camelot_key"] = existing_row["camelot_key"]
+                    staged_row["genre"] = existing_row["genre"]
+                await connection.execute(
+                    _UPSERT_SQL, self._upsert_parameters(staged_row)
+                )
+                vector_entries.append((resolved_track, row, prior_meta))
+
+        if vector_entries:
+            await self._commit_vectors_atomically(vector_entries)
+
         self._invalidate_taste_cache()
         return len(tracks)
 

@@ -149,9 +149,10 @@ class LanceDBClient:
             merge = merge.when_matched_update_all()
             merge = merge.when_not_matched_insert_all()
             await asyncio.to_thread(merge.execute, list(rows))
-        except Exception:  # noqa: BLE001 - fallback for older LanceDB releases
+        except (AttributeError, NotImplementedError):
             # Older LanceDB builds may not expose merge_insert. Deleting and
-            # appending keeps the operation idempotent at the cost of a rewrite.
+            # appending keeps the operation idempotent only when merge_insert is absent;
+            # real I/O or runtime errors must never destroy existing vectors.
             ids = [str(row["id"]) for row in rows]
             quoted = ", ".join(self._quote(value) for value in ids)
             await asyncio.to_thread(table.delete, f"id IN ({quoted})")

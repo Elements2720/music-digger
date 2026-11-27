@@ -92,6 +92,243 @@ async def test_upsert_preserves_heard_flag(repository: HybridTrackRepository) ->
     assert await repository.get_heard_ids() == frozenset({"itunes:1"})
 
 
+async def test_mixed_fresh_and_reindex_rollback_on_sqlite_finalization_failure(
+    repository: HybridTrackRepository,
+) -> None:
+    """If SQLite finalization fails after LanceDB succeeds on a mixed batch,
+    the fresh track stays retryable and the existing track preserves its prior
+    vector, BPM, and Camelot key in both stores."""
+    old_vec = _embedding(0.2)
+    existing = _track(
+        "itunes:existing",
+        title="Existing",
+        artist="Artist A",
+        bpm=BPM(124.0),
+        key=CamelotKey("6A"),
+        embedding=old_vec,
+    )
+    fresh = _track(
+        "itunes:fresh",
+        title="Fresh",
+        artist="Artist B",
+        embedding=None,
+    )
+    await repository.upsert_many([existing, fresh])
+
+    updated_existing = _track(
+        "itunes:existing",
+        title="Existing",
+        artist="Artist A",
+        bpm=BPM(132.0),
+        key=CamelotKey("8A"),
+        embedding=_embedding(0.75),
+    )
+    embedded_fresh = _track(
+        "itunes:fresh",
+        title="Fresh",
+        artist="Artist B",
+        bpm=BPM(128.0),
+        key=CamelotKey("7A"),
+        embedding=_embedding(0.5),
+    )
+
+    real_transaction = repository._sqlite.transaction
+    call_count = 0
+
+    def failing_final_transaction():  # type: ignore[no-untyped-def]
+        nonlocal call_count
+        call_count += 1
+        if call_count >= 2:
+            raise RuntimeError("sqlite finalization boom")
+        return real_transaction()
+
+    repository._sqlite.transaction = failing_final_transaction  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="sqlite finalization boom"):
+            await repository.upsert_many([updated_existing, embedded_fresh])
+    finally:
+        repository._sqlite.transaction = real_transaction  # type: ignore[method-assign]
+
+    pending = await repository.list_unembedded(limit=10)
+    assert [t.id for t in pending] == ["itunes:fresh"]
+    assert await repository._vectors.get_vector("itunes:fresh") is None
+
+    reloaded = await repository.get_by_id("itunes:existing")
+    assert reloaded is not None
+    assert reloaded.bpm == BPM(124.0)
+    assert reloaded.key == CamelotKey("6A")
+    assert reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(old_vec.values, abs=1e-4)
+    assert await repository.count_embedded() == 1
+    filtered_hits = await repository.find_similar(
+        old_vec,
+        SearchFilter(bpm_min=124.0, bpm_max=124.0, camelot_keys=(CamelotKey("6A"),), limit=5),
+    )
+    assert [m.track.id for m in filtered_hits] == ["itunes:existing"]
+
+
+async def test_cancelled_sqlite_finalization_rolls_back_mixed_batch(
+    repository: HybridTrackRepository,
+) -> None:
+    """Cancellation during SQLite finalization rolls back fresh vectors and restores old ones."""
+    import contextlib
+
+    old_vec = _embedding(0.15)
+    existing = _track(
+        "itunes:existing",
+        title="Existing",
+        artist="Artist A",
+        bpm=BPM(122.0),
+        key=CamelotKey("5A"),
+        embedding=old_vec,
+    )
+    fresh = _track("itunes:fresh", title="Fresh", artist="Artist B", embedding=None)
+    await repository.upsert_many([existing, fresh])
+
+    real_transaction = repository._sqlite.transaction
+    tx_calls = 0
+
+    @contextlib.asynccontextmanager
+    async def cancelling_second_tx():  # type: ignore[no-untyped-def]
+        nonlocal tx_calls
+        tx_calls += 1
+        if tx_calls >= 2:
+            raise asyncio.CancelledError()
+        async with real_transaction() as conn:
+            yield conn
+
+    repository._sqlite.transaction = cancelling_second_tx  # type: ignore[method-assign]
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await repository.upsert_many(
+                [
+                    _track(
+                        "itunes:existing",
+                        title="Existing",
+                        artist="Artist A",
+                        bpm=BPM(135.0),
+                        key=CamelotKey("9A"),
+                        embedding=_embedding(0.85),
+                    ),
+                    _track(
+                        "itunes:fresh",
+                        title="Fresh",
+                        artist="Artist B",
+                        bpm=BPM(129.0),
+                        key=CamelotKey("7A"),
+                        embedding=_embedding(0.45),
+                    ),
+                ]
+            )
+    finally:
+        repository._sqlite.transaction = real_transaction  # type: ignore[method-assign]
+
+    assert [t.id for t in await repository.list_unembedded(limit=10)] == ["itunes:fresh"]
+    assert await repository._vectors.get_vector("itunes:fresh") is None
+    reloaded = await repository.get_by_id("itunes:existing")
+    assert reloaded is not None
+    assert reloaded.bpm == BPM(122.0)
+    assert reloaded.key == CamelotKey("5A")
+    assert reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(old_vec.values, abs=1e-4)
+
+
+async def test_failed_vector_write_keeps_fresh_and_reindex_tracks_safe(
+    repository: HybridTrackRepository,
+) -> None:
+    """A LanceDB failure before commit leaves fresh retryable and reindex unchanged."""
+    old_vec = _embedding(0.25)
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:existing",
+                title="Existing",
+                artist="Artist A",
+                bpm=BPM(125.0),
+                key=CamelotKey("8A"),
+                embedding=old_vec,
+            ),
+            _track("itunes:fresh", title="Fresh", artist="Artist B", embedding=None),
+        ]
+    )
+
+    real_upsert = repository._vectors.upsert_many
+
+    async def broken_upsert(rows):  # type: ignore[no-untyped-def]
+        raise RuntimeError("lancedb write failed")
+
+    repository._vectors.upsert_many = broken_upsert  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="lancedb write failed"):
+            await repository.upsert_many(
+                [
+                    _track(
+                        "itunes:existing",
+                        title="Existing",
+                        artist="Artist A",
+                        bpm=BPM(131.0),
+                        key=CamelotKey("10A"),
+                        embedding=_embedding(0.9),
+                    ),
+                    _track(
+                        "itunes:fresh",
+                        title="Fresh",
+                        artist="Artist B",
+                        bpm=BPM(127.0),
+                        embedding=_embedding(0.6),
+                    ),
+                ]
+            )
+    finally:
+        repository._vectors.upsert_many = real_upsert  # type: ignore[method-assign]
+
+    pending = await repository.list_unembedded(limit=10)
+    assert [t.id for t in pending] == ["itunes:fresh"]
+    reloaded = await repository.get_by_id("itunes:existing")
+    assert reloaded is not None
+    assert reloaded.bpm == BPM(125.0)
+    assert reloaded.key == CamelotKey("8A")
+    assert reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(old_vec.values, abs=1e-4)
+
+
+async def test_lancedb_upsert_failure_preserves_existing_vectors_and_partial_failures(
+    tmp_path,
+) -> None:
+    """RuntimeError in LanceDB upsert must not fall through into destructive table.delete."""
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await vectors.connect()
+    try:
+        old_row = {"id": "itunes:1", "vector": list(_embedding(0.2).values)}
+        await vectors.upsert_many([old_row])
+
+        table = vectors._table
+        assert table is not None
+
+        class BrokenMerge:
+            def when_matched_update_all(self):  # type: ignore[no-untyped-def]
+                return self
+
+            def when_not_matched_insert_all(self):  # type: ignore[no-untyped-def]
+                return self
+
+            def execute(self, rows):  # type: ignore[no-untyped-def]
+                raise RuntimeError("disk I/O failure during merge_insert")
+
+        orig_merge_insert = table.merge_insert
+        table.merge_insert = lambda *_a, **_kw: BrokenMerge()  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="disk I/O failure"):
+                await vectors.upsert_many([{"id": "itunes:1", "vector": list(_embedding(0.8).values)}])
+        finally:
+            table.merge_insert = orig_merge_insert  # type: ignore[method-assign]
+
+        preserved = await vectors.get_vector("itunes:1")
+        assert preserved == pytest.approx(old_row["vector"], abs=1e-4)
+    finally:
+        await vectors.close()
+
+
 async def test_find_similar_orders_by_similarity(
     repository: HybridTrackRepository,
 ) -> None:
