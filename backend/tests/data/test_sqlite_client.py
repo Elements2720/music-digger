@@ -28,6 +28,7 @@ async def test_connect_creates_phase1_indexes_and_sets_pragmas(
             "idx_tracks_camelot_nonempty",
             "idx_tracks_genre_nonempty",
             "idx_tracks_unembedded_queue",
+            "idx_tracks_reindex_queue",
         }
         assert expected <= names
 
@@ -75,6 +76,18 @@ async def test_explain_query_plan_avoids_temp_sort_for_hot_queries(
         queue_details = " ".join(str(r["detail"]) for r in queue_plan)
         assert "idx_tracks_unembedded_queue" in queue_details
         assert "USE TEMP B-TREE FOR ORDER BY" not in queue_details
+
+        reindex_plan = await client.fetchall(
+            "EXPLAIN QUERY PLAN "
+            "SELECT * FROM tracks "
+            "WHERE preview_url IS NOT NULL AND index_failures < 3 "
+            "AND (created_at, id) > (?, ?) "
+            "ORDER BY created_at, id LIMIT 32",
+            ("2026-01-01 00:00:00", "track-1"),
+        )
+        reindex_details = " ".join(str(r["detail"]) for r in reindex_plan)
+        assert "idx_tracks_reindex_queue" in reindex_details
+        assert "USE TEMP B-TREE FOR ORDER BY" not in reindex_details
     finally:
         await client.close()
 

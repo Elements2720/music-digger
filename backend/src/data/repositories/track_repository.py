@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import re
 import time
@@ -465,12 +467,115 @@ class HybridTrackRepository(ITrackRepository):
     async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
         if not track_ids:
             return frozenset()
-        placeholders = ", ".join("?" for _ in track_ids)
-        rows = await self._sqlite.fetchall(
-            f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
-            tuple(track_ids),
+        unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
+        embedded: set[str] = set()
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
+                tuple(chunk),
+            )
+            embedded.update(str(row["id"]) for row in rows)
+        return frozenset(embedded)
+
+    @staticmethod
+    def _encode_index_cursor(created_at: str, track_id: str) -> str:
+        payload = json.dumps([created_at, track_id], separators=(",", ":")).encode("utf-8")
+        return "ks1:" + base64.urlsafe_b64encode(payload).decode("ascii")
+
+    @staticmethod
+    def _decode_index_cursor(cursor: str) -> tuple[str, str]:
+        if not isinstance(cursor, str) or not cursor.startswith("ks1:"):
+            raise ValueError("Invalid keyset index cursor")
+        try:
+            raw = base64.urlsafe_b64decode(cursor[4:].encode("ascii"))
+            decoded = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("Invalid keyset index cursor") from exc
+        if (
+            not isinstance(decoded, list)
+            or len(decoded) != 2
+            or not isinstance(decoded[0], str)
+            or not isinstance(decoded[1], str)
+        ):
+            raise ValueError("Invalid keyset index cursor")
+        return (decoded[0], decoded[1])
+
+    @staticmethod
+    def _build_index_candidates_sql(
+        *,
+        has_cursor: bool,
+        reindex: bool,
+        max_failures: int,
+        fetch_limit: int,
+        cursor_values: tuple[str, str] | None = None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not reindex:
+            clauses.append("is_embedded = 0")
+        clauses.append("preview_url IS NOT NULL")
+        clauses.append("index_failures < ?")
+        params.append(max_failures)
+        if has_cursor:
+            cur_created_at, cur_id = cursor_values or ("", "")
+            clauses.append("(created_at, id) > (?, ?)")
+            params.extend((cur_created_at, cur_id))
+        sql = (
+            f"SELECT * FROM tracks WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at, id LIMIT ?"
         )
-        return frozenset(row["id"] for row in rows)
+        params.append(fetch_limit)
+        return sql, tuple(params)
+
+    async def explain_index_candidates_query(
+        self,
+        *,
+        has_cursor: bool = False,
+        reindex: bool = False,
+    ) -> tuple[str, ...]:
+        sql, params = self._build_index_candidates_sql(
+            has_cursor=has_cursor,
+            reindex=reindex,
+            max_failures=3,
+            fetch_limit=33,
+            cursor_values=("2026-01-01 00:00:00", "track-1") if has_cursor else None,
+        )
+        rows = await self._sqlite.fetchall(f"EXPLAIN QUERY PLAN {sql}", params)
+        return tuple(str(row["detail"]) for row in rows)
+
+    async def list_index_candidates_page(
+        self,
+        limit: int = 100,
+        *,
+        cursor: str | None = None,
+        max_failures: int = 3,
+        reindex: bool = False,
+    ) -> tuple[Sequence[Track], str | None]:
+        """Stream candidate pages ordered by ``(created_at, id)`` with ``limit + 1`` lookahead."""
+        if limit <= 0:
+            return ((), None)
+        cursor_values = (
+            self._decode_index_cursor(cursor) if cursor is not None else None
+        )
+        sql, params = self._build_index_candidates_sql(
+            has_cursor=cursor_values is not None,
+            reindex=reindex,
+            max_failures=max_failures,
+            fetch_limit=limit + 1,
+            cursor_values=cursor_values,
+        )
+        rows = await self._sqlite.fetchall(sql, params)
+        if len(rows) <= limit:
+            return (tuple(row_to_track(row) for row in rows), None)
+        page_rows = rows[:limit]
+        last_row = page_rows[-1]
+        next_cursor = self._encode_index_cursor(
+            str(last_row["created_at"]),
+            str(last_row["id"]),
+        )
+        return (tuple(row_to_track(row) for row in page_rows), next_cursor)
 
     async def list_unembedded(
         self,

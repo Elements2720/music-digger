@@ -8,6 +8,8 @@ blocking the event loop. Remote services use the async interfaces in
 
 from __future__ import annotations
 
+import base64
+import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Literal
@@ -134,6 +136,56 @@ class ITrackRepository(ABC):
         includes embedded tracks so improved ML logic can re-process the whole
         catalog. Tracks with too many consecutive failures are still skipped.
         """
+
+    async def list_index_candidates_page(
+        self,
+        limit: int = 100,
+        *,
+        cursor: str | None = None,
+        max_failures: int = 3,
+        reindex: bool = False,
+    ) -> tuple[Sequence[Track], str | None]:
+        """Return one page of indexing candidates and an opaque continuation cursor.
+
+        Returns ``(tracks, next_cursor)`` where ``next_cursor is None`` strictly
+        means no further candidate rows exist beyond this page. Subclasses backed
+        by SQL should override this with keyset pagination; the default fallback
+        adapts ``list_unembedded`` / ``list_reindexable`` for simple doubles.
+        """
+        if limit <= 0:
+            return ((), None)
+
+        yielded: tuple[str, ...] = ()
+        if cursor is not None:
+            if not cursor.startswith("fallback:"):
+                raise ValueError("Invalid fallback index cursor")
+            try:
+                raw = base64.urlsafe_b64decode(cursor[len("fallback:") :].encode("ascii"))
+                decoded = json.loads(raw.decode("utf-8"))
+                if not isinstance(decoded, list) or not all(
+                    isinstance(item, str) for item in decoded
+                ):
+                    raise ValueError("Invalid fallback cursor payload")
+                yielded = tuple(decoded)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError("Invalid fallback index cursor") from exc
+
+        yielded_set = frozenset(yielded)
+        fetcher = self.list_reindexable if reindex else self.list_unembedded
+        rows = await fetcher(
+            limit=limit + len(yielded) + 1,
+            max_failures=max_failures,
+        )
+        unseen = [track for track in rows if track.id not in yielded_set]
+        if len(unseen) <= limit:
+            return (tuple(unseen), None)
+
+        page = tuple(unseen[:limit])
+        next_yielded = [*yielded, *(track.id for track in page)]
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(next_yielded, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        return (page, f"fallback:{encoded}")
 
     @abstractmethod
     async def reset_embeddings(self) -> int:

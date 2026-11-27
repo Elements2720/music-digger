@@ -1476,3 +1476,113 @@ async def test_slow_analytics_and_taste_read_do_not_poison_cache_after_write(
     assert "Hot Fresh" in fresh_scores
 
 
+async def test_keyset_pagination_multipage_ties_exact_boundary_and_retries(
+    repository: HybridTrackRepository,
+) -> None:
+    """Keyset cursor walks >2 pages with tied timestamps, retries, and exact boundaries."""
+    tracks = [
+        _track(f"itunes:{i}", title=f"Song {i}", artist=f"Artist {i}")
+        for i in range(6)
+    ]
+    await repository.upsert_many(tracks)
+    await repository._sqlite.execute(
+        "UPDATE tracks SET created_at = '2026-01-01 00:00:00'"
+    )
+
+    p1, c1 = await repository.list_index_candidates_page(limit=2)
+    assert [t.id for t in p1] == ["itunes:0", "itunes:1"]
+    assert c1 is not None
+
+    # Mark page1[0] failed once (< max_failures=3) and commit page1[1] mid-scan.
+    await repository.mark_index_failed("itunes:0")
+    await repository.upsert_many([p1[1].with_embedding(_embedding(0.2))])
+
+    p2, c2 = await repository.list_index_candidates_page(limit=2, cursor=c1)
+    assert [t.id for t in p2] == ["itunes:2", "itunes:3"]
+    assert c2 is not None
+
+    p3, c3 = await repository.list_index_candidates_page(limit=2, cursor=c2)
+    assert [t.id for t in p3] == ["itunes:4", "itunes:5"]
+    assert c3 is None  # exact boundary terminates with None without an extra probe
+
+    # Partial final page when non-multiple of limit
+    pa, ca = await repository.list_index_candidates_page(limit=4)
+    assert len(pa) == 4
+    assert ca is not None
+    pb, cb = await repository.list_index_candidates_page(limit=4, cursor=ca)
+    assert [t.id for t in pb] == ["itunes:5"]
+    assert cb is None
+
+
+async def test_keyset_pagination_reindex_and_invalid_cursor(
+    repository: HybridTrackRepository,
+) -> None:
+    tracks = [
+        _track(
+            f"itunes:{i}",
+            title=f"Re {i}",
+            artist=f"Art {i}",
+            embedding=_embedding(0.1) if i % 2 == 0 else None,
+        )
+        for i in range(5)
+    ]
+    await repository.upsert_many(tracks)
+
+    collected: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    while True:
+        page, cursor = await repository.list_index_candidates_page(
+            limit=2, cursor=cursor, reindex=True
+        )
+        pages += 1
+        collected.extend(t.id for t in page)
+        if cursor is None:
+            break
+    assert pages == 3
+    assert len(collected) == 5
+    assert set(collected) == {f"itunes:{i}" for i in range(5)}
+
+    with pytest.raises(ValueError):
+        await repository.list_index_candidates_page(limit=2, cursor="not-a-valid-cursor")
+
+
+async def test_explain_query_plan_normal_and_reindex_modes(
+    repository: HybridTrackRepository,
+) -> None:
+    for reindex, expected_idx in (
+        (False, "IDX_TRACKS_UNEMBEDDED_QUEUE"),
+        (True, "IDX_TRACKS_REINDEX_QUEUE"),
+    ):
+        for has_cursor in (False, True):
+            plan = await repository.explain_index_candidates_query(
+                has_cursor=has_cursor, reindex=reindex
+            )
+            details = " ".join(plan).upper()
+            assert expected_idx in details
+            assert "TEMP B-TREE" not in details
+
+
+async def test_get_embedded_ids_chunks_large_batches_and_get_many_stays_metadata_only(
+    repository: HybridTrackRepository,
+) -> None:
+    tracks = [
+        _track(
+            f"itunes:{i}",
+            title=f"T {i}",
+            artist=f"A {i}",
+            embedding=_embedding(0.1) if i % 250 == 0 else None,
+        )
+        for i in range(1100)
+    ]
+    await repository.upsert_many(tracks)
+
+    all_ids = [t.id for t in tracks]
+    embedded = await repository.get_embedded_ids(all_ids)
+    assert embedded == frozenset({f"itunes:{i}" for i in range(0, 1100, 250)})
+
+    meta_only = await repository.get_many(["itunes:0", "itunes:1"])
+    assert len(meta_only) == 2
+    assert all(t.embedding is None for t in meta_only)
+
+

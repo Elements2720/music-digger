@@ -104,6 +104,8 @@ CREATE INDEX IF NOT EXISTS idx_tracks_genre_nonempty
     ON tracks(genre, is_embedded) WHERE genre IS NOT NULL AND TRIM(genre) != '';
 CREATE INDEX IF NOT EXISTS idx_tracks_unembedded_queue
     ON tracks(is_embedded, created_at, id) WHERE preview_url IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tracks_reindex_queue
+    ON tracks(created_at, id) WHERE preview_url IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS dj_sets (
     id TEXT PRIMARY KEY,

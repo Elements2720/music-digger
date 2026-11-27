@@ -626,3 +626,32 @@ async def test_index_catalog_triggers_vector_maintenance_when_processed() -> Non
     res_empty = await empty_uc.execute()
     assert res_empty.processed == 0
     assert repo_empty.index_calls == []
+
+
+async def test_fallback_repository_cursor_pagination_and_termination() -> None:
+    """Default ITrackRepository fallback handles >2 pages, exact boundary, retries, and reindex."""
+    repo = FakeTrackRepository([make_track(i) for i in range(6)])
+    p1, c1 = await repo.list_index_candidates_page(limit=2)
+    assert [t.id for t in p1] == ["track-0", "track-1"]
+    assert c1 is not None
+
+    # Commit track-1 and mark track-0 failed once mid-scan; cursor must not skip or loop
+    await repo.upsert_many([make_track(1).with_embedding(EmbeddingVector(values=(1.0, 0.0), dimension=2))])
+    await repo.mark_index_failed("track-0")
+
+    p2, c2 = await repo.list_index_candidates_page(limit=2, cursor=c1)
+    assert [t.id for t in p2] == ["track-2", "track-3"]
+    assert c2 is not None
+
+    p3, c3 = await repo.list_index_candidates_page(limit=2, cursor=c2)
+    assert [t.id for t in p3] == ["track-4", "track-5"]
+    assert c3 is None  # exact boundary terminates cleanly with None
+
+    # Reindex mode walks all 6 across 3 pages and terminates with None
+    rp1, rc1 = await repo.list_index_candidates_page(limit=2, reindex=True)
+    assert rc1 is not None
+    rp2, rc2 = await repo.list_index_candidates_page(limit=2, cursor=rc1, reindex=True)
+    assert rc2 is not None
+    rp3, rc3 = await repo.list_index_candidates_page(limit=2, cursor=rc2, reindex=True)
+    assert rc3 is None
+    assert [t.id for t in [*rp1, *rp2, *rp3]] == [f"track-{i}" for i in range(6)]
