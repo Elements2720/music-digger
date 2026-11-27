@@ -14,14 +14,16 @@ from typing import Any
 
 from data.datasources.local.lancedb_client import LanceDBClient
 from data.datasources.local.sqlite_client import SQLiteClient
-from data.repositories.track_repository import HybridTrackRepository
-from domain.entities.search import SearchFilter
-from domain.use_cases.dig_similar_tracks import DigSimilarTracks
 from domain.value_objects.audio_features import CamelotKey
 
 from .importer import import_results_to_catalog
 from .manifest import ManifestRow, read_manifest
 from .results_format import validate_results_payload
+from .search_verify import (
+    SearchVerificationSummary,
+    inspect_searchable_tracks,
+    verify_local_search_on_ids,
+)
 from .storage_guard import (
     build_isolated_settings,
     refuse_live_storage,
@@ -39,19 +41,6 @@ class ManualTimings:
     def __post_init__(self) -> None:
         if self.colab_elapsed_seconds is not None and self.colab_elapsed_seconds < 0:
             raise ValueError("colab_elapsed_seconds must not be negative")
-
-
-@dataclass(frozen=True, slots=True)
-class SearchVerificationSummary:
-    """Verification of real similarity search and BPM-filtered search."""
-
-    reference_track_id: str | None
-    reference_bpm: float | None
-    similarity_hits: int
-    bpm_filtered_hits: int
-    bpm_tolerance: float
-    bpm_filter_all_valid: bool
-    elapsed_seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +74,26 @@ def _copy_snapshot(snapshot_dir: Path, dest_dir: Path) -> None:
         if src_extra.is_file():
             shutil.copy2(src_extra, dest_dir / extra)
     shutil.copytree(snapshot_dir / "lancedb", dest_dir / "lancedb")
+
+
+def clone_disposable_snapshot(
+    snapshot_dir: Path,
+    dest_dir: Path,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[Path, Path, Path]:
+    """Copy a disposable SQLite + LanceDB snapshot into a fresh non-existent ``dest_dir``."""
+    resolved_snapshot, _, _ = resolve_explicit_storage_paths(
+        snapshot_dir, repo_root=repo_root
+    )
+    resolved_dest = require_fresh_dir(
+        dest_dir,
+        snapshot_dir=resolved_snapshot,
+        repo_root=repo_root,
+        label="disposable catalog destination",
+    )
+    _copy_snapshot(resolved_snapshot, resolved_dest)
+    return resolved_dest, (resolved_dest / "app.db").resolve(), (resolved_dest / "lancedb").resolve()
 
 
 async def _verify_snapshot_frozen_workload(
@@ -191,125 +200,6 @@ async def _verify_snapshot_frozen_workload(
             await vectors.close()
         return pre_searchable_ids
     finally:
-        await sqlite.close()
-
-
-async def _inspect_searchable_tracks(
-    storage_dir: Path,
-    manifest_ids: Sequence[str],
-) -> tuple[set[str], dict[str, tuple[float | None, str | None, tuple[float, ...]]]]:
-    """Verify which manifest IDs are committed in SQLite AND present in LanceDB."""
-    sqlite = SQLiteClient(
-        storage_dir / "app.db",
-        read_only=True,
-        initialize_schema=False,
-    )
-    vectors = LanceDBClient(
-        storage_dir / "lancedb",
-        auto_index_on_upsert=False,
-        read_only=True,
-    )
-    await sqlite.connect()
-    try:
-        await vectors.connect()
-        meta_by_id: dict[str, tuple[float | None, str | None]] = {}
-        for start in range(0, len(manifest_ids), 500):
-            chunk = manifest_ids[start : start + 500]
-            placeholders = ", ".join("?" for _ in chunk)
-            rows = await sqlite.fetchall(
-                f"SELECT id, bpm, camelot_key FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
-                tuple(chunk),
-            )
-            for row in rows:
-                bpm_val = float(row["bpm"]) if row["bpm"] is not None else None
-                key_val = str(row["camelot_key"]) if row["camelot_key"] else None
-                meta_by_id[str(row["id"])] = (bpm_val, key_val)
-
-        vec_map = await vectors.get_vectors(list(meta_by_id))
-        searchable: dict[str, tuple[float | None, str | None, tuple[float, ...]]] = {}
-        for tid, (bpm_val, key_val) in meta_by_id.items():
-            vec = vec_map.get(tid)
-            if vec is None or len(vec) != 512:
-                continue
-            if all(math.isfinite(v) for v in vec) and sum(v * v for v in vec) > 0.0:
-                searchable[tid] = (bpm_val, key_val, vec)
-        return set(searchable), searchable
-    finally:
-        await vectors.close()
-        await sqlite.close()
-
-
-async def _verify_local_search(
-    storage_dir: Path,
-    candidate_ids: Sequence[str],
-    *,
-    bpm_tolerance: float = 5.0,
-) -> SearchVerificationSummary:
-    """Run a real similarity query and a BPM-filtered query against ``storage_dir``."""
-    t0 = time.monotonic()
-    sqlite = SQLiteClient(
-        storage_dir / "app.db",
-        read_only=True,
-        initialize_schema=False,
-    )
-    vectors = LanceDBClient(
-        storage_dir / "lancedb",
-        auto_index_on_upsert=False,
-        read_only=True,
-    )
-    await sqlite.connect()
-    try:
-        await vectors.connect()
-        repo = HybridTrackRepository(sqlite, vectors)
-        tracks = await repo.get_many(candidate_ids)
-        ref = next((t for t in tracks if t.bpm is not None), None)
-        if ref is None and tracks:
-            ref = tracks[0]
-        if ref is None:
-            return SearchVerificationSummary(
-                reference_track_id=None,
-                reference_bpm=None,
-                similarity_hits=0,
-                bpm_filtered_hits=0,
-                bpm_tolerance=bpm_tolerance,
-                bpm_filter_all_valid=False,
-                elapsed_seconds=round(time.monotonic() - t0, 3),
-            )
-
-        dig = DigSimilarTracks(track_repository=repo)
-        sim_res = await dig.execute(ref.id, SearchFilter(limit=10))
-        sim_hits = len(sim_res.matches)
-
-        bpm_hits = 0
-        bpm_valid = True
-        if ref.bpm is not None:
-            bpm_res = await dig.execute(
-                ref.id,
-                SearchFilter(limit=10),
-                bpm_tolerance=bpm_tolerance,
-            )
-            bpm_hits = len(bpm_res.matches)
-            for match in bpm_res.matches:
-                if match.track.bpm is None:
-                    bpm_valid = False
-                    break
-                if abs(match.track.bpm.value - ref.bpm.value) > bpm_tolerance + 1e-6:
-                    bpm_valid = False
-                    break
-        else:
-            bpm_valid = False
-
-        return SearchVerificationSummary(
-            reference_track_id=ref.id,
-            reference_bpm=ref.bpm.value if ref.bpm is not None else None,
-            similarity_hits=sim_hits,
-            bpm_filtered_hits=bpm_hits,
-            bpm_tolerance=bpm_tolerance,
-            bpm_filter_all_valid=bpm_valid,
-            elapsed_seconds=round(time.monotonic() - t0, 3),
-        )
-    finally:
-        await vectors.close()
         await sqlite.close()
 
 
@@ -533,11 +423,13 @@ async def run_matched_benchmark(
         embedded_after_a = await container_a.track_repository.count_embedded()
     local_proc_s = max(1e-6, time.monotonic() - t_local0)
 
-    searchable_a_ids, searchable_a_data = await _inspect_searchable_tracks(
+    searchable_a_ids, searchable_a_data = await inspect_searchable_tracks(
         copy_a_dir, manifest_ids
     )
     newly_searchable_a_ids = searchable_a_ids - pre_searchable_ids
-    verify_a = await _verify_local_search(copy_a_dir, sorted(newly_searchable_a_ids))
+    verify_a, _ = await verify_local_search_on_ids(
+        copy_a_dir, sorted(newly_searchable_a_ids)
+    )
     newly_committed_a = max(0, embedded_after_a - embedded_before_a)
     local_e2e_s = local_proc_s + verify_a.elapsed_seconds
 
@@ -573,11 +465,13 @@ async def run_matched_benchmark(
     )
     local_import_s = max(1e-6, time.monotonic() - t_imp0)
 
-    searchable_b_ids, searchable_b_data = await _inspect_searchable_tracks(
+    searchable_b_ids, searchable_b_data = await inspect_searchable_tracks(
         copy_b_dir, manifest_ids
     )
     newly_searchable_b_ids = searchable_b_ids - pre_searchable_ids
-    verify_b = await _verify_local_search(copy_b_dir, sorted(newly_searchable_b_ids))
+    verify_b, _ = await verify_local_search_on_ids(
+        copy_b_dir, sorted(newly_searchable_b_ids)
+    )
 
     timings_cfg = manual_timings or ManualTimings()
     rt_timings = raw_results.get("runtime", {}).get("timings", {})
@@ -668,5 +562,6 @@ __all__ = [
     "ManualTimings",
     "SearchVerificationSummary",
     "SideOutcomeSummary",
+    "clone_disposable_snapshot",
     "run_matched_benchmark",
 ]

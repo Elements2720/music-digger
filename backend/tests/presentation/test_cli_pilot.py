@@ -339,3 +339,145 @@ def test_cli_pilot_requires_explicit_paths_and_records_timings(tmp_path: Path) -
     )
     assert res_exp_in_snap.exit_code != 0
     assert not (snap_dir / "manifest.jsonl").exists()
+
+
+def test_cli_pilot_batches_clone_import_verify_search_and_export_failed(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    snap_dir = tmp_path / "snap"
+    asyncio.run(_seed_cli_catalog(snap_dir))
+
+    runner = CliRunner()
+    batches_dir = tmp_path / "batches"
+    res_batches = runner.invoke(
+        app,
+        [
+            "pilot",
+            "export-batches",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--output-dir",
+            str(batches_dir),
+            "--total",
+            "2",
+            "--batch-size",
+            "1",
+        ],
+    )
+    assert res_batches.exit_code == 0, res_batches.output
+    assert (batches_dir / "batch_001.jsonl").is_file()
+    assert (batches_dir / "batch_002.jsonl").is_file()
+
+    # Clone disposable copy via CLI.
+    cloned_dir = tmp_path / "cloned_copy"
+    res_clone = runner.invoke(
+        app,
+        [
+            "pilot",
+            "clone-snapshot",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--dest-dir",
+            str(cloned_dir),
+        ],
+    )
+    assert res_clone.exit_code == 0, res_clone.output
+
+    # Build results where batch 1 succeeds and batch 2 fails.
+    sha1 = hashlib.sha256((batches_dir / "batch_001.jsonl").read_bytes()).hexdigest()
+    sha2 = hashlib.sha256((batches_dir / "batch_002.jsonl").read_bytes()).hexdigest()
+    res1_path = tmp_path / "r1.json"
+    res2_path = tmp_path / "r2.json"
+    res1_path.write_text(
+        json.dumps(_make_valid_results(sha1, ["itunes:c1"])), encoding="utf-8"
+    )
+    r2_payload = _make_valid_results(sha2, ["itunes:c2"])
+    r2_payload["outcomes"] = [
+        {"track_id": "itunes:c2", "status": "error", "error": "preview 404"}
+    ]
+    res2_path.write_text(json.dumps(r2_payload), encoding="utf-8")
+
+    # Import batch 1 with --apply --verify-search and verify transfer metric printed.
+    res_imp1 = runner.invoke(
+        app,
+        [
+            "pilot",
+            "import",
+            "--manifest",
+            str(batches_dir / "batch_001.jsonl"),
+            "--results",
+            str(res1_path),
+            "--storage-dir",
+            str(cloned_dir),
+            "--apply",
+            "--verify-search",
+        ],
+    )
+    assert res_imp1.exit_code == 0, res_imp1.output
+    assert "Home transfer / 1,000 imported" in res_imp1.output
+    assert "Offline Local Search Verification" in res_imp1.output
+
+    # Standalone verify-search works too.
+    res_vs = runner.invoke(
+        app,
+        [
+            "pilot",
+            "verify-search",
+            "--storage-dir",
+            str(cloned_dir),
+            "--manifest",
+            str(batches_dir / "batch_001.jsonl"),
+        ],
+    )
+    assert res_vs.exit_code == 0, res_vs.output
+    assert "itunes:c1" in res_vs.output
+
+    # Export failed-only retry manifest.
+    retry_out = tmp_path / "retry_c2.jsonl"
+    res_retry = runner.invoke(
+        app,
+        [
+            "pilot",
+            "export-failed",
+            "--manifest",
+            str(batches_dir / "batch_001.jsonl"),
+            "--manifest",
+            str(batches_dir / "batch_002.jsonl"),
+            "--results",
+            str(res1_path),
+            "--results",
+            str(res2_path),
+            "--output",
+            str(retry_out),
+        ],
+    )
+    assert res_retry.exit_code == 0, res_retry.output
+    retry_lines = retry_out.read_text(encoding="utf-8").splitlines()
+    assert len(retry_lines) == 1
+    assert json.loads(retry_lines[0])["track_id"] == "itunes:c2"
+
+    # Live storage refusal on new commands.
+    live = live_storage_dir()
+    assert (
+        runner.invoke(
+            app,
+            [
+                "pilot",
+                "export-batches",
+                "--snapshot-dir",
+                str(live),
+                "--output-dir",
+                str(tmp_path / "b_live"),
+            ],
+        ).exit_code
+        != 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["pilot", "verify-search", "--storage-dir", str(live)],
+        ).exit_code
+        != 0
+    )

@@ -35,6 +35,11 @@ class ImportReport:
     remote_failed_reported: int
     embedded_before: int
     embedded_after: int
+    manifest_bytes: int
+    results_bytes: int
+    total_transfer_bytes: int
+    transfer_mb_per_1k_imported: float | None
+    projected_transfer_mb_per_1k_ok: float | None
 
 
 async def import_results_to_catalog(
@@ -68,9 +73,12 @@ async def import_results_to_catalog(
 
     manifest_rows, manifest_sha256 = read_manifest(resolved_manifest)
     manifest_ids = [row.track_id for row in manifest_rows]
+    manifest_bytes = resolved_manifest.stat().st_size
 
     if not resolved_results.is_file():
         raise FileNotFoundError(f"Results file not found: {resolved_results}")
+    results_bytes = resolved_results.stat().st_size
+    total_transfer_bytes = manifest_bytes + results_bytes
     try:
         raw_payload = json.loads(resolved_results.read_text(encoding="utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -139,6 +147,12 @@ async def import_results_to_catalog(
             else:
                 remote_failed_ids.append(outcome.track_id)
 
+        projected_mb_per_1k = (
+            round((total_transfer_bytes / (1024 * 1024)) * 1000.0 / len(ok_outcomes), 3)
+            if ok_outcomes
+            else None
+        )
+
         if not apply:
             return ImportReport(
                 dry_run=True,
@@ -156,6 +170,11 @@ async def import_results_to_catalog(
                 remote_failed_reported=len(remote_failed_ids),
                 embedded_before=embedded_before,
                 embedded_after=embedded_before,
+                manifest_bytes=manifest_bytes,
+                results_bytes=results_bytes,
+                total_transfer_bytes=total_transfer_bytes,
+                transfer_mb_per_1k_imported=None,
+                projected_transfer_mb_per_1k_ok=projected_mb_per_1k,
             )
 
         newly_committed = 0
@@ -167,6 +186,11 @@ async def import_results_to_catalog(
             await repo.ensure_vector_index(wait=False)
 
         embedded_after = await repo.count_embedded()
+        actual_mb_per_1k = (
+            round((total_transfer_bytes / (1024 * 1024)) * 1000.0 / newly_committed, 3)
+            if newly_committed > 0
+            else None
+        )
         return ImportReport(
             dry_run=False,
             storage_dir=resolved_dir,
@@ -183,6 +207,11 @@ async def import_results_to_catalog(
             remote_failed_reported=len(remote_failed_ids),
             embedded_before=embedded_before,
             embedded_after=embedded_after,
+            manifest_bytes=manifest_bytes,
+            results_bytes=results_bytes,
+            total_transfer_bytes=total_transfer_bytes,
+            transfer_mb_per_1k_imported=actual_mb_per_1k,
+            projected_transfer_mb_per_1k_ok=projected_mb_per_1k,
         )
     finally:
         if apply:

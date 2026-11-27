@@ -2,11 +2,19 @@
 
 from .benchmark import (
     ManualTimings,
-    SearchVerificationSummary,
     SideOutcomeSummary,
+    clone_disposable_snapshot,
     run_matched_benchmark,
 )
-from .exporter import ExportReport, export_manifest_from_snapshot
+from .exporter import (
+    BatchExportReport,
+    BatchManifestEntry,
+    ExportReport,
+    RetryExportReport,
+    export_batches_from_snapshot,
+    export_failed_manifest,
+    export_manifest_from_snapshot,
+)
 from .importer import ImportReport, import_results_to_catalog
 from .manifest import (
     ManifestRow,
@@ -25,6 +33,12 @@ from .results_format import (
     ValidatedResults,
     validate_results_payload,
 )
+from .search_verify import (
+    CatalogSearchReport,
+    SearchMatchPreview,
+    SearchVerificationSummary,
+    verify_catalog_search,
+)
 from .storage_guard import (
     build_isolated_settings,
     live_storage_dir,
@@ -40,16 +54,24 @@ __all__ = [
     "EXPECTED_MODEL_REVISION",
     "EXPECTED_PREPROCESSING",
     "RESULT_FORMAT_VERSION",
+    "BatchExportReport",
+    "BatchManifestEntry",
+    "CatalogSearchReport",
     "ExportReport",
     "ImportReport",
     "ManifestRow",
     "ManualTimings",
+    "RetryExportReport",
+    "SearchMatchPreview",
     "SearchVerificationSummary",
     "SideOutcomeSummary",
     "ValidatedOutcome",
     "ValidatedResults",
     "build_isolated_settings",
+    "clone_disposable_snapshot",
     "compute_manifest_sha256",
+    "export_batches_from_snapshot",
+    "export_failed_manifest",
     "export_manifest_from_snapshot",
     "import_results_to_catalog",
     "is_public_https_preview_url",
@@ -61,5 +83,6 @@ __all__ = [
     "resolve_explicit_storage_paths",
     "run_matched_benchmark",
     "validate_results_payload",
+    "verify_catalog_search",
     "write_manifest",
 ]

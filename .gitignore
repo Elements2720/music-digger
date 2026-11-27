@@ -68,6 +68,8 @@ digdeeper_colab_manifest*.jsonl
 digdeeper_colab_results*.json
 *colab_manifest*.jsonl
 *colab_results*.json
+batch_*.jsonl
+batches_index.json
 comparison_report.json
 
 # OS / editors

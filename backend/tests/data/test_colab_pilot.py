@@ -29,8 +29,16 @@ import pytest
 import torch
 
 from container import Settings
-from data.colab_pilot.benchmark import ManualTimings, run_matched_benchmark
-from data.colab_pilot.exporter import export_manifest_from_snapshot
+from data.colab_pilot.benchmark import (
+    ManualTimings,
+    clone_disposable_snapshot,
+    run_matched_benchmark,
+)
+from data.colab_pilot.exporter import (
+    export_batches_from_snapshot,
+    export_failed_manifest,
+    export_manifest_from_snapshot,
+)
 from data.colab_pilot.importer import import_results_to_catalog
 from data.colab_pilot.manifest import (
     is_public_https_preview_url,
@@ -45,6 +53,7 @@ from data.colab_pilot.results_format import (
     EXPECTED_MODEL_REVISION,
     RESULT_FORMAT_VERSION,
 )
+from data.colab_pilot.search_verify import verify_catalog_search
 from data.colab_pilot.storage_guard import build_isolated_settings
 from data.colab_pilot.worker import (
     analyze_pcm as worker_analyze_pcm,
@@ -774,3 +783,156 @@ def test_build_isolated_settings_beats_decoy_dotenv(
     assert settings.storage_dir == explicit.resolve()
     assert settings.sqlite_path == (explicit / "app.db").resolve()
     assert settings.lancedb_path == (explicit / "lancedb").resolve()
+
+
+async def test_resumable_batches_retry_failed_transfer_and_offline_search_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+
+    # 1. Export into 2 resumable batches (batch_size=2 over 4 eligible tracks).
+    batches_dir = tmp_path / "batches_20k"
+    b_report = await export_batches_from_snapshot(
+        snapshot_dir, batches_dir, total_limit=4, batch_size=2
+    )
+    assert b_report.total_selected == 4
+    assert b_report.batch_count == 2
+    assert len(b_report.batches) == 2
+    assert b_report.batches[0].manifest_path.name == "batch_001.jsonl"
+    assert b_report.batches[1].manifest_path.name == "batch_002.jsonl"
+    assert b_report.index_path.is_file()
+
+    # 2. Run portable worker offline on both batches (batch_002 has 1 dead 404 preview).
+    pcm_by_id = {
+        "101": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+        "102": _click_plus_chord_pcm(bpm=126.0, seconds=12.0),
+        "103": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1].split(".")[0]
+        if name == "104_dead":
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, content=name.encode("ascii"))
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm_by_id[payload.decode("ascii")]
+
+    res_1 = tmp_path / "res_001.json"
+    res_2 = tmp_path / "res_002.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        await run_worker(
+            manifest_path=b_report.batches[0].manifest_path,
+            output_path=res_1,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+        )
+        await run_worker(
+            manifest_path=b_report.batches[1].manifest_path,
+            output_path=res_2,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+        )
+
+    # 3. Clone a disposable catalog copy, then turn NETWORK OFF for import & search verify.
+    disposable_copy = tmp_path / "disposable_copy"
+    clone_disposable_snapshot(snapshot_dir, disposable_copy)
+
+    def _no_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Network must remain off during local import and search verify")
+
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+    monkeypatch.setattr(socket.socket, "connect", _no_network)
+
+    imp_1 = await import_results_to_catalog(
+        b_report.batches[0].manifest_path, res_1, disposable_copy, apply=True
+    )
+    assert imp_1.newly_committed == 2
+    expected_transfer_1 = (
+        b_report.batches[0].manifest_path.stat().st_size + res_1.stat().st_size
+    )
+    assert imp_1.total_transfer_bytes == expected_transfer_1
+    assert imp_1.transfer_mb_per_1k_imported == pytest.approx(
+        (expected_transfer_1 / (1024 * 1024)) * 1000.0 / 2,
+        abs=0.01,
+    )
+
+    imp_2 = await import_results_to_catalog(
+        b_report.batches[1].manifest_path, res_2, disposable_copy, apply=True
+    )
+    assert imp_2.newly_committed == 1
+    assert imp_2.remote_failed_reported == 1
+    assert imp_2.transfer_mb_per_1k_imported is not None
+
+    # Repeat import of batch 1 commits 0 -> transfer per 1k imported is None.
+    imp_1_repeat = await import_results_to_catalog(
+        b_report.batches[0].manifest_path, res_1, disposable_copy, apply=True
+    )
+    assert imp_1_repeat.newly_committed == 0
+    assert imp_1_repeat.transfer_mb_per_1k_imported is None
+
+    # 4. Offline search verification on disposable_copy succeeds with network disabled.
+    search_rep = await verify_catalog_search(
+        disposable_copy, manifest_path=b_report.batches[0].manifest_path
+    )
+    assert search_rep.checked_track_count == 2
+    assert search_rep.locally_searchable_count == 2
+    assert search_rep.verification.similarity_hits >= 1
+    assert search_rep.verification.bpm_filter_all_valid is True
+
+    # 5. Resume batches excluding already-embedded tracks from disposable_copy leaves only 104_dead.
+    resumed_dir = tmp_path / "batches_resumed"
+    resumed_report = await export_batches_from_snapshot(
+        snapshot_dir,
+        resumed_dir,
+        total_limit=10,
+        batch_size=2,
+        allow_fewer=True,
+        exclude_embedded_from=disposable_copy,
+    )
+    assert resumed_report.total_selected == 1
+    assert resumed_report.excluded_already_embedded == 3
+    resumed_rows, _ = read_manifest(resumed_report.batches[0].manifest_path)
+    assert [r.track_id for r in resumed_rows] == ["itunes:104_dead"]
+
+    # 6. Export failed-only retry manifest across both batch pairs.
+    retry_manifest = tmp_path / "retry_failed.jsonl"
+    retry_rep = await export_failed_manifest(
+        manifest_paths=[
+            b_report.batches[0].manifest_path,
+            b_report.batches[1].manifest_path,
+        ],
+        results_paths=[res_1, res_2],
+        output_path=retry_manifest,
+        exclude_embedded_from=disposable_copy,
+    )
+    assert retry_rep.written is True
+    assert retry_rep.selected_count == 1
+    retry_rows, _ = read_manifest(retry_manifest)
+    assert [r.track_id for r in retry_rows] == ["itunes:104_dead"]
+
+    # When zero failures exist (res_1 only), no file is written.
+    no_fail_out = tmp_path / "should_not_exist.jsonl"
+    no_fail_rep = await export_failed_manifest(
+        manifest_paths=[b_report.batches[0].manifest_path],
+        results_paths=[res_1],
+        output_path=no_fail_out,
+    )
+    assert no_fail_rep.written is False
+    assert no_fail_rep.selected_count == 0
+    assert not no_fail_out.exists()

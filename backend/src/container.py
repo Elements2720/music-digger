@@ -665,6 +665,7 @@ class Container:
         limit: int = 500,
         max_failures: int = 3,
         allow_fewer: bool = False,
+        exclude_embedded_from: Path | None = None,
     ) -> object:
         """Export a frozen JSONL manifest from a disposable catalog snapshot."""
         from data.colab_pilot.exporter import export_manifest_from_snapshot
@@ -675,6 +676,78 @@ class Container:
             limit=limit,
             max_failures=max_failures,
             allow_fewer=allow_fewer,
+            exclude_embedded_from=exclude_embedded_from,
+        )
+
+    @staticmethod
+    async def pilot_export_batches(
+        *,
+        snapshot_dir: Path,
+        output_dir: Path,
+        total_limit: int = 20_000,
+        batch_size: int = 1_000,
+        max_failures: int = 3,
+        allow_fewer: bool = False,
+        exclude_embedded_from: Path | None = None,
+    ) -> object:
+        """Export resumable Colab batch manifests from a disposable snapshot."""
+        from data.colab_pilot.exporter import export_batches_from_snapshot
+
+        return await export_batches_from_snapshot(
+            snapshot_dir,
+            output_dir,
+            total_limit=total_limit,
+            batch_size=batch_size,
+            max_failures=max_failures,
+            allow_fewer=allow_fewer,
+            exclude_embedded_from=exclude_embedded_from,
+        )
+
+    @staticmethod
+    async def pilot_export_failed(
+        *,
+        manifest_paths: list[Path],
+        results_paths: list[Path],
+        output_path: Path,
+        exclude_embedded_from: Path | None = None,
+    ) -> object:
+        """Export a retry manifest containing only failed track IDs from Colab results."""
+        from data.colab_pilot.exporter import export_failed_manifest
+
+        return await export_failed_manifest(
+            manifest_paths=manifest_paths,
+            results_paths=results_paths,
+            output_path=output_path,
+            exclude_embedded_from=exclude_embedded_from,
+        )
+
+    @staticmethod
+    def pilot_clone_snapshot(
+        *,
+        snapshot_dir: Path,
+        dest_dir: Path,
+    ) -> tuple[Path, Path, Path]:
+        """Copy a disposable SQLite + LanceDB snapshot into a fresh destination."""
+        from data.colab_pilot.benchmark import clone_disposable_snapshot
+
+        return clone_disposable_snapshot(snapshot_dir, dest_dir)
+
+    @staticmethod
+    async def pilot_verify_search(
+        *,
+        storage_dir: Path,
+        manifest_path: Path | None = None,
+        bpm_tolerance: float = 5.0,
+        limit: int = 10,
+    ) -> object:
+        """Verify locally searchable tracks and Dig similarity search offline."""
+        from data.colab_pilot.search_verify import verify_catalog_search
+
+        return await verify_catalog_search(
+            storage_dir,
+            manifest_path=manifest_path,
+            bpm_tolerance=bpm_tolerance,
+            limit=limit,
         )
 
     @staticmethod

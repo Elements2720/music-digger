@@ -1709,6 +1709,54 @@ def _pilot_guard(fn: Any) -> Any:
         raise typer.Exit(1) from exc
 
 
+def _fmt_size(num_bytes: int) -> str:
+    mb = num_bytes / (1024 * 1024)
+    if mb >= 1.0:
+        return f"{mb:.2f} MiB ({num_bytes:,} B)"
+    kb = num_bytes / 1024
+    return f"{kb:.1f} KiB ({num_bytes:,} B)"
+
+
+def _print_search_verification_report(report: Any) -> None:
+    sv = report.verification
+    table = Table(title="Offline Local Search Verification")
+    table.add_column("Metric")
+    table.add_column("Value", justify="right")
+    table.add_row("Total embedded in catalog", str(report.total_embedded_in_catalog))
+    table.add_row("Checked track IDs", str(report.checked_track_count))
+    table.add_row("Locally searchable (SQLite+LanceDB)", str(report.locally_searchable_count))
+    table.add_row("Reference track ID", str(sv.reference_track_id or "-"))
+    table.add_row(
+        "Reference BPM",
+        f"{sv.reference_bpm:.1f}" if sv.reference_bpm is not None else "-",
+    )
+    table.add_row("Similarity query hits", str(sv.similarity_hits))
+    table.add_row(
+        f"BPM-filtered hits (±{sv.bpm_tolerance:g})",
+        f"{sv.bpm_filtered_hits} (valid={sv.bpm_filter_all_valid})",
+    )
+    table.add_row("Query time (s)", f"{sv.elapsed_seconds:.3f}")
+    console.print(table)
+    if report.sample_matches:
+        m_table = Table(title="Top Offline Similarity Matches")
+        m_table.add_column("Track ID", style="dim")
+        m_table.add_column("Artist")
+        m_table.add_column("Title")
+        m_table.add_column("Match %", justify="right")
+        m_table.add_column("BPM", justify="right")
+        m_table.add_column("Key", justify="center")
+        for m in report.sample_matches:
+            m_table.add_row(
+                m.track_id,
+                m.artist,
+                m.title,
+                f"{m.similarity_percent:.1f}",
+                f"{m.bpm:g}" if m.bpm is not None else "-",
+                m.camelot_key or "-",
+            )
+        console.print(m_table)
+
+
 @pilot_app.command("export")
 def pilot_export(
     snapshot_dir: Path = typer.Option(
@@ -1738,19 +1786,29 @@ def pilot_export(
         "--allow-fewer",
         help="Allow exporting fewer than --limit tracks if catalog has fewer eligible rows.",
     ),
+    exclude_embedded_from: Path | None = typer.Option(
+        None,
+        "--exclude-embedded-from",
+        help="Optional disposable catalog copy whose already-embedded IDs should be skipped.",
+    ),
 ) -> None:
     """Export a frozen JSONL manifest (track_id + preview_url) from a disposable snapshot."""
-    def _resolve() -> tuple[Path, Path, Path]:
+    def _resolve() -> tuple[Path, Path, Path, Path | None]:
         r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
         r_out = Container.pilot_refuse_protected_output(
             output, snapshot_dir=r_dir, label="manifest output"
         )
-        return r_dir, sql_path, r_out
+        r_excl: Path | None = None
+        if exclude_embedded_from is not None:
+            r_excl, _, _ = Container.pilot_resolve_storage(exclude_embedded_from)
+        return r_dir, sql_path, r_out, r_excl
 
-    resolved_dir, sqlite_path, resolved_output = _pilot_guard(_resolve)
+    resolved_dir, sqlite_path, resolved_output, resolved_excl = _pilot_guard(_resolve)
 
     console.print(f"[dim]Snapshot dir:[/] {resolved_dir}", soft_wrap=True)
     console.print(f"[dim]SQLite (RO):[/]  {sqlite_path}", soft_wrap=True)
+    if resolved_excl is not None:
+        console.print(f"[dim]Exclude from:[/] {resolved_excl}", soft_wrap=True)
     console.print(f"[dim]Manifest out:[/] {resolved_output}", soft_wrap=True)
 
     async def run() -> None:
@@ -1760,6 +1818,7 @@ def pilot_export(
             limit=limit,
             max_failures=max_failures,
             allow_fewer=allow_fewer,
+            exclude_embedded_from=resolved_excl,
         )
         table = Table(title="Colab pilot manifest export")
         table.add_column("Metric")
@@ -1769,6 +1828,245 @@ def pilot_export(
         table.add_row("Skipped non-public URLs", str(report.skipped_non_public_url))
         table.add_row("Manifest SHA-256", report.manifest_sha256)
         console.print(table)
+
+    _run(run())
+
+
+@pilot_app.command("export-batches")
+def pilot_export_batches(
+    snapshot_dir: Path = typer.Option(
+        ...,
+        "--snapshot-dir",
+        help="Explicit disposable snapshot directory containing app.db and lancedb/.",
+    ),
+    output_dir: Path = typer.Option(
+        ...,
+        "--output-dir",
+        help="Fresh non-existent directory where numbered batch_NNN.jsonl manifests will be written.",
+    ),
+    total: int = typer.Option(
+        20_000,
+        "--total",
+        min=1,
+        help="Total tracks to partition into resumable Colab batches.",
+    ),
+    batch_size: int = typer.Option(
+        1_000,
+        "--batch-size",
+        min=1,
+        help="Tracks per batch manifest (e.g. 500 or 1000 per Colab run).",
+    ),
+    max_failures: int = typer.Option(
+        3,
+        "--max-failures",
+        min=0,
+        help="Exclude tracks with index_failures >= max_failures.",
+    ),
+    allow_fewer: bool = typer.Option(
+        False,
+        "--allow-fewer",
+        help="Allow fewer than --total tracks if catalog has fewer eligible rows.",
+    ),
+    exclude_embedded_from: Path | None = typer.Option(
+        None,
+        "--exclude-embedded-from",
+        help="Optional disposable catalog copy whose already-embedded IDs should be skipped.",
+    ),
+) -> None:
+    """Export up to 20,000 tracks split into resumable per-session Colab batch manifests."""
+    def _resolve() -> tuple[Path, Path, Path, Path | None]:
+        r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
+        r_out_dir = Container.pilot_require_fresh_dir(
+            output_dir, snapshot_dir=r_dir, label="batch output directory"
+        )
+        r_excl: Path | None = None
+        if exclude_embedded_from is not None:
+            r_excl, _, _ = Container.pilot_resolve_storage(exclude_embedded_from)
+        return r_dir, sql_path, r_out_dir, r_excl
+
+    resolved_dir, sqlite_path, resolved_out_dir, resolved_excl = _pilot_guard(_resolve)
+    console.print(f"[dim]Snapshot dir:[/] {resolved_dir}", soft_wrap=True)
+    console.print(f"[dim]SQLite (RO):[/]  {sqlite_path}", soft_wrap=True)
+    if resolved_excl is not None:
+        console.print(f"[dim]Exclude from:[/] {resolved_excl}", soft_wrap=True)
+    console.print(f"[dim]Batches out:[/]  {resolved_out_dir}", soft_wrap=True)
+
+    async def run() -> None:
+        report: Any = await Container.pilot_export_batches(
+            snapshot_dir=resolved_dir,
+            output_dir=resolved_out_dir,
+            total_limit=total,
+            batch_size=batch_size,
+            max_failures=max_failures,
+            allow_fewer=allow_fewer,
+            exclude_embedded_from=resolved_excl,
+        )
+        table = Table(title="Colab pilot batch export")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+        table.add_row("Total selected tracks", str(report.total_selected))
+        table.add_row("Batch size", str(report.batch_size))
+        table.add_row("Batch count", str(report.batch_count))
+        table.add_row("Excluded already embedded", str(report.excluded_already_embedded))
+        table.add_row("Skipped non-public URLs", str(report.skipped_non_public_url))
+        table.add_row("Batch index file", str(report.index_path))
+        console.print(table)
+
+    _run(run())
+
+
+@pilot_app.command("export-failed")
+def pilot_export_failed(
+    manifest: list[Path] = typer.Option(
+        ...,
+        "--manifest",
+        help="Original frozen batch JSONL manifest(s) (repeatable).",
+    ),
+    results: list[Path] = typer.Option(
+        ...,
+        "--results",
+        help="Downloaded Colab results JSON file(s) (repeatable, matched by manifest_sha256).",
+    ),
+    output: Path = typer.Option(
+        ...,
+        "--output",
+        help="Explicit non-existent output path for the retry JSONL manifest.",
+    ),
+    exclude_embedded_from: Path | None = typer.Option(
+        None,
+        "--exclude-embedded-from",
+        help="Optional disposable catalog copy; skips any IDs already embedded there.",
+    ),
+) -> None:
+    """Export a retry manifest containing ONLY failed IDs from Colab result file(s)."""
+    def _resolve() -> tuple[list[Path], list[Path], Path, Path | None]:
+        r_mans = [p.expanduser().resolve() for p in manifest]
+        r_ress = [p.expanduser().resolve() for p in results]
+        Container.pilot_refuse_live_paths(*r_mans, *r_ress, label="retry export input")
+        r_excl: Path | None = None
+        if exclude_embedded_from is not None:
+            r_excl, _, _ = Container.pilot_resolve_storage(exclude_embedded_from)
+        r_out = Container.pilot_refuse_protected_output(
+            output, snapshot_dir=r_excl, label="retry manifest output"
+        )
+        return r_mans, r_ress, r_out, r_excl
+
+    r_mans, r_ress, resolved_out, resolved_excl = _pilot_guard(_resolve)
+    console.print(f"[dim]Manifests:[/]   {len(r_mans)} file(s)", soft_wrap=True)
+    console.print(f"[dim]Results:[/]     {len(r_ress)} file(s)", soft_wrap=True)
+    if resolved_excl is not None:
+        console.print(f"[dim]Exclude DB:[/]  {resolved_excl}", soft_wrap=True)
+    console.print(f"[dim]Retry out:[/]   {resolved_out}", soft_wrap=True)
+
+    async def run() -> None:
+        report: Any = await Container.pilot_export_failed(
+            manifest_paths=r_mans,
+            results_paths=r_ress,
+            output_path=resolved_out,
+            exclude_embedded_from=resolved_excl,
+        )
+        if not report.written:
+            console.print(
+                f"[green]0 pending failed IDs to retry[/] across {report.pairs_processed} result file(s); no manifest written."
+            )
+            return
+        table = Table(title="Colab pilot failed-ID retry export")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+        table.add_row("Result files scanned", str(report.pairs_processed))
+        table.add_row("Failed outcomes found", str(report.total_failed_found))
+        table.add_row("Excluded already embedded", str(report.excluded_already_embedded))
+        table.add_row("Retry manifest tracks", str(report.selected_count))
+        table.add_row("Manifest SHA-256", str(report.manifest_sha256))
+        console.print(table)
+
+    _run(run())
+
+
+@pilot_app.command("clone-snapshot")
+def pilot_clone_snapshot(
+    snapshot_dir: Path = typer.Option(
+        ...,
+        "--snapshot-dir",
+        help="Explicit disposable snapshot base containing app.db and lancedb/.",
+    ),
+    dest_dir: Path = typer.Option(
+        ...,
+        "--dest-dir",
+        help="Fresh non-existent directory for the disposable catalog copy.",
+    ),
+) -> None:
+    """Create a fresh disposable SQLite + LanceDB copy without touching base or live storage."""
+    def _resolve() -> tuple[Path, Path]:
+        r_snap, _, _ = Container.pilot_resolve_storage(snapshot_dir)
+        r_dest = Container.pilot_require_fresh_dir(
+            dest_dir, snapshot_dir=r_snap, label="disposable catalog destination"
+        )
+        return r_snap, r_dest
+
+    resolved_snap, resolved_dest = _pilot_guard(_resolve)
+    console.print(f"[dim]Source snapshot:[/] {resolved_snap}", soft_wrap=True)
+    console.print(f"[dim]Destination:[/]     {resolved_dest}", soft_wrap=True)
+
+    dest, sqlite_path, lancedb_path = _pilot_guard(
+        lambda: Container.pilot_clone_snapshot(
+            snapshot_dir=resolved_snap, dest_dir=resolved_dest
+        )
+    )
+    console.print(f"[green]Cloned disposable catalog:[/] {dest}")
+    console.print(f"[dim]SQLite:[/]  {sqlite_path}", soft_wrap=True)
+    console.print(f"[dim]LanceDB:[/] {lancedb_path}", soft_wrap=True)
+
+
+@pilot_app.command("verify-search")
+def pilot_verify_search(
+    storage_dir: Path = typer.Option(
+        ...,
+        "--storage-dir",
+        help="Explicit disposable catalog directory containing app.db and lancedb/.",
+    ),
+    manifest: Path | None = typer.Option(
+        None,
+        "--manifest",
+        help="Optional frozen JSONL manifest to scope searchability verification.",
+    ),
+    bpm_tolerance: float = typer.Option(
+        5.0,
+        "--bpm-tolerance",
+        min=0.5,
+        help="BPM tolerance for the filtered similarity query.",
+    ),
+    limit: int = typer.Option(
+        10,
+        "--limit",
+        min=1,
+        max=50,
+        help="Number of similarity matches to retrieve.",
+    ),
+) -> None:
+    """Verify imported tracks are locally searchable with the network completely off."""
+    def _resolve() -> tuple[Path, Path, Path, Path | None]:
+        r_dir, sql_path, ldb_path = Container.pilot_resolve_storage(storage_dir)
+        r_man: Path | None = None
+        if manifest is not None:
+            r_man = manifest.expanduser().resolve()
+            Container.pilot_refuse_live_paths(r_man, label="manifest")
+        return r_dir, sql_path, ldb_path, r_man
+
+    resolved_dir, sqlite_path, lancedb_path, resolved_manifest = _pilot_guard(_resolve)
+    console.print(f"[dim]SQLite (RO):[/]  {sqlite_path}", soft_wrap=True)
+    console.print(f"[dim]LanceDB (RO):[/] {lancedb_path}", soft_wrap=True)
+    if resolved_manifest is not None:
+        console.print(f"[dim]Manifest:[/]     {resolved_manifest}", soft_wrap=True)
+
+    async def run() -> None:
+        report: Any = await Container.pilot_verify_search(
+            storage_dir=resolved_dir,
+            manifest_path=resolved_manifest,
+            bpm_tolerance=bpm_tolerance,
+            limit=limit,
+        )
+        _print_search_verification_report(report)
 
     _run(run())
 
@@ -1794,6 +2092,11 @@ def pilot_import(
         False,
         "--apply",
         help="Apply validated results to SQLite + LanceDB (defaults to read-only dry-run).",
+    ),
+    verify_search: bool = typer.Option(
+        False,
+        "--verify-search",
+        help="After --apply, run offline local similarity + BPM-filtered search verification.",
     ),
     batch_size: int = typer.Option(
         16,
@@ -1842,12 +2145,33 @@ def pilot_import(
         table.add_row("Remote failed (retry untouched)", str(report.remote_failed_reported))
         table.add_row("Embedded before", str(report.embedded_before))
         table.add_row("Embedded after", str(report.embedded_after))
+        table.add_row("Home upload (manifest)", _fmt_size(report.manifest_bytes))
+        table.add_row("Home download (results)", _fmt_size(report.results_bytes))
+        table.add_row("Total home transfer", _fmt_size(report.total_transfer_bytes))
+        if report.transfer_mb_per_1k_imported is not None:
+            table.add_row(
+                "Home transfer / 1,000 imported",
+                f"{report.transfer_mb_per_1k_imported:.2f} MiB",
+            )
+        elif report.dry_run and report.projected_transfer_mb_per_1k_ok is not None:
+            table.add_row(
+                "Home transfer / 1,000 ok (dry-run est.)",
+                f"{report.projected_transfer_mb_per_1k_ok:.2f} MiB",
+            )
+        else:
+            table.add_row("Home transfer / 1,000 imported", "N/A (0 newly committed)")
         console.print(table)
         if report.dry_run:
             console.print(
                 "[yellow]Dry-run only - validation passed, no rows written.[/] "
                 "Re-run with `--apply` to persist changes."
             )
+        elif verify_search:
+            s_report = await Container.pilot_verify_search(
+                storage_dir=resolved_dir,
+                manifest_path=resolved_manifest,
+            )
+            _print_search_verification_report(s_report)
 
     _run(run())
 
