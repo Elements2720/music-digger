@@ -20,14 +20,24 @@ Phase 3 pipeline rules (all enforced, not suggestions):
 
 - Previews are downloaded straight into RAM and piped through an `ffmpeg` stdin/stdout
   subprocess (`f32le` 48 kHz mono). **Previews are never written to disk.**
-- Downloads/decodes run under a semaphore (default 16) with a bounded hand-off queue
-  (`asyncio.Queue(maxsize=64)`); PCM buffers are released immediately after each batch.
-- BPM/key extraction runs on a `ProcessPoolExecutor` (default 4 workers, ceiling
-  6); the worker function imports librosa/numpy lazily so the parent process
-  stays light.
+- Downloads/decodes default to 16 concurrent slots (explicitly overridable) with bounded
+  stage queues (`asyncio.Queue`); FFmpeg runs single-threaded per decode subprocess
+  (`-threads 1`). Previews stay in RAM only, and PCM buffers are released immediately
+  after CLAP inference finishes.
+- BPM/key extraction runs on a bounded `ProcessPoolExecutor` (default 6 workers on a
+  6C/12T CPU; users may configure fewer or more workers without silent clamping back to
+  6). Worker processes import librosa/numpy lazily and pin BLAS/OpenMP threads to 1 per
+  worker (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`,
+  `NUMEXPR_NUM_THREADS=1`) so extra workers do not oversubscribe cores.
 - CLAP inference (`laion/clap-htsat-unfused`, 512-dim) runs under `torch.inference_mode()`
-  plus `torch.amp.autocast("cuda", float16)` when CUDA is available, with automatic CPU
-  fallback. Models lazy-load on first use — `dig stats` stays instant.
+  plus `torch.amp.autocast("cuda", dtype=torch.float16)` when CUDA is available, distinguishing
+  tracks per pipeline batch from 10-second audio windows per CLAP pass. Auto batching
+  starts from a known-working window size, tries larger inference batches when enough
+  audio is queued, retains the faster stable size, and backs off on CUDA OOM by retrying
+  the same slice in smaller batches while remembering the working cap for the rest of
+  the run. Manual batch size overrides are honored without blanket caps. Fall back to
+  CPU only when CUDA is unavailable or the smallest GPU unit cannot execute. Models
+  lazy-load on first use — `dig stats` stays instant.
 - torch is installed from the CUDA wheel index (`pytorch-cu124`) via `[tool.uv.sources]`
   in `backend/pyproject.toml`; do not replace it with CPU-only wheels.
 
@@ -99,9 +109,9 @@ These are hard constraints, not suggestions.
 
 | Component | Target | Rule |
 |---|---|---|
-| CPU | AMD Ryzen 5 5600X (6C / 12T) | Bounded process pools for CPU-bound audio analysis: default 4 workers, ceiling 6. Never spawn unbounded pools. |
-| GPU | NVIDIA GTX 1660 Super (6 GB VRAM) | PyTorch CUDA with FP16 (`torch.float16`), `batch_size <= 32`, Hugging Face `transformers` model `laion/clap-htsat-unfused`. Keep peak VRAM below 4 GB. Do NOT switch to `laion/larger_clap_music`: its hub checkpoint ships an untrained audio tower (all audio embeddings collapse to ~0.99 similarity). |
-| RAM | 16 GB DDR4 | Never load full audio datasets or full vector indices into memory. |
+| CPU | AMD Ryzen 5 5600X (6C / 12T) | Bounded process pools for CPU-bound audio analysis: default 6 workers, user-configurable fewer or more without silent clamping back to 6 (never spawn unbounded pools). Pin FFmpeg decode threads (`-threads 1`) and worker BLAS/OpenMP threads (`=1`) so workers do not oversubscribe threads. |
+| GPU | NVIDIA GTX 1660 Super (6 GB VRAM) | PyTorch CUDA with FP16 (`torch.float16`), Hugging Face `transformers` model `laion/clap-htsat-unfused` (512-dim). Support Auto batching (starts from a known-working window size, scales up when queued audio allows and retains faster stable size) and explicit manual batch size (no blanket `<= 32` cap or fixed 4 GB VRAM reservation; allocate only needed VRAM, never pre-allocate idle memory). Do NOT switch to `laion/larger_clap_music`: its hub checkpoint ships an untrained audio tower (all audio embeddings collapse to ~0.99 similarity). |
+| RAM | 16 GB DDR4 | Bounded stage queues; never load full audio datasets or full vector indices into memory. |
 | OS | Windows / Linux | No Docker containers. Native processes and FFmpeg. |
 
 ### Audio and memory rules
@@ -113,8 +123,11 @@ These are hard constraints, not suggestions.
 - Store embeddings as **float16** vectors in a disk-backed **LanceDB** index.
 - Store track metadata, heard history, seed artists, and DJ set records in **SQLite**.
 - Do not load the entire vector index into RAM for a query; use LanceDB's disk-backed search.
-- Clear CUDA caches between batches; on VRAM pressure reduce batch size (32 → 16 → 8) before
-  falling back to CPU.
+- Let PyTorch's CUDA caching allocator reuse memory across steady batches rather than
+  calling `torch.cuda.empty_cache()` after every batch; call `empty_cache()` only on
+  CUDA OOM recovery or teardown. On OOM, retry the same slice in smaller batches, remember
+  the working cap for the remainder of the run without double-counting failures, and fall
+  back to CPU only when the smallest GPU batch cannot run.
 
 ### iTunes catalog rate limits
 
@@ -184,7 +197,7 @@ uv run dig check-hw           # verify ffmpeg / torch / CUDA / VRAM / RAM
 uv run dig seed-crawl --electronic-limit 1000 --general-limit 300
 uv run dig seed-llm --genre "Melodic Techno & Afro House" --count 100
 uv run dig fetch-metadata --artists-limit 50
-uv run dig index --limit 500 --batch-size 16
+uv run dig index --limit 500
 uv run dig list-tracks --limit 20
 uv run dig dig <track_id> --limit 10 --bpm-tolerance 4 --harmonic
 uv run dig stats
