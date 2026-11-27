@@ -83,6 +83,28 @@ CREATE INDEX IF NOT EXISTS idx_tracks_embedded_camelot
 CREATE INDEX IF NOT EXISTS idx_tracks_embedded_genre
     ON tracks(is_embedded, genre);
 
+-- Phase 1 scaling indexes: fast artist grouping/artwork, recent embedded
+-- ordering without temp B-tree sorts, analytics scans, and queue lookup.
+CREATE INDEX IF NOT EXISTS idx_tracks_artist
+    ON tracks(artist);
+CREATE INDEX IF NOT EXISTS idx_tracks_artist_art
+    ON tracks(artist, updated_at DESC) WHERE artwork_url IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tracks_embedded_recent
+    ON tracks(
+        is_embedded,
+        CASE WHEN bpm IS NULL OR bpm = '' THEN 1 ELSE 0 END,
+        updated_at DESC,
+        id DESC
+    );
+CREATE INDEX IF NOT EXISTS idx_tracks_embedded_updated
+    ON tracks(is_embedded, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tracks_camelot_nonempty
+    ON tracks(camelot_key) WHERE camelot_key IS NOT NULL AND TRIM(camelot_key) != '';
+CREATE INDEX IF NOT EXISTS idx_tracks_genre_nonempty
+    ON tracks(genre, is_embedded) WHERE genre IS NOT NULL AND TRIM(genre) != '';
+CREATE INDEX IF NOT EXISTS idx_tracks_unembedded_queue
+    ON tracks(is_embedded, created_at, id) WHERE preview_url IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS dj_sets (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -259,10 +281,15 @@ class SQLiteClient:
     on the same lock.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, read_pool_size: int = 2) -> None:
+        raw_path = str(db_path)
+        self._is_memory = raw_path == ":memory:" or "mode=memory" in raw_path
         self._path = Path(db_path)
+        self._read_pool_size = max(1, read_pool_size)
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._read_pool: asyncio.Queue[aiosqlite.Connection] | None = None
+        self._read_connections: list[aiosqlite.Connection] = []
 
     @property
     def path(self) -> Path:
@@ -276,30 +303,81 @@ class SQLiteClient:
             raise RuntimeError("SQLiteClient is not connected")
         return self._connection
 
+    @staticmethod
+    async def _configure_connection(
+        connection: aiosqlite.Connection, *, read_only: bool = False
+    ) -> None:
+        if not read_only:
+            await connection.execute("PRAGMA journal_mode=WAL")
+        await connection.execute("PRAGMA foreign_keys=ON")
+        await connection.execute("PRAGMA busy_timeout=5000")
+        await connection.execute("PRAGMA synchronous=NORMAL")
+        await connection.execute("PRAGMA cache_size=-65536")
+        await connection.execute("PRAGMA temp_store=MEMORY")
+        try:
+            await connection.execute("PRAGMA mmap_size=268435456")
+        except aiosqlite.Error:
+            pass
+        if read_only:
+            await connection.execute("PRAGMA query_only=ON")
+
     async def connect(self) -> None:
         """Open the database, enable WAL, and create missing tables."""
         if self._connection is not None:
             return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._is_memory:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = await aiosqlite.connect(str(self._path))
         connection.row_factory = aiosqlite.Row
         self._connection = connection
-        await connection.execute("PRAGMA journal_mode=WAL")
-        await connection.execute("PRAGMA foreign_keys=ON")
-        await connection.execute("PRAGMA busy_timeout=5000")
-        await connection.execute("PRAGMA synchronous=NORMAL")
+        await self._configure_connection(connection, read_only=False)
         # Migrate BEFORE the schema script: SCHEMA creates indexes that
         # reference columns (e.g. `source`) which a Phase 2 database may lack.
         await _migrate(connection)
         await connection.executescript(SCHEMA)
         await connection.commit()
 
+        if not self._is_memory:
+            pool: asyncio.Queue[aiosqlite.Connection] = asyncio.Queue(
+                maxsize=self._read_pool_size
+            )
+            try:
+                for _ in range(self._read_pool_size):
+                    reader = await aiosqlite.connect(str(self._path))
+                    reader.row_factory = aiosqlite.Row
+                    await self._configure_connection(reader, read_only=True)
+                    self._read_connections.append(reader)
+                    pool.put_nowait(reader)
+                self._read_pool = pool
+            except BaseException:
+                for reader in self._read_connections:
+                    await reader.close()
+                self._read_connections.clear()
+                self._read_pool = None
+                raise
+
     async def close(self) -> None:
-        """Close the connection."""
+        """Close the write and pooled read connections."""
+        for reader in self._read_connections:
+            await reader.close()
+        self._read_connections.clear()
+        self._read_pool = None
         if self._connection is None:
             return
         await self._connection.close()
         self._connection = None
+
+    @asynccontextmanager
+    async def _acquire_reader(self) -> AsyncIterator[aiosqlite.Connection]:
+        if self._read_pool is None:
+            async with self._lock:
+                yield self.connection
+            return
+        reader = await self._read_pool.get()
+        try:
+            yield reader
+        finally:
+            self._read_pool.put_nowait(reader)
 
     async def execute(
         self,
@@ -330,8 +408,8 @@ class SQLiteClient:
     ) -> aiosqlite.Row | None:
         """Return the first row, if any."""
         async with (
-            self._lock,
-            self.connection.execute(sql, tuple(parameters)) as cursor,
+            self._acquire_reader() as connection,
+            connection.execute(sql, tuple(parameters)) as cursor,
         ):
             return await cursor.fetchone()
 
@@ -342,8 +420,8 @@ class SQLiteClient:
     ) -> list[aiosqlite.Row]:
         """Return every row."""
         async with (
-            self._lock,
-            self.connection.execute(sql, tuple(parameters)) as cursor,
+            self._acquire_reader() as connection,
+            connection.execute(sql, tuple(parameters)) as cursor,
         ):
             return list(await cursor.fetchall())
 
