@@ -489,6 +489,8 @@ export interface PilotImportResponse {
   failed: number;
   skipped_time_limit: number;
   duplicates_skipped: number;
+  export_total: number | null;
+  export_remaining: number | null;
   remaining: number;
   total_tracks: number;
   total_embedded: number;

@@ -1052,6 +1052,8 @@ async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_impo
         assert imp.imported == 3
         assert imp.failed == 1
         assert imp.duplicates_skipped == 0
+        assert imp.export_total == 4
+        assert imp.export_remaining == 1  # 104_dead left from this export
         assert imp.remaining == 3  # 104_dead plus 2 ineligible-URL tracks remain unembedded
         assert imp.batches_processed == 2
         assert imp.upload_bytes == len(bundle.zip_bytes)
@@ -1065,19 +1067,62 @@ async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_impo
         )
         assert imp_dup.imported == 0
         assert imp_dup.duplicates_skipped == 3
+        assert imp_dup.export_total == 4
+        assert imp_dup.export_remaining == 1
         assert imp_dup.remaining == 3
     finally:
         await vectors_t.close()
         await sqlite_t.close()
 
-    # Time-budget cutoff: simulated clock crosses stop_new_work_at after track 1.
-    tick = [0.0]
+    # Unknown digest must fail WITHOUT writing until the original upload ZIP is verified.
+    from data.colab_pilot import UnknownManifestDigestError
 
-    def gated_clock() -> float:
-        return tick[0]
+    unknown_target = tmp_path / "unknown_digest_target"
+    shutil.copytree(snapshot_dir, unknown_target)
+    sqlite_u = SQLiteClient(unknown_target / "app.db")
+    vectors_u = LanceDBClient(unknown_target / "lancedb", auto_index_on_upsert=False)
+    await sqlite_u.connect()
+    await vectors_u.connect()
+    try:
+        repo_u = HybridTrackRepository(sqlite_u, vectors_u)
+        empty_ledger = tmp_path / "empty_ledger.json"
+        before_embedded = await repo_u.count_embedded()
+        with pytest.raises(UnknownManifestDigestError):
+            await import_results_bundle_to_repo(
+                repo_u,
+                results_zip.read_bytes(),
+                apply=True,
+                manifest_ledger_path=empty_ledger,
+            )
+        assert await repo_u.count_embedded() == before_embedded
 
-    def cutoff_handler(request: httpx.Request) -> httpx.Response:
-        tick[0] = 300.0
+        # Verifying against the original upload ZIP imports cleanly and saves ledger.
+        imp_verified = await import_results_bundle_to_repo(
+            repo_u,
+            results_zip.read_bytes(),
+            upload_bytes=bundle.zip_bytes,
+            apply=True,
+            manifest_ledger_path=empty_ledger,
+        )
+        assert imp_verified.imported == 3
+        assert imp_verified.export_total == 4
+        assert imp_verified.export_remaining == 1
+        assert imp_verified.remaining == 3
+    finally:
+        await vectors_u.close()
+        await sqlite_u.close()
+
+    # Time-budget cutoff between batches: batch 1 completes (2 ok), batch 2 never starts (2 skipped).
+    cutoff_tick = [0.0]
+
+    def interbatch_clock() -> float:
+        return cutoff_tick[0]
+
+    def cutoff_after_batch1_handler(request: httpx.Request) -> httpx.Response:
+        # Batch 1 contains 101 and 102; cross budget once batch 1 items decode so batch 2 is unstarted.
+        name = request.url.path.rsplit("/", 1)[-1].split(".")[0]
+        if name in ("102", "103"):
+            cutoff_tick[0] = 300.0
         return handler(request)
 
     cutoff_zip = tmp_path / "cutoff_results.zip"
@@ -1090,12 +1135,14 @@ async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_impo
             device="cpu",
             max_runtime_seconds=250.0,
             stop_reserve_seconds=50.0,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(cutoff_handler)),
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(cutoff_after_batch1_handler)
+            ),
             process_runner=fake_ffmpeg,
             model_factory=counting_model_factory,
             cpu_executor=pool,
             cpu_workers=2,
-            clock=gated_clock,
+            clock=interbatch_clock,
         )
     assert cutoff_summary["stopped_early_time_budget"] is True
     assert cutoff_summary["skipped_time_limit"] >= 1
@@ -1103,14 +1150,48 @@ async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_impo
     with zipfile.ZipFile(cutoff_zip, "r") as zf:
         assert "results_index.json" in zf.namelist()
 
-    # Verify notebook form defaults match pilot requirements.
+    # Import cutoff bundle on a fresh target and prove unstarted batches count toward skipped_time_limit & export_remaining.
+    cutoff_target = tmp_path / "cutoff_target"
+    shutil.copytree(snapshot_dir, cutoff_target)
+    sqlite_c = SQLiteClient(cutoff_target / "app.db")
+    vectors_c = LanceDBClient(cutoff_target / "lancedb", auto_index_on_upsert=False)
+    await sqlite_c.connect()
+    await vectors_c.connect()
+    try:
+        repo_c = HybridTrackRepository(sqlite_c, vectors_c)
+        cutoff_imp = await import_results_bundle_to_repo(
+            repo_c,
+            cutoff_zip.read_bytes(),
+            apply=True,
+            manifest_ledger_path=ledger,
+        )
+        assert cutoff_imp.skipped_time_limit == cutoff_summary["skipped_time_limit"]
+        assert cutoff_imp.export_total == 4
+        assert cutoff_imp.export_remaining == 4 - cutoff_imp.imported
+        # Total catalog remaining (including 2 ineligible-URL rows) stays distinct from export_remaining.
+        assert cutoff_imp.remaining == cutoff_imp.export_remaining + 2
+    finally:
+        await vectors_c.close()
+        await sqlite_c.close()
+
+    # Verify notebook form defaults and non-duplicate Step 6 / manual Step 6b guard.
     nb = json.loads(DEFAULT_NOTEBOOK_PATH.read_text(encoding="utf-8"))
-    run_cell_src = "".join(
-        "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+    src_by_id = {
+        c.get("metadata", {}).get("digdeeper_cell"): (
+            "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+        )
         for c in nb["cells"]
-        if c.get("metadata", {}).get("digdeeper_cell") == "run_worker"
-    )
+        if c.get("metadata", {}).get("digdeeper_cell")
+    }
+    run_cell_src = src_by_id["run_worker"]
     assert "SESSION_HOURS = 3.0" in run_cell_src
     assert "DECODE_WORKERS = 4" in run_cell_src
     assert "TRACK_BATCH_SIZE = 16" in run_cell_src
     assert "CLAP_BATCH_SIZE = 'auto'" in run_cell_src
+    assert "CHECKPOINT_DOWNLOAD_MINUTES = 45.0" in run_cell_src
+    assert "home quota" in run_cell_src
+    assert "_step6_results_downloaded = True" in src_by_id["download_results"]
+    manual_src = src_by_id["manual_checkpoint_download"]
+    assert "CONFIRM_MANUAL_CHECKPOINT_DOWNLOAD = False" in manual_src
+    assert "if not CONFIRM_MANUAL_CHECKPOINT_DOWNLOAD:" in manual_src
+    assert "_step6_results_downloaded" in manual_src

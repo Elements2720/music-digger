@@ -775,6 +775,7 @@ class Container:
         track_repository: Any,
         *,
         raw_bytes: bytes,
+        upload_bytes: bytes | None = None,
         apply: bool = True,
         batch_size: int = 16,
         manifest_ledger_path: Path | None = None,
@@ -785,6 +786,7 @@ class Container:
         return await import_results_bundle_to_repo(
             track_repository,
             raw_bytes,
+            upload_bytes=upload_bytes,
             apply=apply,
             batch_size=batch_size,
             manifest_ledger_path=manifest_ledger_path,

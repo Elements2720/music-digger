@@ -1,6 +1,6 @@
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Play, Square, Upload } from "lucide-react";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 import { ErrorState, PanelHead } from "../components/ui";
 import { useJobsStore } from "../stores/jobsStore";
 import type { JobSnapshot, PilotImportResponse, PilotStatusResponse } from "../types/apiTypes";
@@ -58,7 +58,9 @@ export function PipelineView() {
   const [pilotError, setPilotError] = useState<string | null>(null);
   const [pilotExportMsg, setPilotExportMsg] = useState<string | null>(null);
   const [pilotImportReport, setPilotImportReport] = useState<PilotImportResponse | null>(null);
+  const [pilotPendingResults, setPilotPendingResults] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const verifyUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshPilotStatus = useCallback(async () => {
     try {
@@ -142,13 +144,37 @@ export function PipelineView() {
     event.target.value = "";
     if (!file) return;
     setPilotError(null);
+    setPilotPendingResults(null);
     setPilotBusy("import");
     try {
       const report = await api.importColabResults(file);
       setPilotImportReport(report);
       await refreshPilotStatus();
     } catch (err) {
-      setPilotError(err instanceof Error ? err.message : "Colab results import failed");
+      if (err instanceof ApiError && err.code === "unknown_manifest_digest") {
+        setPilotPendingResults(file);
+        setPilotError(err.message);
+      } else {
+        setPilotError(err instanceof Error ? err.message : "Colab results import failed");
+      }
+    } finally {
+      setPilotBusy(null);
+    }
+  };
+
+  const handlePilotUploadVerifyPicked = async (event: ChangeEvent<HTMLInputElement>) => {
+    const uploadFile = event.target.files?.[0];
+    event.target.value = "";
+    if (!uploadFile || !pilotPendingResults) return;
+    setPilotError(null);
+    setPilotBusy("import");
+    try {
+      const report = await api.importColabResults(pilotPendingResults, uploadFile);
+      setPilotPendingResults(null);
+      setPilotImportReport(report);
+      await refreshPilotStatus();
+    } catch (err) {
+      setPilotError(err instanceof Error ? err.message : "Upload bundle verification failed");
     } finally {
       setPilotBusy(null);
     }
@@ -443,12 +469,53 @@ export function PipelineView() {
               <Upload size={13} />{" "}
               {pilotBusy === "import" ? "IMPORTING…" : "IMPORT COLAB RESULTS"}
             </button>
+            <input
+              ref={verifyUploadInputRef}
+              type="file"
+              accept=".zip,.jsonl,application/zip"
+              className="hidden"
+              onChange={(e) => void handlePilotUploadVerifyPicked(e)}
+              data-testid="pilot-verify-upload-input"
+            />
           </div>
 
           {pilotError ? (
             <p className="text-xs text-red-400" data-testid="pilot-error">
               {pilotError}
             </p>
+          ) : null}
+          {pilotPendingResults ? (
+            <div
+              className="flex flex-wrap items-center gap-2 border border-line bg-fill/40 p-3 text-xs"
+              data-testid="pilot-verify-prompt"
+            >
+              <span className="text-ink-dim">
+                Pending file: <strong className="text-heading">{pilotPendingResults.name}</strong> (no
+                tracks written). Select the original upload ZIP to verify its manifest digest before
+                importing:
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary !min-h-0 py-1.5 font-mono text-[10px]"
+                onClick={() => verifyUploadInputRef.current?.click()}
+                disabled={pilotBusy !== null || active}
+                data-testid="pilot-verify-upload-btn"
+              >
+                <Upload size={12} /> SELECT ORIGINAL UPLOAD ZIP & VERIFY
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost !min-h-0 py-1.5 font-mono text-[10px]"
+                onClick={() => {
+                  setPilotPendingResults(null);
+                  setPilotError(null);
+                }}
+                disabled={pilotBusy !== null}
+                data-testid="pilot-verify-cancel-btn"
+              >
+                STOP WITHOUT WRITING
+              </button>
+            </div>
           ) : null}
           {pilotExportMsg ? (
             <p className="text-xs text-accent" data-testid="pilot-export-msg">
@@ -458,7 +525,7 @@ export function PipelineView() {
 
           {pilotImportReport ? (
             <dl
-              className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-line pt-3 sm:grid-cols-5"
+              className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-line pt-3 sm:grid-cols-4 lg:grid-cols-7"
               data-testid="pilot-import-report"
             >
               <div>
@@ -474,13 +541,29 @@ export function PipelineView() {
                 </dd>
               </div>
               <div>
+                <dt className="eyebrow !text-[8px]">SKIPPED (TIME LIMIT)</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.skipped_time_limit.toLocaleString()}
+                </dd>
+              </div>
+              <div>
                 <dt className="eyebrow !text-[8px]">DUPLICATES SKIPPED</dt>
                 <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
                   {pilotImportReport.duplicates_skipped.toLocaleString()}
                 </dd>
               </div>
               <div>
-                <dt className="eyebrow !text-[8px]">REMAINING</dt>
+                <dt className="eyebrow !text-[8px]">LEFT FROM THIS EXPORT</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.export_remaining != null
+                    ? pilotImportReport.export_total != null
+                      ? `${pilotImportReport.export_remaining.toLocaleString()} / ${pilotImportReport.export_total.toLocaleString()}`
+                      : pilotImportReport.export_remaining.toLocaleString()
+                    : "—"}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">CATALOG PENDING</dt>
                 <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
                   {pilotImportReport.remaining.toLocaleString()}
                 </dd>

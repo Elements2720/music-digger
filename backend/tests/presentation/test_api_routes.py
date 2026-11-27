@@ -1050,6 +1050,8 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         assert imp_body["imported"] == 1
         assert imp_body["failed"] == 0
         assert imp_body["duplicates_skipped"] == 0
+        assert imp_body["export_total"] == 1
+        assert imp_body["export_remaining"] == 0
         assert imp_body["remaining"] == 0
 
         # Repeat import skips duplicate.
@@ -1057,6 +1059,38 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         assert dup_res.status_code == 200
         assert dup_res.json()["imported"] == 0
         assert dup_res.json()["duplicates_skipped"] == 1
+
+        # Fresh storage with NO ledger refuses unknown digest without writing until original upload ZIP is verified.
+        fresh_dir = tmp_path / "fresh_storage"
+        fresh_dir.mkdir()
+        fresh_pending = make_track(
+            "itunes:pending1",
+            embedding=None,
+            preview_url="https://audio-ssl.itunes.apple.com/pending1.m4a",
+        )
+        fresh_container = make_container(tracks=[fresh_pending])
+        fresh_container.settings = type("S", (), {"storage_dir": fresh_dir})()
+        fresh_transport = httpx.ASGITransport(app=create_app(container=fresh_container))
+        async with httpx.AsyncClient(
+            transport=fresh_transport, base_url="http://test"
+        ) as fresh_client:
+            unk_res = await fresh_client.post("/api/pilot/import", content=buf.getvalue())
+            assert unk_res.status_code == 422
+            unk_detail = unk_res.json()["detail"]
+            assert unk_detail["code"] == "unknown_manifest_digest"
+            assert await fresh_container.track_repository.count_embedded() == 0
+
+            verified_res = await fresh_client.post(
+                "/api/pilot/import",
+                headers={"X-Pilot-Upload-Bytes": str(len(exp_res.content))},
+                content=exp_res.content + buf.getvalue(),
+            )
+            assert verified_res.status_code == 200
+            ver_body = verified_res.json()
+            assert ver_body["imported"] == 1
+            assert ver_body["export_total"] == 1
+            assert ver_body["export_remaining"] == 0
+            assert ver_body["remaining"] == 0
 
         # Malformed upload returns 422.
         bad_res = await client.post("/api/pilot/import", content=b"not-a-zip-or-json")

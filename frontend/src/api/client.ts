@@ -49,11 +49,19 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly missingDigests?: string[];
 
-  constructor(message: string, status: number) {
+  constructor(
+    message: string,
+    status: number,
+    options?: { code?: string; missingDigests?: string[] },
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = options?.code;
+    this.missingDigests = options?.missingDigests;
   }
 }
 
@@ -622,29 +630,52 @@ export const api = {
     };
   },
 
-  async importColabResults(file: File): Promise<PilotImportResponse> {
+  async importColabResults(
+    file: File,
+    originalUploadFile?: File,
+  ): Promise<PilotImportResponse> {
     let res: Response;
+    const headers: Record<string, string> = {
+      "Content-Type": originalUploadFile
+        ? "application/octet-stream"
+        : file.type || "application/octet-stream",
+    };
+    let body: BodyInit = file;
+    if (originalUploadFile) {
+      headers["X-Pilot-Upload-Bytes"] = String(originalUploadFile.size);
+      body = new Blob([originalUploadFile, file]);
+    }
     try {
       res = await fetch(`${BASE}/api/pilot/import`, {
         method: "POST",
-        headers: {
-          "Content-Type": file.type || "application/octet-stream",
-        },
-        body: file,
+        headers,
+        body,
       });
     } catch {
       throw new ApiError("Cannot reach the local backend — is the server running?", 0);
     }
     if (!res.ok) {
       let detail = `Import failed (${res.status})`;
+      let code: string | undefined;
+      let missingDigests: string[] | undefined;
       try {
         const data = (await res.json()) as { detail?: unknown };
-        if (typeof data?.detail === "string") detail = data.detail;
-        else if (data?.detail != null) detail = JSON.stringify(data.detail);
+        if (typeof data?.detail === "string") {
+          detail = data.detail;
+        } else if (data?.detail && typeof data.detail === "object") {
+          const obj = data.detail as Record<string, unknown>;
+          if (typeof obj.message === "string") detail = obj.message;
+          if (typeof obj.code === "string") code = obj.code;
+          if (Array.isArray(obj.missing_digests)) {
+            missingDigests = obj.missing_digests.filter(
+              (x): x is string => typeof x === "string",
+            );
+          }
+        }
       } catch {
         /* keep default */
       }
-      throw new ApiError(detail, res.status);
+      throw new ApiError(detail, res.status, { code, missingDigests });
     }
     return (await res.json()) as PilotImportResponse;
   },

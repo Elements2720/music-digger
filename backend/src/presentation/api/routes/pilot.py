@@ -91,14 +91,42 @@ async def pilot_import_bundle(
     if len(raw_bytes) > _MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Uploaded results file exceeds 512 MiB")
 
+    upload_bytes: bytes | None = None
+    results_bytes = raw_bytes
+    upload_len_header = request.headers.get("x-pilot-upload-bytes")
+    if upload_len_header is not None:
+        try:
+            upload_len = int(upload_len_header)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail="Invalid X-Pilot-Upload-Bytes header"
+            ) from exc
+        if upload_len <= 0 or upload_len >= len(raw_bytes):
+            raise HTTPException(
+                status_code=422, detail="Invalid X-Pilot-Upload-Bytes split offset"
+            )
+        upload_bytes = raw_bytes[:upload_len]
+        results_bytes = raw_bytes[upload_len:]
+
     try:
         report: Any = await Container.pilot_import_results_bundle(
             container.track_repository,
-            raw_bytes=raw_bytes,
+            raw_bytes=results_bytes,
+            upload_bytes=upload_bytes,
             apply=True,
             manifest_ledger_path=_manifest_ledger_path(container),
         )
     except ValueError as exc:
+        missing_digests = getattr(exc, "missing_digests", None)
+        if isinstance(missing_digests, tuple):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "unknown_manifest_digest",
+                    "message": str(exc),
+                    "missing_digests": list(missing_digests),
+                },
+            ) from exc
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return {
@@ -106,6 +134,8 @@ async def pilot_import_bundle(
         "failed": report.failed,
         "skipped_time_limit": report.skipped_time_limit,
         "duplicates_skipped": report.duplicates_skipped,
+        "export_total": report.export_total,
+        "export_remaining": report.export_remaining,
         "remaining": report.remaining,
         "total_tracks": report.total_tracks,
         "total_embedded": report.total_embedded,

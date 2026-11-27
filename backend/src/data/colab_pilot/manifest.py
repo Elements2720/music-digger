@@ -107,16 +107,15 @@ def write_manifest(rows: Sequence[ManifestRow], output_path: Path) -> str:
     return compute_bytes_sha256(payload)
 
 
-def read_manifest(manifest_path: Path) -> tuple[tuple[ManifestRow, ...], str]:
-    """Read, strictly validate, and digest a frozen JSONL manifest file."""
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
-    raw_bytes = manifest_path.read_bytes()
+def read_manifest_bytes(
+    raw_bytes: bytes, *, source_name: str = "manifest"
+) -> tuple[tuple[ManifestRow, ...], str]:
+    """Strictly validate and digest raw frozen JSONL manifest bytes."""
     digest = compute_bytes_sha256(raw_bytes)
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ValueError(f"Manifest is not valid UTF-8: {manifest_path}") from exc
+        raise ValueError(f"Manifest is not valid UTF-8: {source_name}") from exc
 
     rows: list[ManifestRow] = []
     seen_ids: set[str] = set()
@@ -148,8 +147,15 @@ def read_manifest(manifest_path: Path) -> tuple[tuple[ManifestRow, ...], str]:
         rows.append(ManifestRow(track_id=track_id, preview_url=preview_url))
 
     if not rows:
-        raise ValueError(f"Manifest contains zero rows: {manifest_path}")
+        raise ValueError(f"Manifest contains zero rows: {source_name}")
     return tuple(rows), digest
+
+
+def read_manifest(manifest_path: Path) -> tuple[tuple[ManifestRow, ...], str]:
+    """Read, strictly validate, and digest a frozen JSONL manifest file."""
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Manifest file not found: {manifest_path}")
+    return read_manifest_bytes(manifest_path.read_bytes(), source_name=str(manifest_path))
 
 
 __all__ = [
@@ -159,5 +165,6 @@ __all__ = [
     "compute_manifest_sha256",
     "is_public_https_preview_url",
     "read_manifest",
+    "read_manifest_bytes",
     "write_manifest",
 ]
