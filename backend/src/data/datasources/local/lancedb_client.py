@@ -214,13 +214,18 @@ class LanceDBClient:
         seed_track_ids: Sequence[str],
         *,
         weights: Mapping[str, float] | None = None,
+        batch_size: int = 500,
     ) -> tuple[float, ...] | None:
-        """Compute L2-normalized weighted mean vector for ``seed_track_ids``."""
+        """Compute L2-normalized weighted mean vector for ``seed_track_ids`` in bounded batches."""
         if not seed_track_ids or await self.count() == 0:
             return None
         table = await self._ensure_table()
         vec = await asyncio.to_thread(
-            self._compute_taste_vector_sync, table, seed_track_ids, weights
+            self._compute_taste_vector_sync,
+            table,
+            seed_track_ids,
+            weights,
+            max(1, batch_size),
         )
         if vec is None:
             return None
@@ -248,26 +253,71 @@ class LanceDBClient:
         self,
         taste_vector: Sequence[float],
         track_ids: Sequence[str],
+        *,
+        batch_size: int = 500,
     ) -> dict[str, float]:
-        """Compute cosine similarity percent against ``taste_vector`` only for ``track_ids``."""
-        if not track_ids or len(taste_vector) != self._vector_dimension:
+        """Compute cosine similarity percent against ``taste_vector`` in bounded track batches."""
+        if not track_ids or len(taste_vector) != self._vector_dimension or await self.count() == 0:
             return {}
         arr = np.asarray(taste_vector, dtype=np.float32)
         norm = float(np.linalg.norm(arr))
         if norm <= 1e-9:
             return {}
         unit_vec = arr / norm
-        vectors_map = await self.get_vectors(track_ids)
-        if not vectors_map:
+        unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
+        if not unique_ids:
             return {}
+        table = await self._ensure_table()
+        return await asyncio.to_thread(
+            self._score_track_ids_sync,
+            table,
+            unit_vec,
+            unique_ids,
+            max(1, batch_size),
+        )
+
+    def _score_track_ids_sync(
+        self,
+        table: Any,
+        unit_vec: np.ndarray,
+        track_ids: Sequence[str],
+        batch_size: int,
+    ) -> dict[str, float]:
+        lance_ds = table.to_lance()
         results: dict[str, float] = {}
-        for tid, raw_vec in vectors_map.items():
-            vec = np.asarray(raw_vec, dtype=np.float32)
-            v_norm = float(np.linalg.norm(vec))
-            if v_norm <= 1e-9:
+        for i in range(0, len(track_ids), batch_size):
+            chunk = track_ids[i : i + batch_size]
+            quoted_chunk = ", ".join(self._quote(tid) for tid in chunk)
+            try:
+                sub_table = lance_ds.to_table(
+                    filter=f"id IN ({quoted_chunk})",
+                    columns=["id", "vector"],
+                )
+                ids = sub_table.column("id").to_pylist()
+                raw_vectors = sub_table.column("vector").to_pylist()
+            except Exception:  # noqa: BLE001, S112
                 continue
-            dot = float(np.dot(vec / v_norm, unit_vec))
-            results[tid] = round(max(0.0, min(1.0, dot)) * 100.0, 1)
+            valid_ids: list[str] = []
+            valid_vecs: list[list[float]] = []
+            for tid, vec in zip(ids, raw_vectors, strict=False):
+                if vec is None:
+                    continue
+                valid_ids.append(str(tid))
+                valid_vecs.append(vec)
+            if not valid_vecs:
+                continue
+            batch_arr = np.asarray(valid_vecs, dtype=np.float32)
+            row_norms = np.linalg.norm(batch_arr, axis=1, keepdims=True)
+            nonzero = row_norms[:, 0] > 1e-9
+            if not np.any(nonzero):
+                continue
+            kept_ids = [
+                tid for tid, keep in zip(valid_ids, nonzero, strict=False) if keep
+            ]
+            normed = batch_arr[nonzero] / row_norms[nonzero]
+            dots = np.dot(normed, unit_vec)
+            for tid, dot in zip(kept_ids, dots, strict=False):
+                results[tid] = round(float(max(0.0, min(1.0, dot))) * 100.0, 1)
         return results
 
     async def compute_similarity_to_seed_ids(
@@ -296,38 +346,55 @@ class LanceDBClient:
         table: Any,
         seed_track_ids: Sequence[str],
         weights: Mapping[str, float] | None,
+        batch_size: int = 500,
     ) -> np.ndarray | None:
         lance_ds = table.to_lance()
-        seed_vecs: list[list[float]] = []
-        seed_weights: list[float] = []
-        for i in range(0, len(seed_track_ids), 500):
-            chunk = seed_track_ids[i : i + 500]
+        step = max(1, batch_size)
+        unique_ids = list(dict.fromkeys(tid for tid in seed_track_ids if tid))
+        weighted_sum = np.zeros(self._vector_dimension, dtype=np.float64)
+        unweighted_sum = np.zeros(self._vector_dimension, dtype=np.float64)
+        total_weight = 0.0
+        seen_count = 0
+
+        for i in range(0, len(unique_ids), step):
+            chunk = unique_ids[i : i + step]
             quoted_chunk = ", ".join(self._quote(tid) for tid in chunk)
             try:
                 seed_table = lance_ds.to_table(
                     filter=f"id IN ({quoted_chunk})",
                     columns=["id", "vector"],
                 )
-                rows = seed_table.to_pylist()
-                for r in rows:
-                    if r.get("vector") is not None:
-                        seed_vecs.append(r["vector"])
-                        tid = str(r["id"])
-                        w = float(weights[tid]) if (weights and tid in weights) else 1.0
-                        seed_weights.append(w)
+                ids = seed_table.column("id").to_pylist()
+                raw_vectors = seed_table.column("vector").to_pylist()
             except Exception:  # noqa: BLE001, S112
                 continue
 
-        if not seed_vecs:
+            valid_vecs: list[list[float]] = []
+            valid_weights: list[float] = []
+            for tid, vec in zip(ids, raw_vectors, strict=False):
+                if vec is None:
+                    continue
+                valid_vecs.append(vec)
+                tid_str = str(tid)
+                w = float(weights[tid_str]) if (weights and tid_str in weights) else 1.0
+                valid_weights.append(w)
+
+            if not valid_vecs:
+                continue
+            batch_arr = np.asarray(valid_vecs, dtype=np.float64)
+            batch_w = np.asarray(valid_weights, dtype=np.float64)
+            unweighted_sum += np.sum(batch_arr, axis=0)
+            weighted_sum += np.dot(batch_w, batch_arr)
+            total_weight += float(np.sum(batch_w))
+            seen_count += len(valid_vecs)
+
+        if seen_count == 0:
             return None
 
-        arr = np.array(seed_vecs, dtype=np.float32)
-        weight_arr = np.array(seed_weights, dtype=np.float32)
-        sum_weight = float(np.sum(weight_arr))
-        if sum_weight <= 1e-9:
-            mean_vec = np.mean(arr, axis=0)
+        if total_weight <= 1e-9:
+            mean_vec = (unweighted_sum / float(seen_count)).astype(np.float32)
         else:
-            mean_vec = np.average(arr, axis=0, weights=weight_arr)
+            mean_vec = (weighted_sum / total_weight).astype(np.float32)
 
         norm = float(np.linalg.norm(mean_vec))
         if norm <= 1e-9:

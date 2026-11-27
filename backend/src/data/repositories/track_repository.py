@@ -88,8 +88,10 @@ class HybridTrackRepository(ITrackRepository):
         self._analytics_timestamp: float = 0.0
         self._genres_cache: tuple[GenreStat, ...] | None = None
         self._genres_timestamp: float = 0.0
+        self._cache_epoch: int = 0
 
     def _invalidate_taste_cache(self) -> None:
+        self._cache_epoch += 1
         self._taste_scores_cache.clear()
         self._taste_scores_timestamp.clear()
         self._taste_vector_cache.clear()
@@ -135,6 +137,7 @@ class HybridTrackRepository(ITrackRepository):
                 await connection.execute(_UPSERT_SQL, self._upsert_parameters(row))
 
         if vector_tracks:
+            self._invalidate_taste_cache()
             await self._vectors.upsert_many(
                 [track_to_vector_row(track) for track in vector_tracks]
             )
@@ -630,6 +633,7 @@ class HybridTrackRepository(ITrackRepository):
             float(local_weight),
             normalize_artist_key(clean_seed_artist) if clean_seed_artist else "",
         )
+        epoch = self._cache_epoch
         now = time.monotonic()
         if (
             cache_key in self._taste_vector_cache
@@ -646,14 +650,16 @@ class HybridTrackRepository(ITrackRepository):
         )
         if not seed_ids:
             result: tuple[tuple[float, ...] | None, int] = (None, 0)
-            self._taste_vector_cache[cache_key] = result
-            self._taste_vector_timestamp[cache_key] = now
+            if epoch == self._cache_epoch:
+                self._taste_vector_cache[cache_key] = result
+                self._taste_vector_timestamp[cache_key] = time.monotonic()
             return result
 
         taste_vec = await self._vectors.compute_taste_vector(seed_ids, weights=weights)
         result = (taste_vec, len(seed_ids))
-        self._taste_vector_cache[cache_key] = result
-        self._taste_vector_timestamp[cache_key] = now
+        if epoch == self._cache_epoch:
+            self._taste_vector_cache[cache_key] = result
+            self._taste_vector_timestamp[cache_key] = time.monotonic()
         return result
 
     async def get_track_taste_ranking(
@@ -871,6 +877,7 @@ class HybridTrackRepository(ITrackRepository):
     ) -> tuple[dict[str, float], int]:
         """Compute mean taste match percentage per artist against taste profile."""
         cache_key = (mode, hash(liked_artist_keys))
+        epoch = self._cache_epoch
         now = time.monotonic()
         if (
             cache_key in self._taste_scores_cache
@@ -883,15 +890,17 @@ class HybridTrackRepository(ITrackRepository):
         )
         if taste_vec is None or seed_count == 0:
             result = ({}, 0)
-            self._taste_scores_cache[cache_key] = result
-            self._taste_scores_timestamp[cache_key] = now
+            if epoch == self._cache_epoch:
+                self._taste_scores_cache[cache_key] = result
+                self._taste_scores_timestamp[cache_key] = time.monotonic()
             return result
 
         track_scores = await self._vectors.compute_similarity_to_vector(taste_vec)
         if not track_scores:
             result = ({}, seed_count)
-            self._taste_scores_cache[cache_key] = result
-            self._taste_scores_timestamp[cache_key] = now
+            if epoch == self._cache_epoch:
+                self._taste_scores_cache[cache_key] = result
+                self._taste_scores_timestamp[cache_key] = time.monotonic()
             return result
 
         # Score ALL embedded tracks (including remote-only artists) independently
@@ -913,8 +922,9 @@ class HybridTrackRepository(ITrackRepository):
                 artist_taste_scores[artist] = round(sum(scores) / len(scores), 1)
 
         result = (artist_taste_scores, seed_count)
-        self._taste_scores_cache[cache_key] = result
-        self._taste_scores_timestamp[cache_key] = now
+        if epoch == self._cache_epoch:
+            self._taste_scores_cache[cache_key] = result
+            self._taste_scores_timestamp[cache_key] = time.monotonic()
         return result
 
     async def get_artist_taste_scores_for_artists(
@@ -923,8 +933,9 @@ class HybridTrackRepository(ITrackRepository):
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        track_batch_size: int = 500,
     ) -> dict[str, float]:
-        """Compute taste scores only for ``artist_names`` without a full catalog scan."""
+        """Compute taste scores for ``artist_names`` in bounded track batches."""
         names = list(dict.fromkeys(a for a in artist_names if a))
         if not names:
             return {}
@@ -944,8 +955,26 @@ class HybridTrackRepository(ITrackRepository):
         if taste_vec is None or seed_count == 0:
             return {}
 
-        track_ids: list[str] = []
-        artist_by_tid: dict[str, str] = {}
+        batch_limit = max(1, track_batch_size)
+        accum: dict[str, list[float]] = {}
+        batch_ids: list[str] = []
+        batch_artist_by_tid: dict[str, str] = {}
+
+        async def _flush_batch() -> None:
+            if not batch_ids:
+                return
+            ids_copy = list(batch_ids)
+            artists_copy = dict(batch_artist_by_tid)
+            batch_ids.clear()
+            batch_artist_by_tid.clear()
+            track_scores = await self._vectors.score_track_ids_against_vector(
+                taste_vec, ids_copy, batch_size=batch_limit
+            )
+            for tid, pct in track_scores.items():
+                artist = artists_copy.get(tid)
+                if artist is not None:
+                    accum.setdefault(artist, []).append(pct)
+
         for start in range(0, len(names), 500):
             chunk = names[start : start + 500]
             placeholders = ", ".join("?" for _ in chunk)
@@ -955,20 +984,12 @@ class HybridTrackRepository(ITrackRepository):
             )
             for row in rows:
                 tid = str(row["id"])
-                track_ids.append(tid)
-                artist_by_tid[tid] = str(row["artist"])
+                batch_ids.append(tid)
+                batch_artist_by_tid[tid] = str(row["artist"])
+                if len(batch_ids) >= batch_limit:
+                    await _flush_batch()
 
-        if not track_ids:
-            return {}
-
-        track_scores = await self._vectors.score_track_ids_against_vector(
-            taste_vec, track_ids
-        )
-        accum: dict[str, list[float]] = {}
-        for tid, pct in track_scores.items():
-            artist = artist_by_tid.get(tid)
-            if artist is not None:
-                accum.setdefault(artist, []).append(pct)
+        await _flush_batch()
         return {
             artist: round(sum(vals) / len(vals), 1)
             for artist, vals in accum.items()
@@ -1327,6 +1348,7 @@ class HybridTrackRepository(ITrackRepository):
     async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
         if limit <= 0:
             return ()
+        epoch = self._cache_epoch
         now = time.monotonic()
         if (
             self._genres_cache is not None
@@ -1352,8 +1374,9 @@ class HybridTrackRepository(ITrackRepository):
             )
             for r in genre_rows
         )
-        self._genres_cache = genres
-        self._genres_timestamp = time.monotonic()
+        if epoch == self._cache_epoch:
+            self._genres_cache = genres
+            self._genres_timestamp = time.monotonic()
         return genres[:limit]
 
     async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
@@ -1366,6 +1389,7 @@ class HybridTrackRepository(ITrackRepository):
 
     async def get_catalog_analytics(self) -> CatalogAnalytics:
         """Return high-level analytics and distributions across the catalog."""
+        epoch = self._cache_epoch
         cached = await self.get_cached_catalog_analytics()
         if cached is not None:
             return cached
@@ -1469,8 +1493,9 @@ class HybridTrackRepository(ITrackRepository):
             sources=sources,
             top_keys=top_keys,
         )
-        self._analytics_cache = analytics
-        self._analytics_timestamp = time.monotonic()
+        if epoch == self._cache_epoch:
+            self._analytics_cache = analytics
+            self._analytics_timestamp = time.monotonic()
         return analytics
 
     @staticmethod

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 import time
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 from container import Container, Settings
 from data.datasources.local.lancedb_client import LanceDBClient
@@ -52,13 +54,38 @@ async def test_auto_index_on_upsert_disabled_skips_batch_maintenance_and_close_w
         assert task.done()
 
 
+def _isolated_settings(isolated_root: Path) -> Settings:
+    storage_dir = (isolated_root / "storage").resolve()
+    return replace(
+        Settings.from_env(isolated_root),
+        storage_dir=storage_dir,
+        sqlite_path=(storage_dir / "app.db").resolve(),
+        lancedb_path=(storage_dir / "lancedb").resolve(),
+        set_cache_dir=(storage_dir / "cache").resolve(),
+        download_dir=(storage_dir / "downloads").resolve(),
+        playwright_storage_dir=(storage_dir / "playwright_amdl").resolve(),
+    )
+
+
 async def test_set_vectors_keeps_auto_index_on_upsert_true_and_fetch_artist_is_wired(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    base = Settings.from_env(tmp_path)
+    inherited_dir = tmp_path / "inherited_should_not_touch"
+    isolated_root = tmp_path / "isolated_run"
+    monkeypatch.setenv("STORAGE_DIR", str(inherited_dir))
+    monkeypatch.setenv("SQLITE_PATH", str(inherited_dir / "app.db"))
+    monkeypatch.setenv("LANCEDB_PATH", str(inherited_dir / "lancedb"))
+    monkeypatch.setenv("SET_CACHE_DIR", str(inherited_dir / "cache"))
+    monkeypatch.setenv("DOWNLOAD_DIR", str(inherited_dir / "downloads"))
+    monkeypatch.setenv("PLAYWRIGHT_STORAGE_DIR", str(inherited_dir / "playwright_amdl"))
+
+    base = _isolated_settings(isolated_root)
     container = Container(base)
     await container.start()
     try:
+        assert container.settings.storage_dir.is_relative_to(isolated_root.resolve())
+        assert container.settings.sqlite_path.is_relative_to(isolated_root.resolve())
+        assert container.settings.lancedb_path.is_relative_to(isolated_root.resolve())
         assert container.vectors is not None
         assert container.set_vectors is not None
         assert container.vectors._auto_index_on_upsert is False
@@ -88,8 +115,83 @@ async def test_set_vectors_keeps_auto_index_on_upsert_true_and_fetch_artist_is_w
             )
         assert res.tracks_indexed == 1
         mocked_index.assert_awaited_once()
+        assert await container.track_repository.get_by_id("itunes:99") is not None
+        assert not inherited_dir.exists()
     finally:
         await container.close()
+
+
+async def test_taste_vector_and_score_track_ids_stream_bounded_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(7)
+    client = LanceDBClient(
+        tmp_path / "lancedb",
+        vector_dimension=16,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        raw_vecs = rng.normal(size=(23, 16)).astype(np.float32)
+        rows = [
+            {"id": f"t:{i}", "vector": raw_vecs[i].astype(np.float16).tolist()}
+            for i in range(23)
+        ]
+        await client.upsert_many(rows)
+        weights = {f"t:{i}": (2.0 if i % 2 == 0 else 0.5) for i in range(23)}
+
+        async def fail_get_vectors(*args, **kwargs):
+            raise AssertionError("score_track_ids_against_vector must not accumulate via get_vectors")
+
+        monkeypatch.setattr(client, "get_vectors", fail_get_vectors)
+
+        seen_batch_rows: list[int] = []
+        orig_table = await client._ensure_table()
+        orig_to_lance = orig_table.to_lance
+
+        class _CountingLanceProxy:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def to_table(self, *args, **kwargs):
+                tbl = self._inner.to_table(*args, **kwargs)
+                seen_batch_rows.append(tbl.num_rows)
+                return tbl
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(
+            orig_table, "to_lance", lambda: _CountingLanceProxy(orig_to_lance())
+        )
+
+        centroid = await client.compute_taste_vector(
+            [f"t:{i}" for i in range(23)], weights=weights, batch_size=5
+        )
+        assert centroid is not None
+        assert len(seen_batch_rows) == 5 and max(seen_batch_rows) <= 5
+        seen_batch_rows.clear()
+
+        # Reference weighted average using exact stored float16 vectors
+        expected_arr = np.asarray(
+            [r["vector"] for r in rows], dtype=np.float64
+        )
+        expected_w = np.asarray([weights[f"t:{i}"] for i in range(23)], dtype=np.float64)
+        expected_mean = np.average(expected_arr, axis=0, weights=expected_w).astype(np.float32)
+        expected_unit = expected_mean / float(np.linalg.norm(expected_mean))
+        assert np.allclose(np.asarray(centroid, dtype=np.float32), expected_unit, atol=1e-5)
+
+        scores = await client.score_track_ids_against_vector(
+            centroid, [f"t:{i}" for i in range(23)], batch_size=5
+        )
+        assert len(seen_batch_rows) == 5 and max(seen_batch_rows) <= 5
+        assert len(scores) == 23
+        for r in rows:
+            v = np.asarray(r["vector"], dtype=np.float32)
+            dot = float(np.dot(v / float(np.linalg.norm(v)), np.asarray(centroid, dtype=np.float32)))
+            assert scores[r["id"]] == round(max(0.0, min(1.0, dot)) * 100.0, 1)
+    finally:
+        await client.close()
 
 
 async def test_ensure_index_up_to_date_optimizes_unindexed_rows(

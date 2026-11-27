@@ -286,6 +286,21 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   const [fetchBusy, setFetchBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
+  const queryKey = JSON.stringify({
+    q,
+    likedOnly,
+    genre,
+    source,
+    minYear,
+    sort,
+    tasteMode,
+  });
+  const currentQueryKeyRef = useRef(queryKey);
+  currentQueryKeyRef.current = queryKey;
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const loadedQueryKeyRef = useRef<string | null>(null);
+  const isPageOneReady = loadedQueryKey === queryKey;
+
   const pageControllerRef = useRef<AbortController | null>(null);
   const badgeControllersRef = useRef<Set<AbortController>>(new Set());
   const debounceTimerRef = useRef<number | null>(null);
@@ -335,7 +350,10 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
 
   const fetchPage = useCallback(
     (offset: number, append: boolean) => {
+      const reqQueryKey = queryKey;
       if (!append) {
+        loadedQueryKeyRef.current = null;
+        setLoadedQueryKey(null);
         filterGenRef.current += 1;
         abortAllBadges();
         setLoadingMore(false);
@@ -368,6 +386,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
         .then((res) => {
           if (seq !== pageSeqRef.current) return;
           if (append) {
+            if (reqQueryKey !== currentQueryKeyRef.current) return;
             setData((prev) => {
               const existing = prev ?? [];
               const seen = new Set(existing.map((item) => item.artist));
@@ -376,6 +395,10 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
             });
           } else {
             setData(res.artists);
+            if (reqQueryKey === currentQueryKeyRef.current) {
+              loadedQueryKeyRef.current = reqQueryKey;
+              setLoadedQueryKey(reqQueryKey);
+            }
           }
           setTotal(res.total);
           setError(null);
@@ -390,7 +413,18 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
           if (seq === pageSeqRef.current && append) setLoadingMore(false);
         });
     },
-    [abortAllBadges, enrichBadges, q, likedOnly, genre, source, minYear, sort, tasteMode],
+    [
+      abortAllBadges,
+      enrichBadges,
+      q,
+      likedOnly,
+      genre,
+      source,
+      minYear,
+      sort,
+      tasteMode,
+      queryKey,
+    ],
   );
 
   const load = useCallback(() => {
@@ -398,11 +432,21 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   }, [fetchPage]);
 
   const loadMore = useCallback(() => {
-    if (loadingMore || !data || data.length >= total) return;
+    if (
+      !isPageOneReady ||
+      loadedQueryKeyRef.current !== currentQueryKeyRef.current ||
+      loadingMore ||
+      !data ||
+      data.length >= total
+    ) {
+      return;
+    }
     fetchPage(data.length, true);
-  }, [data, fetchPage, loadingMore, total]);
+  }, [data, fetchPage, isPageOneReady, loadingMore, total]);
 
   useEffect(() => {
+    loadedQueryKeyRef.current = null;
+    setLoadedQueryKey(null);
     const timer = window.setTimeout(() => {
       debounceTimerRef.current = null;
       load();
@@ -413,6 +457,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
       debounceTimerRef.current = null;
       pageControllerRef.current?.abort();
       pageSeqRef.current += 1;
+      loadedQueryKeyRef.current = null;
       setLoadingMore(false);
       abortAllBadges();
     };
@@ -1000,14 +1045,16 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5">
           <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
-            Showing {fmtCount(data.length)} of {fmtCount(total)}
+            {isPageOneReady
+              ? `Showing ${fmtCount(data.length)} of ${fmtCount(total)}`
+              : "Loading filtered results…"}
           </span>
           {data.length < total ? (
             <button
               type="button"
               className="btn btn-ghost !min-h-0 px-3 py-1.5 font-mono text-[10px]"
               onClick={() => void loadMore()}
-              disabled={loadingMore}
+              disabled={!isPageOneReady || loadingMore}
             >
               {loadingMore ? "LOADING MORE…" : "LOAD MORE"}
             </button>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
 import pytest
@@ -1132,5 +1133,109 @@ async def test_taste_asc_filtered_approx_and_cache_invalidation(
     )
     assert await repository.get_cached_catalog_analytics() is None
     assert any(g.genre == "Ambient" for g in await repository.get_top_genres(limit=10))
+
+
+async def test_artist_badges_stream_bounded_batches_and_preserve_exact_rounding(
+    repository: HybridTrackRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("local:seed", artist="Seed", source="local", embedding=_axis_vector(0, 1.0)),
+            _track("itunes:a1", artist="Alpha", embedding=_axis_vector(0, 0.9)),
+            _track("itunes:a2", artist="Alpha", embedding=_axis_vector(1, 0.8)),
+            _track("itunes:a3", artist="Alpha", embedding=_axis_vector(0, 0.7)),
+            _track("itunes:b1", artist="Beta", embedding=_axis_vector(1, 0.9)),
+            _track("itunes:b2", artist="Beta", embedding=_axis_vector(0, 0.9)),
+        ]
+    )
+
+    full_scores, _ = await repository.get_artist_taste_scores(mode="local")
+    repository._invalidate_taste_cache()
+
+    async def fail_get_vectors(*args, **kwargs):
+        raise AssertionError("artist badge scoring must not call get_vectors")
+
+    seen_batch_sizes: list[int] = []
+    orig_score = repository._vectors.score_track_ids_against_vector
+
+    async def spy_score(taste_vec, track_ids, **kwargs):
+        seen_batch_sizes.append(len(track_ids))
+        return await orig_score(taste_vec, track_ids, **kwargs)
+
+    monkeypatch.setattr(repository._vectors, "get_vectors", fail_get_vectors)
+    monkeypatch.setattr(repository._vectors, "score_track_ids_against_vector", spy_score)
+
+    badges = await repository.get_artist_taste_scores_for_artists(
+        ["Alpha", "Beta"], mode="local", track_batch_size=2
+    )
+    assert badges["Alpha"] == full_scores["Alpha"]
+    assert badges["Beta"] == full_scores["Beta"]
+    assert seen_batch_sizes and max(seen_batch_sizes) <= 2
+
+
+async def test_slow_analytics_and_taste_read_do_not_poison_cache_after_write(
+    repository: HybridTrackRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("local:seed", artist="Seed", source="local", genre="Techno", embedding=_axis_vector(0, 1.0)),
+            _track("itunes:old", artist="Low", genre="Techno", embedding=_axis_vector(1, 0.9)),
+        ]
+    )
+
+    # Part 1: slow get_catalog_analytics pauses, write completes, read resumes
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    orig_fetchall = repository._sqlite.fetchall
+
+    async def paused_fetchall(sql: str, params=()):
+        if "GROUP BY bucket_label" in sql and not read_started.is_set():
+            read_started.set()
+            await release_read.wait()
+        return await orig_fetchall(sql, params)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(repository._sqlite, "fetchall", paused_fetchall)
+        analytics_task = asyncio.create_task(repository.get_catalog_analytics())
+        await read_started.wait()
+        await repository.upsert_many(
+            [_track("itunes:new_house", artist="New House", genre="House", embedding=_axis_vector(0, 0.95))]
+        )
+        release_read.set()
+        stale_analytics = await analytics_task
+        assert stale_analytics.total_tracks == 2
+        assert await repository.get_cached_catalog_analytics() is None
+
+    fresh_analytics = await repository.get_catalog_analytics()
+    assert fresh_analytics.total_tracks == 3
+
+    # Part 2: slow get_artist_taste_scores pauses, write completes, read resumes
+    taste_started = asyncio.Event()
+    release_taste = asyncio.Event()
+    orig_compute_sim = repository._vectors.compute_similarity_to_vector
+
+    async def paused_compute_sim(taste_vec, **kwargs):
+        res = await orig_compute_sim(taste_vec, **kwargs)
+        if not taste_started.is_set():
+            taste_started.set()
+            await release_taste.wait()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            repository._vectors, "compute_similarity_to_vector", paused_compute_sim
+        )
+        taste_task = asyncio.create_task(repository.get_artist_taste_scores(mode="local"))
+        await taste_started.wait()
+        await repository.upsert_many(
+            [_track("itunes:hot", artist="Hot Fresh", genre="House", embedding=_axis_vector(0, 1.0))]
+        )
+        release_taste.set()
+        stale_scores, _ = await taste_task
+        assert "Hot Fresh" not in stale_scores
+        assert not repository._taste_scores_cache
+
+    fresh_scores, _ = await repository.get_artist_taste_scores(mode="local")
+    assert "Hot Fresh" in fresh_scores
 
 
