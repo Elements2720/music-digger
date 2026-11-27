@@ -614,3 +614,88 @@ class Container:
         if self.sqlite is not None:
             await self.sqlite.close()
         self._started = False
+
+    # -------------------------------------------------------- Colab pilot API
+
+    @staticmethod
+    def pilot_resolve_storage(storage_dir: Path) -> tuple[Path, Path, Path]:
+        """Resolve explicit disposable storage targets and refuse live ``storage/``."""
+        from data.colab_pilot.storage_guard import resolve_explicit_storage_paths
+
+        return resolve_explicit_storage_paths(storage_dir)
+
+    @staticmethod
+    def pilot_refuse_live_paths(*paths: Path, label: str = "path") -> None:
+        """Refuse any path targeting or nested inside live ``storage/``."""
+        from data.colab_pilot.storage_guard import refuse_live_storage
+
+        refuse_live_storage(*paths, label=label)
+
+    @staticmethod
+    async def pilot_export_manifest(
+        *,
+        snapshot_dir: Path,
+        output_path: Path,
+        limit: int = 500,
+        max_failures: int = 3,
+        allow_fewer: bool = False,
+    ) -> object:
+        """Export a frozen JSONL manifest from a disposable catalog snapshot."""
+        from data.colab_pilot.exporter import export_manifest_from_snapshot
+
+        return await export_manifest_from_snapshot(
+            snapshot_dir,
+            output_path,
+            limit=limit,
+            max_failures=max_failures,
+            allow_fewer=allow_fewer,
+        )
+
+    @staticmethod
+    async def pilot_import_results(
+        *,
+        manifest_path: Path,
+        results_path: Path,
+        storage_dir: Path,
+        apply: bool = False,
+        batch_size: int = 16,
+    ) -> object:
+        """Validate and optionally import Colab results into an explicit disposable catalog."""
+        from data.colab_pilot.importer import import_results_to_catalog
+
+        return await import_results_to_catalog(
+            manifest_path,
+            results_path,
+            storage_dir,
+            apply=apply,
+            batch_size=batch_size,
+        )
+
+    @staticmethod
+    async def pilot_compare_benchmark(
+        *,
+        manifest_path: Path,
+        results_path: Path,
+        snapshot_dir: Path,
+        work_dir: Path,
+        colab_connect_seconds: float = 0.0,
+        colab_upload_seconds: float | None = None,
+        colab_download_seconds: float = 0.0,
+        clean_work_dir: bool = False,
+    ) -> dict[str, object]:
+        """Run matched Copy A (local) vs Copy B (Colab import) benchmark and comparison."""
+        from data.colab_pilot.benchmark import ManualTimings, run_matched_benchmark
+
+        timings = ManualTimings(
+            colab_connect_seconds=colab_connect_seconds,
+            colab_upload_seconds=colab_upload_seconds,
+            colab_download_seconds=colab_download_seconds,
+        )
+        return await run_matched_benchmark(
+            manifest_path=manifest_path,
+            results_path=results_path,
+            snapshot_dir=snapshot_dir,
+            work_dir=work_dir,
+            manual_timings=timings,
+            clean_work_dir=clean_work_dir,
+        )

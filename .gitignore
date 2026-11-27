@@ -62,6 +62,14 @@ frontend/.turbo/
 tmp/
 temp/
 
+# Opt-in Colab pilot manifests, results, and comparison outputs
+pilot_runs/
+digdeeper_colab_manifest*.jsonl
+digdeeper_colab_results*.json
+*colab_manifest*.jsonl
+*colab_results*.json
+comparison_report.json
+
 # OS / editors
 .DS_Store
 Thumbs.db

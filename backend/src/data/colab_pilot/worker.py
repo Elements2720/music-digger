@@ -1,0 +1,1377 @@
+"""Portable standalone indexing worker for DigDeeper Local (Colab / Kaggle).
+
+Zero dependency on the local repository package structure so it can be bundled
+into a notebook and run in a fresh remote GPU session with only the frozen
+JSONL manifest uploaded.
+
+Mirrors the local ML stack in ``data.ml``:
+- HTTP preview download into RAM + single-threaded FFmpeg stdin/stdout f32le 48 kHz mono pipe
+- Librosa 22.05 kHz tempo (parabolic tempogram, [70, 175] fold) & Camelot key (chroma_cqt + KS)
+- HuggingFace CLAP (``laion/clap-htsat-unfused`` pinned revision), deterministic 10 s windows,
+  FP16 autocast on CUDA, Auto window batching with OOM backoff, float16 per-track mean + L2 norm
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import ipaddress
+import json
+import logging
+import math
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+LOGGER = logging.getLogger("digdeeper.colab_worker")
+
+RESULT_FORMAT_VERSION = "digdeeper.colab_index_result.v1"
+DEFAULT_MODEL_ID = "laion/clap-htsat-unfused"
+DEFAULT_MODEL_REVISION = "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a"
+CLAP_EMBEDDING_DIMENSION = 512
+CLAP_SAMPLE_RATE = 48_000
+CLAP_CHANNELS = 1
+MAX_WINDOW_SAMPLES = 480_000
+DEFAULT_AUTO_START_WINDOWS = 24
+_AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
+_MAX_PAYLOAD_BYTES = 33_554_432
+
+ANALYSIS_SAMPLE_RATE = 22_050
+TEMPO_FOLD_LOW = 70.0
+TEMPO_FOLD_HIGH = 175.0
+BPM_MIN = 40.0
+BPM_MAX = 220.0
+TEMPO_HOP_LENGTH = 256
+TEMPO_AC_SECONDS = 8.0
+KEY_HOP_LENGTH = 2048
+MIN_ANALYSIS_SECONDS = 3.0
+
+_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+)
+_THREADPOOL_LIMITER: Any = None
+
+_KRUMHANSL_MAJOR: tuple[float, ...] = (
+    6.35,
+    2.23,
+    3.48,
+    2.33,
+    4.38,
+    4.09,
+    2.52,
+    5.19,
+    2.39,
+    3.66,
+    2.29,
+    2.88,
+)
+_KRUMHANSL_MINOR: tuple[float, ...] = (
+    6.33,
+    2.68,
+    3.52,
+    5.38,
+    2.60,
+    3.53,
+    2.54,
+    4.75,
+    3.98,
+    2.69,
+    3.34,
+    3.17,
+)
+_MAJOR_CAMELOT: Mapping[int, str] = {
+    0: "8B",
+    1: "3B",
+    2: "10B",
+    3: "5B",
+    4: "12B",
+    5: "7B",
+    6: "2B",
+    7: "9B",
+    8: "4B",
+    9: "11B",
+    10: "6B",
+    11: "1B",
+}
+_MINOR_CAMELOT: Mapping[int, str] = {
+    root: f"{_MAJOR_CAMELOT[(root + 3) % 12][:-1]}A" for root in range(12)
+}
+
+_SENTINEL = object()
+_MANIFEST_KEYS = frozenset({"track_id", "preview_url"})
+_BLOCKED_HOSTNAMES = frozenset(
+    {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+)
+_BLOCKED_SUFFIXES = (".local", ".localhost", ".internal", ".arpa")
+
+FFmpegRunner = Callable[[str, Sequence[str], bytes], Awaitable[bytes]]
+SleepFn = Callable[[float], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestItem:
+    track_id: str
+    preview_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerAudioBuffer:
+    pcm_bytes: bytes
+    sample_rate: int
+
+
+def is_public_https_url(url: str) -> bool:
+    """Validate that a manifest preview URL is public HTTPS without credentials."""
+    if not isinstance(url, str):
+        return False
+    stripped = url.strip()
+    if not stripped or stripped != url:
+        return False
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    host_lower = host.rstrip(".").lower()
+    if host_lower in _BLOCKED_HOSTNAMES or host_lower.endswith(_BLOCKED_SUFFIXES):
+        return False
+    try:
+        ip = ipaddress.ip_address(host_lower)
+    except ValueError:
+        return "." in host_lower and all(bool(label) for label in host_lower.split("."))
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_reserved
+        and not ip.is_multicast
+        and not ip.is_unspecified
+    )
+
+
+def load_manifest_jsonl(manifest_path: Path) -> tuple[tuple[ManifestItem, ...], str]:
+    """Load and validate frozen JSONL manifest rows and return ``(rows, sha256)``."""
+    raw_bytes = manifest_path.read_bytes()
+    manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8")
+    items: list[ManifestItem] = []
+    seen_ids: set[str] = set()
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            raise ValueError(f"Manifest line {line_no} is empty")
+        obj = json.loads(line)
+        if not isinstance(obj, dict) or set(obj.keys()) != _MANIFEST_KEYS:
+            raise ValueError(
+                f"Manifest line {line_no} must have exact keys {sorted(_MANIFEST_KEYS)}"
+            )
+        tid = obj["track_id"]
+        url = obj["preview_url"]
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError(f"Manifest line {line_no} has invalid track_id")
+        if tid in seen_ids:
+            raise ValueError(f"Duplicate track_id {tid!r} on line {line_no}")
+        if not isinstance(url, str) or not is_public_https_url(url):
+            raise ValueError(f"Manifest line {line_no} ({tid!r}) has invalid preview_url")
+        seen_ids.add(tid)
+        items.append(ManifestItem(track_id=tid, preview_url=url))
+    if not items:
+        raise ValueError("Manifest contains zero rows")
+    return tuple(items), manifest_sha256
+
+
+# ---------------------------------------------------------------------------
+# GPU preflight & environment telemetry
+# ---------------------------------------------------------------------------
+
+
+def check_gpu_preflight() -> dict[str, Any]:
+    """Inspect PyTorch CUDA availability and FFmpeg presence without loading CLAP."""
+    import torch
+
+    cuda_available = bool(torch.cuda.is_available())
+    gpu_name = torch.cuda.get_device_name(0) if cuda_available else None
+    cuda_version = str(getattr(torch.version, "cuda", None)) if cuda_available else None
+    ffmpeg_path = shutil.which("ffmpeg")
+    return {
+        "cuda_available": cuda_available,
+        "gpu_name": gpu_name,
+        "cuda_version": cuda_version,
+        "torch_version": str(torch.__version__),
+        "ffmpeg_path": ffmpeg_path,
+    }
+
+
+def _collect_dependency_versions(ffmpeg_bin: str = "ffmpeg") -> dict[str, str | None]:
+    versions: dict[str, str | None] = {"python": platform.python_version()}
+    for pkg_name in ("torch", "transformers", "librosa", "numpy", "httpx"):
+        try:
+            mod = __import__(pkg_name)
+            versions[pkg_name] = str(getattr(mod, "__version__", "unknown"))
+        except Exception:
+            versions[pkg_name] = None
+    ffmpeg_path = shutil.which(ffmpeg_bin)
+    if ffmpeg_path is None:
+        versions["ffmpeg"] = None
+    else:
+        try:
+            done = subprocess.run(
+                [ffmpeg_path, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            first_line = done.stdout.splitlines()
+            versions["ffmpeg"] = first_line[0].strip() if first_line else "unknown"
+        except Exception:
+            versions["ffmpeg"] = "error"
+    return versions
+
+
+# ---------------------------------------------------------------------------
+# Librosa BPM/key worker functions (exact parity with data.ml.librosa_analyzer)
+# ---------------------------------------------------------------------------
+
+
+def configure_analysis_worker_process() -> None:
+    """Pin BLAS/OpenMP threads inside a worker process to avoid oversubscription."""
+    global _THREADPOOL_LIMITER
+    for name in _THREAD_ENV_VARS:
+        os.environ[name] = "1"
+    try:
+        import threadpoolctl
+
+        if _THREADPOOL_LIMITER is not None:
+            _THREADPOOL_LIMITER.unregister()
+        _THREADPOOL_LIMITER = threadpoolctl.ThreadpoolController().limit(limits=1)
+    except Exception:
+        LOGGER.debug("threadpoolctl thread limit setup failed", exc_info=True)
+
+
+def fold_tempo(
+    raw_tempo: float,
+    *,
+    low: float = TEMPO_FOLD_LOW,
+    high: float = TEMPO_FOLD_HIGH,
+    hard_min: float = BPM_MIN,
+    hard_max: float = BPM_MAX,
+) -> float:
+    tempo = float(raw_tempo)
+    if not math.isfinite(tempo) or tempo <= 0:
+        raise ValueError(f"raw_tempo must be positive and finite, got {raw_tempo}")
+    while tempo < low:
+        tempo *= 2.0
+    while tempo > high:
+        tempo /= 2.0
+    return min(hard_max, max(hard_min, tempo))
+
+
+def _parabolic_offset(curve: Any, index: int) -> float:
+    if index <= 0 or index >= len(curve) - 1:
+        return 0.0
+    left = float(curve[index - 1])
+    center = float(curve[index])
+    right = float(curve[index + 1])
+    denominator = left - 2.0 * center + right
+    if denominator == 0.0 or not math.isfinite(denominator):
+        return 0.0
+    offset = 0.5 * (left - right) / denominator
+    return max(-0.5, min(0.5, offset))
+
+
+def _pearson(left: Any, right: Any) -> float:
+    import numpy as np
+
+    left_arr = np.asarray(left, dtype=np.float64)
+    right_arr = np.asarray(right, dtype=np.float64)
+    left_c = left_arr - left_arr.mean()
+    right_c = right_arr - right_arr.mean()
+    denom = math.sqrt(float(np.dot(left_c, left_c)) * float(np.dot(right_c, right_c)))
+    if denom == 0.0:
+        return float("nan")
+    return float(np.dot(left_c, right_c)) / denom
+
+
+def _detect_key_from_chroma(chroma: Sequence[float]) -> str | None:
+    import numpy as np
+
+    chroma_mean = np.asarray(chroma, dtype=np.float64)
+    if chroma_mean.shape != (12,) or not np.any(chroma_mean):
+        return None
+    best_score = -2.0
+    best_root = 0
+    best_mode = "major"
+    for root in range(12):
+        rotated = np.array([chroma_mean[(root + step) % 12] for step in range(12)])
+        for mode, profile in (("major", _KRUMHANSL_MAJOR), ("minor", _KRUMHANSL_MINOR)):
+            score = _pearson(rotated, np.array(profile))
+            if score > best_score:
+                best_score = score
+                best_root = root
+                best_mode = mode
+    if not math.isfinite(best_score):
+        return None
+    return _MAJOR_CAMELOT[best_root] if best_mode == "major" else _MINOR_CAMELOT[best_root]
+
+
+def analyze_pcm(
+    pcm_bytes: bytes,
+    sample_rate: int,
+    *,
+    tempo_low: float = TEMPO_FOLD_LOW,
+    tempo_high: float = TEMPO_FOLD_HIGH,
+    min_duration_seconds: float = MIN_ANALYSIS_SECONDS,
+) -> tuple[float | None, str | None]:
+    """Extract ``(bpm, camelot_key)`` from mono float32 PCM using librosa."""
+    import librosa
+    import numpy as np
+
+    if sample_rate <= 0:
+        raise ValueError("sample_rate must be positive")
+    samples = np.frombuffer(pcm_bytes, dtype=np.float32)
+    if samples.size < int(sample_rate * min_duration_seconds):
+        return None, None
+
+    if sample_rate == ANALYSIS_SAMPLE_RATE:
+        analysis_samples = samples
+    else:
+        analysis_samples = librosa.resample(
+            samples,
+            orig_sr=sample_rate,
+            target_sr=ANALYSIS_SAMPLE_RATE,
+            res_type="soxr_lq",
+        )
+
+    bpm: float | None = None
+    key: str | None = None
+    try:
+        hop = TEMPO_HOP_LENGTH
+        onset_envelope = librosa.onset.onset_strength(
+            y=analysis_samples, sr=ANALYSIS_SAMPLE_RATE, hop_length=hop
+        )
+        if onset_envelope.size > 0 and np.any(onset_envelope):
+            win_length = max(
+                int(
+                    librosa.time_to_frames(
+                        TEMPO_AC_SECONDS, sr=ANALYSIS_SAMPLE_RATE, hop_length=hop
+                    )
+                ),
+                1,
+            )
+            tempogram = librosa.feature.tempogram(
+                onset_envelope=onset_envelope,
+                sr=ANALYSIS_SAMPLE_RATE,
+                hop_length=hop,
+                win_length=win_length,
+            )
+            curve = np.median(tempogram, axis=-1)
+            bpms = librosa.tempo_frequencies(
+                win_length, hop_length=hop, sr=ANALYSIS_SAMPLE_RATE
+            )
+            logprior = -0.5 * ((np.log2(bpms) - np.log2(120.0)) / 1.0) ** 2
+            above_max = int(np.argmax(bpms < 250.0))
+            logprior[:above_max] = -np.inf
+            score = np.log1p(1e6 * curve) + logprior
+            best = int(np.argmax(score))
+            if math.isfinite(score[best]):
+                lag = best + _parabolic_offset(score, best)
+                if lag > 0:
+                    raw = 60.0 * (ANALYSIS_SAMPLE_RATE / hop) / lag
+                    if math.isfinite(raw) and raw > 0:
+                        bpm = round(fold_tempo(raw, low=tempo_low, high=tempo_high), 1)
+    except Exception:
+        LOGGER.debug("Tempo detection failed", exc_info=True)
+
+    try:
+        chroma = librosa.feature.chroma_cqt(
+            y=analysis_samples, sr=ANALYSIS_SAMPLE_RATE, hop_length=KEY_HOP_LENGTH
+        )
+        if chroma.size > 0:
+            chroma_mean = [float(value) for value in chroma.mean(axis=1)]
+            key = _detect_key_from_chroma(chroma_mean)
+    except Exception:
+        LOGGER.debug("Key detection failed", exc_info=True)
+
+    return bpm, key
+
+
+# ---------------------------------------------------------------------------
+# In-memory HTTP + FFmpeg pipe decoder (exact parity with data.ml.ffmpeg_decoder)
+# ---------------------------------------------------------------------------
+
+
+class PreviewDecoder:
+    """In-memory HTTP preview downloader plus stdin/stdout FFmpeg pipe decoder."""
+
+    def __init__(
+        self,
+        *,
+        http_client: Any,
+        ffmpeg_bin: str = "ffmpeg",
+        sample_rate: int = CLAP_SAMPLE_RATE,
+        channels: int = CLAP_CHANNELS,
+        download_concurrency: int = 16,
+        max_retries: int = 2,
+        ffmpeg_timeout_seconds: float = 60.0,
+        max_payload_bytes: int = _MAX_PAYLOAD_BYTES,
+        process_runner: FFmpegRunner | None = None,
+        sleep: SleepFn | None = None,
+    ) -> None:
+        self._http = http_client
+        self._ffmpeg_bin = ffmpeg_bin
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self._semaphore = asyncio.Semaphore(download_concurrency)
+        self._max_retries = max_retries
+        self._ffmpeg_timeout = ffmpeg_timeout_seconds
+        self._max_payload_bytes = max_payload_bytes
+        self._runner: FFmpegRunner = process_runner or self._run_ffmpeg
+        self._sleep: SleepFn = sleep or asyncio.sleep
+
+    async def decode_url(self, url: str) -> WorkerAudioBuffer:
+        async with self._semaphore:
+            payload = await self._download(url)
+            args = [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-i",
+                "pipe:0",
+                "-vn",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ac",
+                str(self._channels),
+                "-ar",
+                str(self._sample_rate),
+                "pipe:1",
+            ]
+            pcm = await self._runner(self._ffmpeg_bin, args, payload)
+        frame_bytes = 4 * self._channels
+        remainder = len(pcm) % frame_bytes
+        if remainder:
+            pcm = pcm[:-remainder]
+        if not pcm:
+            raise RuntimeError("ffmpeg produced no usable PCM output")
+        return WorkerAudioBuffer(pcm_bytes=pcm, sample_rate=self._sample_rate)
+
+    async def _download(self, url: str) -> bytes:
+        import httpx
+
+        attempt = 0
+        while True:
+            try:
+                response = await self._http.get(url, follow_redirects=True)
+                if response.status_code == 404:
+                    raise RuntimeError(f"preview not found (404)")
+                response.raise_for_status()
+                payload = response.content
+                if not payload:
+                    raise RuntimeError("empty preview payload")
+                if len(payload) > self._max_payload_bytes:
+                    raise RuntimeError(f"preview payload too large ({len(payload)} bytes)")
+                return payload
+            except (
+                httpx.TimeoutException,
+                httpx.TransportError,
+                httpx.HTTPStatusError,
+            ) as exc:
+                transient = not isinstance(exc, httpx.HTTPStatusError) or (
+                    exc.response.status_code >= 500 or exc.response.status_code == 429
+                )
+                if not transient or attempt >= self._max_retries:
+                    status = (
+                        exc.response.status_code
+                        if isinstance(exc, httpx.HTTPStatusError)
+                        else type(exc).__name__
+                    )
+                    raise RuntimeError(
+                        f"download failed after {attempt + 1} attempt(s): {status}"
+                    ) from exc
+                attempt += 1
+                backoff = min(2.0**attempt, 8.0)
+                await self._sleep(backoff)
+
+    async def _run_ffmpeg(
+        self, ffmpeg_bin: str, args: Sequence[str], payload: bytes
+    ) -> bytes:
+        process = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert process.stdin is not None
+        assert process.stdout is not None
+        assert process.stderr is not None
+        stdout_task: asyncio.Task[bytes] | None = None
+        stderr_task: asyncio.Task[bytes] | None = None
+        try:
+            stdout_task = asyncio.create_task(process.stdout.read())
+            stderr_task = asyncio.create_task(process.stderr.read())
+
+            async def feed() -> None:
+                try:
+                    process.stdin.write(payload)
+                    await process.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    try:
+                        process.stdin.close()
+                        await process.stdin.wait_closed()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+
+            try:
+                await asyncio.wait_for(feed(), timeout=self._ffmpeg_timeout)
+                pcm = await asyncio.wait_for(stdout_task, timeout=self._ffmpeg_timeout)
+                stderr = await asyncio.wait_for(stderr_task, timeout=self._ffmpeg_timeout)
+                returncode = await asyncio.wait_for(
+                    process.wait(), timeout=self._ffmpeg_timeout
+                )
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                raise RuntimeError(f"ffmpeg timed out after {self._ffmpeg_timeout:.0f}s") from None
+
+            if returncode != 0 or not pcm:
+                detail = stderr.decode("utf-8", "replace").strip().splitlines()
+                tail = detail[-1] if detail else "no stderr output"
+                raise RuntimeError(f"ffmpeg failed ({returncode}): {tail}")
+            return pcm
+        except BaseException:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            for task in (stdout_task, stderr_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            cleanup = [process.wait()]
+            for task in (stdout_task, stderr_task):
+                if task is not None:
+                    cleanup.append(task)
+            await asyncio.shield(asyncio.gather(*cleanup, return_exceptions=True))
+            raise
+
+
+# ---------------------------------------------------------------------------
+# CLAP Embedder (exact parity with data.ml.clap_embedder)
+# ---------------------------------------------------------------------------
+
+
+class WorkerClapEmbedder:
+    """FP16, L2-normalized CLAP audio embedder with Auto & manual window batching."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_MODEL_ID,
+        model_revision: str = DEFAULT_MODEL_REVISION,
+        device: str = "cuda",
+        batch_size: int | Literal["auto"] = "auto",
+        require_gpu: bool = True,
+        model_factory: Any | None = None,
+        cuda_available: bool | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._model_id = model_id
+        self._model_revision = model_revision
+        self._requested_device = device
+        self._batch_size = batch_size
+        self._require_gpu = require_gpu
+        self._model_factory = model_factory
+        self._cuda_available = cuda_available
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._torch: Any | None = None
+        self._model: Any | None = None
+        self._processor: Any | None = None
+        self._device: Any | None = None
+
+        self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
+        self._best_window_throughput = 0.0
+        self._auto_ceiling_locked = False
+        self._working_window_cap: int | None = None
+        self._last_proven_windows: int | None = None
+        self._oom_retries = 0
+        self._cpu_fallbacks = 0
+        self._window_batch_sizes: list[int] = []
+        self._gpu_name: str | None = None
+        self._cuda_version: str | None = None
+        self._cuda_ready_at_load = False
+
+    def ensure_loaded(self) -> tuple[Any, Any, Any, Any]:
+        if self._torch is not None:
+            return self._torch, self._model, self._processor, self._device
+        with self._lock:
+            if self._torch is not None:
+                return self._torch, self._model, self._processor, self._device
+            import torch
+
+            cuda_ready = (
+                torch.cuda.is_available()
+                if self._cuda_available is None
+                else self._cuda_available
+            )
+            self._cuda_ready_at_load = bool(cuda_ready)
+            if self._require_gpu and not cuda_ready:
+                raise RuntimeError(
+                    "No CUDA GPU assigned in this runtime; aborting before benchmark "
+                    "(switch runtime to GPU and re-run)."
+                )
+            requested = self._requested_device
+            if requested in (None, "", "auto"):
+                requested = "cuda" if cuda_ready else "cpu"
+            device = torch.device(requested)
+            if device.type == "cuda" and not cuda_ready:
+                LOGGER.warning("CUDA requested but unavailable; falling back to CPU")
+                device = torch.device("cpu")
+                self._cpu_fallbacks += 1
+
+            if cuda_ready and self._cuda_available is None:
+                self._gpu_name = torch.cuda.get_device_name(0)
+                self._cuda_version = str(getattr(torch.version, "cuda", None))
+            elif cuda_ready:
+                self._gpu_name = "mock-cuda-gpu"
+                self._cuda_version = str(getattr(torch.version, "cuda", "mock"))
+
+            if self._model_factory is not None:
+                bundle = self._model_factory()
+                model = bundle.model
+                processor = bundle.processor
+            else:
+                from transformers import ClapModel, ClapProcessor
+
+                model = ClapModel.from_pretrained(
+                    self._model_id, revision=self._model_revision
+                )
+                processor = ClapProcessor.from_pretrained(
+                    self._model_id, revision=self._model_revision
+                )
+            model = model.to(device)
+            model.eval()
+            if device.type == "cuda":
+                torch.backends.cudnn.benchmark = True
+            self._torch = torch
+            self._model = model
+            self._processor = processor
+            self._device = device
+            return torch, model, processor, device
+
+    def stats(self) -> dict[str, Any]:
+        with self._infer_lock:
+            resolved_type = getattr(self._device, "type", None)
+            return {
+                "device_requested": self._requested_device,
+                "device_resolved": resolved_type,
+                "cuda_available": self._cuda_ready_at_load,
+                "gpu_name": self._gpu_name,
+                "cuda_version": self._cuda_version,
+                "cpu_fallback": bool(
+                    self._cpu_fallbacks > 0
+                    or (self._requested_device == "cuda" and resolved_type != "cuda")
+                ),
+                "oom_retries": self._oom_retries,
+                "cpu_fallbacks": self._cpu_fallbacks,
+                "window_batch_sizes": list(self._window_batch_sizes),
+            }
+
+    def release_cache(self) -> None:
+        with self._infer_lock:
+            if (
+                self._torch is not None
+                and getattr(self._device, "type", None) == "cuda"
+                and hasattr(self._torch.cuda, "empty_cache")
+            ):
+                self._torch.cuda.empty_cache()
+
+    def _next_auto_window_step(self, current: int, cap: int | None) -> int | None:
+        for step in _AUTO_WINDOW_SCHEDULE:
+            if step > current and (cap is None or step <= cap):
+                return step
+        return None
+
+    def embed_batch(self, audios: Sequence[WorkerAudioBuffer]) -> list[list[float]]:
+        if not audios:
+            return []
+        with self._infer_lock:
+            torch, model, processor, device = self.ensure_loaded()
+            import numpy as np
+
+            waveforms = [
+                np.frombuffer(audio.pcm_bytes, dtype=np.float32) for audio in audios
+            ]
+            sample_rates = {audio.sample_rate for audio in audios}
+            if len(sample_rates) > 1:
+                raise RuntimeError(f"batch mixes sample rates {sorted(sample_rates)}")
+            sample_rate = sample_rates.pop()
+
+            windows, counts = self._split_into_windows(waveforms)
+            window_vectors: list[list[float]] = []
+            cursor = 0
+
+            with torch.inference_mode():
+                while cursor < len(windows):
+                    remaining = len(windows) - cursor
+                    cap = self._working_window_cap
+                    if isinstance(self._batch_size, int):
+                        target = (
+                            min(self._batch_size, cap)
+                            if cap is not None
+                            else self._batch_size
+                        )
+                    else:
+                        base = (
+                            min(self._auto_window_size, cap)
+                            if cap is not None
+                            else self._auto_window_size
+                        )
+                        target = base
+                        if (
+                            not self._auto_ceiling_locked
+                            and self._best_window_throughput > 0.0
+                        ):
+                            next_step = self._next_auto_window_step(base, cap)
+                            if next_step is not None and remaining >= next_step:
+                                target = next_step
+
+                    chunk_len = max(1, min(target, remaining))
+                    chunk = windows[cursor : cursor + chunk_len]
+                    oom_before = self._oom_retries
+                    device_before = self._device
+                    t0 = self._clock()
+                    chunk_vecs = self._embed_chunk_backoff(
+                        torch, model, processor, device, chunk, sample_rate
+                    )
+                    t1 = self._clock()
+                    device = self._device
+                    window_vectors.extend(chunk_vecs)
+                    cursor += chunk_len
+
+                    if (
+                        self._oom_retries == oom_before
+                        and getattr(device_before, "type", "cpu")
+                        == getattr(self._device, "type", "cpu")
+                    ):
+                        self._last_proven_windows = max(
+                            self._last_proven_windows or 0, chunk_len
+                        )
+                        if self._batch_size == "auto":
+                            elapsed = max(t1 - t0, 1e-6)
+                            throughput = len(chunk) / elapsed
+                            if chunk_len > self._auto_window_size:
+                                if (
+                                    self._best_window_throughput <= 0.0
+                                    or throughput >= self._best_window_throughput * 1.02
+                                ):
+                                    self._auto_window_size = chunk_len
+                                    self._best_window_throughput = throughput
+                                else:
+                                    self._auto_ceiling_locked = True
+                            elif (
+                                chunk_len == self._auto_window_size
+                                and throughput > self._best_window_throughput
+                            ):
+                                self._best_window_throughput = throughput
+
+            return self._average_windows(window_vectors, counts)
+
+    @staticmethod
+    def _split_into_windows(waveforms: Sequence[Any]) -> tuple[list[Any], list[int]]:
+        windows: list[Any] = []
+        counts: list[int] = []
+        for waveform in waveforms:
+            total = len(waveform)
+            if total <= MAX_WINDOW_SAMPLES:
+                windows.append(waveform)
+                counts.append(1)
+                continue
+            slices = [
+                waveform[start : start + MAX_WINDOW_SAMPLES]
+                for start in range(0, total, MAX_WINDOW_SAMPLES)
+            ]
+            windows.extend(slices)
+            counts.append(len(slices))
+        return windows, counts
+
+    @staticmethod
+    def _average_windows(
+        vectors: Sequence[list[float]], counts: Sequence[int]
+    ) -> list[list[float]]:
+        import numpy as np
+
+        if len(vectors) != sum(counts):
+            raise RuntimeError(
+                f"got {len(vectors)} window embeddings for {sum(counts)} windows"
+            )
+        averaged: list[list[float]] = []
+        offset = 0
+        for count in counts:
+            block = vectors[offset : offset + count]
+            offset += count
+            if count == 1:
+                averaged.append(list(block[0]))
+                continue
+            stack = np.asarray(block, dtype=np.float32)
+            mean = stack.mean(axis=0)
+            norm = float(np.linalg.norm(mean))
+            if norm <= 0.0:
+                raise RuntimeError("window embeddings cancelled out to zero")
+            mean_fp16 = (mean / norm).astype(np.float16)
+            averaged.append([float(x) for x in mean_fp16.tolist()])
+        return averaged
+
+    @staticmethod
+    def _extract_projection(torch: Any, features: Any, *, batch_size: int) -> Any:
+        tensor = features
+        if not isinstance(tensor, torch.Tensor):
+            tensor = getattr(tensor, "pooler_output", None)
+            if tensor is None and isinstance(features, (tuple, list)) and features:
+                tensor = features[0]
+            if not isinstance(tensor, torch.Tensor):
+                raise RuntimeError(
+                    f"CLAP model returned {type(features).__name__} without pooler_output"
+                )
+        if tensor.ndim == 1:
+            tensor = tensor.unsqueeze(0)
+        expected = (batch_size, CLAP_EMBEDDING_DIMENSION)
+        if tuple(tensor.shape) != expected:
+            raise RuntimeError(
+                f"CLAP projection has shape {tuple(tensor.shape)}, expected {expected}"
+            )
+        return tensor
+
+    def _try_embed_subchunk(
+        self,
+        torch: Any,
+        model: Any,
+        processor: Any,
+        active_device: Any,
+        subchunk: Sequence[Any],
+        sample_rate: int,
+    ) -> list[list[float]] | None:
+        try:
+            return self._embed_chunk(
+                torch, model, processor, active_device, subchunk, sample_rate
+            )
+        except torch.cuda.OutOfMemoryError:
+            if len(subchunk) <= 1 and getattr(active_device, "type", "cpu") != "cuda":
+                raise
+            return None
+
+    def _embed_chunk_backoff(
+        self,
+        torch: Any,
+        model: Any,
+        processor: Any,
+        device: Any,
+        chunk: Sequence[Any],
+        sample_rate: int,
+    ) -> list[list[float]]:
+        results: list[list[float]] = []
+        pending = list(chunk)
+        offset = 0
+        while offset < len(pending):
+            active_device = self._device or device
+            cap = self._working_window_cap
+            limit = len(pending) - offset
+            if cap is not None:
+                limit = min(limit, max(1, cap))
+            subchunk = pending[offset : offset + limit]
+            failed_len = len(subchunk)
+            chunk_vecs = self._try_embed_subchunk(
+                torch, model, processor, active_device, subchunk, sample_rate
+            )
+            del subchunk
+            if chunk_vecs is not None:
+                results.extend(chunk_vecs)
+                offset += failed_len
+                continue
+
+            self._oom_retries += 1
+            if getattr(active_device, "type", "cpu") == "cuda":
+                torch.cuda.empty_cache()
+            self._auto_ceiling_locked = True
+            if failed_len <= 1 and getattr(active_device, "type", "cpu") == "cuda":
+                LOGGER.warning(
+                    "CUDA OOM at 1-window floor; falling back to CPU for remainder of run"
+                )
+                cpu_device = torch.device("cpu")
+                model.to(cpu_device)
+                self._device = cpu_device
+                self._cpu_fallbacks += 1
+                continue
+
+            midpoint = failed_len // 2
+            proven = self._last_proven_windows
+            next_cap = (
+                proven
+                if proven is not None and midpoint < proven < failed_len
+                else midpoint
+            )
+            self._working_window_cap = (
+                next_cap
+                if self._working_window_cap is None
+                else min(self._working_window_cap, next_cap)
+            )
+            self._auto_window_size = min(
+                self._auto_window_size, self._working_window_cap
+            )
+        return results
+
+    def _embed_chunk(
+        self,
+        torch: Any,
+        model: Any,
+        processor: Any,
+        device: Any,
+        chunk: Sequence[Any],
+        sample_rate: int,
+    ) -> list[list[float]]:
+        try:
+            inputs = processor(
+                audio=list(chunk),
+                sampling_rate=sample_rate,
+                return_tensors="pt",
+                padding=True,
+            )
+        except TypeError:
+            inputs = processor(
+                audios=list(chunk),
+                sampling_rate=sample_rate,
+                return_tensors="pt",
+                padding=True,
+            )
+        if not hasattr(inputs, "items"):
+            inputs = inputs.data
+        tensor_inputs = {key: value.to(device) for key, value in dict(inputs).items()}
+        if device.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                features = model.get_audio_features(**tensor_inputs)
+        else:
+            features = model.get_audio_features(**tensor_inputs)
+        features = self._extract_projection(torch, features, batch_size=len(chunk))
+        features = torch.nn.functional.normalize(features, p=2, dim=-1)
+        features = features.to(torch.float16).cpu()
+        self._window_batch_sizes.append(len(chunk))
+        return [[float(x) for x in row] for row in features.tolist()]
+
+
+# ---------------------------------------------------------------------------
+# Streaming batch orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _embed_and_release(
+    embedder: WorkerClapEmbedder,
+    payload_box: list[tuple[WorkerAudioBuffer, ...]],
+) -> list[list[float]]:
+    buffers = payload_box.pop()
+    try:
+        return embedder.embed_batch(buffers)
+    finally:
+        del buffers
+
+
+async def run_worker(
+    *,
+    manifest_path: Path,
+    output_path: Path,
+    provider: str = "colab",
+    model_id: str = DEFAULT_MODEL_ID,
+    model_revision: str = DEFAULT_MODEL_REVISION,
+    device: str = "cuda",
+    batch_size: int | Literal["auto"] = "auto",
+    track_batch_size: int = 16,
+    decode_workers: int = 16,
+    cpu_workers: int | None = None,
+    queue_maxsize: int = 64,
+    require_gpu: bool = True,
+    setup_and_model_load_seconds: float | None = None,
+    upload_wait_seconds: float | None = None,
+    http_client: Any | None = None,
+    process_runner: FFmpegRunner | None = None,
+    model_factory: Any | None = None,
+    cuda_available: bool | None = None,
+    cpu_executor: Executor | None = None,
+    progress_callback: Callable[[int, int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Run the full streaming preview indexing pipeline on a frozen manifest."""
+    import httpx
+
+    items, manifest_sha256 = load_manifest_jsonl(manifest_path)
+    effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
+
+    embedder = WorkerClapEmbedder(
+        model_id=model_id,
+        model_revision=model_revision,
+        device=device,
+        batch_size=batch_size,
+        require_gpu=require_gpu,
+        model_factory=model_factory,
+        cuda_available=cuda_available,
+    )
+
+    # Eagerly verify GPU & load model so GPU check fails before downloading previews.
+    t_load0 = time.monotonic()
+    embedder.ensure_loaded()
+    model_load_seconds = time.monotonic() - t_load0
+    setup_total_s = (
+        setup_and_model_load_seconds
+        if setup_and_model_load_seconds is not None
+        else model_load_seconds
+    )
+
+    owns_http = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0),
+        headers={"User-Agent": "DigDeeperLocal/0.1"},
+    )
+    decoder = PreviewDecoder(
+        http_client=client,
+        download_concurrency=decode_workers,
+        process_runner=process_runner,
+    )
+
+    owns_executor = cpu_executor is None
+    executor: Executor = cpu_executor or ProcessPoolExecutor(
+        max_workers=effective_cpu_workers,
+        initializer=configure_analysis_worker_process,
+    )
+    embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
+
+    outcomes_by_id: dict[str, dict[str, Any]] = {}
+    outcomes_lock = threading.Lock()
+    counters = {"ok": 0, "err": 0}
+    embed_call_seconds = 0.0
+
+    def record_outcome(entry: dict[str, Any]) -> None:
+        with outcomes_lock:
+            outcomes_by_id[entry["track_id"]] = entry
+            if entry["status"] == "ok":
+                counters["ok"] += 1
+            else:
+                counters["err"] += 1
+            done = counters["ok"] + counters["err"]
+        if progress_callback is not None:
+            progress_callback(done, counters["ok"], counters["err"])
+
+    fetch_queue: asyncio.Queue[object] = asyncio.Queue(
+        maxsize=max(32, decode_workers)
+    )
+    decode_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=queue_maxsize)
+    embed_queue: asyncio.Queue[object] = asyncio.Queue(
+        maxsize=max(track_batch_size, queue_maxsize)
+    )
+    loop = asyncio.get_running_loop()
+
+    async def run_feeder() -> None:
+        for item in items:
+            await fetch_queue.put(item)
+        for _ in range(decode_workers):
+            await fetch_queue.put(_SENTINEL)
+
+    async def decode_worker() -> None:
+        while True:
+            item = await fetch_queue.get()
+            if item is _SENTINEL:
+                return
+            assert isinstance(item, ManifestItem)
+            try:
+                buf = await decoder.decode_url(item.preview_url)
+            except Exception as exc:
+                record_outcome(
+                    {
+                        "track_id": item.track_id,
+                        "status": "error",
+                        "error": str(exc)[:400] or type(exc).__name__,
+                    }
+                )
+                continue
+            await decode_queue.put((item.track_id, buf))
+
+    async def run_decode_stage() -> None:
+        await asyncio.gather(*(decode_worker() for _ in range(decode_workers)))
+        for _ in range(effective_cpu_workers):
+            await decode_queue.put(_SENTINEL)
+
+    async def cpu_worker() -> None:
+        while True:
+            item = await decode_queue.get()
+            if item is _SENTINEL:
+                return
+            tid, buf = item  # type: ignore[misc]
+            try:
+                bpm, key = await loop.run_in_executor(
+                    executor, analyze_pcm, buf.pcm_bytes, buf.sample_rate
+                )
+            except Exception as exc:
+                del buf
+                record_outcome(
+                    {
+                        "track_id": tid,
+                        "status": "error",
+                        "error": f"feature extraction failed: {str(exc)[:300]}",
+                    }
+                )
+                continue
+            await embed_queue.put((tid, bpm, key, buf))
+
+    async def run_cpu_stage() -> None:
+        await asyncio.gather(*(cpu_worker() for _ in range(effective_cpu_workers)))
+        await embed_queue.put(_SENTINEL)
+
+    async def collect_batch() -> tuple[list[tuple[str, float | None, str | None, WorkerAudioBuffer]], bool]:
+        batch: list[tuple[str, float | None, str | None, WorkerAudioBuffer]] = []
+        saw_sentinel = False
+        first = await embed_queue.get()
+        if first is _SENTINEL:
+            return batch, True
+        batch.append(first)  # type: ignore[arg-type]
+        while len(batch) < track_batch_size:
+            try:
+                nxt = embed_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if nxt is _SENTINEL:
+                return batch, True
+            batch.append(nxt)  # type: ignore[arg-type]
+        while len(batch) < track_batch_size and not saw_sentinel:
+            try:
+                nxt = await asyncio.wait_for(embed_queue.get(), timeout=0.5)
+            except TimeoutError:
+                break
+            if nxt is _SENTINEL:
+                saw_sentinel = True
+                break
+            batch.append(nxt)  # type: ignore[arg-type]
+        return batch, saw_sentinel
+
+    async def run_embed_stage() -> None:
+        nonlocal embed_call_seconds
+        while True:
+            batch, saw_sentinel = await collect_batch()
+            if not batch:
+                break
+            meta = [(tid, bpm, key) for tid, bpm, key, _ in batch]
+            payload_box = [tuple(buf for _, _, _, buf in batch)]
+            batch.clear()
+
+            t_emb0 = time.monotonic()
+            try:
+                vectors = await asyncio.wrap_future(
+                    embed_executor.submit(_embed_and_release, embedder, payload_box)
+                )
+            except Exception as exc:
+                for tid, _, _ in meta:
+                    record_outcome(
+                        {
+                            "track_id": tid,
+                            "status": "error",
+                            "error": f"embedding failed: {str(exc)[:300]}",
+                        }
+                    )
+                if saw_sentinel:
+                    break
+                continue
+            embed_call_seconds += max(0.0, time.monotonic() - t_emb0)
+
+            for (tid, bpm, key), vec in zip(meta, vectors, strict=True):
+                record_outcome(
+                    {
+                        "track_id": tid,
+                        "status": "ok",
+                        "bpm": bpm,
+                        "camelot_key": key,
+                        "embedding": vec,
+                    }
+                )
+            if saw_sentinel:
+                break
+
+    t_proc0 = time.monotonic()
+    try:
+        await asyncio.gather(
+            run_feeder(), run_decode_stage(), run_cpu_stage(), run_embed_stage()
+        )
+    finally:
+        embedder.release_cache()
+        embed_executor.shutdown(wait=True, cancel_futures=True)
+        if owns_executor:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if owns_http:
+            await client.aclose()
+
+    processing_seconds = max(0.0, time.monotonic() - t_proc0)
+    ordered_outcomes = [outcomes_by_id[item.track_id] for item in items]
+    succeeded = sum(1 for o in ordered_outcomes if o["status"] == "ok")
+    failed = len(ordered_outcomes) - succeeded
+    tpm_processing = (
+        round(succeeded / max(processing_seconds, 1e-6) * 60.0, 2)
+        if succeeded > 0
+        else 0.0
+    )
+
+    embed_stats = embedder.stats()
+    dep_versions = _collect_dependency_versions()
+    result_payload: dict[str, Any] = {
+        "format_version": RESULT_FORMAT_VERSION,
+        "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "manifest_sha256": manifest_sha256,
+        "manifest_track_count": len(items),
+        "model": {
+            "model_id": model_id,
+            "model_revision": model_revision,
+            "embedding_dimension": CLAP_EMBEDDING_DIMENSION,
+            "dtype": "float16",
+        },
+        "preprocessing": {
+            "sample_rate": CLAP_SAMPLE_RATE,
+            "channels": CLAP_CHANNELS,
+            "window_seconds": 10,
+            "max_window_samples": MAX_WINDOW_SAMPLES,
+            "window_pooling": "mean_l2",
+            "analysis_sample_rate": ANALYSIS_SAMPLE_RATE,
+            "tempo_fold_low": TEMPO_FOLD_LOW,
+            "tempo_fold_high": TEMPO_FOLD_HIGH,
+        },
+        "runtime": {
+            "provider": provider,
+            "python_version": platform.python_version(),
+            "torch_version": dep_versions.get("torch"),
+            "cuda_version": embed_stats["cuda_version"],
+            "cuda_available": embed_stats["cuda_available"],
+            "gpu_name": embed_stats["gpu_name"],
+            "device_requested": embed_stats["device_requested"],
+            "device_resolved": embed_stats["device_resolved"],
+            "cpu_fallback": embed_stats["cpu_fallback"],
+            "oom_retries": embed_stats["oom_retries"],
+            "cpu_fallbacks": embed_stats["cpu_fallbacks"],
+            "window_batch_sizes": embed_stats["window_batch_sizes"],
+            "dependency_versions": dep_versions,
+            "timings": {
+                "model_load_seconds": round(model_load_seconds, 3),
+                "setup_and_model_load_seconds": round(setup_total_s, 3),
+                "upload_wait_seconds": (
+                    round(upload_wait_seconds, 3)
+                    if upload_wait_seconds is not None
+                    else None
+                ),
+                "processing_seconds": round(processing_seconds, 3),
+                "embed_call_seconds": round(embed_call_seconds, 3),
+                "tracks_per_minute_processing": tpm_processing,
+            },
+            "counts": {
+                "requested": len(items),
+                "succeeded": succeeded,
+                "failed": failed,
+            },
+        },
+        "outcomes": ordered_outcomes,
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(result_payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    return result_payload
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="DigDeeper Local portable Colab/Kaggle indexing worker"
+    )
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--provider", type=str, default="colab")
+    parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
+    parser.add_argument("--model-revision", type=str, default=DEFAULT_MODEL_REVISION)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--batch-size", type=str, default="auto")
+    parser.add_argument("--track-batch-size", type=int, default=16)
+    parser.add_argument("--decode-workers", type=int, default=16)
+    parser.add_argument("--cpu-workers", type=int, default=None)
+    parser.add_argument("--allow-cpu", action="store_true")
+    parser.add_argument("--setup-seconds", type=float, default=None)
+    parser.add_argument("--upload-seconds", type=float, default=None)
+    args = parser.parse_args()
+
+    batch_size: int | Literal["auto"]
+    if args.batch_size.strip().lower() == "auto":
+        batch_size = "auto"
+    else:
+        batch_size = max(1, int(args.batch_size))
+
+    last_print = [0]
+
+    def on_progress(done: int, ok: int, err: int) -> None:
+        if done - last_print[0] >= 25 or done == 1:
+            last_print[0] = done
+            print(f"[worker] completed={done} ok={ok} failed={err}", flush=True)
+
+    payload = asyncio.run(
+        run_worker(
+            manifest_path=args.manifest,
+            output_path=args.output,
+            provider=args.provider,
+            model_id=args.model_id,
+            model_revision=args.model_revision,
+            device=args.device,
+            batch_size=batch_size,
+            track_batch_size=args.track_batch_size,
+            decode_workers=args.decode_workers,
+            cpu_workers=args.cpu_workers,
+            require_gpu=not args.allow_cpu,
+            setup_and_model_load_seconds=args.setup_seconds,
+            upload_wait_seconds=args.upload_seconds,
+            progress_callback=on_progress,
+        )
+    )
+    rt = payload["runtime"]
+    counts = rt["counts"]
+    timings = rt["timings"]
+    print(
+        f"Done: gpu={rt['gpu_name']} cpu_fallback={rt['cpu_fallback']} "
+        f"succeeded={counts['succeeded']}/{counts['requested']} failed={counts['failed']} "
+        f"processing={timings['processing_seconds']}s ({timings['tracks_per_minute_processing']} tracks/min)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

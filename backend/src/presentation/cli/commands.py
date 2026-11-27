@@ -41,6 +41,12 @@ app = typer.Typer(
     help="DigDeeper Local: local DJ catalog and seed management.",
     no_args_is_help=True,
 )
+pilot_app = typer.Typer(
+    name="pilot",
+    help="Opt-in Colab indexing pilot (explicit disposable paths only; refuses live storage).",
+    no_args_is_help=True,
+)
+app.add_typer(pilot_app, name="pilot")
 console = Console()
 
 
@@ -1693,6 +1699,413 @@ def serve(
         f"[green]DigDeeper Local[/] -> [bold]http://{host}:{port}[/] (Ctrl+C to stop)"
     )
     uvicorn.run(create_app(), host=host, port=port, log_level="info")
+
+
+def _pilot_guard(fn: Any) -> Any:
+    try:
+        return fn()
+    except Exception as exc:
+        console.print(f"[red]Error:[/] {exc}")
+        raise typer.Exit(1) from exc
+
+
+@pilot_app.command("export")
+def pilot_export(
+    snapshot_dir: Path = typer.Option(
+        ...,
+        "--snapshot-dir",
+        help="Explicit disposable snapshot directory containing app.db and lancedb/.",
+    ),
+    output: Path = typer.Option(
+        ...,
+        "--output",
+        help="Explicit output path for the frozen JSONL manifest.",
+    ),
+    limit: int = typer.Option(
+        500,
+        "--limit",
+        min=1,
+        help="Exact number of unique pending non-local tracks to export.",
+    ),
+    max_failures: int = typer.Option(
+        3,
+        "--max-failures",
+        min=0,
+        help="Exclude tracks with index_failures >= max_failures.",
+    ),
+    allow_fewer: bool = typer.Option(
+        False,
+        "--allow-fewer",
+        help="Allow exporting fewer than --limit tracks if catalog has fewer eligible rows.",
+    ),
+) -> None:
+    """Export a frozen JSONL manifest (track_id + preview_url) from a disposable snapshot."""
+    def _resolve() -> tuple[Path, Path, Path]:
+        r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
+        r_out = output.expanduser().resolve()
+        Container.pilot_refuse_live_paths(r_out, label="manifest output")
+        return r_dir, sql_path, r_out
+
+    resolved_dir, sqlite_path, resolved_output = _pilot_guard(_resolve)
+
+    console.print(f"[dim]Snapshot dir:[/] {resolved_dir}", soft_wrap=True)
+    console.print(f"[dim]SQLite (RO):[/]  {sqlite_path}", soft_wrap=True)
+    console.print(f"[dim]Manifest out:[/] {resolved_output}", soft_wrap=True)
+
+    async def run() -> None:
+        report: Any = await Container.pilot_export_manifest(
+            snapshot_dir=resolved_dir,
+            output_path=resolved_output,
+            limit=limit,
+            max_failures=max_failures,
+            allow_fewer=allow_fewer,
+        )
+        table = Table(title="Colab pilot manifest export")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+        table.add_row("Selected tracks", str(report.selected_count))
+        table.add_row("Scanned candidates", str(report.scanned_candidates))
+        table.add_row("Skipped non-public URLs", str(report.skipped_non_public_url))
+        table.add_row("Manifest SHA-256", report.manifest_sha256)
+        console.print(table)
+
+    _run(run())
+
+
+@pilot_app.command("import")
+def pilot_import(
+    manifest: Path = typer.Option(
+        ...,
+        "--manifest",
+        help="Frozen JSONL manifest used by the remote worker.",
+    ),
+    results: Path = typer.Option(
+        ...,
+        "--results",
+        help="Downloaded Colab results JSON file.",
+    ),
+    storage_dir: Path = typer.Option(
+        ...,
+        "--storage-dir",
+        help="Explicit disposable storage directory containing app.db and lancedb/.",
+    ),
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Apply validated results to SQLite + LanceDB (defaults to read-only dry-run).",
+    ),
+    batch_size: int = typer.Option(
+        16,
+        "--batch-size",
+        min=1,
+        max=500,
+        help="Repository upsert batch size.",
+    ),
+) -> None:
+    """Validate and optionally import Colab results into an explicit disposable catalog."""
+    def _resolve() -> tuple[Path, Path, Path, Path, Path]:
+        r_dir, sql_path, ldb_path = Container.pilot_resolve_storage(storage_dir)
+        r_man = manifest.expanduser().resolve()
+        r_res = results.expanduser().resolve()
+        Container.pilot_refuse_live_paths(r_man, r_res, label="pilot file")
+        return r_dir, sql_path, ldb_path, r_man, r_res
+
+    resolved_dir, sqlite_path, lancedb_path, resolved_manifest, resolved_results = (
+        _pilot_guard(_resolve)
+    )
+
+    console.print(f"[dim]Manifest:[/] {resolved_manifest}", soft_wrap=True)
+    console.print(f"[dim]Results:[/]  {resolved_results}", soft_wrap=True)
+    console.print(f"[dim]SQLite:[/]   {sqlite_path}", soft_wrap=True)
+    console.print(f"[dim]LanceDB:[/]  {lancedb_path}", soft_wrap=True)
+
+    async def run() -> None:
+        report: Any = await Container.pilot_import_results(
+            manifest_path=resolved_manifest,
+            results_path=resolved_results,
+            storage_dir=resolved_dir,
+            apply=apply,
+            batch_size=batch_size,
+        )
+        mode_label = "Apply" if not report.dry_run else "Dry-run"
+        table = Table(title=f"Colab pilot import ({mode_label})")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+        table.add_row("Mode", "apply" if not report.dry_run else "dry-run")
+        table.add_row("Manifest SHA-256", report.manifest_sha256)
+        table.add_row("Requested tracks", str(report.requested_count))
+        table.add_row("Valid ok outcomes", str(report.ok_outcomes))
+        table.add_row("Error outcomes", str(report.error_outcomes))
+        table.add_row("Already embedded (skipped)", str(report.already_embedded))
+        table.add_row("Newly committed", str(report.newly_committed))
+        table.add_row("Failures recorded", str(report.failed_recorded))
+        table.add_row("Embedded before", str(report.embedded_before))
+        table.add_row("Embedded after", str(report.embedded_after))
+        console.print(table)
+        if report.dry_run:
+            console.print(
+                "[yellow]Dry-run only - validation passed, no rows written.[/] "
+                "Re-run with `--apply` to persist changes."
+            )
+
+    _run(run())
+
+
+@pilot_app.command("record-timings")
+def pilot_record_timings(
+    output: Path = typer.Option(
+        ...,
+        "--output",
+        help="Explicit JSON path to save manual Colab stopwatch timings.",
+    ),
+    connect_seconds: float | None = typer.Option(
+        None,
+        "--connect-seconds",
+        min=0.0,
+        help="Seconds spent opening Colab, selecting GPU, and clicking Run all.",
+    ),
+    upload_seconds: float | None = typer.Option(
+        None,
+        "--upload-seconds",
+        min=0.0,
+        help="Optional override for manifest upload wait seconds (auto-captured by notebook if omitted).",
+    ),
+    download_seconds: float | None = typer.Option(
+        None,
+        "--download-seconds",
+        min=0.0,
+        help="Seconds from Colab download trigger until file finished saving locally.",
+    ),
+) -> None:
+    """Save manual Colab stopwatch timings to a JSON file for `dig pilot compare`."""
+    import json
+
+    def _resolve() -> Path:
+        r_out = output.expanduser().resolve()
+        Container.pilot_refuse_live_paths(r_out, label="timings output")
+        return r_out
+
+    resolved_out = _pilot_guard(_resolve)
+    console.print(f"[dim]Timings file:[/] {resolved_out}", soft_wrap=True)
+
+    c_sec = (
+        connect_seconds
+        if connect_seconds is not None
+        else float(typer.prompt("Colab startup/connect seconds before Run all", default=0.0))
+    )
+    d_sec = (
+        download_seconds
+        if download_seconds is not None
+        else float(typer.prompt("Result download save seconds", default=0.0))
+    )
+    payload: dict[str, Any] = {
+        "colab_connect_seconds": max(0.0, float(c_sec)),
+        "colab_download_seconds": max(0.0, float(d_sec)),
+    }
+    if upload_seconds is not None:
+        payload["colab_upload_seconds"] = max(0.0, float(upload_seconds))
+
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    console.print(f"[green]Saved manual timings:[/] {payload}")
+
+
+@pilot_app.command("compare")
+def pilot_compare(
+    manifest: Path = typer.Option(
+        ...,
+        "--manifest",
+        help="Frozen JSONL manifest (used by both Copy A and Copy B).",
+    ),
+    results: Path = typer.Option(
+        ...,
+        "--results",
+        help="Downloaded Colab results JSON file.",
+    ),
+    snapshot_dir: Path = typer.Option(
+        ...,
+        "--snapshot-dir",
+        help="Explicit read-only snapshot base containing app.db and lancedb/.",
+    ),
+    work_dir: Path = typer.Option(
+        ...,
+        "--work-dir",
+        help="Explicit disposable directory where copy_a_local and copy_b_colab will be created.",
+    ),
+    colab_connect_seconds: float | None = typer.Option(
+        None,
+        "--colab-connect-seconds",
+        min=0.0,
+        help="Manual Colab startup/runtime-connect seconds before Run all.",
+    ),
+    colab_upload_seconds: float | None = typer.Option(
+        None,
+        "--colab-upload-seconds",
+        min=0.0,
+        help="Optional manual override for manifest upload seconds (defaults to notebook timer).",
+    ),
+    colab_download_seconds: float | None = typer.Option(
+        None,
+        "--colab-download-seconds",
+        min=0.0,
+        help="Manual seconds for downloading the Colab results file.",
+    ),
+    timings_file: Path | None = typer.Option(
+        None,
+        "--timings-file",
+        help="Optional JSON file produced by `dig pilot record-timings`.",
+    ),
+    clean: bool = typer.Option(
+        False,
+        "--clean",
+        help="Remove existing copy_a_local / copy_b_colab inside --work-dir before running.",
+    ),
+) -> None:
+    """Run matched 500-track Copy A (local) vs Copy B (Colab import) benchmark and parity check."""
+    import json
+
+    def _resolve() -> tuple[Path, Path, Path, Path, Path, Path]:
+        r_man = manifest.expanduser().resolve()
+        r_res = results.expanduser().resolve()
+        r_snap, s_sql, s_ldb = Container.pilot_resolve_storage(snapshot_dir)
+        r_work = work_dir.expanduser().resolve()
+        Container.pilot_refuse_live_paths(
+            r_man, r_res, r_work, label="benchmark path"
+        )
+        return r_man, r_res, r_snap, s_sql, s_ldb, r_work
+
+    (
+        resolved_manifest,
+        resolved_results,
+        resolved_snapshot,
+        snap_sqlite,
+        snap_lancedb,
+        resolved_work,
+    ) = _pilot_guard(_resolve)
+
+    connect_s = 0.0
+    upload_s: float | None = None
+    download_s = 0.0
+    if timings_file is not None:
+        resolved_timings = timings_file.expanduser().resolve()
+        Container.pilot_refuse_live_paths(resolved_timings, label="timings file")
+        console.print(f"[dim]Timings file:[/] {resolved_timings}", soft_wrap=True)
+        raw_t = json.loads(resolved_timings.read_text(encoding="utf-8"))
+        connect_s = float(raw_t.get("colab_connect_seconds", 0.0))
+        if raw_t.get("colab_upload_seconds") is not None:
+            upload_s = float(raw_t["colab_upload_seconds"])
+        download_s = float(raw_t.get("colab_download_seconds", 0.0))
+
+    if colab_connect_seconds is not None:
+        connect_s = colab_connect_seconds
+    if colab_upload_seconds is not None:
+        upload_s = colab_upload_seconds
+    if colab_download_seconds is not None:
+        download_s = colab_download_seconds
+
+    console.print(f"[dim]Manifest:[/]     {resolved_manifest}", soft_wrap=True)
+    console.print(f"[dim]Results:[/]      {resolved_results}", soft_wrap=True)
+    console.print(f"[dim]Snapshot SQL:[/] {snap_sqlite}", soft_wrap=True)
+    console.print(f"[dim]Snapshot LDB:[/] {snap_lancedb}", soft_wrap=True)
+    console.print(f"[dim]Work Copy A:[/]  {resolved_work / 'copy_a_local'}", soft_wrap=True)
+    console.print(f"[dim]Work Copy B:[/]  {resolved_work / 'copy_b_colab'}", soft_wrap=True)
+
+    async def run() -> None:
+        report: dict[str, Any] = await Container.pilot_compare_benchmark(
+            manifest_path=resolved_manifest,
+            results_path=resolved_results,
+            snapshot_dir=resolved_snapshot,
+            work_dir=resolved_work,
+            colab_connect_seconds=connect_s,
+            colab_upload_seconds=upload_s,
+            colab_download_seconds=download_s,
+            clean_work_dir=clean,
+        )
+        _print_compare_report(report)
+
+    _run(run())
+
+
+def _print_compare_report(report: dict[str, Any]) -> None:
+    a = report["local_copy_a"]
+    b = report["colab_copy_b"]
+    t_table = Table(title="Matched Benchmark: Local (Copy A) vs Colab (Copy B)")
+    t_table.add_column("Metric")
+    t_table.add_column("Local (Copy A)", justify="right")
+    t_table.add_column("Colab (Copy B)", justify="right")
+    for label, key in (
+        ("Attempted", "attempted"),
+        ("Failed", "failed"),
+        ("Newly committed", "newly_committed"),
+        ("Locally searchable", "locally_searchable"),
+        ("Processing-only (s)", "processing_seconds"),
+        ("Processing-only (tracks/min)", "processing_tracks_per_min"),
+        ("End-to-end (s)", "e2e_seconds"),
+        ("End-to-end searchable (tracks/min)", "e2e_searchable_tracks_per_min"),
+    ):
+        t_table.add_row(label, str(a[key]), str(b[key]))
+    console.print(t_table)
+
+    bd = report["colab_timing_breakdown_seconds"]
+    bd_table = Table(title="Colab End-to-End Timing Breakdown (s)")
+    bd_table.add_column("Stage")
+    bd_table.add_column("Seconds", justify="right")
+    for stage_key, label in (
+        ("colab_connect_manual", "1. Colab startup / connect (manual)"),
+        ("colab_setup_and_model_load", "2. Setup + CLAP model download/load"),
+        ("colab_manifest_upload", "3. Manifest upload"),
+        ("colab_processing", "4. Processing (500 previews)"),
+        ("colab_result_download_manual", "5. Result download (manual)"),
+        ("local_validate_and_import", "6. Local validate & import"),
+        ("local_search_verification", "7. Local search verification"),
+        ("total_end_to_end", "Total End-to-End"),
+    ):
+        bd_table.add_row(label, f"{bd[stage_key]:.3f}")
+    console.print(bd_table)
+    if not bd["manual_timings_supplied"]:
+        console.print(
+            "[yellow]Note:[/] Manual connect/download timings were 0.0s; pass "
+            "`--colab-connect-seconds` / `--colab-download-seconds` or `--timings-file` for full E2E."
+        )
+
+    p = report["paired_comparison"]
+    cos = p["embedding_cosine"]
+    bpm = p["bpm"]
+    key_cmp = p["camelot_key"]
+    p_table = Table(title=f"Paired Parity ({p['common_succeeded_count']} common tracks)")
+    p_table.add_column("Check")
+    p_table.add_column("Summary")
+    p_table.add_row(
+        "Embedding cosine",
+        f"min={cos['min']} p5={cos['p5']} median={cos['median']} mean={cos['mean']} (<0.99: {cos['below_0_99_count']})",
+    )
+    p_table.add_row(
+        "BPM diff",
+        f"both={bpm['both_present']} <=0.5={bpm['within_0_5_bpm']} <=1.0={bpm['within_1_0_bpm']} max_diff={bpm['max_abs_diff']}",
+    )
+    p_table.add_row(
+        "Camelot key",
+        f"both={key_cmp['both_present']} exact={key_cmp['exact_agreement_pct']}% harmonic={key_cmp['harmonic_agreement_pct']}%",
+    )
+    console.print(p_table)
+
+    for side_label, sv in (
+        ("Local Copy A", a["search_verification"]),
+        ("Colab Copy B", b["search_verification"]),
+    ):
+        console.print(
+            f"[cyan]{side_label} search verify:[/] ref={sv['reference_track_id']} "
+            f"(BPM={sv['reference_bpm']}) sim_hits={sv['similarity_hits']} "
+            f"bpm_hits={sv['bpm_filtered_hits']} (±{sv['bpm_tolerance']} valid={sv['bpm_filter_all_valid']})"
+        )
+
+    if cos["worst_discrepancies"]:
+        console.print(f"[dim]Worst cosine pairs:[/] {cos['worst_discrepancies']}")
+    if bpm["worst_discrepancies"]:
+        console.print(f"[dim]Worst BPM diffs:[/] {bpm['worst_discrepancies']}")
+    if key_cmp["worst_discrepancies"]:
+        console.print(f"[dim]Key discrepancies (sample):[/] {key_cmp['worst_discrepancies'][:5]}")
+    console.print(f"[green]Full report written to:[/] {report['report_path']}")
 
 
 def _print_seed_result(result: Any) -> None:

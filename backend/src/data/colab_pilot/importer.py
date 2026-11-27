@@ -1,0 +1,208 @@
+"""Validated, idempotent local importer for Colab pilot results."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.sqlite_client import SQLiteClient
+from data.repositories.track_repository import HybridTrackRepository
+from domain.entities.track import Track
+
+from .manifest import read_manifest
+from .results_format import ValidatedOutcome, validate_results_payload
+from .storage_guard import refuse_live_storage, resolve_explicit_storage_paths
+
+
+@dataclass(frozen=True, slots=True)
+class ImportReport:
+    """Summary of dry-run validation or applied import."""
+
+    dry_run: bool
+    storage_dir: Path
+    sqlite_path: Path
+    lancedb_path: Path
+    manifest_path: Path
+    results_path: Path
+    manifest_sha256: str
+    requested_count: int
+    ok_outcomes: int
+    error_outcomes: int
+    already_embedded: int
+    newly_committed: int
+    failed_recorded: int
+    embedded_before: int
+    embedded_after: int
+
+
+async def import_results_to_catalog(
+    manifest_path: Path,
+    results_path: Path,
+    storage_dir: Path,
+    *,
+    apply: bool = False,
+    batch_size: int = 16,
+    repo_root: Path | None = None,
+) -> ImportReport:
+    """Validate and optionally import Colab results into an explicit disposable catalog.
+
+    Defaults to dry-run (``apply=False``) which opens SQLite read-only without
+    migrating or writing anything. Refuses live ``storage/`` unconditionally.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+
+    resolved_manifest = manifest_path.expanduser().resolve()
+    resolved_results = results_path.expanduser().resolve()
+    resolved_dir, sqlite_path, lancedb_path = resolve_explicit_storage_paths(
+        storage_dir, repo_root=repo_root
+    )
+    refuse_live_storage(
+        resolved_manifest,
+        resolved_results,
+        repo_root=repo_root,
+        label="pilot file",
+    )
+
+    manifest_rows, manifest_sha256 = read_manifest(resolved_manifest)
+    manifest_ids = [row.track_id for row in manifest_rows]
+
+    if not resolved_results.is_file():
+        raise FileNotFoundError(f"Results file not found: {resolved_results}")
+    try:
+        raw_payload = json.loads(resolved_results.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in results file {resolved_results}: {exc}") from exc
+
+    validated = validate_results_payload(
+        raw_payload,
+        expected_manifest_sha256=manifest_sha256,
+        expected_track_ids=manifest_ids,
+    )
+
+    if not sqlite_path.is_file():
+        raise FileNotFoundError(f"SQLite catalog database not found: {sqlite_path}")
+    if not lancedb_path.is_dir():
+        raise FileNotFoundError(f"LanceDB vector directory not found: {lancedb_path}")
+
+    required_cols = (
+        ("id", "bpm", "camelot_key", "is_embedded")
+        if not apply
+        else ("id", "bpm", "camelot_key", "is_embedded", "index_failures", "updated_at")
+    )
+    sqlite = SQLiteClient(
+        sqlite_path,
+        read_only=not apply,
+        initialize_schema=False,
+        required_tracks_columns=required_cols,
+    )
+    vectors = LanceDBClient(
+        lancedb_path,
+        auto_index_on_upsert=False,
+        read_only=not apply,
+    )
+
+    await sqlite.connect()
+    try:
+        if apply:
+            await vectors.connect()
+        repo = HybridTrackRepository(sqlite, vectors)
+
+        # Resolve all manifest tracks from local metadata BEFORE any writes.
+        local_tracks = await repo.get_many(manifest_ids)
+        by_id = {track.id: track for track in local_tracks}
+        missing_in_db = [tid for tid in manifest_ids if tid not in by_id]
+        if missing_in_db:
+            sample = ", ".join(missing_in_db[:5])
+            raise ValueError(
+                f"{len(missing_in_db)} manifest track ID(s) do not exist in {sqlite_path}: {sample}"
+            )
+
+        embedded_before = await repo.count_embedded()
+        already_embedded_ids = await repo.get_embedded_ids(manifest_ids)
+
+        ok_outcomes = [o for o in validated.outcomes if o.status == "ok"]
+        error_outcomes = [o for o in validated.outcomes if o.status == "error"]
+
+        to_upsert: list[Track] = []
+        to_mark_failed: list[str] = []
+        already_embedded_count = 0
+
+        for outcome in validated.outcomes:
+            if outcome.track_id in already_embedded_ids:
+                already_embedded_count += 1
+                continue
+            if outcome.status == "ok":
+                to_upsert.append(_hydrate_track(by_id[outcome.track_id], outcome))
+            else:
+                to_mark_failed.append(outcome.track_id)
+
+        if not apply:
+            return ImportReport(
+                dry_run=True,
+                storage_dir=resolved_dir,
+                sqlite_path=sqlite_path,
+                lancedb_path=lancedb_path,
+                manifest_path=resolved_manifest,
+                results_path=resolved_results,
+                manifest_sha256=manifest_sha256,
+                requested_count=len(manifest_ids),
+                ok_outcomes=len(ok_outcomes),
+                error_outcomes=len(error_outcomes),
+                already_embedded=already_embedded_count,
+                newly_committed=0,
+                failed_recorded=0,
+                embedded_before=embedded_before,
+                embedded_after=embedded_before,
+            )
+
+        newly_committed = 0
+        for start in range(0, len(to_upsert), batch_size):
+            chunk = to_upsert[start : start + batch_size]
+            newly_committed += await repo.upsert_many(chunk)
+
+        failed_recorded = 0
+        for tid in to_mark_failed:
+            await repo.mark_index_failed(tid)
+            failed_recorded += 1
+
+        if newly_committed > 0:
+            await repo.ensure_vector_index(wait=False)
+
+        embedded_after = await repo.count_embedded()
+        return ImportReport(
+            dry_run=False,
+            storage_dir=resolved_dir,
+            sqlite_path=sqlite_path,
+            lancedb_path=lancedb_path,
+            manifest_path=resolved_manifest,
+            results_path=resolved_results,
+            manifest_sha256=manifest_sha256,
+            requested_count=len(manifest_ids),
+            ok_outcomes=len(ok_outcomes),
+            error_outcomes=len(error_outcomes),
+            already_embedded=already_embedded_count,
+            newly_committed=newly_committed,
+            failed_recorded=failed_recorded,
+            embedded_before=embedded_before,
+            embedded_after=embedded_after,
+        )
+    finally:
+        if apply:
+            await vectors.close()
+        await sqlite.close()
+
+
+def _hydrate_track(local_track: Track, outcome: ValidatedOutcome) -> Track:
+    assert outcome.embedding is not None
+    # Preserve existing non-null metadata on the local catalog record.
+    resolved_bpm = local_track.bpm if local_track.bpm is not None else outcome.bpm
+    resolved_key = local_track.key if local_track.key is not None else outcome.key
+    return replace(local_track, bpm=resolved_bpm, key=resolved_key).with_embedding(
+        outcome.embedding
+    )
+
+
+__all__ = ["ImportReport", "import_results_to_catalog"]

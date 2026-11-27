@@ -1,0 +1,638 @@
+"""Offline tests for the opt-in Google Colab indexing pilot.
+
+Covers:
+- Read-only manifest export (strict filtering, public HTTPS URLs, SHA-256)
+- Portable worker offline execution (MockTransport + fake ffmpeg + fake CLAP + 1 failed preview)
+- Parity between portable worker and local ML analyzers/embedders
+- Strict pre-write validation rejecting malformed/mismatched results without partial writes
+- Idempotent import preserving existing metadata and adding 0 tracks on repeat
+- Matched benchmark (Copy A vs Copy B) with search verification and manual timings
+- Notebook bundled worker matches canonical worker.py verbatim
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import shutil
+import sqlite3
+import struct
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import torch
+
+from container import Settings
+from data.colab_pilot.benchmark import ManualTimings, run_matched_benchmark
+from data.colab_pilot.exporter import export_manifest_from_snapshot
+from data.colab_pilot.importer import import_results_to_catalog
+from data.colab_pilot.manifest import (
+    is_public_https_preview_url,
+    read_manifest,
+)
+from data.colab_pilot.notebook_builder import (
+    DEFAULT_NOTEBOOK_PATH,
+    DEFAULT_WORKER_PATH,
+    extract_bundled_worker_source,
+)
+from data.colab_pilot.results_format import (
+    EXPECTED_MODEL_REVISION,
+    RESULT_FORMAT_VERSION,
+)
+from data.colab_pilot.storage_guard import build_isolated_settings
+from data.colab_pilot.worker import (
+    analyze_pcm as worker_analyze_pcm,
+    run_worker,
+)
+from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.sqlite_client import SQLiteClient
+from data.ml.clap_embedder import ClapAudioEmbedder
+from data.ml.librosa_analyzer import analyze_pcm as local_analyze_pcm
+from data.repositories.track_repository import HybridTrackRepository
+from domain.entities.track import AudioBuffer, Track
+from domain.interfaces.audio_engine import (
+    IAudioDecoder,
+    IAudioEmbedder,
+    IFeatureExtractor,
+)
+from domain.use_cases.index_catalog import IndexCatalog
+from domain.value_objects.audio_features import AudioFeatures, BPM, CamelotKey, EmbeddingVector
+
+SAMPLE_RATE = 48_000
+
+
+def _click_plus_chord_pcm(bpm: float = 124.0, seconds: float = 12.0) -> bytes:
+    """Generate deterministic 12s 48 kHz mono float32 PCM with clicks + C-major chord."""
+    total = int(SAMPLE_RATE * seconds)
+    samples = [0.0] * total
+    # Subtle C-major triad background so chroma_cqt detects 8B deterministically.
+    for freq in (261.63, 329.63, 392.00):
+        for i in range(total):
+            samples[i] += 0.15 * math.sin(2.0 * math.pi * freq * i / SAMPLE_RATE)
+    # Sharp clicks at target BPM.
+    beat_interval = SAMPLE_RATE * 60.0 / bpm
+    click_len = int(SAMPLE_RATE * 0.025)
+    pos = 0.0
+    while pos < total - click_len:
+        start = int(pos)
+        for j in range(click_len):
+            env = 1.0 - j / click_len
+            samples[start + j] += 0.7 * env * math.sin(2.0 * math.pi * 1000.0 * j / SAMPLE_RATE)
+        pos += beat_interval
+    peak = max(abs(x) for x in samples) or 1.0
+    scaled = [max(-0.95, min(0.95, x * 0.9 / peak)) for x in samples]
+    return struct.pack(f"<{len(scaled)}f", *scaled)
+
+
+@dataclass
+class _FakeBundle:
+    model: Any
+    processor: Any
+
+
+class _FakeProcessor:
+    def __call__(self, audio: Any = None, audios: Any = None, **kwargs: Any) -> dict[str, Any]:
+        waves = audio if audio is not None else audios
+        rows = []
+        for w in waves:
+            # Mean + energy summary makes embeddings distinct across waveforms.
+            s0 = float(w[: min(1000, len(w))].mean()) if len(w) else 0.0
+            s1 = float((w[: min(1000, len(w))] ** 2).mean()) if len(w) else 0.1
+            rows.append([s0, s1])
+        return {"input_features": torch.tensor(rows, dtype=torch.float32)}
+
+
+class _FakeModel:
+    def to(self, device: Any) -> _FakeModel:
+        return self
+
+    def eval(self) -> _FakeModel:
+        return self
+
+    def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+        feats = inputs["input_features"]
+        out = []
+        for idx in range(feats.shape[0]):
+            a = float(feats[idx, 0]) + 0.5
+            b = float(feats[idx, 1]) + 0.3
+            vec = [a, b] + [0.05 * ((i % 7) + 1) for i in range(510)]
+            out.append(vec)
+        return torch.tensor(out, dtype=torch.float32, device=feats.device)
+
+
+async def _seed_synthetic_snapshot(snapshot_dir: Path) -> None:
+    sqlite = SQLiteClient(snapshot_dir / "app.db")
+    vectors = LanceDBClient(snapshot_dir / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        vec_existing = EmbeddingVector(
+            values=tuple(
+                1.0 / math.sqrt(512.0) for _ in range(512)
+            ),
+            dimension=512,
+        )
+        tracks = [
+            # Eligible pending iTunes tracks (4 total; 1 will 404 during worker run)
+            Track(
+                id="itunes:101",
+                title="Horizon",
+                artist="Artist One",
+                album="EP 1",
+                genre="Melodic Techno",
+                release_year=2025,
+                source="itunes",
+                external_id="101",
+                preview_url="https://audio-ssl.itunes.apple.com/preview/101.m4a",
+            ),
+            Track(
+                id="itunes:102",
+                title="Pulse",
+                artist="Artist Two",
+                album="EP 2",
+                genre="Techno",
+                release_year=2024,
+                source="itunes",
+                external_id="102",
+                preview_url="https://audio-ssl.itunes.apple.com/preview/102.m4a",
+            ),
+            Track(
+                id="itunes:103",
+                title="Drift",
+                artist="Artist Three",
+                genre="Deep House",
+                source="itunes",
+                external_id="103",
+                preview_url="https://audio-ssl.itunes.apple.com/preview/103.m4a",
+            ),
+            Track(
+                id="itunes:104_dead",
+                title="Missing Preview",
+                artist="Artist Four",
+                genre="Techno",
+                source="itunes",
+                external_id="104",
+                preview_url="https://audio-ssl.itunes.apple.com/preview/104_dead.m4a",
+            ),
+            # Ineligible: local source
+            Track(
+                id="local:201",
+                title="My Local Track",
+                artist="Local DJ",
+                source="local",
+                local_path="C:/music/local.mp3",
+                preview_url="https://audio-ssl.itunes.apple.com/preview/201.m4a",
+            ),
+            # Ineligible: non-public / non-HTTPS URLs
+            Track(
+                id="itunes:202_http",
+                title="Plain HTTP",
+                artist="Artist X",
+                source="itunes",
+                external_id="202",
+                preview_url="http://audio-ssl.itunes.apple.com/preview/202.m4a",
+            ),
+            Track(
+                id="itunes:203_localip",
+                title="Private IP",
+                artist="Artist Y",
+                source="itunes",
+                external_id="203",
+                preview_url="https://127.0.0.1/preview/203.m4a",
+            ),
+            # Ineligible: already embedded (stays searchable for Dig similarity queries)
+            Track(
+                id="itunes:300_done",
+                title="Already Embedded",
+                artist="Seed Artist",
+                genre="Techno",
+                source="itunes",
+                external_id="300",
+                preview_url="https://audio-ssl.itunes.apple.com/preview/300.m4a",
+                bpm=BPM(124.0),
+                key=CamelotKey("8B"),
+                embedding=vec_existing,
+            ),
+        ]
+        await repo.upsert_many(tracks)
+        # Mark itunes:101 as heard to verify heard flag preservation on import.
+        await repo.mark_heard("itunes:101")
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+def test_public_https_url_validation() -> None:
+    assert is_public_https_preview_url("https://audio-ssl.itunes.apple.com/a.m4a")
+    assert not is_public_https_preview_url("http://audio-ssl.itunes.apple.com/a.m4a")
+    assert not is_public_https_preview_url("https://localhost/a.m4a")
+    assert not is_public_https_preview_url("https://127.0.0.1/a.m4a")
+    assert not is_public_https_preview_url("https://192.168.1.10/a.m4a")
+    assert not is_public_https_preview_url("https://user:pass@example.com/a.m4a")
+    assert not is_public_https_preview_url("file:///tmp/a.m4a")
+
+
+def test_notebook_bundles_exact_worker_source() -> None:
+    nb = json.loads(DEFAULT_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    bundled = extract_bundled_worker_source(nb)
+    canonical = DEFAULT_WORKER_PATH.read_text(encoding="utf-8")
+    assert bundled == canonical
+
+
+def test_worker_matches_local_ml_parity() -> None:
+    pcm = _click_plus_chord_pcm(bpm=125.0, seconds=12.0)
+    w_bpm, w_key = worker_analyze_pcm(pcm, SAMPLE_RATE)
+    local_feat = local_analyze_pcm(pcm, SAMPLE_RATE)
+    assert w_bpm == (local_feat.bpm.value if local_feat.bpm else None)
+    assert w_key == (local_feat.key.notation if local_feat.key else None)
+
+    from data.colab_pilot.worker import WorkerAudioBuffer, WorkerClapEmbedder
+
+    local_embedder = ClapAudioEmbedder(
+        device="cpu",
+        cuda_available=False,
+        model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+    )
+    worker_embedder = WorkerClapEmbedder(
+        device="cpu",
+        require_gpu=False,
+        cuda_available=False,
+        model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+    )
+    vec_local = local_embedder.embed(AudioBuffer(pcm_bytes=pcm, sample_rate=SAMPLE_RATE))
+    vec_worker = worker_embedder.embed_batch(
+        [WorkerAudioBuffer(pcm_bytes=pcm, sample_rate=SAMPLE_RATE)]
+    )[0]
+    cos = vec_local.cosine_similarity(EmbeddingVector(values=tuple(vec_worker), dimension=512))
+    assert cos >= 0.99999
+
+
+async def test_export_worker_import_end_to_end_and_idempotency(tmp_path: Path) -> None:
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+    snap_db_sha = hashlib.sha256((snapshot_dir / "app.db").read_bytes()).hexdigest()
+
+    manifest_path = tmp_path / "manifest.jsonl"
+    export_rep = await export_manifest_from_snapshot(
+        snapshot_dir, manifest_path, limit=4
+    )
+    assert export_rep.selected_count == 4
+    # Snapshot must remain untouched by read-only export.
+    assert hashlib.sha256((snapshot_dir / "app.db").read_bytes()).hexdigest() == snap_db_sha
+
+    rows, manifest_sha = read_manifest(manifest_path)
+    assert [r.track_id for r in rows] == [
+        "itunes:101",
+        "itunes:102",
+        "itunes:103",
+        "itunes:104_dead",
+    ]
+    # Verify JSONL rows contain ONLY track_id and preview_url.
+    for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+        assert set(json.loads(raw_line).keys()) == {"track_id", "preview_url"}
+
+    pcm_by_id = {
+        "101": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+        "102": _click_plus_chord_pcm(bpm=128.0, seconds=12.0),
+        "103": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1].split(".")[0]
+        if name == "104_dead":
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, content=name.encode("ascii"))
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm_by_id[payload.decode("ascii")]
+
+    results_path = tmp_path / "results.json"
+
+    # Guard: GPU preflight refuses CPU-only session when require_gpu=True.
+    with pytest.raises(RuntimeError, match="No CUDA GPU assigned"):
+        await run_worker(
+            manifest_path=manifest_path,
+            output_path=results_path,
+            require_gpu=True,
+            cuda_available=False,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+        )
+
+    # Run offline worker with simulated GPU + 1 failed preview.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        payload = await run_worker(
+            manifest_path=manifest_path,
+            output_path=results_path,
+            require_gpu=True,
+            cuda_available=True,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+            decode_workers=4,
+        )
+
+    assert payload["format_version"] == RESULT_FORMAT_VERSION
+    assert payload["manifest_sha256"] == manifest_sha
+    assert payload["model"]["model_revision"] == EXPECTED_MODEL_REVISION
+    assert payload["runtime"]["counts"] == {"requested": 4, "succeeded": 3, "failed": 1}
+    outcomes = {o["track_id"]: o for o in payload["outcomes"]}
+    assert outcomes["itunes:104_dead"]["status"] == "error"
+    assert "404" in outcomes["itunes:104_dead"]["error"]
+    for ok_id in ("itunes:101", "itunes:102", "itunes:103"):
+        assert outcomes[ok_id]["status"] == "ok"
+        assert len(outcomes[ok_id]["embedding"]) == 512
+
+    # Dry-run import must validate without mutating target DB.
+    target_dir = tmp_path / "target_copy"
+    shutil.copytree(snapshot_dir, target_dir)
+    before_target_sha = hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest()
+    dry_report = await import_results_to_catalog(
+        manifest_path, results_path, target_dir, apply=False
+    )
+    assert dry_report.dry_run is True
+    assert dry_report.ok_outcomes == 3
+    assert dry_report.error_outcomes == 1
+    assert dry_report.newly_committed == 0
+    assert hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest() == before_target_sha
+
+    # Apply import.
+    apply_report = await import_results_to_catalog(
+        manifest_path, results_path, target_dir, apply=True
+    )
+    assert apply_report.dry_run is False
+    assert apply_report.newly_committed == 3
+    assert apply_report.failed_recorded == 1
+    assert apply_report.embedded_before == 1
+    assert apply_report.embedded_after == 4
+
+    # Repeat import of same valid results must add zero tracks.
+    repeat_report = await import_results_to_catalog(
+        manifest_path, results_path, target_dir, apply=True
+    )
+    assert repeat_report.newly_committed == 0
+    assert repeat_report.already_embedded == 3
+    assert repeat_report.embedded_before == 4
+    assert repeat_report.embedded_after == 4
+
+    # Verify metadata & retryable failure count preserved in SQLite.
+    conn = sqlite3.connect(target_dir / "app.db")
+    try:
+        row_101 = conn.execute(
+            "SELECT title, artist, album, genre, is_heard, is_embedded FROM tracks WHERE id = 'itunes:101'"
+        ).fetchone()
+        assert row_101 == ("Horizon", "Artist One", "EP 1", "Melodic Techno", 1, 1)
+        row_104 = conn.execute(
+            "SELECT is_embedded, index_failures FROM tracks WHERE id = 'itunes:104_dead'"
+        ).fetchone()
+        assert row_104[0] == 0 and row_104[1] >= 1
+    finally:
+        conn.close()
+
+
+async def test_importer_rejects_malformed_and_mismatched_results_before_writes(
+    tmp_path: Path,
+) -> None:
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+    manifest_path = tmp_path / "manifest.jsonl"
+    await export_manifest_from_snapshot(snapshot_dir, manifest_path, limit=4)
+
+    pcm = _click_plus_chord_pcm(bpm=124.0, seconds=12.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "104_dead" in request.url.path:
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, content=b"ok")
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm
+
+    valid_results_path = tmp_path / "valid_results.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        valid_payload = await run_worker(
+            manifest_path=manifest_path,
+            output_path=valid_results_path,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+        )
+
+    bad_cases: list[tuple[str, dict[str, Any]]] = []
+
+    p_bad_sha = copy.deepcopy(valid_payload)
+    p_bad_sha["manifest_sha256"] = "0" * 64
+    bad_cases.append(("sha_mismatch", p_bad_sha))
+
+    p_bad_rev = copy.deepcopy(valid_payload)
+    p_bad_rev["model"]["model_revision"] = "deadbeef"
+    bad_cases.append(("bad_revision", p_bad_rev))
+
+    p_missing = copy.deepcopy(valid_payload)
+    p_missing["outcomes"] = p_missing["outcomes"][:-1]
+    bad_cases.append(("missing_id", p_missing))
+
+    p_dup = copy.deepcopy(valid_payload)
+    p_dup["outcomes"][1]["track_id"] = p_dup["outcomes"][0]["track_id"]
+    bad_cases.append(("duplicate_id", p_dup))
+
+    p_unknown = copy.deepcopy(valid_payload)
+    p_unknown["outcomes"][0]["track_id"] = "itunes:unknown"
+    bad_cases.append(("unknown_id", p_unknown))
+
+    p_zero_vec = copy.deepcopy(valid_payload)
+    p_zero_vec["outcomes"][0]["embedding"] = [0.0] * 512
+    bad_cases.append(("zero_vector", p_zero_vec))
+
+    p_unnorm = copy.deepcopy(valid_payload)
+    p_unnorm["outcomes"][0]["embedding"] = [1.0] * 512
+    bad_cases.append(("unnormalized_vector", p_unnorm))
+
+    p_bad_dim = copy.deepcopy(valid_payload)
+    p_bad_dim["outcomes"][0]["embedding"] = [1.0 / math.sqrt(511.0)] * 511
+    bad_cases.append(("wrong_dim", p_bad_dim))
+
+    p_bad_bpm = copy.deepcopy(valid_payload)
+    p_bad_bpm["outcomes"][0]["bpm"] = 999.0
+    bad_cases.append(("invalid_bpm", p_bad_bpm))
+
+    target_dir = tmp_path / "target_db"
+    shutil.copytree(snapshot_dir, target_dir)
+    before_sha = hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest()
+
+    for label, mutated in bad_cases:
+        bad_path = tmp_path / f"bad_{label}.json"
+        bad_path.write_text(json.dumps(mutated), encoding="utf-8")
+        with pytest.raises(ValueError, match="."):
+            await import_results_to_catalog(
+                manifest_path, bad_path, target_dir, apply=True
+            )
+        # Zero partial writes allowed.
+        assert hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest() == before_sha
+
+
+async def test_matched_benchmark_offline(tmp_path: Path) -> None:
+    snapshot_dir = tmp_path / "snapshot_base"
+    await _seed_synthetic_snapshot(snapshot_dir)
+    base_sha = hashlib.sha256((snapshot_dir / "app.db").read_bytes()).hexdigest()
+
+    manifest_path = tmp_path / "manifest.jsonl"
+    await export_manifest_from_snapshot(snapshot_dir, manifest_path, limit=4)
+
+    pcm_by_id = {
+        "101": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+        "102": _click_plus_chord_pcm(bpm=128.0, seconds=12.0),
+        "103": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1].split(".")[0]
+        if name == "104_dead":
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, content=name.encode("ascii"))
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm_by_id[payload.decode("ascii")]
+
+    results_path = tmp_path / "colab_results.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        await run_worker(
+            manifest_path=manifest_path,
+            output_path=results_path,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+        )
+
+    class _FakeLocalContainer:
+        def __init__(self, settings: Settings) -> None:
+            self._settings = settings
+            self._sqlite: SQLiteClient | None = None
+            self._vectors: LanceDBClient | None = None
+            self.track_repository: HybridTrackRepository | None = None
+            self.index_catalog: IndexCatalog | None = None
+            self._pool = ThreadPoolExecutor(max_workers=2)
+
+        async def __aenter__(self) -> _FakeLocalContainer:
+            self._sqlite = SQLiteClient(self._settings.sqlite_path)
+            self._vectors = LanceDBClient(self._settings.lancedb_path, auto_index_on_upsert=False)
+            await self._sqlite.connect()
+            await self._vectors.connect()
+            self.track_repository = HybridTrackRepository(self._sqlite, self._vectors)
+
+            class _Dec(IAudioDecoder):
+                async def decode(self, source: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+                    return AudioBuffer(pcm_bytes=pcm_by_id["101"], sample_rate=sample_rate)
+
+                async def decode_url(self, url: str, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+                    name = url.rsplit("/", 1)[-1].split(".")[0]
+                    if name == "104_dead":
+                        raise RuntimeError("404")
+                    return AudioBuffer(pcm_bytes=pcm_by_id[name], sample_rate=sample_rate)
+
+                async def decode_segment(self, path: Any, time_range: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+                    return AudioBuffer(pcm_bytes=pcm_by_id["101"], sample_rate=sample_rate)
+
+            class _Ext(IFeatureExtractor):
+                def extract(self, audio: AudioBuffer) -> AudioFeatures:
+                    return local_analyze_pcm(audio.pcm_bytes, audio.sample_rate)
+
+            embedder = ClapAudioEmbedder(
+                device="cpu",
+                cuda_available=False,
+                model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            )
+            self.index_catalog = IndexCatalog(
+                track_repository=self.track_repository,
+                audio_decoder=_Dec(),
+                feature_extractor=_Ext(),
+                audio_embedder=embedder,
+                cpu_executor=self._pool,
+                cpu_workers=2,
+                decode_workers=4,
+            )
+            return self
+
+        async def __aexit__(self, *exc_info: Any) -> None:
+            self._pool.shutdown(wait=True)
+            if self._vectors is not None:
+                await self._vectors.close()
+            if self._sqlite is not None:
+                await self._sqlite.close()
+
+    work_dir = tmp_path / "bench_work"
+    report = await run_matched_benchmark(
+        manifest_path=manifest_path,
+        results_path=results_path,
+        snapshot_dir=snapshot_dir,
+        work_dir=work_dir,
+        manual_timings=ManualTimings(
+            colab_connect_seconds=12.0,
+            colab_upload_seconds=3.0,
+            colab_download_seconds=2.5,
+        ),
+        local_container_factory=_FakeLocalContainer,
+    )
+
+    # Snapshot base remains untouched.
+    assert hashlib.sha256((snapshot_dir / "app.db").read_bytes()).hexdigest() == base_sha
+    assert report["local_copy_a"]["attempted"] == 4
+    assert report["local_copy_a"]["failed"] == 1
+    assert report["local_copy_a"]["newly_committed"] == 3
+    assert report["local_copy_a"]["locally_searchable"] == 3
+    assert report["colab_copy_b"]["attempted"] == 4
+    assert report["colab_copy_b"]["failed"] == 1
+    assert report["colab_copy_b"]["newly_committed"] == 3
+    assert report["colab_copy_b"]["locally_searchable"] == 3
+
+    sv_b = report["colab_copy_b"]["search_verification"]
+    assert sv_b["similarity_hits"] >= 1
+    assert sv_b["bpm_filter_all_valid"] is True
+
+    parity = report["paired_comparison"]
+    assert parity["common_succeeded_count"] == 3
+    assert parity["embedding_cosine"]["min"] >= 0.9999
+    assert parity["bpm"]["max_abs_diff"] == 0.0
+    assert parity["camelot_key"]["exact_agreement_pct"] == 100.0
+    assert report["colab_timing_breakdown_seconds"]["manual_timings_supplied"] is True
+    assert Path(report["report_path"]).is_file()
+
+
+def test_build_isolated_settings_beats_decoy_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    decoy = repo_root / "decoy_storage"
+    (repo_root / ".env").write_text(
+        f"STORAGE_DIR={decoy}\nSQLITE_PATH={decoy / 'decoy.db'}\nLANCEDB_PATH={decoy / 'decoy_ldb'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("STORAGE_DIR", str(decoy))
+    monkeypatch.setenv("SQLITE_PATH", str(decoy / "env.db"))
+    monkeypatch.setenv("LANCEDB_PATH", str(decoy / "env_ldb"))
+
+    explicit = tmp_path / "explicit_sandbox"
+    settings = build_isolated_settings(explicit, repo_root=repo_root)
+    assert settings.storage_dir == explicit.resolve()
+    assert settings.sqlite_path == (explicit / "app.db").resolve()
+    assert settings.lancedb_path == (explicit / "lancedb").resolve()

@@ -1,0 +1,276 @@
+"""CLI safety, explicit path, decoy .env, and live-storage refusal tests for `dig pilot`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from data.colab_pilot.results_format import (
+    EXPECTED_MODEL_ID,
+    EXPECTED_MODEL_REVISION,
+    EXPECTED_PREPROCESSING,
+    RESULT_FORMAT_VERSION,
+)
+from data.colab_pilot.storage_guard import live_storage_dir
+from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.sqlite_client import SQLiteClient
+from data.repositories.track_repository import HybridTrackRepository
+from domain.entities.track import Track
+from presentation.cli.commands import app
+
+
+async def _seed_cli_catalog(storage_dir: Path) -> None:
+    sqlite = SQLiteClient(storage_dir / "app.db")
+    vectors = LanceDBClient(storage_dir / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        await repo.upsert_many(
+            [
+                Track(
+                    id="itunes:c1",
+                    title="CLI Track 1",
+                    artist="CLI Artist",
+                    source="itunes",
+                    external_id="c1",
+                    preview_url="https://audio-ssl.itunes.apple.com/c1.m4a",
+                ),
+                Track(
+                    id="itunes:c2",
+                    title="CLI Track 2",
+                    artist="CLI Artist",
+                    source="itunes",
+                    external_id="c2",
+                    preview_url="https://audio-ssl.itunes.apple.com/c2.m4a",
+                ),
+            ]
+        )
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+def _make_valid_results(manifest_sha: str, track_ids: list[str]) -> dict[str, object]:
+    unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    return {
+        "format_version": RESULT_FORMAT_VERSION,
+        "created_at_utc": "2026-11-27T18:00:00Z",
+        "manifest_sha256": manifest_sha,
+        "manifest_track_count": len(track_ids),
+        "model": {
+            "model_id": EXPECTED_MODEL_ID,
+            "model_revision": EXPECTED_MODEL_REVISION,
+            "embedding_dimension": 512,
+            "dtype": "float16",
+        },
+        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "runtime": {
+            "provider": "colab",
+            "gpu_name": "Tesla T4",
+            "cpu_fallback": False,
+            "timings": {"processing_seconds": 1.0, "setup_and_model_load_seconds": 2.0},
+            "counts": {"requested": len(track_ids), "succeeded": len(track_ids), "failed": 0},
+        },
+        "outcomes": [
+            {
+                "track_id": tid,
+                "status": "ok",
+                "bpm": 126.0,
+                "camelot_key": "8A",
+                "embedding": unit_vec,
+            }
+            for tid in track_ids
+        ],
+    }
+
+
+def test_cli_pilot_refuses_live_storage_for_all_commands(tmp_path: Path) -> None:
+    live = live_storage_dir()
+    runner = CliRunner()
+
+    res_export = runner.invoke(
+        app,
+        [
+            "pilot",
+            "export",
+            "--snapshot-dir",
+            str(live),
+            "--output",
+            str(tmp_path / "m.jsonl"),
+        ],
+    )
+    assert res_export.exit_code != 0
+    assert "Refusing live storage" in res_export.output
+
+    res_import = runner.invoke(
+        app,
+        [
+            "pilot",
+            "import",
+            "--manifest",
+            str(tmp_path / "m.jsonl"),
+            "--results",
+            str(tmp_path / "r.json"),
+            "--storage-dir",
+            str(live),
+        ],
+    )
+    assert res_import.exit_code != 0
+    assert "Refusing live storage" in res_import.output
+
+    res_compare = runner.invoke(
+        app,
+        [
+            "pilot",
+            "compare",
+            "--manifest",
+            str(tmp_path / "m.jsonl"),
+            "--results",
+            str(tmp_path / "r.json"),
+            "--snapshot-dir",
+            str(live),
+            "--work-dir",
+            str(tmp_path / "work"),
+        ],
+    )
+    assert res_compare.exit_code != 0
+    assert "Refusing live storage" in res_compare.output
+
+
+def test_cli_pilot_explicit_temp_target_beats_decoy_env_and_dry_run_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    decoy_dir = tmp_path / "decoy_env_storage"
+    asyncio.run(_seed_cli_catalog(decoy_dir))
+    decoy_sha = hashlib.sha256((decoy_dir / "app.db").read_bytes()).hexdigest()
+
+    snap_dir = tmp_path / "snap"
+    asyncio.run(_seed_cli_catalog(snap_dir))
+
+    target_dir = tmp_path / "target"
+    shutil.copytree(snap_dir, target_dir)
+
+    monkeypatch.setenv("STORAGE_DIR", str(decoy_dir))
+    monkeypatch.setenv("SQLITE_PATH", str(decoy_dir / "app.db"))
+    monkeypatch.setenv("LANCEDB_PATH", str(decoy_dir / "lancedb"))
+
+    runner = CliRunner()
+    manifest_path = tmp_path / "cli_manifest.jsonl"
+
+    res_exp = runner.invoke(
+        app,
+        [
+            "pilot",
+            "export",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--output",
+            str(manifest_path),
+            "--limit",
+            "2",
+        ],
+    )
+    assert res_exp.exit_code == 0, res_exp.output
+    assert str((snap_dir / "app.db").resolve()) in res_exp.output
+    assert str(manifest_path.resolve()) in res_exp.output
+
+    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    results_path = tmp_path / "cli_results.json"
+    results_path.write_text(
+        json.dumps(_make_valid_results(manifest_sha, ["itunes:c1", "itunes:c2"])),
+        encoding="utf-8",
+    )
+
+    # Dry-run default writes nothing.
+    target_sha_before = hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest()
+    res_dry = runner.invoke(
+        app,
+        [
+            "pilot",
+            "import",
+            "--manifest",
+            str(manifest_path),
+            "--results",
+            str(results_path),
+            "--storage-dir",
+            str(target_dir),
+        ],
+    )
+    assert res_dry.exit_code == 0, res_dry.output
+    assert "Dry-run" in res_dry.output
+    assert str((target_dir / "app.db").resolve()) in res_dry.output
+    assert hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest() == target_sha_before
+
+    # Apply writes ONLY to target_dir, never decoy_dir.
+    res_apply = runner.invoke(
+        app,
+        [
+            "pilot",
+            "import",
+            "--manifest",
+            str(manifest_path),
+            "--results",
+            str(results_path),
+            "--storage-dir",
+            str(target_dir),
+            "--apply",
+        ],
+    )
+    assert res_apply.exit_code == 0, res_apply.output
+    assert hashlib.sha256((decoy_dir / "app.db").read_bytes()).hexdigest() == decoy_sha
+
+    # Repeat apply adds zero tracks.
+    res_repeat = runner.invoke(
+        app,
+        [
+            "pilot",
+            "import",
+            "--manifest",
+            str(manifest_path),
+            "--results",
+            str(results_path),
+            "--storage-dir",
+            str(target_dir),
+            "--apply",
+        ],
+    )
+    assert res_repeat.exit_code == 0, res_repeat.output
+    assert "Newly committed" in res_repeat.output
+    assert "0" in res_repeat.output
+
+
+def test_cli_pilot_requires_explicit_paths_and_records_timings(tmp_path: Path) -> None:
+    runner = CliRunner()
+    for args in (["pilot", "export"], ["pilot", "import"], ["pilot", "compare"]):
+        res = runner.invoke(app, args)
+        assert res.exit_code != 0
+
+    timings_path = tmp_path / "manual_timings.json"
+    res_t = runner.invoke(
+        app,
+        [
+            "pilot",
+            "record-timings",
+            "--output",
+            str(timings_path),
+            "--connect-seconds",
+            "14.5",
+            "--download-seconds",
+            "3.2",
+        ],
+    )
+    assert res_t.exit_code == 0, res_t.output
+    saved = json.loads(timings_path.read_text(encoding="utf-8"))
+    assert saved == {
+        "colab_connect_seconds": 14.5,
+        "colab_download_seconds": 3.2,
+    }
