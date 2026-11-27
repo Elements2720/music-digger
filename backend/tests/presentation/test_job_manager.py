@@ -705,3 +705,56 @@ async def test_pipeline_turbo_payload_from_frontend_applies_turbo_and_explicit_e
     assert recorded_factories[-1]["decode_workers"] == 24
     assert recorded_execs[-1]["batch_size"] == 40
     assert container.clap_embedder.batch_size == "auto"  # restored on exit!
+
+
+async def test_cancel_does_not_clobber_job_b_started_right_as_job_a_ends() -> None:
+    """Starting Job B right when Job A's task finishes must keep B running with zero cancelled event."""
+    release_b = asyncio.Event()
+    b_started = asyncio.Event()
+
+    class BlockingBCatalog(FakeIndexCatalog):
+        async def execute(self, **kwargs):  # type: ignore[no-untyped-def]
+            b_started.set()
+            await release_b.wait()
+            return await super().execute(**kwargs)
+
+    container = make_container(index_catalog=BlockingBCatalog())
+    manager = make_manager(container)
+    stream = manager.stream(FakeRequest())
+    await stream.__anext__()  # initial state
+
+    # Start Job A, hook done callback BEFORE cancel() runs so Job B starts
+    # immediately as A finishes and before cancel()'s waiter resumes.
+    await manager.start("index", {"limit": 1})
+    task_a = manager._task
+    assert task_a is not None
+    b_launch_task: asyncio.Task | None = None
+
+    def on_a_done(_t) -> None:
+        nonlocal b_launch_task
+        b_launch_task = asyncio.create_task(manager.start("index", {"limit": 2}))
+
+    task_a.add_done_callback(on_a_done)
+
+    # Cancel immediately before A steps into _run, so A ends with job_a.status == "running".
+    cancel_result = await manager.cancel()
+    assert cancel_result is True
+    assert b_launch_task is not None
+    await b_launch_task
+    await asyncio.wait_for(b_started.wait(), timeout=1.0)
+
+    # B must still be active and running (NOT clobbered to cancelled by A's cancel()).
+    assert manager.active is True
+    snap_b = manager.snapshot()
+    assert snap_b is not None
+    assert snap_b["status"] == "running"
+    assert snap_b["params"]["limit"] == 2
+
+    # Stream must NOT have terminated B with a premature "cancelled" event for B.
+    release_b.set()
+    events = [parse_frame(frame) async for frame in stream]
+    cancelled_events = [e for e in events if e is not None and e.get("type") == "cancelled"]
+    assert all(e["job"]["params"]["limit"] != 2 for e in cancelled_events)
+    await manager.wait()
+    snap_b_done = manager.snapshot()
+    assert snap_b_done is not None and snap_b_done["status"] == "done"

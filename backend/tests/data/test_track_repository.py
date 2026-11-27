@@ -1958,3 +1958,113 @@ async def test_upsert_many_dedups_aliases_filters_blacklist_and_chunks_33000_ids
         await sqlite.close()
 
 
+@pytest.mark.parametrize("fail_site", ["lancedb_write", "sqlite_tx"])
+async def test_cancel_during_paused_rollback_waits_for_cleanup_before_retry_saves_new_bpm(
+    repository: HybridTrackRepository,
+    fail_site: str,
+) -> None:
+    """Cancelling while rollback is blocked must wait for rollback before returning so retry isn't clobbered."""
+    old_vec = _embedding(0.2)
+    new_vec = _embedding(0.75)
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:race",
+                title="Race Track",
+                artist="Art",
+                bpm=BPM(120.0),
+                key=CamelotKey("6A"),
+                embedding=old_vec,
+            )
+        ]
+    )
+
+    rb_entered = asyncio.Event()
+    rb_release = asyncio.Event()
+    real_upsert = repository._vectors.upsert_many
+    real_tx = repository._sqlite.transaction
+
+    upsert_calls = 0
+
+    async def patched_upsert(rows):  # type: ignore[no-untyped-def]
+        nonlocal upsert_calls
+        upsert_calls += 1
+        if fail_site == "lancedb_write":
+            if upsert_calls == 1:
+                await real_upsert([{"id": "itunes:race", "bpm": 145.0, "camelot_key": "8A", "genre": None, "vector": list(new_vec.values)}])
+                raise RuntimeError("lancedb write failed mid-batch")
+            if upsert_calls == 2:
+                rb_entered.set()
+                await rb_release.wait()
+                return await real_upsert(rows)
+        else:
+            if upsert_calls == 2:
+                rb_entered.set()
+                await rb_release.wait()
+                return await real_upsert(rows)
+        return await real_upsert(rows)
+
+    import contextlib
+
+    tx_calls = 0
+
+    @contextlib.asynccontextmanager
+    async def patched_tx(*, outcome=None):  # type: ignore[no-untyped-def]
+        nonlocal tx_calls
+        tx_calls += 1
+        if fail_site == "sqlite_tx" and tx_calls == 2:
+            async with real_tx(outcome=outcome) as conn:
+                yield conn
+                raise RuntimeError("sqlite final commit boom")
+        async with real_tx(outcome=outcome) as conn:
+            yield conn
+
+    repository._vectors.upsert_many = patched_upsert  # type: ignore[method-assign]
+    repository._sqlite.transaction = patched_tx  # type: ignore[method-assign]
+
+    failing_task = asyncio.create_task(
+        repository.upsert_many(
+            [
+                _track(
+                    "itunes:race",
+                    title="Race Track",
+                    artist="Art",
+                    bpm=BPM(133.0),
+                    key=CamelotKey("7A"),
+                    embedding=_embedding(0.5),
+                )
+            ]
+        )
+    )
+    await asyncio.wait_for(rb_entered.wait(), timeout=1.0)
+    failing_task.cancel()
+    await asyncio.sleep(0.02)
+    assert not failing_task.done(), "Caller returned before paused rollback finished!"
+
+    rb_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(failing_task, timeout=1.0)
+
+    repository._vectors.upsert_many = real_upsert  # type: ignore[method-assign]
+    repository._sqlite.transaction = real_tx  # type: ignore[method-assign]
+
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:race",
+                title="Race Track",
+                artist="Art",
+                bpm=BPM(145.0),
+                key=CamelotKey("8A"),
+                embedding=new_vec,
+            )
+        ]
+    )
+
+    reloaded = await repository.get_by_id("itunes:race")
+    assert reloaded is not None
+    assert reloaded.bpm == BPM(145.0)
+    assert reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(new_vec.values, abs=1e-3)
+
+

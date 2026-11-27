@@ -154,6 +154,32 @@ class HybridTrackRepository(ITrackRepository):
                 f"Incomplete LanceDB rollback ({details})"
             ) from errors[0][1]
 
+    async def _await_rollback(
+        self,
+        fresh_ids: Sequence[str],
+        prior_rows: Sequence[dict[str, Any]],
+        cause: BaseException,
+    ) -> None:
+        rollback_task = asyncio.ensure_future(
+            self._rollback_vector_write(fresh_ids, prior_rows)
+        )
+        cancelled_while_rolling_back = False
+        while not rollback_task.done():
+            try:
+                await asyncio.shield(rollback_task)
+            except asyncio.CancelledError:
+                cancelled_while_rolling_back = True
+        rb_exc = (
+            asyncio.CancelledError()
+            if rollback_task.cancelled()
+            else rollback_task.exception()
+        )
+        if rb_exc is not None:
+            raise rb_exc from cause
+        if cancelled_while_rolling_back and not isinstance(cause, asyncio.CancelledError):
+            raise asyncio.CancelledError() from cause
+        raise cause
+
     async def _are_fresh_tracks_committed(self, fresh_ids: Sequence[str]) -> bool:
         if not fresh_ids:
             return False
@@ -219,11 +245,7 @@ class HybridTrackRepository(ITrackRepository):
                         pass
                 raise
         except BaseException as write_exc:
-            try:
-                await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))
-            except BaseException as rb_exc:
-                raise rb_exc from write_exc
-            raise
+            await self._await_rollback(fresh_ids, prior_rows, write_exc)
 
         tx_outcome: dict[str, bool] = {"committed": False}
         tx_kwargs: dict[str, Any] = {}
@@ -275,11 +297,7 @@ class HybridTrackRepository(ITrackRepository):
                     sqlite_committed = False
             if sqlite_committed:
                 raise
-            try:
-                await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))
-            except BaseException as rb_exc:
-                raise rb_exc from tx_exc
-            raise
+            await self._await_rollback(fresh_ids, prior_rows, tx_exc)
 
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
         if not tracks:

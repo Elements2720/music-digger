@@ -125,13 +125,13 @@ class JobManager:
     async def cancel(self) -> bool:
         """Request cancellation of the active task; False when idle."""
         task = self._task
+        job = self._job
         if task is None or task.done():
             return False
         if not self._cancel_sent:
             self._cancel_sent = True
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        job = self._job
         if job is not None and job.status == "running":
             # Cancelled before the coroutine's first step: ``_run`` never got
             # to its ``finally``, so settle the state here.
