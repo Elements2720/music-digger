@@ -1,75 +1,184 @@
-"""Use case: stream-index catalog previews into embeddings and features.
+"""Use case: streaming catalog indexing with overlapped download, CPU, and embed stages.
 
-The pipeline is a bounded producer-consumer flow so a 16 GB RAM machine can
-run it indefinitely:
-
-1. **Producers** download each 30 s preview through ``IAudioDecoder`` and
-   decode it to mono float32 PCM entirely in RAM. The decoder bounds its own
-   download/decode concurrency (semaphore) and the hand-off queue is bounded
-   (default ``maxsize=64``), so at most a handful of previews is ever resident.
-2. **CPU stage** extracts BPM and Camelot key on a bounded
-   ``ProcessPoolExecutor`` (default 4 workers, ceiling 10 for a Ryzen 5 5600X).
-3. **GPU stage** embeds full micro-batches (default 16, hard cap 48) with the
-   CLAP embedder, then the batch is persisted to SQLite + LanceDB and every
-   PCM buffer is released immediately. Previews are never written to disk.
-
-The run is fully resumable: completed batches are persisted before the next
-one starts, tracks that fail (dead URL, corrupt stream, decode error) are
-marked through ``ITrackRepository.mark_index_failed`` so a single broken link
-never stalls the pipeline, and re-running skips already-embedded tracks.
-LanceDB's IVF-PQ index creation is triggered automatically by the repository
-once the embedded count crosses 10,000 rows.
+Previews remain strictly in RAM (decoded to 48 kHz mono float32 PCM) and each
+``AudioBuffer`` reference is discarded immediately after ``embed_batch()`` returns.
+Pipeline track grouping (``batch_size`` tracks) is kept distinct from CLAP's
+10-second inference window batching inside ``IAudioEmbedder``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
-from ..entities.track import Track
+from ..entities.track import AudioBuffer, Track
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
 from ..interfaces.repositories import ITrackRepository
 
 LOGGER = logging.getLogger(__name__)
 
-_MAX_BATCH_SIZE = 48
+_DEFAULT_CPU_WORKERS = 6
+_DEFAULT_DECODE_WORKERS = 16
 _DEFAULT_QUEUE_MAXSIZE = 64
 _DEFAULT_CHUNK_SIZE = 32
+_DEFAULT_LINGER_SECONDS = 0.5
+_SENTINEL = object()
 
 
 @dataclass(frozen=True, slots=True)
 class IndexProgress:
-    """Counters emitted after every persisted batch or failed track."""
+    """Monotonic counters and stage timings emitted after persisted batches or failures."""
 
     processed: int
     failed: int
+    elapsed_seconds: float = 0.0
+    tracks_per_minute: float = 0.0
+    input_wait_seconds: float = 0.0
+    embed_call_seconds: float = 0.0
+    persist_seconds: float = 0.0
+    decode_queued: int = 0
+    embed_queued: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class IndexResult:
-    """Summary of one indexing run."""
+    """Summary and bottleneck timings for one indexing run."""
 
     processed: int
     failed: int
     embedded_total: int
+    elapsed_seconds: float = 0.0
+    tracks_per_minute: float = 0.0
+    cold_start_seconds: float = 0.0
+    input_wait_seconds: float = 0.0
+    embed_call_seconds: float = 0.0
+    persist_seconds: float = 0.0
+    effective_cpu_workers: int = 0
+    effective_decode_workers: int = 0
+    oom_retries: int = 0
+    cpu_fallbacks: int = 0
+    window_batch_sizes: tuple[int, ...] = ()
 
 
 class _RunCounters:
-    """Mutable running totals shared by the pipeline stages."""
+    """Mutable running totals and stage timings shared within one execution."""
 
-    __slots__ = ("failed", "processed")
+    __slots__ = (
+        "cold_start_seconds",
+        "embed_call_seconds",
+        "failed",
+        "input_wait_seconds",
+        "persist_seconds",
+        "processed",
+    )
 
     def __init__(self) -> None:
         self.processed = 0
         self.failed = 0
+        self.cold_start_seconds: float | None = None
+        self.input_wait_seconds = 0.0
+        self.embed_call_seconds = 0.0
+        self.persist_seconds = 0.0
+
+
+class _CandidateSource:
+    """Streams candidate tracks either via keyset cursor pages or targeted track IDs."""
+
+    def __init__(
+        self,
+        *,
+        repository: ITrackRepository,
+        page_size: int,
+        limit: int,
+        max_failures: int,
+        reindex: bool,
+        track_ids: Sequence[str] | None,
+    ) -> None:
+        self._repository = repository
+        self._page_size = page_size
+        self._limit = limit
+        self._max_failures = max_failures
+        self._reindex = reindex
+        self._track_ids = track_ids
+
+    async def iter_tracks(self) -> Sequence[Track]:
+        """Compatibility helper; prefer streaming via :meth:`feed`."""
+        collected: list[Track] = []
+        await self.feed(collected.append, stop_check=lambda: False)
+        return tuple(collected)
+
+    async def feed(
+        self,
+        emit: Callable[[Track], Any],
+        *,
+        stop_check: Callable[[], bool],
+    ) -> None:
+        """Feed eligible tracks sequentially until ``limit`` or catalog exhaustion."""
+        if self._track_ids is not None:
+            unique_ids = list(dict.fromkeys(tid for tid in self._track_ids if tid))
+            if not unique_ids:
+                return
+            if not self._reindex:
+                embedded = await self._repository.get_embedded_ids(unique_ids)
+                unique_ids = [tid for tid in unique_ids if tid not in embedded]
+            if not unique_ids:
+                return
+            fetched = await self._repository.get_many(unique_ids)
+            eligible = [t for t in fetched if t.preview_url is not None]
+            if self._limit > 0:
+                eligible = eligible[: self._limit]
+            for track in eligible:
+                if stop_check():
+                    return
+                await emit(track)
+            return
+
+        cursor: str | None = None
+        scheduled = 0
+        while not stop_check():
+            if self._limit > 0 and scheduled >= self._limit:
+                return
+            next_limit = (
+                min(self._page_size, self._limit - scheduled)
+                if self._limit > 0
+                else self._page_size
+            )
+            page, cursor = await self._repository.list_index_candidates_page(
+                limit=next_limit,
+                cursor=cursor,
+                max_failures=self._max_failures,
+                reindex=self._reindex,
+            )
+            for track in page:
+                if stop_check():
+                    return
+                await emit(track)
+                scheduled += 1
+                if self._limit > 0 and scheduled >= self._limit:
+                    return
+            if cursor is None:
+                return
+
+
+def _drain_queue_nowait(queue: asyncio.Queue[object]) -> None:
+    while True:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return
+
+
+def _shutdown_executor_sync(executor: Executor) -> None:
+    executor.shutdown(wait=True, cancel_futures=True)
 
 
 class IndexCatalog:
-    """Index pending tracks: decode → CPU features → GPU embeddings → persist."""
+    """Index pending tracks via overlapped download/decode, CPU features, and embedding."""
 
     def __init__(
         self,
@@ -79,24 +188,37 @@ class IndexCatalog:
         feature_extractor: IFeatureExtractor,
         audio_embedder: IAudioEmbedder,
         cpu_executor: Executor | None = None,
-        cpu_workers: int = 4,
+        cpu_workers: int = _DEFAULT_CPU_WORKERS,
+        decode_workers: int = _DEFAULT_DECODE_WORKERS,
         queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE,
         chunk_size: int = _DEFAULT_CHUNK_SIZE,
+        batch_linger_seconds: float | None = _DEFAULT_LINGER_SECONDS,
+        worker_initializer: Callable[[], Any] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if cpu_workers < 1:
             raise ValueError("cpu_workers must be at least 1")
+        if decode_workers < 1:
+            raise ValueError("decode_workers must be at least 1")
         if queue_maxsize < 1:
             raise ValueError("queue_maxsize must be at least 1")
         if chunk_size < 1:
             raise ValueError("chunk_size must be at least 1")
+        if batch_linger_seconds is not None and batch_linger_seconds < 0:
+            raise ValueError("batch_linger_seconds must not be negative")
+
         self._track_repository = track_repository
         self._audio_decoder = audio_decoder
         self._feature_extractor = feature_extractor
         self._audio_embedder = audio_embedder
         self._cpu_executor = cpu_executor
         self._cpu_workers = cpu_workers
+        self._decode_workers = decode_workers
         self._queue_maxsize = queue_maxsize
         self._chunk_size = chunk_size
+        self._batch_linger_seconds = batch_linger_seconds
+        self._worker_initializer = worker_initializer
+        self._clock = clock
 
     async def execute(
         self,
@@ -108,216 +230,383 @@ class IndexCatalog:
         track_ids: Sequence[str] | None = None,
         progress: Callable[[IndexProgress], None] | None = None,
     ) -> IndexResult:
-        """Index up to ``limit`` tracks in resumable chunks.
+        """Stream pending tracks through concurrent decode, CPU extraction, and embedding.
 
-        ``batch_size`` is clamped to the embedder's hard cap of 48. With
-        ``reindex=True`` already-embedded tracks are selected too, so improved
-        ML logic can re-process the whole catalog. When ``track_ids`` is provided,
-        only those specific tracks are fetched and indexed. The ``progress`` callback
-        is synchronous so CLI progress rendering stays simple; it fires after
-        every persisted batch and every failed track.
+        ``batch_size`` controls tracks per pipeline flush batch (independent of the
+        embedder's CLAP 10 s window batching). ``limit`` caps candidates fed when
+        ``limit > 0`` (`0` processes all pending tracks).
         """
         if limit < 0:
             raise ValueError("limit must not be negative")
         if max_failures < 0:
             raise ValueError("max_failures must not be negative")
-        effective_batch_size = max(1, min(batch_size, _MAX_BATCH_SIZE))
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        loop = asyncio.get_running_loop()
+        clock = self._clock or loop.time
+        run_start = clock()
+
+        if hasattr(self._audio_embedder, "reset_run_stats"):
+            self._audio_embedder.reset_run_stats()  # type: ignore[attr-defined]
 
         counters = _RunCounters()
-        own_executor = self._cpu_executor is None
-        executor = self._cpu_executor or ProcessPoolExecutor(
-            max_workers=self._cpu_workers
+        stop_event = threading.Event()
+        effective_track_batch_size = int(batch_size)
+        num_decode_workers = (
+            min(self._decode_workers, max(1, len(track_ids)))
+            if track_ids is not None
+            else self._decode_workers
         )
-        producers: list[asyncio.Task[None]] = []
+        fetch_queue: asyncio.Queue[object] = asyncio.Queue(
+            maxsize=max(self._chunk_size, num_decode_workers, 32)
+        )
+        decode_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=self._queue_maxsize)
+        embed_queue: asyncio.Queue[object] = asyncio.Queue(
+            maxsize=max(effective_track_batch_size, self._queue_maxsize)
+        )
 
         def notify() -> None:
-            if progress is not None:
-                progress(
-                    IndexProgress(processed=counters.processed, failed=counters.failed)
+            if progress is None:
+                return
+            elapsed = max(0.0, clock() - run_start)
+            tpm = (counters.processed / elapsed * 60.0) if elapsed > 0 else 0.0
+            progress(
+                IndexProgress(
+                    processed=counters.processed,
+                    failed=counters.failed,
+                    elapsed_seconds=elapsed,
+                    tracks_per_minute=tpm,
+                    input_wait_seconds=counters.input_wait_seconds,
+                    embed_call_seconds=counters.embed_call_seconds,
+                    persist_seconds=counters.persist_seconds,
+                    decode_queued=decode_queue.qsize(),
+                    embed_queued=embed_queue.qsize(),
                 )
+            )
+
+        async def record_failure(track_id: str) -> None:
+            if stop_event.is_set():
+                return
+            try:
+                await self._track_repository.mark_index_failed(track_id)
+            except Exception:
+                LOGGER.warning("mark_index_failed raised for %s", track_id, exc_info=True)
+            counters.failed += 1
+            notify()
+
+        owns_executor = self._cpu_executor is None
+        executor: Executor | None = self._cpu_executor
+        active_embed_done: threading.Event | None = None
+        active_persist_task: asyncio.Task[int] | None = None
+
+        source = _CandidateSource(
+            repository=self._track_repository,
+            page_size=max(self._chunk_size, effective_track_batch_size),
+            limit=limit,
+            max_failures=max_failures,
+            reindex=reindex,
+            track_ids=track_ids,
+        )
+
+        async def run_feeder() -> None:
+            await source.feed(fetch_queue.put, stop_check=stop_event.is_set)
+            if not stop_event.is_set():
+                for _ in range(num_decode_workers):
+                    await fetch_queue.put(_SENTINEL)
+
+        async def decode_worker() -> None:
+            while not stop_event.is_set():
+                item = await fetch_queue.get()
+                if item is _SENTINEL:
+                    return
+                track = item  # type: ignore[assignment]
+                assert isinstance(track, Track)
+                assert track.preview_url is not None
+                try:
+                    buffer = await self._audio_decoder.decode_url(track.preview_url)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.warning("Preview decode failed for %s: %s", track.id, exc)
+                    await record_failure(track.id)
+                    continue
+                if stop_event.is_set():
+                    return
+                await decode_queue.put((track, buffer))
+
+        async def run_decode_stage() -> None:
+            workers = [
+                asyncio.create_task(decode_worker(), name=f"index-decode-{i}")
+                for i in range(num_decode_workers)
+            ]
+            try:
+                await asyncio.gather(*workers)
+            except BaseException:
+                for w in workers:
+                    if not w.done():
+                        w.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            if not stop_event.is_set():
+                for _ in range(self._cpu_workers):
+                    await decode_queue.put(_SENTINEL)
+
+        async def cpu_worker(pool: Executor) -> None:
+            while not stop_event.is_set():
+                item = await decode_queue.get()
+                if item is _SENTINEL:
+                    return
+                track, buffer = item  # type: ignore[misc]
+                try:
+                    features = await loop.run_in_executor(
+                        pool, self._feature_extractor.extract, buffer
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.warning("CPU extraction failed for %s: %s", track.id, exc)
+                    del buffer
+                    await record_failure(track.id)
+                    continue
+                if stop_event.is_set():
+                    del buffer
+                    return
+                enriched = replace(
+                    track,
+                    bpm=features.bpm or track.bpm,
+                    key=features.key or track.key,
+                )
+                await embed_queue.put((enriched, buffer))
+
+        async def run_cpu_stage(pool: Executor) -> None:
+            workers = [
+                asyncio.create_task(cpu_worker(pool), name=f"index-cpu-{i}")
+                for i in range(self._cpu_workers)
+            ]
+            try:
+                await asyncio.gather(*workers)
+            except BaseException:
+                for w in workers:
+                    if not w.done():
+                        w.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            if not stop_event.is_set():
+                await embed_queue.put(_SENTINEL)
+
+        async def collect_batch() -> tuple[list[tuple[Track, AudioBuffer]], bool]:
+            batch: list[tuple[Track, AudioBuffer]] = []
+            saw_sentinel = False
+
+            wait_start = clock()
+            first = await embed_queue.get()
+            wait_end = clock()
+            if first is _SENTINEL:
+                return (batch, True)
+            counters.input_wait_seconds += max(0.0, wait_end - wait_start)
+            batch.append(first)  # type: ignore[arg-type]
+
+            while len(batch) < effective_track_batch_size:
+                try:
+                    nxt = embed_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if nxt is _SENTINEL:
+                    saw_sentinel = True
+                    return (batch, saw_sentinel)
+                batch.append(nxt)  # type: ignore[arg-type]
+
+            while len(batch) < effective_track_batch_size and not saw_sentinel:
+                w0 = clock()
+                try:
+                    if self._batch_linger_seconds is None:
+                        nxt = await embed_queue.get()
+                    else:
+                        nxt = await asyncio.wait_for(
+                            embed_queue.get(),
+                            timeout=self._batch_linger_seconds,
+                        )
+                except TimeoutError:
+                    counters.input_wait_seconds += max(0.0, clock() - w0)
+                    break
+                counters.input_wait_seconds += max(0.0, clock() - w0)
+                if nxt is _SENTINEL:
+                    saw_sentinel = True
+                    break
+                batch.append(nxt)  # type: ignore[arg-type]
+
+            return (batch, saw_sentinel)
+
+        async def mark_batch_failed(tracks: Sequence[Track]) -> None:
+            for track in tracks:
+                await record_failure(track.id)
+
+        async def run_embed_persist_stage() -> None:
+            nonlocal active_embed_done, active_persist_task
+            while not stop_event.is_set():
+                batch, saw_sentinel = await collect_batch()
+                if not batch:
+                    break
+
+                tracks = [item[0] for item in batch]
+                buffers = [item[1] for item in batch]
+                batch.clear()
+
+                t_emb0 = clock()
+                done_evt = threading.Event()
+                active_embed_done = done_evt
+
+                def _run_embed_sync() -> Sequence[Any]:
+                    try:
+                        return self._audio_embedder.embed_batch(buffers)
+                    finally:
+                        done_evt.set()
+
+                try:
+                    embeddings = await asyncio.to_thread(_run_embed_sync)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.warning("Audio embedding batch failed: %s", exc)
+                    buffers.clear()
+                    await mark_batch_failed(tracks)
+                    if saw_sentinel:
+                        break
+                    continue
+                finally:
+                    buffers.clear()
+                    if done_evt.is_set():
+                        active_embed_done = None
+
+                counters.embed_call_seconds += max(0.0, clock() - t_emb0)
+
+                if stop_event.is_set():
+                    break
+
+                hydrated = [
+                    track.with_embedding(embedding)
+                    for track, embedding in zip(tracks, embeddings, strict=True)
+                ]
+
+                t_db0 = clock()
+                persist_task = asyncio.create_task(
+                    self._track_repository.upsert_many(hydrated)
+                )
+                active_persist_task = persist_task
+                try:
+                    await asyncio.shield(persist_task)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Failed persisting batch of %d indexed tracks: %s",
+                        len(hydrated),
+                        exc,
+                    )
+                    counters.persist_seconds += max(0.0, clock() - t_db0)
+                    await mark_batch_failed(tracks)
+                    if saw_sentinel:
+                        break
+                    continue
+                finally:
+                    if persist_task.done():
+                        active_persist_task = None
+
+                counters.persist_seconds += max(0.0, clock() - t_db0)
+                if counters.cold_start_seconds is None:
+                    counters.cold_start_seconds = max(0.0, clock() - run_start)
+                counters.processed += len(hydrated)
+                notify()
+
+                if saw_sentinel:
+                    break
+
+        if owns_executor:
+            executor_kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
+            if self._worker_initializer is not None:
+                executor_kwargs["initializer"] = self._worker_initializer
+            executor = ProcessPoolExecutor(**executor_kwargs)
+
+        assert executor is not None
+        feeder_task: asyncio.Task[None] | None = None
+        decode_task: asyncio.Task[None] | None = None
+        cpu_task: asyncio.Task[None] | None = None
+        embed_stage_task: asyncio.Task[None] | None = None
+        cancelled = False
 
         try:
-            if track_ids is not None:
-                fetched = await self._track_repository.get_many(track_ids)
-                candidate_tracks = [
-                    track
-                    for track in fetched
-                    if track is not None and (reindex or track.embedding is None)
-                ][:limit]
-
-                for i in range(0, len(candidate_tracks), self._chunk_size):
-                    chunk = candidate_tracks[i : i + self._chunk_size]
-                    queue: asyncio.Queue[tuple[Track, Any, BaseException | None]] = (
-                        asyncio.Queue(maxsize=self._queue_maxsize)
-                    )
-                    producers = [
-                        asyncio.create_task(
-                            self._produce_track(track, queue), name=f"decode:{track.id}"
-                        )
-                        for track in chunk
-                    ]
-                    await self._consume_chunk(
-                        queue,
-                        expected=len(chunk),
-                        batch_size=effective_batch_size,
-                        executor=executor,
-                        counters=counters,
-                        notify=notify,
-                    )
-                    producers = []
-            else:
-                remaining = limit
-                attempted: set[str] = set()
-                while remaining > 0:
-                    if reindex:
-                        tracks = await self._track_repository.list_reindexable(
-                            min(self._chunk_size, remaining),
-                            max_failures=max_failures,
-                        )
-                    else:
-                        tracks = await self._track_repository.list_unembedded(
-                            min(self._chunk_size, remaining),
-                            max_failures=max_failures,
-                        )
-                    # One attempt per track per run: chunks re-query the
-                    # repository, which would otherwise hand failed tracks back
-                    # immediately and spin until max_failures is exhausted.
-                    tracks = [track for track in tracks if track.id not in attempted]
-                    if not tracks:
-                        break
-                    remaining -= len(tracks)
-                    attempted.update(track.id for track in tracks)
-
-                    queue = asyncio.Queue(maxsize=self._queue_maxsize)
-                    producers = [
-                        asyncio.create_task(
-                            self._produce_track(track, queue), name=f"decode:{track.id}"
-                        )
-                        for track in tracks
-                    ]
-                    await self._consume_chunk(
-                        queue,
-                        expected=len(tracks),
-                        batch_size=effective_batch_size,
-                        executor=executor,
-                        counters=counters,
-                        notify=notify,
-                    )
-                    producers = []
+            feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
+            decode_task = asyncio.create_task(run_decode_stage(), name="index-decode-stage")
+            cpu_task = asyncio.create_task(run_cpu_stage(executor), name="index-cpu-stage")
+            embed_stage_task = asyncio.create_task(
+                run_embed_persist_stage(), name="index-embed-persist"
+            )
+            await asyncio.gather(feeder_task, decode_task, cpu_task, embed_stage_task)
+        except asyncio.CancelledError:
+            cancelled = True
+            stop_event.set()
+            raise
+        except BaseException:
+            stop_event.set()
+            raise
         finally:
-            for task in producers:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*producers, return_exceptions=True)
-            if own_executor:
-                executor.shutdown(wait=False, cancel_futures=True)
+            stop_event.set()
+            stage_tasks = [
+                t
+                for t in (feeder_task, decode_task, cpu_task, embed_stage_task)
+                if t is not None and not t.done()
+            ]
+            for task in stage_tasks:
+                task.cancel()
 
-        if counters.processed > 0:
+            async def _settle_and_drain() -> None:
+                if stage_tasks:
+                    await asyncio.gather(*stage_tasks, return_exceptions=True)
+                if active_embed_done is not None and not active_embed_done.is_set():
+                    await asyncio.to_thread(active_embed_done.wait)
+                if active_persist_task is not None and not active_persist_task.done():
+                    await asyncio.gather(active_persist_task, return_exceptions=True)
+                _drain_queue_nowait(fetch_queue)
+                _drain_queue_nowait(decode_queue)
+                _drain_queue_nowait(embed_queue)
+                if owns_executor and executor is not None:
+                    await asyncio.to_thread(_shutdown_executor_sync, executor)
+
+            await asyncio.shield(_settle_and_drain())
+
+        if counters.processed > 0 and not cancelled:
             await self._track_repository.ensure_vector_index(wait=False)
 
+        elapsed = max(0.0, clock() - run_start)
+        tpm = (counters.processed / elapsed * 60.0) if elapsed > 0 else 0.0
+        cold_start = (
+            counters.cold_start_seconds
+            if counters.cold_start_seconds is not None
+            else (elapsed if counters.processed > 0 else 0.0)
+        )
+        embedded_total = await self._track_repository.count_embedded()
+        embedder_stats = (
+            self._audio_embedder.inference_stats()  # type: ignore[attr-defined]
+            if hasattr(self._audio_embedder, "inference_stats")
+            else {}
+        )
         return IndexResult(
             processed=counters.processed,
             failed=counters.failed,
-            embedded_total=await self._track_repository.count_embedded(),
+            embedded_total=embedded_total,
+            elapsed_seconds=elapsed,
+            tracks_per_minute=tpm,
+            cold_start_seconds=cold_start,
+            input_wait_seconds=counters.input_wait_seconds,
+            embed_call_seconds=counters.embed_call_seconds,
+            persist_seconds=counters.persist_seconds,
+            effective_cpu_workers=self._cpu_workers,
+            effective_decode_workers=num_decode_workers,
+            oom_retries=int(embedder_stats.get("oom_retries", 0)),
+            cpu_fallbacks=int(embedder_stats.get("cpu_fallbacks", 0)),
+            window_batch_sizes=tuple(embedder_stats.get("window_batch_sizes", ())),
         )
-
-    async def _produce_track(
-        self,
-        track: Track,
-        queue: asyncio.Queue[tuple[Track, Any, BaseException | None]],
-    ) -> None:
-        """Download + decode one preview and hand it to the consumer."""
-        try:
-            if track.preview_url is None:
-                raise ValueError("track has no preview URL")
-            buffer = await self._audio_decoder.decode_url(
-                track.preview_url, sample_rate=48_000, channels=1
-            )
-        except Exception as exc:  # noqa: BLE001 - one bad link must not stall the run
-            LOGGER.warning("Decoding preview for %s failed: %s", track.id, exc)
-            await queue.put((track, None, exc))
-            return
-        await queue.put((track, buffer, None))
-
-    async def _consume_chunk(
-        self,
-        queue: asyncio.Queue[tuple[Track, Any, BaseException | None]],
-        *,
-        expected: int,
-        batch_size: int,
-        executor: Executor,
-        counters: _RunCounters,
-        notify: Callable[[], None],
-    ) -> None:
-        """Drain the decode queue, extract features, embed and persist batches."""
-        loop = asyncio.get_running_loop()
-        pending: list[tuple[Track, Any, Any]] = []  # (track, features, buffer)
-
-        received = 0
-        while received < expected:
-            track, buffer, error = await queue.get()
-            received += 1
-            if error is not None:
-                await self._track_repository.mark_index_failed(track.id)
-                counters.failed += 1
-                notify()
-                continue
-            try:
-                features = await loop.run_in_executor(
-                    executor, self._feature_extractor.extract, buffer
-                )
-            except Exception:
-                LOGGER.exception("Feature extraction failed for %s", track.id)
-                await self._track_repository.mark_index_failed(track.id)
-                counters.failed += 1
-                notify()
-                continue
-            pending.append((track, features, buffer))
-            if len(pending) >= batch_size:
-                await self._flush(pending, counters, notify)
-
-        if pending:
-            await self._flush(pending, counters, notify)
-
-    async def _flush(
-        self,
-        batch: list[tuple[Track, Any, Any]],
-        counters: _RunCounters,
-        notify: Callable[[], None],
-    ) -> None:
-        """Embed one bounded batch, persist it, and release the PCM buffers.
-
-        A track is only counted as *indexed* once embedding AND persistence
-        succeeded; a failed flush counts every track in the batch as *failed*
-        (and marks it so re-runs can distinguish retries from fresh work).
-        """
-        tracks = [track for track, _, _ in batch]
-        try:
-            buffers = [buffer for _, _, buffer in batch]
-            vectors = await asyncio.to_thread(self._audio_embedder.embed_batch, buffers)
-            if len(vectors) != len(tracks):
-                raise RuntimeError(
-                    f"embedder returned {len(vectors)} vectors "
-                    f"for {len(tracks)} buffers"
-                )
-            hydrated = [
-                replace(track, bpm=features.bpm, key=features.key, embedding=vector)
-                for (track, features, _), vector in zip(batch, vectors)
-            ]
-            await self._track_repository.upsert_many(hydrated)
-        except Exception:
-            LOGGER.exception(
-                "Embedding/persistence batch failed; marking %d track(s)",
-                len(tracks),
-            )
-            for track in tracks:
-                await self._track_repository.mark_index_failed(track.id)
-            counters.failed += len(tracks)
-        else:
-            counters.processed += len(tracks)
-        notify()
-        # Release the PCM bytes immediately; nothing is cached to disk.
-        batch.clear()
 
 
 __all__ = ["IndexCatalog", "IndexProgress", "IndexResult"]

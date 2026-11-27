@@ -436,8 +436,8 @@ async def test_reindex_reprocesses_already_embedded_tracks() -> None:
     assert decoder.decoded_urls.count("https://example.test/preview-2.m4a") == 2
 
 
-async def test_batch_size_is_clamped_to_hard_cap() -> None:
-    repository = FakeTrackRepository([make_track(i) for i in range(5)])
+async def test_manual_track_batch_size_above_48_is_honored() -> None:
+    repository = FakeTrackRepository([make_track(i) for i in range(52)])
     embedder = FakeEmbedder()
     use_case = IndexCatalog(
         track_repository=repository,
@@ -447,9 +447,9 @@ async def test_batch_size_is_clamped_to_hard_cap() -> None:
         cpu_executor=InlineExecutor(),
     )
 
-    await use_case.execute(batch_size=64)
+    await use_case.execute(batch_size=50)
 
-    assert embedder.batch_sizes == [5]
+    assert embedder.batch_sizes == [50, 2]
 
 
 async def test_progress_reports_running_counters() -> None:
@@ -655,3 +655,365 @@ async def test_fallback_repository_cursor_pagination_and_termination() -> None:
     rp3, rc3 = await repo.list_index_candidates_page(limit=2, cursor=rc2, reindex=True)
     assert rc3 is None
     assert [t.id for t in [*rp1, *rp2, *rp3]] == [f"track-{i}" for i in range(6)]
+
+
+async def test_cpu_stage_runs_workers_concurrently() -> None:
+    """Multiple CPU workers extract features simultaneously instead of sequentially."""
+    import concurrent.futures
+    import threading
+    import time
+
+    class ConcurrencyTrackingExtractor(IFeatureExtractor):
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            with self._lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.04)
+                return AudioFeatures(bpm=BPM(126.0), key=CamelotKey("8A"))
+            finally:
+                with self._lock:
+                    self.active -= 1
+
+    repository = FakeTrackRepository([make_track(i) for i in range(8)])
+    extractor = ConcurrencyTrackingExtractor()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        use_case = IndexCatalog(
+            track_repository=repository,
+            audio_decoder=FakeDecoder(),
+            feature_extractor=extractor,
+            audio_embedder=FakeEmbedder(),
+            cpu_executor=pool,
+            cpu_workers=4,
+        )
+        res = await use_case.execute(batch_size=4)
+
+    assert res.processed == 8
+    assert extractor.max_active >= 2
+
+
+async def test_slow_straggler_flushes_ready_batch_via_linger_timeout() -> None:
+    """One slow track does not block already-decoded tracks behind a 32-track barrier."""
+    commit_order: list[list[str]] = []
+
+    class OrderTrackingRepo(FakeTrackRepository):
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            commit_order.append([t.id for t in tracks])
+            return await super().upsert_many(tracks)
+
+    class StragglerDecoder(IAudioDecoder):
+        def __init__(self, release_slow: asyncio.Event) -> None:
+            self.release_slow = release_slow
+            self.slow_started = asyncio.Event()
+
+        async def decode(self, source: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+        async def decode_url(self, url: str, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            if "preview-0" in url:
+                self.slow_started.set()
+                await self.release_slow.wait()
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+        async def decode_segment(self, path: Any, time_range: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+    release = asyncio.Event()
+    decoder = StragglerDecoder(release)
+    repo = OrderTrackingRepo([make_track(i) for i in range(5)])
+    use_case = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        decode_workers=4,
+        batch_linger_seconds=0.02,
+    )
+    run_task = asyncio.create_task(use_case.execute(batch_size=4))
+    await decoder.slow_started.wait()
+    # Wait up to 0.3s for the fast batch track-1..4 to flush while track-0 is still stalled
+    for _ in range(30):
+        if any("track-1" in batch for batch in commit_order):
+            break
+        await asyncio.sleep(0.01)
+    assert any("track-1" in batch for batch in commit_order)
+    release.set()
+    res = await run_task
+    assert res.processed == 5
+
+
+async def test_targeted_track_ids_uses_get_embedded_ids_without_vector_load() -> None:
+    """get_many returns metadata with embedding=None; get_embedded_ids must skip embedded tracks."""
+
+    class MetadataOnlyGetManyRepo(FakeTrackRepository):
+        async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
+            return frozenset(
+                tid
+                for tid in track_ids
+                if tid in self._tracks and self._tracks[tid].embedding is not None
+            )
+
+        async def get_many(self, track_ids: Sequence[str]) -> Sequence[Track]:
+            return [
+                Track(
+                    id=tid,
+                    title=self._tracks[tid].title,
+                    artist=self._tracks[tid].artist,
+                    source=self._tracks[tid].source,
+                    preview_url=self._tracks[tid].preview_url,
+                )
+                for tid in track_ids
+                if tid in self._tracks
+            ]
+
+    vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+    repo = MetadataOnlyGetManyRepo(
+        [
+            make_track(1).with_embedding(vec),
+            make_track(2),
+        ]
+    )
+    decoder = FakeDecoder()
+    use_case = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res = await use_case.execute(track_ids=["track-1", "track-2"])
+    assert res.processed == 1
+    assert decoder.decoded_urls == ["https://example.test/preview-2.m4a"]
+
+
+async def test_bottleneck_timings_report_separate_measures_and_zero_on_empty() -> None:
+    """Reports committed tracks_per_minute, input_wait, embed_call, and persist separately."""
+    tick = [0.0]
+
+    def clock() -> float:
+        return tick[0]
+
+    class TimedDecoder(FakeDecoder):
+        async def decode_url(self, url: str, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            tick[0] += 0.5
+            return await super().decode_url(url, sample_rate=sample_rate, channels=channels)
+
+    class TimedEmbedder(FakeEmbedder):
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            tick[0] += 1.0
+            return super().embed_batch(audios)
+
+    class TimedRepo(FakeTrackRepository):
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            tick[0] += 0.25
+            return await super().upsert_many(tracks)
+
+    empty_uc = IndexCatalog(
+        track_repository=FakeTrackRepository([]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        clock=clock,
+    )
+    empty_res = await empty_uc.execute()
+    assert empty_res.processed == 0
+    assert empty_res.input_wait_seconds == 0.0
+    assert empty_res.embed_call_seconds == 0.0
+    assert empty_res.persist_seconds == 0.0
+    assert empty_res.tracks_per_minute == 0.0
+
+    tick[0] = 0.0
+    events: list[IndexProgress] = []
+    repo = TimedRepo([make_track(i) for i in range(4)])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=TimedDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=TimedEmbedder(),
+        cpu_executor=InlineExecutor(),
+        decode_workers=1,
+        clock=clock,
+    )
+    res = await uc.execute(batch_size=4, progress=events.append)
+    assert res.processed == 4
+    assert res.input_wait_seconds == pytest.approx(2.0)  # 4 * 0.5s before batch
+    assert res.embed_call_seconds == pytest.approx(1.0)
+    assert res.persist_seconds == pytest.approx(0.25)
+    assert res.elapsed_seconds == pytest.approx(3.25)
+    assert res.cold_start_seconds == pytest.approx(3.25)
+    assert res.tracks_per_minute == pytest.approx(4 / 3.25 * 60.0)
+    assert events[-1].tracks_per_minute == pytest.approx(4 / 3.25 * 60.0)
+
+
+@pytest.mark.parametrize(
+    "stall_stage",
+    ["full_queues", "decode", "cpu", "embed_thread", "persist"],
+)
+async def test_cancel_and_restart_leaves_event_loop_responsive_and_isolated(
+    stall_stage: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling at any active stage settles off-loop without overlap or late writes."""
+    import concurrent.futures
+    import threading
+    import time
+
+    entered = asyncio.Event()
+    release_sync = threading.Event()
+    release_async = asyncio.Event()
+    gpu_overlap_detected = False
+    active_gpu = 0
+    gpu_lock = threading.Lock()
+    job1_late_write = False
+
+    class InstrumentedRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.job2_started = False
+
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            nonlocal job1_late_write
+            if stall_stage == "persist" and not self.job2_started and not entered.is_set():
+                entered.set()
+                await release_async.wait()
+            if self.job2_started and any(t.id.startswith("job1-") for t in tracks):
+                job1_late_write = True
+            return await super().upsert_many(tracks)
+
+    class InstrumentedDecoder(IAudioDecoder):
+        async def decode(self, source: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+        async def decode_url(self, url: str, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            if stall_stage == "decode" and "job1" in url and not entered.is_set():
+                entered.set()
+                await release_async.wait()
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+        async def decode_segment(self, path: Any, time_range: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+    class InstrumentedExtractor(IFeatureExtractor):
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            self.loop = loop
+
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            if stall_stage == "cpu" and not release_sync.is_set():
+                self.loop.call_soon_threadsafe(entered.set)
+                release_sync.wait(timeout=1.0)
+            return AudioFeatures(bpm=BPM(126.0), key=CamelotKey("8A"))
+
+    class InstrumentedEmbedder(FakeEmbedder):
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            super().__init__()
+            self.loop = loop
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            nonlocal active_gpu, gpu_overlap_detected
+            with gpu_lock:
+                active_gpu += 1
+                if active_gpu > 1:
+                    gpu_overlap_detected = True
+            try:
+                if stall_stage in ("full_queues", "embed_thread") and not release_sync.is_set():
+                    self.loop.call_soon_threadsafe(entered.set)
+                    release_sync.wait(timeout=1.0)
+                return super().embed_batch(audios)
+            finally:
+                with gpu_lock:
+                    active_gpu -= 1
+
+    loop = asyncio.get_running_loop()
+    job1_tracks = [
+        Track(
+            id=f"job1-{i}",
+            title=f"J1 {i}",
+            artist="A",
+            source="itunes",
+            preview_url=f"https://example.test/job1-{i}.m4a",
+        )
+        for i in range(6)
+    ]
+    repo = InstrumentedRepo(job1_tracks)
+    embedder = InstrumentedEmbedder(loop)
+    decoder = InstrumentedDecoder()
+    extractor = InstrumentedExtractor(loop)
+
+    import domain.use_cases.index_catalog as index_catalog_mod
+
+    if stall_stage == "cpu":
+        monkeypatch.setattr(
+            index_catalog_mod,
+            "ProcessPoolExecutor",
+            concurrent.futures.ThreadPoolExecutor,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        uc1 = IndexCatalog(
+            track_repository=repo,
+            audio_decoder=decoder,
+            feature_extractor=extractor,
+            audio_embedder=embedder,
+            cpu_executor=pool if stall_stage != "cpu" else None,
+            cpu_workers=2,
+            decode_workers=4,
+            queue_maxsize=1,
+            batch_linger_seconds=0.01,
+        )
+
+        t1 = asyncio.create_task(uc1.execute(batch_size=1))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        if stall_stage == "full_queues":
+            await asyncio.sleep(0.03)  # let decode_queue and embed_queue fill behind embedder
+
+        t1.cancel()
+
+        # Verify event loop stays responsive during cancellation drain while releasing sync thread slightly later
+        async def ping_loop() -> int:
+            ticks = 0
+            while not t1.done() and ticks < 20:
+                await asyncio.sleep(0.005)
+                ticks += 1
+            return ticks
+
+        async def release_worker() -> None:
+            await asyncio.sleep(0.03)
+            release_sync.set()
+            release_async.set()
+
+        ping_task = asyncio.create_task(ping_loop())
+        rel_task = asyncio.create_task(release_worker())
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(t1, timeout=2.0)
+        await rel_task
+        loop_ticks = await ping_task
+        assert loop_ticks >= 1  # event loop kept ticking during teardown
+
+    # Immediately start Job 2 cleanly without old GPU overlap or late Job 1 DB writes
+    repo.job2_started = True
+    job2_track = Track(
+        id="job2-0",
+        title="J2 0",
+        artist="B",
+        source="itunes",
+        preview_url="https://example.test/job2-0.m4a",
+    )
+    await repo.upsert_many([job2_track])
+    uc2 = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=extractor,
+        audio_embedder=embedder,
+        cpu_executor=InlineExecutor(),
+    )
+    res2 = await uc2.execute(track_ids=["job2-0"])
+    assert res2.processed == 1
+    assert gpu_overlap_detected is False
+    assert job1_late_write is False
