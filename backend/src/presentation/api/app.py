@@ -79,6 +79,9 @@ def create_app(container: Any | None = None) -> FastAPI:
             await real_container.start()
             app.state.container = real_container
         _install_windows_loop_exception_handler(asyncio.get_running_loop())
+        track_repo = getattr(app.state.container, "track_repository", None)
+        if track_repo is not None:
+            await track_repo.ensure_vector_index(wait=False)
         LOGGER.info("DigDeeper Local API ready")
         try:
             yield

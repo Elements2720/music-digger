@@ -355,3 +355,49 @@ async def test_import_local_library_custom_artist_parser() -> None:
     assert result.artists_seeded == 3
     seeded = {s.name for s in seed_repo.recorded_discoveries}
     assert seeded == {"Ben Böhmer", "Boris Brejcha", "Solomun"}
+
+
+@pytest.mark.asyncio
+async def test_import_local_library_triggers_vector_maintenance_when_embedded() -> None:
+    class TrackingTrackRepo(FakeTrackRepo):
+        def __init__(self, embedded_ids: Sequence[str] = ()) -> None:
+            super().__init__(embedded_ids)
+            self.index_calls: list[bool] = []
+
+        async def ensure_vector_index(self, *, wait: bool = False) -> bool:
+            self.index_calls.append(wait)
+            return True
+
+    track = Track(
+        id="local:new1",
+        title="Title",
+        artist="Artist",
+        duration_seconds=180.0,
+        source="local",
+        local_path="/music/t1.mp3",
+    )
+    repo = TrackingTrackRepo()
+    use_case = ImportLocalLibrary(
+        scanner=FakeScanner([track]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=FakeEmbedder(),
+        track_repository=repo,
+        seed_repository=FakeSeedRepo(),
+    )
+    res = await use_case.execute("/music", seed_artists=False)
+    assert res.embedded == 1
+    assert repo.index_calls == [False]
+
+    repo_skip = TrackingTrackRepo(embedded_ids=["local:new1"])
+    uc_skip = ImportLocalLibrary(
+        scanner=FakeScanner([track]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=FakeEmbedder(),
+        track_repository=repo_skip,
+        seed_repository=FakeSeedRepo(),
+    )
+    res_skip = await uc_skip.execute("/music", seed_artists=False, reindex=False)
+    assert res_skip.embedded == 0
+    assert repo_skip.index_calls == []

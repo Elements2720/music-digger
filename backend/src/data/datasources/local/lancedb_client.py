@@ -72,13 +72,17 @@ class LanceDBClient:
         table_name: str = "track_vectors",
         vector_dimension: int = CLAP_DIMENSION,
         schema: Any | None = None,
+        auto_index_on_upsert: bool = True,
     ) -> None:
         self._path = Path(db_path)
         self._table_name = table_name
         self._vector_dimension = vector_dimension
         self._schema = schema
+        self._auto_index_on_upsert = auto_index_on_upsert
         self._db: Any | None = None
         self._table: Any | None = None
+        self._maintenance_lock = asyncio.Lock()
+        self._maintenance_task: asyncio.Task[bool] | None = None
 
     @property
     def path(self) -> Path:
@@ -107,7 +111,16 @@ class LanceDBClient:
         return list(self._db.table_names())
 
     async def close(self) -> None:
-        """Release references. LanceDB has no explicit connection close."""
+        """Wait for any active index maintenance task, then release references."""
+        task = self._maintenance_task
+        if task is not None and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.warning("Background LanceDB index maintenance failed on close", exc_info=True)
+        self._maintenance_task = None
         self._table = None
         self._db = None
 
@@ -139,7 +152,8 @@ class LanceDBClient:
             await asyncio.to_thread(table.delete, f"id IN ({quoted})")
             await asyncio.to_thread(table.add, list(rows))
 
-        await self.maybe_create_index()
+        if self._auto_index_on_upsert:
+            await self.maybe_create_index()
         return len(rows)
 
     async def search(
@@ -344,33 +358,131 @@ class LanceDBClient:
 
         Returns ``True`` when an index was created during this call.
         """
-        table = await self._ensure_table()
-        row_count = int(await asyncio.to_thread(table.count_rows))
-        if row_count <= INDEX_THRESHOLD:
-            return False
-        try:
-            existing = await asyncio.to_thread(table.list_indices)
-            if existing:
-                return False
-        except Exception:
-            LOGGER.debug("LanceDB list_indices is unavailable", exc_info=True)
+        return await self._run_index_maintenance(
+            min_unindexed=10**9, index_threshold=INDEX_THRESHOLD
+        )
 
-        num_partitions = max(1, min(256, row_count // 1000))
-        num_sub_vectors = 32 if self._vector_dimension >= 64 else 1
-        try:
-            await asyncio.to_thread(
-                table.create_index,
-                "vector",
-                config=IvfPq(
-                    distance_type="cosine",
-                    num_partitions=num_partitions,
-                    num_sub_vectors=num_sub_vectors,
-                ),
-            )
-            return True
-        except Exception:
-            LOGGER.warning("Could not create LanceDB IVF-PQ index", exc_info=True)
+    def schedule_index_maintenance(
+        self,
+        *,
+        min_unindexed: int = 2000,
+        index_threshold: int = INDEX_THRESHOLD,
+    ) -> asyncio.Task[bool] | None:
+        """Schedule off-loop IVF-PQ creation/optimization if not already running."""
+        if self._db is None or self._table is None:
+            return None
+        if self._maintenance_task is not None and not self._maintenance_task.done():
+            return self._maintenance_task
+
+        task = asyncio.create_task(
+            self._run_index_maintenance(
+                min_unindexed=min_unindexed, index_threshold=index_threshold
+            ),
+            name=f"lancedb-maintain:{self._table_name}",
+        )
+        self._maintenance_task = task
+
+        def _clear(done: asyncio.Task[bool]) -> None:
+            if self._maintenance_task is done:
+                self._maintenance_task = None
+
+        task.add_done_callback(_clear)
+        return task
+
+    async def ensure_index_up_to_date(
+        self,
+        *,
+        min_unindexed: int = 2000,
+        index_threshold: int = INDEX_THRESHOLD,
+        wait: bool = True,
+    ) -> bool:
+        """Schedule background index maintenance and optionally await completion."""
+        if self._db is None or self._table is None:
             return False
+        task = self.schedule_index_maintenance(
+            min_unindexed=min_unindexed, index_threshold=index_threshold
+        )
+        if task is None:
+            return False
+        if not wait:
+            return True
+        return await task
+
+    async def _run_index_maintenance(
+        self,
+        *,
+        min_unindexed: int = 2000,
+        index_threshold: int = INDEX_THRESHOLD,
+    ) -> bool:
+        """Create or incrementally optimize the IVF-PQ index off the event loop."""
+        async with self._maintenance_lock:
+            if self._db is None or self._table is None:
+                return False
+            table = self._table
+            row_count = int(await asyncio.to_thread(table.count_rows))
+            if row_count <= index_threshold:
+                return False
+
+            try:
+                existing = await asyncio.to_thread(lambda: list(table.list_indices()))
+            except Exception:
+                LOGGER.debug("LanceDB list_indices is unavailable", exc_info=True)
+                existing = []
+
+            num_partitions = max(1, min(256, row_count // 1000))
+            num_sub_vectors = 32 if self._vector_dimension >= 64 else 1
+
+            if not existing:
+                try:
+                    await asyncio.to_thread(
+                        table.create_index,
+                        "vector",
+                        config=IvfPq(
+                            distance_type="cosine",
+                            num_partitions=num_partitions,
+                            num_sub_vectors=num_sub_vectors,
+                        ),
+                    )
+                    return True
+                except Exception:
+                    LOGGER.warning("Could not create LanceDB IVF-PQ index", exc_info=True)
+                    return False
+
+            idx_obj = existing[0]
+            idx_name = getattr(idx_obj, "name", None)
+            if idx_name is None and isinstance(idx_obj, Mapping):
+                idx_name = idx_obj.get("name")
+            idx_name = str(idx_name or "vector_idx")
+
+            try:
+                stats = await asyncio.to_thread(table.index_stats, idx_name)
+            except Exception:
+                LOGGER.debug("LanceDB index_stats failed for %s", idx_name, exc_info=True)
+                stats = None
+
+            unindexed = int(getattr(stats, "num_unindexed_rows", 0) or 0) if stats else 0
+            indexed = int(getattr(stats, "num_indexed_rows", 0) or 0) if stats else 0
+            if unindexed < min_unindexed:
+                return False
+
+            try:
+                if indexed > 0 and row_count >= max(index_threshold * 3, indexed * 3):
+                    await asyncio.to_thread(
+                        table.create_index,
+                        "vector",
+                        config=IvfPq(
+                            distance_type="cosine",
+                            num_partitions=num_partitions,
+                            num_sub_vectors=num_sub_vectors,
+                        ),
+                        replace=True,
+                    )
+                else:
+                    await asyncio.to_thread(table.optimize)
+                return True
+            except Exception:
+                LOGGER.warning("Could not optimize LanceDB IVF-PQ index", exc_info=True)
+                return False
 
     async def _ensure_table(self) -> Any:
         if self._db is None:

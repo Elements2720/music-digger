@@ -288,7 +288,7 @@ class Container:
 
         sqlite = SQLiteClient(settings.sqlite_path)
         await sqlite.connect()
-        vectors = LanceDBClient(settings.lancedb_path)
+        vectors = LanceDBClient(settings.lancedb_path, auto_index_on_upsert=False)
         await vectors.connect()
         blacklist_repository = SQLiteBlacklistRepository(sqlite)
         liked_artist_repository = SQLiteLikedArtistRepository(sqlite)
@@ -367,6 +367,14 @@ class Container:
             track_repository=track_repository,
             blacklist_repository=blacklist_repository,
         )
+        self.index_catalog = IndexCatalog(
+            track_repository=track_repository,
+            audio_decoder=audio_decoder,
+            feature_extractor=feature_extractor,
+            audio_embedder=clap_embedder,
+            cpu_workers=settings.cpu_workers,
+            queue_maxsize=settings.index_queue_maxsize,
+        )
         self.fetch_artist_tracks = FetchArtistTracks(
             catalog_provider=itunes_provider,
             track_repository=track_repository,
@@ -380,14 +388,6 @@ class Container:
             seed_repository=seed_repository,
             blacklist_repository=blacklist_repository,
             liked_artist_repository=liked_artist_repository,
-        )
-        self.index_catalog = IndexCatalog(
-            track_repository=track_repository,
-            audio_decoder=audio_decoder,
-            feature_extractor=feature_extractor,
-            audio_embedder=clap_embedder,
-            cpu_workers=settings.cpu_workers,
-            queue_maxsize=settings.index_queue_maxsize,
         )
         self.dig_similar_tracks = DigSimilarTracks(
             track_repository=track_repository,

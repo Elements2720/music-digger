@@ -1,0 +1,178 @@
+"""Tests for LanceDBClient deferred maintenance, off-loop optimize, and wiring."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import time
+from unittest.mock import patch
+
+import numpy as np
+
+from container import Container, Settings
+from data.datasources.local.lancedb_client import LanceDBClient
+
+
+async def test_auto_index_on_upsert_disabled_skips_batch_maintenance_and_close_waits(
+    tmp_path: Path,
+) -> None:
+    client = LanceDBClient(
+        tmp_path / "lancedb",
+        vector_dimension=64,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    rows = [
+        {"id": f"t:{i}", "vector": np.random.randn(64).astype(np.float16).tolist()}
+        for i in range(60)
+    ]
+    with patch.object(client, "maybe_create_index") as mocked:
+        await client.upsert_many(rows)
+        mocked.assert_not_called()
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_maintain(
+        *, min_unindexed: int = 2000, index_threshold: int = 10_000
+    ) -> bool:
+        started.set()
+        await release.wait()
+        return True
+
+    with patch.object(client, "_run_index_maintenance", side_effect=slow_maintain):
+        task = client.schedule_index_maintenance(min_unindexed=1)
+        assert task is not None
+        await started.wait()
+        close_task = asyncio.create_task(client.close())
+        await asyncio.sleep(0.02)
+        assert not close_task.done()
+        release.set()
+        await close_task
+        assert task.done()
+
+
+async def test_set_vectors_keeps_auto_index_on_upsert_true_and_fetch_artist_is_wired(
+    tmp_path: Path,
+) -> None:
+    base = Settings.from_env(tmp_path)
+    container = Container(base)
+    await container.start()
+    try:
+        assert container.vectors is not None
+        assert container.set_vectors is not None
+        assert container.vectors._auto_index_on_upsert is False
+        assert container.set_vectors._auto_index_on_upsert is True
+        assert container.fetch_artist_tracks is not None
+        assert container.index_catalog is not None
+        assert container.fetch_artist_tracks._index_catalog is container.index_catalog
+
+        from domain.entities.track import Track
+        from domain.use_cases.index_catalog import IndexResult
+
+        fake_track = Track(id="itunes:99", title="Track 99", artist="Enrico", source="itunes")
+        with (
+            patch.object(
+                container.itunes_provider,
+                "list_artist_tracks",
+                return_value=[fake_track],
+            ),
+            patch.object(
+                container.index_catalog,
+                "execute",
+                return_value=IndexResult(processed=1, failed=0, embedded_total=1),
+            ) as mocked_index,
+        ):
+            res = await container.fetch_artist_tracks.execute(
+                "Enrico", tracks_limit=5, auto_index=True
+            )
+        assert res.tracks_indexed == 1
+        mocked_index.assert_awaited_once()
+    finally:
+        await container.close()
+
+
+async def test_ensure_index_up_to_date_optimizes_unindexed_rows(
+    tmp_path: Path,
+) -> None:
+    client = LanceDBClient(
+        tmp_path / "lancedb",
+        vector_dimension=64,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        initial = [
+            {"id": f"t:{i}", "vector": np.random.randn(64).astype(np.float16).tolist()}
+            for i in range(500)
+        ]
+        await client.upsert_many(initial)
+        assert await client.ensure_index_up_to_date(
+            min_unindexed=10, index_threshold=100, wait=True
+        )
+        more = [
+            {
+                "id": f"t:{500 + i}",
+                "vector": np.random.randn(64).astype(np.float16).tolist(),
+            }
+            for i in range(50)
+        ]
+        await client.upsert_many(more)
+        assert await client.ensure_index_up_to_date(
+            min_unindexed=10, index_threshold=100, wait=True
+        )
+        table = await client._ensure_table()
+        indices = list(table.list_indices())
+        assert indices
+        stats = table.index_stats(indices[0].name)
+        assert stats is not None
+        assert stats.num_unindexed_rows == 0
+    finally:
+        await client.close()
+
+
+async def test_index_maintenance_runs_off_event_loop(tmp_path: Path) -> None:
+    client = LanceDBClient(
+        tmp_path / "lancedb",
+        vector_dimension=64,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        initial = [
+            {"id": f"t:{i}", "vector": np.random.randn(64).astype(np.float16).tolist()}
+            for i in range(300)
+        ]
+        await client.upsert_many(initial)
+        await client.ensure_index_up_to_date(
+            min_unindexed=10, index_threshold=100, wait=True
+        )
+        more = [
+            {
+                "id": f"t:{300 + i}",
+                "vector": np.random.randn(64).astype(np.float16).tolist(),
+            }
+            for i in range(50)
+        ]
+        await client.upsert_many(more)
+
+        table = await client._ensure_table()
+        orig_optimize = table.optimize
+
+        def slow_sync_optimize(*args, **kwargs):
+            time.sleep(0.25)
+            return orig_optimize(*args, **kwargs)
+
+        with patch.object(table, "optimize", side_effect=slow_sync_optimize):
+            task = client.schedule_index_maintenance(
+                min_unindexed=10, index_threshold=100
+            )
+            assert task is not None
+            ticks = 0
+            while not task.done():
+                await asyncio.sleep(0.02)
+                ticks += 1
+            assert ticks >= 4, f"event loop was blocked during optimize (ticks={ticks})"
+            assert await task is True
+    finally:
+        await client.close()

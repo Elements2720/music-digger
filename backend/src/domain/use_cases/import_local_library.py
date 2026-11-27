@@ -253,6 +253,9 @@ class ImportLocalLibrary:
                         seeds
                     )
 
+            if processed_count > 0:
+                await self._track_repository.ensure_vector_index(wait=False)
+
             if progress is not None:
                 progress(
                     ImportLocalProgress(

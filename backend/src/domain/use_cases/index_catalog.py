@@ -212,6 +212,9 @@ class IndexCatalog:
             if own_executor:
                 executor.shutdown(wait=False, cancel_futures=True)
 
+        if counters.processed > 0:
+            await self._track_repository.ensure_vector_index(wait=False)
+
         return IndexResult(
             processed=counters.processed,
             failed=counters.failed,

@@ -591,3 +591,38 @@ async def test_index_specific_track_ids() -> None:
     assert result.failed == 0
     persisted = [t for batch in repository.upsert_batches for t in batch]
     assert {t.id for t in persisted} == {"track-2", "track-5"}
+
+
+async def test_index_catalog_triggers_vector_maintenance_when_processed() -> None:
+    class TrackingRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track] = ()) -> None:
+            super().__init__(tracks)
+            self.index_calls: list[bool] = []
+
+        async def ensure_vector_index(self, *, wait: bool = False) -> bool:
+            self.index_calls.append(wait)
+            return True
+
+    repo_with_work = TrackingRepo([make_track(1)])
+    use_case = IndexCatalog(
+        track_repository=repo_with_work,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res = await use_case.execute()
+    assert res.processed == 1
+    assert repo_with_work.index_calls == [False]
+
+    repo_empty = TrackingRepo([])
+    empty_uc = IndexCatalog(
+        track_repository=repo_empty,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res_empty = await empty_uc.execute()
+    assert res_empty.processed == 0
+    assert repo_empty.index_calls == []

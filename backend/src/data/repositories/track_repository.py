@@ -83,6 +83,9 @@ class HybridTrackRepository(ITrackRepository):
         self._taste_scores_cache.clear()
         self._taste_scores_timestamp.clear()
 
+    async def ensure_vector_index(self, *, wait: bool = False) -> bool:
+        return await self._vectors.ensure_index_up_to_date(wait=wait)
+
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
         if not tracks:
             return 0
