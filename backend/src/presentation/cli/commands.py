@@ -1742,8 +1742,9 @@ def pilot_export(
     """Export a frozen JSONL manifest (track_id + preview_url) from a disposable snapshot."""
     def _resolve() -> tuple[Path, Path, Path]:
         r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
-        r_out = output.expanduser().resolve()
-        Container.pilot_refuse_live_paths(r_out, label="manifest output")
+        r_out = Container.pilot_refuse_protected_output(
+            output, snapshot_dir=r_dir, label="manifest output"
+        )
         return r_dir, sql_path, r_out
 
     resolved_dir, sqlite_path, resolved_output = _pilot_guard(_resolve)
@@ -1838,7 +1839,7 @@ def pilot_import(
         table.add_row("Error outcomes", str(report.error_outcomes))
         table.add_row("Already embedded (skipped)", str(report.already_embedded))
         table.add_row("Newly committed", str(report.newly_committed))
-        table.add_row("Failures recorded", str(report.failed_recorded))
+        table.add_row("Remote failed (retry untouched)", str(report.remote_failed_reported))
         table.add_row("Embedded before", str(report.embedded_before))
         table.add_row("Embedded after", str(report.embedded_after))
         console.print(table)
@@ -1856,58 +1857,45 @@ def pilot_record_timings(
     output: Path = typer.Option(
         ...,
         "--output",
-        help="Explicit JSON path to save manual Colab stopwatch timings.",
+        help="Explicit JSON path to save continuous Connect-to-download stopwatch timing.",
     ),
-    connect_seconds: float | None = typer.Option(
+    colab_elapsed_seconds: float | None = typer.Option(
         None,
-        "--connect-seconds",
+        "--colab-elapsed-seconds",
         min=0.0,
-        help="Seconds spent opening Colab, selecting GPU, and clicking Run all.",
-    ),
-    upload_seconds: float | None = typer.Option(
-        None,
-        "--upload-seconds",
-        min=0.0,
-        help="Optional override for manifest upload wait seconds (auto-captured by notebook if omitted).",
-    ),
-    download_seconds: float | None = typer.Option(
-        None,
-        "--download-seconds",
-        min=0.0,
-        help="Seconds from Colab download trigger until file finished saving locally.",
+        help="Continuous wall-clock seconds from opening/connecting Colab until result download finished.",
     ),
 ) -> None:
-    """Save manual Colab stopwatch timings to a JSON file for `dig pilot compare`."""
+    """Save continuous Colab Connect-to-download stopwatch time for `dig pilot compare`."""
     import json
 
     def _resolve() -> Path:
-        r_out = output.expanduser().resolve()
-        Container.pilot_refuse_live_paths(r_out, label="timings output")
-        return r_out
+        return Container.pilot_refuse_protected_output(output, label="timings output")
 
     resolved_out = _pilot_guard(_resolve)
     console.print(f"[dim]Timings file:[/] {resolved_out}", soft_wrap=True)
 
-    c_sec = (
-        connect_seconds
-        if connect_seconds is not None
-        else float(typer.prompt("Colab startup/connect seconds before Run all", default=0.0))
+    elapsed_s = (
+        colab_elapsed_seconds
+        if colab_elapsed_seconds is not None
+        else float(
+            typer.prompt(
+                "Continuous Colab Connect-to-download elapsed seconds",
+                default=0.0,
+            )
+        )
     )
-    d_sec = (
-        download_seconds
-        if download_seconds is not None
-        else float(typer.prompt("Result download save seconds", default=0.0))
-    )
+    if elapsed_s < 0.0:
+        console.print("[red]Error:[/] colab_elapsed_seconds must not be negative")
+        raise typer.Exit(1)
+
     payload: dict[str, Any] = {
-        "colab_connect_seconds": max(0.0, float(c_sec)),
-        "colab_download_seconds": max(0.0, float(d_sec)),
+        "colab_elapsed_seconds": round(float(elapsed_s), 3),
     }
-    if upload_seconds is not None:
-        payload["colab_upload_seconds"] = max(0.0, float(upload_seconds))
 
     resolved_out.parent.mkdir(parents=True, exist_ok=True)
     resolved_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    console.print(f"[green]Saved manual timings:[/] {payload}")
+    console.print(f"[green]Saved manual timing:[/] {payload}")
 
 
 @pilot_app.command("compare")
@@ -1930,35 +1918,18 @@ def pilot_compare(
     work_dir: Path = typer.Option(
         ...,
         "--work-dir",
-        help="Explicit disposable directory where copy_a_local and copy_b_colab will be created.",
+        help="Fresh non-existent disposable directory for copy_a_local and copy_b_colab.",
     ),
-    colab_connect_seconds: float | None = typer.Option(
+    colab_elapsed_seconds: float | None = typer.Option(
         None,
-        "--colab-connect-seconds",
+        "--colab-elapsed-seconds",
         min=0.0,
-        help="Manual Colab startup/runtime-connect seconds before Run all.",
-    ),
-    colab_upload_seconds: float | None = typer.Option(
-        None,
-        "--colab-upload-seconds",
-        min=0.0,
-        help="Optional manual override for manifest upload seconds (defaults to notebook timer).",
-    ),
-    colab_download_seconds: float | None = typer.Option(
-        None,
-        "--colab-download-seconds",
-        min=0.0,
-        help="Manual seconds for downloading the Colab results file.",
+        help="Continuous wall-clock seconds from Colab Connect through result download finishing.",
     ),
     timings_file: Path | None = typer.Option(
         None,
         "--timings-file",
         help="Optional JSON file produced by `dig pilot record-timings`.",
-    ),
-    clean: bool = typer.Option(
-        False,
-        "--clean",
-        help="Remove existing copy_a_local / copy_b_colab inside --work-dir before running.",
     ),
 ) -> None:
     """Run matched 500-track Copy A (local) vs Copy B (Colab import) benchmark and parity check."""
@@ -1968,9 +1939,9 @@ def pilot_compare(
         r_man = manifest.expanduser().resolve()
         r_res = results.expanduser().resolve()
         r_snap, s_sql, s_ldb = Container.pilot_resolve_storage(snapshot_dir)
-        r_work = work_dir.expanduser().resolve()
-        Container.pilot_refuse_live_paths(
-            r_man, r_res, r_work, label="benchmark path"
+        Container.pilot_refuse_live_paths(r_man, r_res, label="benchmark input")
+        r_work = Container.pilot_require_fresh_dir(
+            work_dir, snapshot_dir=r_snap, label="work directory"
         )
         return r_man, r_res, r_snap, s_sql, s_ldb, r_work
 
@@ -1983,25 +1954,23 @@ def pilot_compare(
         resolved_work,
     ) = _pilot_guard(_resolve)
 
-    connect_s = 0.0
-    upload_s: float | None = None
-    download_s = 0.0
+    elapsed_s: float | None = None
     if timings_file is not None:
-        resolved_timings = timings_file.expanduser().resolve()
-        Container.pilot_refuse_live_paths(resolved_timings, label="timings file")
+        resolved_timings = _pilot_guard(
+            lambda: (
+                Container.pilot_refuse_live_paths(
+                    timings_file.expanduser().resolve(), label="timings file"
+                )
+                or timings_file.expanduser().resolve()
+            )
+        )
         console.print(f"[dim]Timings file:[/] {resolved_timings}", soft_wrap=True)
         raw_t = json.loads(resolved_timings.read_text(encoding="utf-8"))
-        connect_s = float(raw_t.get("colab_connect_seconds", 0.0))
-        if raw_t.get("colab_upload_seconds") is not None:
-            upload_s = float(raw_t["colab_upload_seconds"])
-        download_s = float(raw_t.get("colab_download_seconds", 0.0))
+        if raw_t.get("colab_elapsed_seconds") is not None:
+            elapsed_s = float(raw_t["colab_elapsed_seconds"])
 
-    if colab_connect_seconds is not None:
-        connect_s = colab_connect_seconds
-    if colab_upload_seconds is not None:
-        upload_s = colab_upload_seconds
-    if colab_download_seconds is not None:
-        download_s = colab_download_seconds
+    if colab_elapsed_seconds is not None:
+        elapsed_s = colab_elapsed_seconds
 
     console.print(f"[dim]Manifest:[/]     {resolved_manifest}", soft_wrap=True)
     console.print(f"[dim]Results:[/]      {resolved_results}", soft_wrap=True)
@@ -2016,10 +1985,7 @@ def pilot_compare(
             results_path=resolved_results,
             snapshot_dir=resolved_snapshot,
             work_dir=resolved_work,
-            colab_connect_seconds=connect_s,
-            colab_upload_seconds=upload_s,
-            colab_download_seconds=download_s,
-            clean_work_dir=clean,
+            colab_elapsed_seconds=elapsed_s,
         )
         _print_compare_report(report)
 
@@ -2037,7 +2003,7 @@ def _print_compare_report(report: dict[str, Any]) -> None:
         ("Attempted", "attempted"),
         ("Failed", "failed"),
         ("Newly committed", "newly_committed"),
-        ("Locally searchable", "locally_searchable"),
+        ("Newly searchable", "newly_searchable"),
         ("Processing-only (s)", "processing_seconds"),
         ("Processing-only (tracks/min)", "processing_tracks_per_min"),
         ("End-to-end (s)", "e2e_seconds"),
@@ -2047,26 +2013,40 @@ def _print_compare_report(report: dict[str, Any]) -> None:
     console.print(t_table)
 
     bd = report["colab_timing_breakdown_seconds"]
-    bd_table = Table(title="Colab End-to-End Timing Breakdown (s)")
-    bd_table.add_column("Stage")
+    bd_table = Table(title="Colab End-to-End Timing (Summed Once)")
+    bd_table.add_column("Component")
     bd_table.add_column("Seconds", justify="right")
     for stage_key, label in (
-        ("colab_connect_manual", "1. Colab startup / connect (manual)"),
-        ("colab_setup_and_model_load", "2. Setup + CLAP model download/load"),
-        ("colab_manifest_upload", "3. Manifest upload"),
-        ("colab_processing", "4. Processing (500 previews)"),
-        ("colab_result_download_manual", "5. Result download (manual)"),
-        ("local_validate_and_import", "6. Local validate & import"),
-        ("local_search_verification", "7. Local search verification"),
+        ("colab_connect_to_download", "1. Colab Connect-to-download (continuous)"),
+        ("local_validate_and_import", "2. Local validate & import"),
+        ("local_search_verification", "3. Local search verification"),
         ("total_end_to_end", "Total End-to-End"),
     ):
         bd_table.add_row(label, f"{bd[stage_key]:.3f}")
     console.print(bd_table)
-    if not bd["manual_timings_supplied"]:
+    if not bd["manual_stopwatch_supplied"]:
         console.print(
-            "[yellow]Note:[/] Manual connect/download timings were 0.0s; pass "
-            "`--colab-connect-seconds` / `--colab-download-seconds` or `--timings-file` for full E2E."
+            "[yellow]Note:[/] No `--colab-elapsed-seconds` / `--timings-file` supplied; "
+            "component 1 used remote stage sum (setup + upload + processing) as diagnostic lower bound."
         )
+
+    diag = report["colab_stage_diagnostics_seconds"]
+    diag_table = Table(title="Colab Stage Diagnostics (Not Double-Counted)")
+    diag_table.add_column("Diagnostic")
+    diag_table.add_column("Seconds", justify="right")
+    for d_key, label in (
+        ("colab_setup_and_model_load", "Setup + CLAP model load"),
+        ("colab_manifest_upload_wait", "Manifest upload wait"),
+        ("colab_processing", "Worker processing (500 previews)"),
+        ("colab_embed_call", "CLAP embed calls"),
+    ):
+        diag_table.add_row(label, f"{diag[d_key]:.3f}")
+    if diag["untimed_connect_and_download_overhead"] is not None:
+        diag_table.add_row(
+            "Connect + download overhead (derived)",
+            f"{diag['untimed_connect_and_download_overhead']:.3f}",
+        )
+    console.print(diag_table)
 
     p = report["paired_comparison"]
     cos = p["embedding_cosine"]

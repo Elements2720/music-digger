@@ -173,7 +173,7 @@ def build_colab_notebook_dict(worker_source: str) -> dict[str, Any]:
                 "from google.colab import files",
                 "files.download(str(results_path))",
                 "print('Download triggered for digdeeper_colab_results.json.')",
-                "print('Record your manual Colab connect time and download finish time for `dig pilot compare`.')",
+                "print('Stop your continuous Connect-to-download stopwatch once download finishes, and pass it to `dig pilot record-timings` / `dig pilot compare`.')",
             ],
             cell_id="download_results",
         ),

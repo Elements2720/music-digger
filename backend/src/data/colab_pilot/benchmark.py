@@ -20,30 +20,25 @@ from domain.use_cases.dig_similar_tracks import DigSimilarTracks
 from domain.value_objects.audio_features import CamelotKey
 
 from .importer import import_results_to_catalog
-from .manifest import read_manifest
+from .manifest import ManifestRow, read_manifest
+from .results_format import validate_results_payload
 from .storage_guard import (
     build_isolated_settings,
-    is_within_dir,
     refuse_live_storage,
+    require_fresh_dir,
     resolve_explicit_storage_paths,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class ManualTimings:
-    """User-recorded manual timing overhead (seconds) for Colab E2E."""
+    """User-recorded continuous Connect-to-download stopwatch time (seconds)."""
 
-    colab_connect_seconds: float = 0.0
-    colab_upload_seconds: float | None = None
-    colab_download_seconds: float = 0.0
+    colab_elapsed_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        if self.colab_connect_seconds < 0:
-            raise ValueError("colab_connect_seconds must not be negative")
-        if self.colab_upload_seconds is not None and self.colab_upload_seconds < 0:
-            raise ValueError("colab_upload_seconds must not be negative")
-        if self.colab_download_seconds < 0:
-            raise ValueError("colab_download_seconds must not be negative")
+        if self.colab_elapsed_seconds is not None and self.colab_elapsed_seconds < 0:
+            raise ValueError("colab_elapsed_seconds must not be negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +56,7 @@ class SearchVerificationSummary:
 
 @dataclass(frozen=True, slots=True)
 class SideOutcomeSummary:
-    """Attempted, failed, committed, and locally searchable counts for one side."""
+    """Attempted, failed, committed, and newly searchable counts for one side."""
 
     label: str
     storage_dir: str
@@ -70,7 +65,7 @@ class SideOutcomeSummary:
     newly_committed: int
     embedded_before: int
     embedded_after: int
-    locally_searchable: int
+    newly_searchable: int
     processing_seconds: float
     processing_tracks_per_min: float
     e2e_seconds: float
@@ -90,6 +85,113 @@ def _copy_snapshot(snapshot_dir: Path, dest_dir: Path) -> None:
         if src_extra.is_file():
             shutil.copy2(src_extra, dest_dir / extra)
     shutil.copytree(snapshot_dir / "lancedb", dest_dir / "lancedb")
+
+
+async def _verify_snapshot_frozen_workload(
+    snapshot_dir: Path,
+    manifest_rows: Sequence[ManifestRow],
+) -> set[str]:
+    """Verify read-only that every manifest ID is still pending with the same preview URL."""
+    sqlite_path = snapshot_dir / "app.db"
+    lancedb_path = snapshot_dir / "lancedb"
+    if not sqlite_path.is_file():
+        raise FileNotFoundError(f"Snapshot SQLite database not found: {sqlite_path}")
+    if not lancedb_path.is_dir():
+        raise FileNotFoundError(f"Snapshot LanceDB directory not found: {lancedb_path}")
+
+    sqlite = SQLiteClient(
+        sqlite_path,
+        read_only=True,
+        initialize_schema=False,
+        required_tracks_columns=(
+            "id",
+            "preview_url",
+            "is_embedded",
+            "source",
+            "local_path",
+            "index_failures",
+        ),
+    )
+    vectors = LanceDBClient(
+        lancedb_path,
+        auto_index_on_upsert=False,
+        read_only=True,
+    )
+    manifest_ids = [row.track_id for row in manifest_rows]
+    expected_url_by_id = {row.track_id: row.preview_url for row in manifest_rows}
+
+    await sqlite.connect()
+    try:
+        rows_by_id: dict[str, Any] = {}
+        for start in range(0, len(manifest_ids), 500):
+            chunk = manifest_ids[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await sqlite.fetchall(
+                f"""
+                SELECT id, preview_url, is_embedded, source, local_path, index_failures
+                FROM tracks
+                WHERE id IN ({placeholders})
+                """,
+                tuple(chunk),
+            )
+            for row in rows:
+                rows_by_id[str(row["id"])] = row
+
+        missing = [tid for tid in manifest_ids if tid not in rows_by_id]
+        if missing:
+            raise ValueError(
+                f"Snapshot missing {len(missing)} manifest track ID(s): {', '.join(missing[:5])}"
+            )
+
+        not_pending: list[str] = []
+        url_mismatches: list[str] = []
+        non_eligible: list[str] = []
+        for tid in manifest_ids:
+            row = rows_by_id[tid]
+            if int(row["is_embedded"] or 0) != 0:
+                not_pending.append(tid)
+            if str(row["source"] or "") == "local" or str(row["local_path"] or "").strip():
+                non_eligible.append(f"{tid}(local)")
+            if int(row["index_failures"] or 0) >= 3:
+                non_eligible.append(f"{tid}(failures={row['index_failures']})")
+            snap_url = str(row["preview_url"] or "").strip()
+            if snap_url != expected_url_by_id[tid]:
+                url_mismatches.append(tid)
+
+        if not_pending:
+            raise ValueError(
+                f"Snapshot has {len(not_pending)} manifest track(s) already embedded (not pending): "
+                f"{', '.join(not_pending[:5])}"
+            )
+        if non_eligible:
+            raise ValueError(
+                f"Snapshot has {len(non_eligible)} manifest track(s) ineligible for local indexing: "
+                f"{', '.join(non_eligible[:5])}"
+            )
+        if url_mismatches:
+            raise ValueError(
+                f"Snapshot preview_url differs from frozen manifest for {len(url_mismatches)} track(s): "
+                f"{', '.join(url_mismatches[:5])}"
+            )
+
+        pre_searchable_ids: set[str] = set()
+        try:
+            await vectors.connect()
+        except FileNotFoundError:
+            return pre_searchable_ids
+        try:
+            existing_vecs = await vectors.get_vectors(manifest_ids)
+            if existing_vecs:
+                sample = ", ".join(sorted(existing_vecs)[:5])
+                raise ValueError(
+                    f"Snapshot LanceDB already contains vectors for {len(existing_vecs)} "
+                    f"manifest track(s): {sample}"
+                )
+        finally:
+            await vectors.close()
+        return pre_searchable_ids
+    finally:
+        await sqlite.close()
 
 
 async def _inspect_searchable_tracks(
@@ -353,7 +455,6 @@ async def run_matched_benchmark(
     snapshot_dir: Path,
     work_dir: Path,
     manual_timings: ManualTimings | None = None,
-    clean_work_dir: bool = False,
     local_container_factory: Any | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -365,36 +466,42 @@ async def run_matched_benchmark(
     resolved_snapshot, _, _ = resolve_explicit_storage_paths(
         snapshot_dir, repo_root=repo_root
     )
-    resolved_work = work_dir.expanduser().resolve()
     refuse_live_storage(
         resolved_manifest,
         resolved_results,
-        resolved_work,
         repo_root=repo_root,
-        label="benchmark path",
+        label="benchmark input",
     )
-    if is_within_dir(resolved_work, resolved_snapshot) or is_within_dir(
-        resolved_snapshot, resolved_work
-    ):
-        raise ValueError(
-            f"work_dir ({resolved_work}) must not overlap snapshot_dir ({resolved_snapshot})"
-        )
+    resolved_work = require_fresh_dir(
+        work_dir,
+        snapshot_dir=resolved_snapshot,
+        repo_root=repo_root,
+        label="work directory",
+    )
+
+    # 1. Validate frozen manifest + complete results file BEFORE touching snapshot/local indexer.
+    manifest_rows, manifest_sha256 = read_manifest(resolved_manifest)
+    manifest_ids = [row.track_id for row in manifest_rows]
+    if not resolved_results.is_file():
+        raise FileNotFoundError(f"Results file not found: {resolved_results}")
+    try:
+        raw_results = json.loads(resolved_results.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in results file {resolved_results}: {exc}") from exc
+
+    validate_results_payload(
+        raw_results,
+        expected_manifest_sha256=manifest_sha256,
+        expected_track_ids=manifest_ids,
+    )
+
+    # 2. Prove read-only that snapshot still has every manifest ID pending with exact preview URL.
+    pre_searchable_ids = await _verify_snapshot_frozen_workload(
+        resolved_snapshot, manifest_rows
+    )
 
     copy_a_dir = (resolved_work / "copy_a_local").resolve()
     copy_b_dir = (resolved_work / "copy_b_colab").resolve()
-    for copy_dir in (copy_a_dir, copy_b_dir):
-        if copy_dir.exists():
-            if not clean_work_dir:
-                raise FileExistsError(
-                    f"Destination copy already exists (pass --clean to replace): {copy_dir}"
-                )
-            shutil.rmtree(copy_dir)
-
-    manifest_rows, manifest_sha256 = read_manifest(resolved_manifest)
-    manifest_ids = [row.track_id for row in manifest_rows]
-
-    raw_results = json.loads(resolved_results.read_text(encoding="utf-8"))
-
     _copy_snapshot(resolved_snapshot, copy_a_dir)
     _copy_snapshot(resolved_snapshot, copy_b_dir)
 
@@ -429,7 +536,8 @@ async def run_matched_benchmark(
     searchable_a_ids, searchable_a_data = await _inspect_searchable_tracks(
         copy_a_dir, manifest_ids
     )
-    verify_a = await _verify_local_search(copy_a_dir, sorted(searchable_a_ids))
+    newly_searchable_a_ids = searchable_a_ids - pre_searchable_ids
+    verify_a = await _verify_local_search(copy_a_dir, sorted(newly_searchable_a_ids))
     newly_committed_a = max(0, embedded_after_a - embedded_before_a)
     local_e2e_s = local_proc_s + verify_a.elapsed_seconds
 
@@ -441,12 +549,12 @@ async def run_matched_benchmark(
         newly_committed=newly_committed_a,
         embedded_before=embedded_before_a,
         embedded_after=embedded_after_a,
-        locally_searchable=len(searchable_a_ids),
+        newly_searchable=len(newly_searchable_a_ids),
         processing_seconds=round(local_proc_s, 3),
         processing_tracks_per_min=round(newly_committed_a / (local_proc_s / 60.0), 2),
         e2e_seconds=round(local_e2e_s, 3),
         e2e_searchable_tracks_per_min=round(
-            len(searchable_a_ids) / (local_e2e_s / 60.0), 2
+            len(newly_searchable_a_ids) / (local_e2e_s / 60.0), 2
         ),
         search_verification=verify_a,
     )
@@ -468,29 +576,28 @@ async def run_matched_benchmark(
     searchable_b_ids, searchable_b_data = await _inspect_searchable_tracks(
         copy_b_dir, manifest_ids
     )
-    verify_b = await _verify_local_search(copy_b_dir, sorted(searchable_b_ids))
+    newly_searchable_b_ids = searchable_b_ids - pre_searchable_ids
+    verify_b = await _verify_local_search(copy_b_dir, sorted(newly_searchable_b_ids))
 
     timings_cfg = manual_timings or ManualTimings()
     rt_timings = raw_results.get("runtime", {}).get("timings", {})
     colab_setup_s = float(rt_timings.get("setup_and_model_load_seconds") or 0.0)
+    colab_upload_wait_s = float(rt_timings.get("upload_wait_seconds") or 0.0)
     colab_proc_s = max(1e-6, float(rt_timings.get("processing_seconds") or 0.0))
-    colab_upload_s = (
-        timings_cfg.colab_upload_seconds
-        if timings_cfg.colab_upload_seconds is not None
-        else float(rt_timings.get("upload_wait_seconds") or 0.0)
-    )
-    colab_connect_s = timings_cfg.colab_connect_seconds
-    colab_download_s = timings_cfg.colab_download_seconds
+    colab_embed_call_s = float(rt_timings.get("embed_call_seconds") or 0.0)
 
-    colab_e2e_s = max(
-        1e-6,
-        colab_connect_s
-        + colab_setup_s
-        + colab_upload_s
-        + colab_proc_s
-        + colab_download_s
-        + local_import_s
-        + verify_b.elapsed_seconds,
+    manual_supplied = timings_cfg.colab_elapsed_seconds is not None
+    if manual_supplied:
+        assert timings_cfg.colab_elapsed_seconds is not None
+        remote_e2e_s = float(timings_cfg.colab_elapsed_seconds)
+    else:
+        remote_e2e_s = colab_setup_s + colab_upload_wait_s + colab_proc_s
+
+    colab_e2e_s = max(1e-6, remote_e2e_s + local_import_s + verify_b.elapsed_seconds)
+    untimed_overhead_s = (
+        max(0.0, remote_e2e_s - (colab_setup_s + colab_upload_wait_s + colab_proc_s))
+        if manual_supplied
+        else None
     )
 
     summary_b = SideOutcomeSummary(
@@ -501,19 +608,19 @@ async def run_matched_benchmark(
         newly_committed=import_report.newly_committed,
         embedded_before=import_report.embedded_before,
         embedded_after=import_report.embedded_after,
-        locally_searchable=len(searchable_b_ids),
+        newly_searchable=len(newly_searchable_b_ids),
         processing_seconds=round(colab_proc_s, 3),
         processing_tracks_per_min=round(
             import_report.ok_outcomes / (colab_proc_s / 60.0), 2
         ),
         e2e_seconds=round(colab_e2e_s, 3),
         e2e_searchable_tracks_per_min=round(
-            len(searchable_b_ids) / (colab_e2e_s / 60.0), 2
+            len(newly_searchable_b_ids) / (colab_e2e_s / 60.0), 2
         ),
         search_verification=verify_b,
     )
 
-    common_ids = sorted(searchable_a_ids & searchable_b_ids)
+    common_ids = sorted(newly_searchable_a_ids & newly_searchable_b_ids)
     parity = _compare_paired_outputs(common_ids, searchable_a_data, searchable_b_data)
 
     report: dict[str, Any] = {
@@ -531,18 +638,19 @@ async def run_matched_benchmark(
             ),
         },
         "colab_timing_breakdown_seconds": {
-            "colab_connect_manual": round(colab_connect_s, 3),
-            "colab_setup_and_model_load": round(colab_setup_s, 3),
-            "colab_manifest_upload": round(colab_upload_s, 3),
-            "colab_processing": round(colab_proc_s, 3),
-            "colab_result_download_manual": round(colab_download_s, 3),
+            "colab_connect_to_download": round(remote_e2e_s, 3),
             "local_validate_and_import": round(local_import_s, 3),
             "local_search_verification": round(verify_b.elapsed_seconds, 3),
             "total_end_to_end": round(colab_e2e_s, 3),
-            "manual_timings_supplied": bool(
-                colab_connect_s > 0.0
-                or timings_cfg.colab_upload_seconds is not None
-                or colab_download_s > 0.0
+            "manual_stopwatch_supplied": manual_supplied,
+        },
+        "colab_stage_diagnostics_seconds": {
+            "colab_setup_and_model_load": round(colab_setup_s, 3),
+            "colab_manifest_upload_wait": round(colab_upload_wait_s, 3),
+            "colab_processing": round(colab_proc_s, 3),
+            "colab_embed_call": round(colab_embed_call_s, 3),
+            "untimed_connect_and_download_overhead": (
+                round(untimed_overhead_s, 3) if untimed_overhead_s is not None else None
             ),
         },
         "local_copy_a": asdict(summary_a),

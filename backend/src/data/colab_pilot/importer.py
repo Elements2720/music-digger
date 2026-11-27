@@ -32,7 +32,7 @@ class ImportReport:
     error_outcomes: int
     already_embedded: int
     newly_committed: int
-    failed_recorded: int
+    remote_failed_reported: int
     embedded_before: int
     embedded_after: int
 
@@ -127,7 +127,7 @@ async def import_results_to_catalog(
         error_outcomes = [o for o in validated.outcomes if o.status == "error"]
 
         to_upsert: list[Track] = []
-        to_mark_failed: list[str] = []
+        remote_failed_ids: list[str] = []
         already_embedded_count = 0
 
         for outcome in validated.outcomes:
@@ -137,7 +137,7 @@ async def import_results_to_catalog(
             if outcome.status == "ok":
                 to_upsert.append(_hydrate_track(by_id[outcome.track_id], outcome))
             else:
-                to_mark_failed.append(outcome.track_id)
+                remote_failed_ids.append(outcome.track_id)
 
         if not apply:
             return ImportReport(
@@ -153,7 +153,7 @@ async def import_results_to_catalog(
                 error_outcomes=len(error_outcomes),
                 already_embedded=already_embedded_count,
                 newly_committed=0,
-                failed_recorded=0,
+                remote_failed_reported=len(remote_failed_ids),
                 embedded_before=embedded_before,
                 embedded_after=embedded_before,
             )
@@ -162,11 +162,6 @@ async def import_results_to_catalog(
         for start in range(0, len(to_upsert), batch_size):
             chunk = to_upsert[start : start + batch_size]
             newly_committed += await repo.upsert_many(chunk)
-
-        failed_recorded = 0
-        for tid in to_mark_failed:
-            await repo.mark_index_failed(tid)
-            failed_recorded += 1
 
         if newly_committed > 0:
             await repo.ensure_vector_index(wait=False)
@@ -185,7 +180,7 @@ async def import_results_to_catalog(
             error_outcomes=len(error_outcomes),
             already_embedded=already_embedded_count,
             newly_committed=newly_committed,
-            failed_recorded=failed_recorded,
+            remote_failed_reported=len(remote_failed_ids),
             embedded_before=embedded_before,
             embedded_after=embedded_after,
         )

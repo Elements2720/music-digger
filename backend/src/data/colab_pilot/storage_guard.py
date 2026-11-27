@@ -1,7 +1,8 @@
-"""Explicit path resolution and live-storage refusal guards for the Colab pilot."""
+"""Explicit path resolution, fresh-dir checks, and live-storage refusal guards."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,8 +19,29 @@ def live_storage_dir(repo_root: Path | None = None) -> Path:
     return (root / "storage").resolve()
 
 
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True when ``path`` is a symlink or a Windows directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            return bool(is_junction(path))
+        except OSError:
+            return False
+    return False
+
+
+def _abs_path(path: Path) -> Path:
+    return Path(os.path.abspath(os.fspath(path.expanduser())))
+
+
 def is_within_dir(candidate: Path, protected_dir: Path) -> bool:
-    """Return True if ``candidate`` equals or is inside ``protected_dir``."""
+    """Return True if ``candidate`` equals or is inside ``protected_dir`` (resolved or lexical)."""
+    abs_candidate = _abs_path(candidate)
+    abs_protected = _abs_path(protected_dir)
+    if abs_candidate == abs_protected or abs_candidate.is_relative_to(abs_protected):
+        return True
     resolved_candidate = candidate.expanduser().resolve()
     resolved_protected = protected_dir.expanduser().resolve()
     return resolved_candidate == resolved_protected or resolved_candidate.is_relative_to(
@@ -35,11 +57,82 @@ def refuse_live_storage(
     """Reject any path targeting or nested inside live ``storage/``."""
     protected = live_storage_dir(repo_root)
     for raw_path in paths:
-        resolved = raw_path.expanduser().resolve()
-        if is_within_dir(resolved, protected):
+        if is_within_dir(raw_path, protected):
+            resolved = raw_path.expanduser().resolve()
             raise ValueError(
                 f"Refusing live storage {label}: {resolved} is inside protected {protected}"
             )
+
+
+def _has_catalog_ancestor(path: Path) -> Path | None:
+    """Return the nearest ancestor containing ``app.db`` or ``lancedb/``, if any."""
+    for candidate_root in (_abs_path(path).parent, path.expanduser().resolve().parent):
+        for anc in (candidate_root, *candidate_root.parents):
+            if (anc / "app.db").is_file() or (anc / "lancedb").is_dir():
+                return anc
+    return None
+
+
+def refuse_existing_or_protected_output(
+    output_path: Path,
+    *,
+    snapshot_dir: Path | None = None,
+    repo_root: Path | None = None,
+    label: str = "output",
+) -> Path:
+    """Ensure ``output_path`` does not exist, overwrite inputs, or write inside a snapshot/live storage."""
+    expanded = output_path.expanduser()
+    resolved = expanded.resolve()
+    refuse_live_storage(expanded, resolved, repo_root=repo_root, label=label)
+
+    if snapshot_dir is not None and is_within_dir(expanded, snapshot_dir):
+        raise ValueError(
+            f"Refusing to write {label} inside source snapshot {snapshot_dir.expanduser().resolve()}: {resolved}"
+        )
+
+    catalog_anc = _has_catalog_ancestor(expanded)
+    if catalog_anc is not None:
+        raise ValueError(
+            f"Refusing to write {label} inside catalog/snapshot directory {catalog_anc}: {resolved}"
+        )
+
+    if is_reparse_or_symlink(expanded) or expanded.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite existing {label}: {resolved}"
+        )
+    return resolved
+
+
+def require_fresh_dir(
+    work_dir: Path,
+    *,
+    snapshot_dir: Path | None = None,
+    repo_root: Path | None = None,
+    label: str = "work directory",
+) -> Path:
+    """Require ``work_dir`` to be brand-new (never an existing dir, symlink, or junction)."""
+    expanded = work_dir.expanduser()
+    resolved = expanded.resolve()
+    refuse_live_storage(expanded, resolved, repo_root=repo_root, label=label)
+
+    if is_reparse_or_symlink(expanded) or expanded.exists():
+        raise FileExistsError(
+            f"{label.capitalize()} already exists; provide a fresh path: {_abs_path(expanded)}"
+        )
+
+    if snapshot_dir is not None and (
+        is_within_dir(expanded, snapshot_dir) or is_within_dir(snapshot_dir, expanded)
+    ):
+        raise ValueError(
+            f"{label} ({resolved}) must not overlap snapshot_dir ({snapshot_dir.expanduser().resolve()})"
+        )
+
+    catalog_anc = _has_catalog_ancestor(expanded)
+    if catalog_anc is not None:
+        raise ValueError(
+            f"{label} must not live inside catalog/snapshot directory {catalog_anc}: {resolved}"
+        )
+    return resolved
 
 
 def resolve_explicit_storage_paths(
@@ -87,8 +180,11 @@ def build_isolated_settings(
 __all__ = [
     "DEFAULT_REPO_ROOT",
     "build_isolated_settings",
+    "is_reparse_or_symlink",
     "is_within_dir",
     "live_storage_dir",
+    "refuse_existing_or_protected_output",
     "refuse_live_storage",
+    "require_fresh_dir",
     "resolve_explicit_storage_paths",
 ]

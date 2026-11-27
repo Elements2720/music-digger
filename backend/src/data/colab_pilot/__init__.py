@@ -28,7 +28,9 @@ from .results_format import (
 from .storage_guard import (
     build_isolated_settings,
     live_storage_dir,
+    refuse_existing_or_protected_output,
     refuse_live_storage,
+    require_fresh_dir,
     resolve_explicit_storage_paths,
 )
 
@@ -53,7 +55,9 @@ __all__ = [
     "is_public_https_preview_url",
     "live_storage_dir",
     "read_manifest",
+    "refuse_existing_or_protected_output",
     "refuse_live_storage",
+    "require_fresh_dir",
     "resolve_explicit_storage_paths",
     "run_matched_benchmark",
     "validate_results_payload",

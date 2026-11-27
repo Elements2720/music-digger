@@ -632,6 +632,32 @@ class Container:
         refuse_live_storage(*paths, label=label)
 
     @staticmethod
+    def pilot_refuse_protected_output(
+        output_path: Path,
+        *,
+        snapshot_dir: Path | None = None,
+        label: str = "output",
+    ) -> Path:
+        """Reject outputs that would overwrite inputs or write inside a snapshot/live storage."""
+        from data.colab_pilot.storage_guard import refuse_existing_or_protected_output
+
+        return refuse_existing_or_protected_output(
+            output_path, snapshot_dir=snapshot_dir, label=label
+        )
+
+    @staticmethod
+    def pilot_require_fresh_dir(
+        work_dir: Path,
+        *,
+        snapshot_dir: Path | None = None,
+        label: str = "work directory",
+    ) -> Path:
+        """Require a brand-new work directory (never an existing dir, symlink, or junction)."""
+        from data.colab_pilot.storage_guard import require_fresh_dir
+
+        return require_fresh_dir(work_dir, snapshot_dir=snapshot_dir, label=label)
+
+    @staticmethod
     async def pilot_export_manifest(
         *,
         snapshot_dir: Path,
@@ -678,24 +704,16 @@ class Container:
         results_path: Path,
         snapshot_dir: Path,
         work_dir: Path,
-        colab_connect_seconds: float = 0.0,
-        colab_upload_seconds: float | None = None,
-        colab_download_seconds: float = 0.0,
-        clean_work_dir: bool = False,
+        colab_elapsed_seconds: float | None = None,
     ) -> dict[str, object]:
         """Run matched Copy A (local) vs Copy B (Colab import) benchmark and comparison."""
         from data.colab_pilot.benchmark import ManualTimings, run_matched_benchmark
 
-        timings = ManualTimings(
-            colab_connect_seconds=colab_connect_seconds,
-            colab_upload_seconds=colab_upload_seconds,
-            colab_download_seconds=colab_download_seconds,
-        )
+        timings = ManualTimings(colab_elapsed_seconds=colab_elapsed_seconds)
         return await run_matched_benchmark(
             manifest_path=manifest_path,
             results_path=results_path,
             snapshot_dir=snapshot_dir,
             work_dir=work_dir,
             manual_timings=timings,
-            clean_work_dir=clean_work_dir,
         )

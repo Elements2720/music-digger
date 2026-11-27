@@ -8,7 +8,10 @@ from pathlib import Path
 from data.datasources.local.sqlite_client import SQLiteClient
 
 from .manifest import ManifestRow, is_public_https_preview_url, write_manifest
-from .storage_guard import refuse_live_storage, resolve_explicit_storage_paths
+from .storage_guard import (
+    refuse_existing_or_protected_output,
+    resolve_explicit_storage_paths,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,8 +49,12 @@ async def export_manifest_from_snapshot(
     resolved_snapshot, sqlite_path, _ = resolve_explicit_storage_paths(
         snapshot_dir, repo_root=repo_root
     )
-    resolved_output = output_path.expanduser().resolve()
-    refuse_live_storage(resolved_output, repo_root=repo_root, label="manifest output")
+    resolved_output = refuse_existing_or_protected_output(
+        output_path,
+        snapshot_dir=resolved_snapshot,
+        repo_root=repo_root,
+        label="manifest output",
+    )
 
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"Snapshot SQLite database not found: {sqlite_path}")

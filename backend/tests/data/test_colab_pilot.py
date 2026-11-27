@@ -365,26 +365,25 @@ async def test_export_worker_import_end_to_end_and_idempotency(tmp_path: Path) -
     assert dry_report.newly_committed == 0
     assert hashlib.sha256((target_dir / "app.db").read_bytes()).hexdigest() == before_target_sha
 
-    # Apply import.
-    apply_report = await import_results_to_catalog(
-        manifest_path, results_path, target_dir, apply=True
-    )
-    assert apply_report.dry_run is False
-    assert apply_report.newly_committed == 3
-    assert apply_report.failed_recorded == 1
-    assert apply_report.embedded_before == 1
-    assert apply_report.embedded_after == 4
+    # Apply import 3 times: failed preview must stay idempotent with index_failures == 0.
+    for pass_idx in range(1, 4):
+        report = await import_results_to_catalog(
+            manifest_path, results_path, target_dir, apply=True
+        )
+        assert report.dry_run is False
+        assert report.remote_failed_reported == 1
+        if pass_idx == 1:
+            assert report.newly_committed == 3
+            assert report.already_embedded == 0
+            assert report.embedded_before == 1
+            assert report.embedded_after == 4
+        else:
+            assert report.newly_committed == 0
+            assert report.already_embedded == 3
+            assert report.embedded_before == 4
+            assert report.embedded_after == 4
 
-    # Repeat import of same valid results must add zero tracks.
-    repeat_report = await import_results_to_catalog(
-        manifest_path, results_path, target_dir, apply=True
-    )
-    assert repeat_report.newly_committed == 0
-    assert repeat_report.already_embedded == 3
-    assert repeat_report.embedded_before == 4
-    assert repeat_report.embedded_after == 4
-
-    # Verify metadata & retryable failure count preserved in SQLite.
+    # Verify metadata & retry budget preserved in SQLite (index_failures stayed 0).
     conn = sqlite3.connect(target_dir / "app.db")
     try:
         row_101 = conn.execute(
@@ -394,7 +393,7 @@ async def test_export_worker_import_end_to_end_and_idempotency(tmp_path: Path) -
         row_104 = conn.execute(
             "SELECT is_embedded, index_failures FROM tracks WHERE id = 'itunes:104_dead'"
         ).fetchone()
-        assert row_104[0] == 0 and row_104[1] >= 1
+        assert row_104 == (0, 0)
     finally:
         conn.close()
 
@@ -585,11 +584,7 @@ async def test_matched_benchmark_offline(tmp_path: Path) -> None:
         results_path=results_path,
         snapshot_dir=snapshot_dir,
         work_dir=work_dir,
-        manual_timings=ManualTimings(
-            colab_connect_seconds=12.0,
-            colab_upload_seconds=3.0,
-            colab_download_seconds=2.5,
-        ),
+        manual_timings=ManualTimings(colab_elapsed_seconds=50.0),
         local_container_factory=_FakeLocalContainer,
     )
 
@@ -598,11 +593,23 @@ async def test_matched_benchmark_offline(tmp_path: Path) -> None:
     assert report["local_copy_a"]["attempted"] == 4
     assert report["local_copy_a"]["failed"] == 1
     assert report["local_copy_a"]["newly_committed"] == 3
-    assert report["local_copy_a"]["locally_searchable"] == 3
+    assert report["local_copy_a"]["newly_searchable"] == 3
     assert report["colab_copy_b"]["attempted"] == 4
     assert report["colab_copy_b"]["failed"] == 1
     assert report["colab_copy_b"]["newly_committed"] == 3
-    assert report["colab_copy_b"]["locally_searchable"] == 3
+    assert report["colab_copy_b"]["newly_searchable"] == 3
+
+    bd = report["colab_timing_breakdown_seconds"]
+    assert bd["manual_stopwatch_supplied"] is True
+    assert bd["colab_connect_to_download"] == 50.0
+    assert bd["total_end_to_end"] == pytest.approx(
+        50.0 + bd["local_validate_and_import"] + bd["local_search_verification"],
+        abs=0.01,
+    )
+    diag = report["colab_stage_diagnostics_seconds"]
+    assert "colab_processing" in diag
+    assert "colab_setup_and_model_load" in diag
+    assert diag["untimed_connect_and_download_overhead"] is not None
 
     sv_b = report["colab_copy_b"]["search_verification"]
     assert sv_b["similarity_hits"] >= 1
@@ -613,8 +620,139 @@ async def test_matched_benchmark_offline(tmp_path: Path) -> None:
     assert parity["embedding_cosine"]["min"] >= 0.9999
     assert parity["bpm"]["max_abs_diff"] == 0.0
     assert parity["camelot_key"]["exact_agreement_pct"] == 100.0
-    assert report["colab_timing_breakdown_seconds"]["manual_timings_supplied"] is True
     assert Path(report["report_path"]).is_file()
+
+
+async def test_compare_rejects_junction_existing_work_dir_and_stale_snapshot_before_local_indexer(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    snapshot_dir = tmp_path / "snapshot_base"
+    await _seed_synthetic_snapshot(snapshot_dir)
+    base_sha = hashlib.sha256((snapshot_dir / "app.db").read_bytes()).hexdigest()
+
+    manifest_path = tmp_path / "manifest.jsonl"
+    await export_manifest_from_snapshot(snapshot_dir, manifest_path, limit=4)
+
+    # Export must refuse writing inside snapshot_dir or overwriting an existing file.
+    with pytest.raises(ValueError, match="snapshot"):
+        await export_manifest_from_snapshot(
+            snapshot_dir, snapshot_dir / "manifest.jsonl", limit=4
+        )
+    with pytest.raises(FileExistsError, match="overwrite"):
+        await export_manifest_from_snapshot(snapshot_dir, manifest_path, limit=4)
+
+    pcm = _click_plus_chord_pcm(bpm=124.0, seconds=12.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "104_dead" in request.url.path:
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, content=b"ok")
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm
+
+    results_path = tmp_path / "results.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        valid_payload = await run_worker(
+            manifest_path=manifest_path,
+            output_path=results_path,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+        )
+
+    local_called = False
+
+    def fail_if_local_called(settings: Settings) -> Any:
+        nonlocal local_called
+        local_called = True
+        raise AssertionError("Local indexer must not start when preflight fails")
+
+    # 1. Existing work_dir containing a Windows junction to snapshot_dir must be rejected intact.
+    junction_parent = tmp_path / "work_with_junction"
+    junction_parent.mkdir()
+    junction_child = junction_parent / "copy_a_local"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_child), str(snapshot_dir)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        junction_child.symlink_to(snapshot_dir, target_is_directory=True)
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        await run_matched_benchmark(
+            manifest_path=manifest_path,
+            results_path=results_path,
+            snapshot_dir=snapshot_dir,
+            work_dir=junction_parent,
+            local_container_factory=fail_if_local_called,
+        )
+    assert not local_called
+    assert hashlib.sha256((snapshot_dir / "app.db").read_bytes()).hexdigest() == base_sha
+
+    # 2. Invalid results file must fail BEFORE starting local indexer.
+    bad_results = tmp_path / "bad_results.json"
+    mutated = copy.deepcopy(valid_payload)
+    mutated["manifest_sha256"] = "f" * 64
+    bad_results.write_text(json.dumps(mutated), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256"):
+        await run_matched_benchmark(
+            manifest_path=manifest_path,
+            results_path=bad_results,
+            snapshot_dir=snapshot_dir,
+            work_dir=tmp_path / "fresh_1",
+            local_container_factory=fail_if_local_called,
+        )
+    assert not local_called
+
+    # 3. Mutated snapshot (URL changed or track no longer pending) must fail BEFORE local indexer.
+    snap_url_drift = tmp_path / "snap_url_drift"
+    shutil.copytree(snapshot_dir, snap_url_drift)
+    conn = sqlite3.connect(snap_url_drift / "app.db")
+    try:
+        conn.execute(
+            "UPDATE tracks SET preview_url = 'https://example.com/other.m4a' WHERE id = 'itunes:101'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError, match="preview_url differs"):
+        await run_matched_benchmark(
+            manifest_path=manifest_path,
+            results_path=results_path,
+            snapshot_dir=snap_url_drift,
+            work_dir=tmp_path / "fresh_2",
+            local_container_factory=fail_if_local_called,
+        )
+    assert not local_called
+
+    snap_not_pending = tmp_path / "snap_not_pending"
+    shutil.copytree(snapshot_dir, snap_not_pending)
+    conn = sqlite3.connect(snap_not_pending / "app.db")
+    try:
+        conn.execute("UPDATE tracks SET is_embedded = 1 WHERE id = 'itunes:101'")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(ValueError, match="not pending"):
+        await run_matched_benchmark(
+            manifest_path=manifest_path,
+            results_path=results_path,
+            snapshot_dir=snap_not_pending,
+            work_dir=tmp_path / "fresh_3",
+            local_container_factory=fail_if_local_called,
+        )
+    assert not local_called
 
 
 def test_build_isolated_settings_beats_decoy_dotenv(

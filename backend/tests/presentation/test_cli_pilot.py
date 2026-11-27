@@ -249,10 +249,31 @@ def test_cli_pilot_explicit_temp_target_beats_decoy_env_and_dry_run_default(
 
 
 def test_cli_pilot_requires_explicit_paths_and_records_timings(tmp_path: Path) -> None:
+    import asyncio
+
     runner = CliRunner()
     for args in (["pilot", "export"], ["pilot", "import"], ["pilot", "compare"]):
         res = runner.invoke(app, args)
         assert res.exit_code != 0
+
+    # `compare --clean` must no longer exist.
+    res_clean = runner.invoke(
+        app,
+        [
+            "pilot",
+            "compare",
+            "--manifest",
+            str(tmp_path / "m.jsonl"),
+            "--results",
+            str(tmp_path / "r.json"),
+            "--snapshot-dir",
+            str(tmp_path / "s"),
+            "--work-dir",
+            str(tmp_path / "w"),
+            "--clean",
+        ],
+    )
+    assert res_clean.exit_code != 0
 
     timings_path = tmp_path / "manual_timings.json"
     res_t = runner.invoke(
@@ -262,15 +283,59 @@ def test_cli_pilot_requires_explicit_paths_and_records_timings(tmp_path: Path) -
             "record-timings",
             "--output",
             str(timings_path),
-            "--connect-seconds",
-            "14.5",
-            "--download-seconds",
-            "3.2",
+            "--colab-elapsed-seconds",
+            "95.4",
         ],
     )
     assert res_t.exit_code == 0, res_t.output
     saved = json.loads(timings_path.read_text(encoding="utf-8"))
-    assert saved == {
-        "colab_connect_seconds": 14.5,
-        "colab_download_seconds": 3.2,
+    assert saved == {"colab_elapsed_seconds": 95.4}
+
+    # record-timings must refuse overwriting an existing file or writing inside a snapshot.
+    res_overwrite = runner.invoke(
+        app,
+        [
+            "pilot",
+            "record-timings",
+            "--output",
+            str(timings_path),
+            "--colab-elapsed-seconds",
+            "10.0",
+        ],
+    )
+    assert res_overwrite.exit_code != 0
+    assert json.loads(timings_path.read_text(encoding="utf-8")) == {
+        "colab_elapsed_seconds": 95.4
     }
+
+    snap_dir = tmp_path / "snap_guard"
+    asyncio.run(_seed_cli_catalog(snap_dir))
+    res_in_snap = runner.invoke(
+        app,
+        [
+            "pilot",
+            "record-timings",
+            "--output",
+            str(snap_dir / "timings.json"),
+            "--colab-elapsed-seconds",
+            "10.0",
+        ],
+    )
+    assert res_in_snap.exit_code != 0
+    assert not (snap_dir / "timings.json").exists()
+
+    res_exp_in_snap = runner.invoke(
+        app,
+        [
+            "pilot",
+            "export",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--output",
+            str(snap_dir / "manifest.jsonl"),
+            "--limit",
+            "2",
+        ],
+    )
+    assert res_exp_in_snap.exit_code != 0
+    assert not (snap_dir / "manifest.jsonl").exists()
