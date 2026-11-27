@@ -58,6 +58,7 @@ async def test_decode_url_success_pipes_payload_through_ffmpeg() -> None:
     assert args[args.index("-ar") + 1] == "48000"
     assert args[args.index("-ac") + 1] == "1"
     assert args[args.index("-f") + 1] == "f32le"
+    assert args[args.index("-threads") + 1] == "1"
 
 
 async def test_decode_from_memory_source() -> None:
@@ -299,3 +300,68 @@ async def test_set_concurrency_swaps_the_bound_and_validates() -> None:
         decoder.set_concurrency(0)
     with pytest.raises(TypeError):
         decoder.set_concurrency(True)  # type: ignore[arg-type]
+
+
+async def test_run_ffmpeg_cancellation_kills_and_reaps_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an in-flight decode must terminate and await the child ffmpeg process."""
+    started = asyncio.Event()
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            pass
+
+        async def read(self) -> bytes:
+            await asyncio.sleep(10)
+            return b""
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.stdin = FakePipe()
+            self.stdout = FakePipe()
+            self.stderr = FakePipe()
+            self.returncode: int | None = None
+            self.killed = False
+            self.waited = False
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.waited = True
+            if not self.killed:
+                await asyncio.sleep(10)
+            return self.returncode if self.returncode is not None else -9
+
+    proc = FakeProcess()
+
+    async def fake_exec(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        started.set()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    decoder = FFmpegAudioDecoder()
+    task = asyncio.create_task(decoder._run_ffmpeg("ffmpeg", ["-i", "pipe:0"], FAKE_PREVIEW))
+    await started.wait()
+    await asyncio.sleep(0.01)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert proc.killed is True
+    assert proc.waited is True

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -37,6 +38,21 @@ from domain.value_objects.audio_features import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def configure_analysis_worker_process() -> None:
+    """Pin BLAS/OpenMP threads inside a worker process to avoid oversubscription."""
+    for name in _THREAD_ENV_VARS:
+        os.environ[name] = "1"
+
 
 #: Fold band for raw tempo estimates (see module docstring).
 TEMPO_FOLD_LOW = 70.0
@@ -368,5 +384,6 @@ __all__ = [
     "TEMPO_FOLD_LOW",
     "LibrosaFeatureExtractor",
     "analyze_pcm",
+    "configure_analysis_worker_process",
     "fold_tempo",
 ]

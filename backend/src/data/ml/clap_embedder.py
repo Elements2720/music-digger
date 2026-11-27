@@ -30,8 +30,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Sequence
-from typing import Any
+import time
+from collections.abc import Callable, Sequence
+from typing import Any, Literal
 
 from domain.entities.track import AudioBuffer
 from domain.interfaces.audio_engine import IAudioEmbedder
@@ -46,39 +47,61 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_CLAP_MODEL_ID = "laion/clap-htsat-unfused"
 CLAP_EMBEDDING_DIMENSION = 512
 CLAP_SAMPLE_RATE = 48_000
-MAX_BATCH_SIZE = 48
+DEFAULT_AUTO_START_WINDOWS = 24
+_AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
 #: The model's native input length (``max_length_s=10`` at 48 kHz). Longer
 #: audio is split into deterministic non-overlapping windows of this size.
 MAX_WINDOW_SAMPLES = 480_000
 
 
+def _validate_window_batch_size(value: Any) -> int | Literal["auto"]:
+    if isinstance(value, str):
+        if value == "auto":
+            return "auto"
+        raise TypeError("batch_size must be an int or 'auto'")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("batch_size must be an int or 'auto'")
+    if value < 1:
+        raise ValueError("batch_size must be at least 1")
+    return value
+
+
 class ClapAudioEmbedder(IAudioEmbedder):
-    """Bounded, FP16, L2-normalized CLAP audio embedder."""
+    """FP16, L2-normalized CLAP audio embedder with Auto & manual window batching."""
 
     def __init__(
         self,
         *,
         model_id: str = DEFAULT_CLAP_MODEL_ID,
         device: str = "cuda",
-        batch_size: int = 16,
+        batch_size: int | Literal["auto"] = "auto",
         embedding_dimension: int = CLAP_EMBEDDING_DIMENSION,
         model_factory: Any | None = None,
         cuda_available: bool | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        if batch_size < 1:
-            raise ValueError("batch_size must be at least 1")
         self._model_id = model_id
         self._requested_device = device
-        self._batch_size = min(batch_size, MAX_BATCH_SIZE)
+        self._batch_size: int | Literal["auto"] = _validate_window_batch_size(batch_size)
         self._embedding_dimension = embedding_dimension
         self._model_factory = model_factory
         # Test seam: None defers to torch.cuda.is_available() at load time.
         self._cuda_available = cuda_available
+        self._clock: Callable[[], float] = clock or time.monotonic
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
         self._torch: Any | None = None
         self._model: Any | None = None
         self._processor: Any | None = None
         self._device: Any | None = None
+
+        self._auto_window_size: int = DEFAULT_AUTO_START_WINDOWS
+        self._best_window_throughput: float = 0.0
+        self._auto_ceiling_locked: bool = False
+        self._working_window_cap: int | None = None
+        self._oom_retries: int = 0
+        self._cpu_fallbacks: int = 0
+        self._window_batch_sizes: list[int] = []
 
     # ------------------------------------------------------------- properties
 
@@ -98,23 +121,58 @@ class ClapAudioEmbedder(IAudioEmbedder):
         return self._device
 
     @property
-    def batch_size(self) -> int:
-        """Configured micro-batch size, clamped to :data:`MAX_BATCH_SIZE`."""
+    def batch_size(self) -> int | Literal["auto"]:
+        """Configured window batch size (``'auto'`` or positive integer windows)."""
         return self._batch_size
 
     @batch_size.setter
-    def batch_size(self, value: int) -> None:
-        """Adjust the micro-batch size at runtime (turbo mode).
+    def batch_size(self, value: int | Literal["auto"]) -> None:
+        """Set manual window batch size or ``'auto'`` without blanket clamping."""
+        validated = _validate_window_batch_size(value)
+        with self._infer_lock:
+            self._batch_size = validated
+            self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
+            self._best_window_throughput = 0.0
+            self._auto_ceiling_locked = False
+            self._working_window_cap = None
 
-        Raises ``TypeError``/``ValueError`` for invalid input and clamps larger
-        values to :data:`MAX_BATCH_SIZE` so a job can never exceed the VRAM
-        budget this class was designed around.
-        """
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise TypeError("batch_size must be an int")
-        if value < 1:
-            raise ValueError("batch_size must be at least 1")
-        self._batch_size = min(value, MAX_BATCH_SIZE)
+    @property
+    def window_batch_size(self) -> int | Literal["auto"]:
+        """Alias for ``batch_size`` clarifying 10-second audio window units."""
+        return self._batch_size
+
+    def reset_run_stats(self) -> None:
+        """Reset per-run OOM cap, Auto tuning counters, and recorded window batches."""
+        with self._infer_lock:
+            self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
+            self._best_window_throughput = 0.0
+            self._auto_ceiling_locked = False
+            self._working_window_cap = None
+            self._oom_retries = 0
+            self._cpu_fallbacks = 0
+            self._window_batch_sizes.clear()
+
+    def inference_stats(self) -> dict[str, Any]:
+        """Return runtime inference metrics without loading the model."""
+        with self._infer_lock:
+            return {
+                "batch_size": self._batch_size,
+                "auto_window_size": self._auto_window_size,
+                "effective_window_cap": self._working_window_cap,
+                "oom_retries": self._oom_retries,
+                "cpu_fallbacks": self._cpu_fallbacks,
+                "resolved_device_type": getattr(self._device, "type", None),
+                "window_batch_sizes": tuple(self._window_batch_sizes),
+            }
+
+    def release_cache(self) -> None:
+        """Release cached CUDA blocks explicitly on teardown."""
+        with self._infer_lock:
+            if (
+                self._torch is not None
+                and getattr(self._device, "type", None) == "cuda"
+            ):
+                self._torch.cuda.empty_cache()
 
     # ----------------------------------------------------------------- public
 
@@ -122,43 +180,97 @@ class ClapAudioEmbedder(IAudioEmbedder):
         """Embed one audio window."""
         return self.embed_batch([audio])[0]
 
-    def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
-        """Embed a batch, averaging deterministic 10 s windows per track.
+    def _next_auto_window_step(self, current: int, cap: int | None) -> int | None:
+        for step in _AUTO_WINDOW_SCHEDULE:
+            if step > current and (cap is None or step <= cap):
+                return step
+        return None
 
-        The checkpoint uses ``truncation="rand_trunc"`` (a random 10 s crop of
-        longer audio), so a raw 30 s preview would embed a *random* third of
-        the music — different on every run. Instead, audio longer than 10 s is
-        sliced into non-overlapping 10 s windows (30 s → exactly 3), embedded
-        in FP16 micro-batches, and the per-track window embeddings are averaged
-        and re-normalized. Same audio in, same vector out.
-        """
+    def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+        """Embed a batch, averaging deterministic 10 s windows per track."""
         if not audios:
             return ()
-        torch, model, processor, device = self._ensure_loaded()
-        import numpy as np
 
-        waveforms = [
-            np.frombuffer(audio.pcm_bytes, dtype=np.float32) for audio in audios
-        ]
-        sample_rates = {audio.sample_rate for audio in audios}
-        if len(sample_rates) > 1:
-            raise EmbeddingError(
-                f"batch mixes sample rates {sorted(sample_rates)}; resample first"
-            )
-        sample_rate = sample_rates.pop()
+        with self._infer_lock:
+            torch, model, processor, device = self._ensure_loaded()
+            import numpy as np
 
-        windows, window_counts = self._split_into_windows(waveforms)
+            waveforms = [
+                np.frombuffer(audio.pcm_bytes, dtype=np.float32) for audio in audios
+            ]
+            sample_rates = {audio.sample_rate for audio in audios}
+            if len(sample_rates) > 1:
+                raise EmbeddingError(
+                    f"batch mixes sample rates {sorted(sample_rates)}; resample first"
+                )
+            sample_rate = sample_rates.pop()
 
-        window_vectors: list[EmbeddingVector] = []
-        with torch.inference_mode():
-            for start in range(0, len(windows), self._batch_size):
-                chunk = windows[start : start + self._batch_size]
-                window_vectors.extend(
-                    self._embed_chunk_backoff(
+            windows, window_counts = self._split_into_windows(waveforms)
+            window_vectors: list[EmbeddingVector] = []
+            cursor = 0
+
+            with torch.inference_mode():
+                while cursor < len(windows):
+                    remaining = len(windows) - cursor
+                    cap = self._working_window_cap
+                    if isinstance(self._batch_size, int):
+                        target = (
+                            min(self._batch_size, cap)
+                            if cap is not None
+                            else self._batch_size
+                        )
+                    else:
+                        base = (
+                            min(self._auto_window_size, cap)
+                            if cap is not None
+                            else self._auto_window_size
+                        )
+                        target = base
+                        if (
+                            not self._auto_ceiling_locked
+                            and self._best_window_throughput > 0.0
+                        ):
+                            next_step = self._next_auto_window_step(base, cap)
+                            if next_step is not None and remaining >= next_step:
+                                target = next_step
+
+                    chunk_len = max(1, min(target, remaining))
+                    chunk = windows[cursor : cursor + chunk_len]
+                    oom_before = self._oom_retries
+                    device_before = self._device
+                    t0 = self._clock()
+                    chunk_vecs = self._embed_chunk_backoff(
                         torch, model, processor, device, chunk, sample_rate
                     )
-                )
-        return self._average_windows(window_vectors, window_counts)
+                    t1 = self._clock()
+                    device = self._device
+                    window_vectors.extend(chunk_vecs)
+                    cursor += chunk_len
+
+                    if (
+                        self._batch_size == "auto"
+                        and self._oom_retries == oom_before
+                        and getattr(device_before, "type", "cpu")
+                        == getattr(self._device, "type", "cpu")
+                    ):
+                        elapsed = max(t1 - t0, 1e-6)
+                        throughput = len(chunk) / elapsed
+                        if chunk_len > self._auto_window_size:
+                            if (
+                                self._best_window_throughput <= 0.0
+                                or throughput >= self._best_window_throughput * 1.02
+                            ):
+                                self._auto_window_size = chunk_len
+                                self._best_window_throughput = throughput
+                            else:
+                                self._auto_ceiling_locked = True
+                        elif (
+                            chunk_len == self._auto_window_size
+                            and throughput > self._best_window_throughput
+                        ):
+                            self._best_window_throughput = throughput
+
+            return self._average_windows(window_vectors, window_counts)
 
     @staticmethod
     def _split_into_windows(
@@ -280,26 +392,48 @@ class ClapAudioEmbedder(IAudioEmbedder):
         chunk: Sequence[Any],
         sample_rate: int,
     ) -> list[EmbeddingVector]:
-        """Embed one chunk, halving it on CUDA OOM until it fits (floor 8)."""
+        """Embed one chunk, halving on CUDA OOM and latching the working cap."""
+        active_device = self._device or device
         try:
             return self._embed_chunk(
-                torch, model, processor, device, chunk, sample_rate
+                torch, model, processor, active_device, chunk, sample_rate
             )
         except torch.cuda.OutOfMemoryError:
+            self._oom_retries += 1
             torch.cuda.empty_cache()
-            if len(chunk) <= 8:
+            self._auto_ceiling_locked = True
+            if len(chunk) <= 1:
+                if getattr(active_device, "type", "cpu") == "cuda":
+                    LOGGER.warning(
+                        "CUDA OOM at 1-window floor; falling back to CPU for remainder of run"
+                    )
+                    cpu_device = torch.device("cpu")
+                    model.to(cpu_device)
+                    self._device = cpu_device
+                    self._cpu_fallbacks += 1
+                    return self._embed_chunk(
+                        torch, model, processor, cpu_device, chunk, sample_rate
+                    )
                 raise
+
             midpoint = len(chunk) // 2
+            self._working_window_cap = (
+                midpoint
+                if self._working_window_cap is None
+                else min(self._working_window_cap, midpoint)
+            )
+            self._auto_window_size = min(self._auto_window_size, self._working_window_cap)
             LOGGER.warning(
-                "CUDA OOM at batch %d; retrying as %d + %d",
+                "CUDA OOM at %d windows; retrying same slice as %d + %d (cap=%d)",
                 len(chunk),
                 midpoint,
                 len(chunk) - midpoint,
+                self._working_window_cap,
             )
             return self._embed_chunk_backoff(
-                torch, model, processor, device, chunk[:midpoint], sample_rate
+                torch, model, processor, active_device, chunk[:midpoint], sample_rate
             ) + self._embed_chunk_backoff(
-                torch, model, processor, device, chunk[midpoint:], sample_rate
+                torch, model, processor, active_device, chunk[midpoint:], sample_rate
             )
 
     def _embed_chunk(
@@ -314,7 +448,6 @@ class ClapAudioEmbedder(IAudioEmbedder):
         inputs = self._prepare_inputs(processor, chunk, sample_rate)
         inputs = {key: value.to(device) for key, value in inputs.items()}
         if device.type == "cuda":
-            # FP16 autocast keeps peak VRAM well under 4 GB on a 6 GB card.
             with torch.amp.autocast("cuda", dtype=torch.float16):
                 features = model.get_audio_features(**inputs)
         else:
@@ -322,6 +455,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
         features = self._extract_projection(torch, features, batch_size=len(chunk))
         features = torch.nn.functional.normalize(features, p=2, dim=-1)
         features = features.to(torch.float16).cpu()
+        self._window_batch_sizes.append(len(chunk))
         return [
             EmbeddingVector(values=tuple(row), dimension=self._embedding_dimension)
             for row in features.tolist()
@@ -404,8 +538,8 @@ class ClapAudioEmbedder(IAudioEmbedder):
 __all__ = [
     "CLAP_EMBEDDING_DIMENSION",
     "CLAP_SAMPLE_RATE",
+    "DEFAULT_AUTO_START_WINDOWS",
     "DEFAULT_CLAP_MODEL_ID",
-    "MAX_BATCH_SIZE",
     "MAX_WINDOW_SAMPLES",
     "ClapAudioEmbedder",
 ]

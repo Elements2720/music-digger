@@ -13,7 +13,6 @@ import torch
 from data.errors import EmbeddingError
 from data.ml.clap_embedder import (
     DEFAULT_CLAP_MODEL_ID,
-    MAX_BATCH_SIZE,
     ClapAudioEmbedder,
 )
 from domain.entities.track import AudioBuffer
@@ -333,12 +332,6 @@ def test_embed_batch_splits_into_micro_batches() -> None:
     assert model.batch_sizes == [2, 2, 1]
 
 
-def test_batch_size_is_clamped_to_hard_cap() -> None:
-    embedder, _, _ = make_embedder(batch_size=128)
-
-    assert embedder.batch_size == MAX_BATCH_SIZE
-
-
 class OomAboveThresholdModel(FakeModel):
     """FakeModel that raises CUDA OOM for batches above a threshold."""
 
@@ -363,25 +356,131 @@ def _oom_embedder(model: OomAboveThresholdModel) -> ClapAudioEmbedder:
     )
 
 
-def test_cuda_oom_halves_the_batch_and_recovers() -> None:
-    """A batch-16 OOM is retried as 8 + 8 instead of failing the whole run."""
+def test_batch_size_accepts_large_manual_values_and_auto() -> None:
+    embedder = ClapAudioEmbedder()
+    assert embedder.batch_size == "auto"
+
+    embedder.batch_size = 72
+    assert embedder.batch_size == 72
+
+    embedder2, model, _ = make_embedder(batch_size=64)
+    vectors = embedder2.embed_batch([make_buffer(i) for i in range(64)])
+    assert len(vectors) == 64
+    assert model.batch_sizes == [64]
+
+
+def test_cuda_oom_halves_the_batch_and_remembers_working_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch-16 OOM retries as 8 + 8, remembers cap 8 for future passes, and empties cache once."""
+    empty_calls = 0
+    orig_empty = torch.cuda.empty_cache
+
+    def spy_empty() -> None:
+        nonlocal empty_calls
+        empty_calls += 1
+        orig_empty()
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", spy_empty)
+
     model = OomAboveThresholdModel(fail_above=8)
     embedder = _oom_embedder(model)
 
-    vectors = embedder.embed_batch([make_long_buffer(20.0) for _ in range(8)])
-
-    assert len(vectors) == 8
+    vectors1 = embedder.embed_batch([make_long_buffer(20.0) for _ in range(8)])
+    assert len(vectors1) == 8
     assert model.oom_count == 1
     assert model.batch_sizes == [8, 8]
+    assert empty_calls == 1  # empty_cache only called on OOM, not on steady batches
+
+    # Next batch respects remembered cap 8 and never triggers the 16-window OOM again.
+    vectors2 = embedder.embed_batch([make_long_buffer(20.0) for _ in range(8)])
+    assert len(vectors2) == 8
+    assert model.oom_count == 1
+    assert empty_calls == 1
+    assert embedder.inference_stats()["oom_retries"] == 1
 
 
-def test_cuda_oom_at_the_floor_raises() -> None:
-    """Chunks of 8 that still OOM propagate instead of halving forever."""
-    model = OomAboveThresholdModel(fail_above=0)
-    embedder = _oom_embedder(model)
+def test_cuda_oom_down_to_floor_1_falls_back_to_cpu() -> None:
+    """When even 1 window OOMs on CUDA, embedder falls back to CPU without losing tracks."""
 
-    with pytest.raises(torch.cuda.OutOfMemoryError):
-        embedder.embed_batch([make_long_buffer(20.0) for _ in range(8)])
+    class FakeDeviceTensor:
+        def __init__(self, inner: torch.Tensor, device_type: str = "cpu") -> None:
+            self.inner = inner
+            self.device_type = device_type
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return tuple(self.inner.shape)
+
+        def to(self, target_device: Any) -> FakeDeviceTensor | torch.Tensor:
+            dev_type = getattr(target_device, "type", "cpu")
+            if dev_type == "cpu":
+                return self.inner
+            return FakeDeviceTensor(self.inner, dev_type)
+
+    class FakeDeviceProcessor(FakeProcessor):
+        def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            encoded = super().__call__(*args, **kwargs)
+            return {
+                k: FakeDeviceTensor(v) if isinstance(v, torch.Tensor) else v
+                for k, v in encoded.items()
+            }
+
+    class FakeCudaOomModel(FakeModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current_device_type = "cpu"
+            self.cuda_ooms = 0
+
+        def to(self, target_device: Any) -> Any:
+            self.current_device_type = getattr(target_device, "type", "cpu")
+            return super().to(target_device)
+
+        def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+            if self.current_device_type == "cuda":
+                self.cuda_ooms += 1
+                raise torch.cuda.OutOfMemoryError("cuda exhausted even at floor 1")
+            return super().get_audio_features(**inputs)
+
+    class FakeDeviceAwareEmbedder(ClapAudioEmbedder):
+        def _resolve_device(self, torch_mod: Any) -> Any:
+            class FakeCudaDevice:
+                type = "cuda"
+
+            return FakeCudaDevice()
+
+    model = FakeCudaOomModel()
+    embedder = FakeDeviceAwareEmbedder(
+        model_factory=lambda: FakeBundle(model=model, processor=FakeDeviceProcessor()),
+        batch_size=4,
+        device="cuda",
+    )
+    vectors = embedder.embed_batch([make_long_buffer(10.0) for _ in range(2)])
+    assert len(vectors) == 2
+    assert embedder.resolved_device is not None and embedder.resolved_device.type == "cpu"
+    stats = embedder.inference_stats()
+    assert stats["cpu_fallbacks"] == 1
+    assert model.cuda_ooms >= 2  # stepped down (2 -> 1) before falling back to CPU
+
+
+def test_auto_batching_ramps_only_when_queued_and_retains_faster_size() -> None:
+    """Auto mode starts from working window size, steps up on improvements, never pads empty."""
+    embedder, model, _ = make_embedder(batch_size="auto")
+    clock_ticks = [0.0]
+
+    def fake_clock() -> float:
+        t = clock_ticks[0]
+        # Give larger batches proportionally faster per-window step time so step-up retains
+        clock_ticks[0] += 0.1
+        return t
+
+    embedder._clock = fake_clock  # type: ignore[attr-defined]
+    vectors = embedder.embed_batch([make_long_buffer(30.0) for _ in range(20)])
+    assert len(vectors) == 20
+    assert sum(model.batch_sizes) == 60  # 20 * 3 windows, zero padding
+    stats = embedder.inference_stats()
+    assert stats["oom_retries"] == 0
+    assert max(model.batch_sizes) >= 24
 
 
 def test_empty_batch_returns_empty_tuple() -> None:
@@ -458,7 +557,7 @@ def test_embed_text_rejects_empty_query() -> None:
 def test_default_embedder_uses_configured_defaults() -> None:
     embedder = ClapAudioEmbedder()
 
-    assert embedder.batch_size == 16
+    assert embedder.batch_size == "auto"
     assert embedder.model_id == "laion/clap-htsat-unfused"
 
 
@@ -486,14 +585,17 @@ def test_base_embedder_interface_refuses_text() -> None:
         AudioOnly().embed_text("hello")
 
 
-def test_batch_size_setter_clamps_and_validates() -> None:
+def test_batch_size_setter_honors_manual_and_validates() -> None:
     embedder = ClapAudioEmbedder()
 
     embedder.batch_size = 32
     assert embedder.batch_size == 32
 
     embedder.batch_size = 999
-    assert embedder.batch_size == 48, "values above the hard cap are clamped"
+    assert embedder.batch_size == 999
+
+    embedder.batch_size = "auto"
+    assert embedder.batch_size == "auto"
 
     with pytest.raises(ValueError):
         embedder.batch_size = 0

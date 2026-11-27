@@ -175,6 +175,8 @@ class FFmpegAudioDecoder(IAudioDecoder):
     @staticmethod
     def _output_args(sample_rate: int, channels: int) -> list[str]:
         return [
+            "-threads",
+            "1",
             "-f",
             "f32le",
             "-acodec",
@@ -320,9 +322,19 @@ class FFmpegAudioDecoder(IAudioDecoder):
                 raise AudioDecodeError(f"ffmpeg failed with code {returncode}: {tail}")
             return pcm
         except BaseException:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
             for task in (stdout_task, stderr_task):
                 if task is not None and not task.done():
                     task.cancel()
+            cleanup = [process.wait()]
+            for task in (stdout_task, stderr_task):
+                if task is not None:
+                    cleanup.append(task)
+            await asyncio.shield(asyncio.gather(*cleanup, return_exceptions=True))
             raise
 
 

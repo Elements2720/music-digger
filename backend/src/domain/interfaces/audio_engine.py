@@ -86,10 +86,11 @@ class IAudioEmbedder(ABC):
 
     @abstractmethod
     def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
-        """Embed a bounded batch.
+        """Embed one batch of decoded audio buffers.
 
-        Implementations must cap batches at 32, use CUDA FP16 when available,
-        and keep peak VRAM below 4 GB.
+        Implementations should run CUDA FP16 when available, separate pipeline
+        track grouping from 10-second inference windows, back off safely on OOM
+        without losing items, and honor explicit batch overrides cleanly.
         """
 
     def embed_text(self, query: str) -> EmbeddingVector:

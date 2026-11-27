@@ -232,3 +232,28 @@ def test_extractor_runs_inside_a_real_process_pool() -> None:
         features = future.result(timeout=120)
 
     assert features == AudioFeatures()
+
+
+def test_worker_initializer_pins_blas_and_omp_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from data.ml.librosa_analyzer import configure_analysis_worker_process
+
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        monkeypatch.setenv(var, "12")
+
+    configure_analysis_worker_process()
+
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        assert os.environ[var] == "1"
