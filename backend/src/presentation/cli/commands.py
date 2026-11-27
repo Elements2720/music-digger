@@ -374,6 +374,66 @@ def reset_embeddings(
     _run(run())
 
 
+@app.command("repair-features")
+def repair_features(
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Write repaired BPM/key values to SQLite (defaults to dry-run).",
+    ),
+    batch_size: int = typer.Option(
+        500,
+        "--batch-size",
+        min=1,
+        max=5000,
+        help="Maximum tracks processed per bounded batch.",
+    ),
+    storage_dir: Path | None = typer.Option(
+        None,
+        "--storage-dir",
+        help="Override storage directory containing app.db and lancedb/.",
+    ),
+) -> None:
+    """Backfill missing SQLite BPM/key on indexed tracks from LanceDB metadata."""
+
+    if storage_dir is not None:
+        resolved_dir = storage_dir.expanduser().resolve()
+        os.environ["STORAGE_DIR"] = str(resolved_dir)
+        os.environ["SQLITE_PATH"] = str(resolved_dir / "app.db")
+        os.environ["LANCEDB_PATH"] = str(resolved_dir / "lancedb")
+
+    async def run() -> None:
+        async with Container() as container:
+            assert container.track_repository is not None
+            result = await container.track_repository.repair_missing_audio_features(
+                apply=apply,
+                batch_size=batch_size,
+            )
+
+        mode_label = "Apply" if not result.dry_run else "Dry-run"
+        table = Table(title=f"Repair features ({mode_label})")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+        table.add_row("Mode", "apply" if not result.dry_run else "dry-run")
+        table.add_row("Rows scanned", str(result.scanned))
+        table.add_row(
+            "Rows repaired" if not result.dry_run else "Rows repairable",
+            str(result.repaired),
+        )
+        table.add_row("BPM filled", str(result.bpm_filled))
+        table.add_row("Camelot key filled", str(result.key_filled))
+        table.add_row("Skipped (unrecoverable)", str(result.skipped_unrecoverable))
+        table.add_row("Batches processed", str(result.batches))
+        console.print(table)
+        if result.dry_run and result.repaired > 0:
+            console.print(
+                "[yellow]Dry-run only - no rows written.[/] "
+                "Re-run with `--apply` to persist changes."
+            )
+
+    _run(run())
+
+
 @app.command("dig")
 def dig(
     track_id: str = typer.Argument(..., help="Track id to dig from."),

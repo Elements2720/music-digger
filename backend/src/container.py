@@ -102,6 +102,9 @@ class Settings:
     def from_env(cls, repo_root: Path | None = None) -> Settings:
         """Load ``.env`` from the repository root and resolve paths."""
         root = (repo_root or REPOSITORY_ROOT).resolve()
+        storage_dir_overridden = "STORAGE_DIR" in os.environ
+        sqlite_path_overridden = "SQLITE_PATH" in os.environ
+        lancedb_path_overridden = "LANCEDB_PATH" in os.environ
         load_dotenv(root / ".env", override=False)
 
         storage_dir = _resolve_path(
@@ -110,11 +113,27 @@ class Settings:
         )
         sqlite_path = _resolve_path(
             root,
-            os.getenv("SQLITE_PATH", str(storage_dir / "app.db")),
+            (
+                os.environ["SQLITE_PATH"]
+                if sqlite_path_overridden
+                else (
+                    str(storage_dir / "app.db")
+                    if storage_dir_overridden
+                    else os.getenv("SQLITE_PATH", str(storage_dir / "app.db"))
+                )
+            ),
         )
         lancedb_path = _resolve_path(
             root,
-            os.getenv("LANCEDB_PATH", str(storage_dir / "lancedb")),
+            (
+                os.environ["LANCEDB_PATH"]
+                if lancedb_path_overridden
+                else (
+                    str(storage_dir / "lancedb")
+                    if storage_dir_overridden
+                    else os.getenv("LANCEDB_PATH", str(storage_dir / "lancedb"))
+                )
+            ),
         )
         rate_limit = _env_int("ITUNES_RATE_LIMIT_PER_MINUTE", 18)
         if rate_limit > 18:

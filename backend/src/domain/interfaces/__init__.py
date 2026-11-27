@@ -20,6 +20,7 @@ from .repositories import (
     ISeedRepository,
     ISetRepository,
     ITrackRepository,
+    TrackFeatureRepairResult,
 )
 
 __all__ = [
@@ -43,4 +44,5 @@ __all__ = [
     "ITrackDownloader",
     "ITrackRepository",
     "TrackDownloadResult",
+    "TrackFeatureRepairResult",
 ]

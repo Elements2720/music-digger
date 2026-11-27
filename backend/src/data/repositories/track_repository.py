@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -23,8 +24,12 @@ from domain.entities.analytics import (
 from domain.entities.dj_set import TrackMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import Track
-from domain.interfaces.repositories import IBlacklistRepository, ITrackRepository
-from domain.value_objects.audio_features import EmbeddingVector
+from domain.interfaces.repositories import (
+    IBlacklistRepository,
+    ITrackRepository,
+    TrackFeatureRepairResult,
+)
+from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 
 from ..datasources.local.lancedb_client import LanceDBClient
 from ..datasources.local.sqlite_client import SQLiteClient
@@ -54,8 +59,8 @@ ON CONFLICT(id) DO UPDATE SET
     preview_url = excluded.preview_url,
     artwork_url = excluded.artwork_url,
     store_url = excluded.store_url,
-    bpm = excluded.bpm,
-    camelot_key = excluded.camelot_key,
+    bpm = COALESCE(excluded.bpm, NULLIF(tracks.bpm, '')),
+    camelot_key = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded = MAX(tracks.is_embedded, excluded.is_embedded),
     is_heard = MAX(tracks.is_heard, excluded.is_heard),
     source = excluded.source,
@@ -798,6 +803,167 @@ class HybridTrackRepository(ITrackRepository):
         )
         self._invalidate_taste_cache()
         return cleared
+
+    @staticmethod
+    def _is_missing_bpm(value: Any) -> bool:
+        if value is None or isinstance(value, bool):
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        if isinstance(value, (int, float)):
+            return not math.isfinite(float(value))
+        return False
+
+    @staticmethod
+    def _is_missing_key(value: Any) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip()
+        return False
+
+    @staticmethod
+    def _validate_lancedb_bpm(raw_bpm: Any) -> float | None:
+        if raw_bpm is None or isinstance(raw_bpm, bool):
+            return None
+        if not isinstance(raw_bpm, (int, float)):
+            return None
+        value = float(raw_bpm)
+        if not math.isfinite(value):
+            return None
+        # LanceDB stores float32, which turns 126.1 into 126.0999984741211.
+        normalized = float(f"{value:.6g}")
+        try:
+            return BPM(normalized).value
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _validate_lancedb_key(raw_key: Any) -> str | None:
+        if not isinstance(raw_key, str):
+            return None
+        try:
+            return CamelotKey(raw_key).notation
+        except (TypeError, ValueError):
+            return None
+
+    async def repair_missing_audio_features(
+        self,
+        *,
+        apply: bool = False,
+        batch_size: int = 500,
+    ) -> TrackFeatureRepairResult:
+        """Backfill missing SQLite BPM/key on indexed tracks from LanceDB metadata."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        scanned = 0
+        repaired = 0
+        bpm_filled = 0
+        key_filled = 0
+        skipped_unrecoverable = 0
+        batches = 0
+        last_id: str | None = None
+
+        while True:
+            if last_id is None:
+                rows = await self._sqlite.fetchall(
+                    """
+                    SELECT id, bpm, camelot_key
+                    FROM tracks
+                    WHERE is_embedded = 1
+                      AND (
+                        bpm IS NULL OR bpm = ''
+                        OR camelot_key IS NULL OR TRIM(camelot_key) = ''
+                      )
+                    ORDER BY id
+                    LIMIT ?
+                    """,
+                    (batch_size,),
+                )
+            else:
+                rows = await self._sqlite.fetchall(
+                    """
+                    SELECT id, bpm, camelot_key
+                    FROM tracks
+                    WHERE is_embedded = 1
+                      AND (
+                        bpm IS NULL OR bpm = ''
+                        OR camelot_key IS NULL OR TRIM(camelot_key) = ''
+                      )
+                      AND id > ?
+                    ORDER BY id
+                    LIMIT ?
+                    """,
+                    (last_id, batch_size),
+                )
+            if not rows:
+                break
+
+            batches += 1
+            scanned += len(rows)
+            last_id = str(rows[-1]["id"])
+            batch_ids = [str(row["id"]) for row in rows]
+            lance_meta = await self._vectors.get_track_metadata(
+                batch_ids, batch_size=batch_size
+            )
+
+            updates: list[tuple[Any, Any, str]] = []
+            for row in rows:
+                tid = str(row["id"])
+                missing_bpm = self._is_missing_bpm(row["bpm"])
+                missing_key = self._is_missing_key(row["camelot_key"])
+                raw_pair = lance_meta.get(tid)
+                if raw_pair is None:
+                    skipped_unrecoverable += 1
+                    continue
+
+                raw_bpm, raw_key = raw_pair
+                valid_bpm = (
+                    self._validate_lancedb_bpm(raw_bpm) if missing_bpm else None
+                )
+                valid_key = (
+                    self._validate_lancedb_key(raw_key) if missing_key else None
+                )
+
+                if valid_bpm is None and valid_key is None:
+                    skipped_unrecoverable += 1
+                    continue
+
+                target_bpm = valid_bpm if valid_bpm is not None else row["bpm"]
+                target_key = valid_key if valid_key is not None else row["camelot_key"]
+                updates.append((target_bpm, target_key, tid))
+                repaired += 1
+                if valid_bpm is not None:
+                    bpm_filled += 1
+                if valid_key is not None:
+                    key_filled += 1
+
+            if apply and updates:
+                async with self._sqlite.transaction() as connection:
+                    await connection.executemany(
+                        """
+                        UPDATE tracks
+                        SET bpm = ?,
+                            camelot_key = ?,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        updates,
+                    )
+
+        if apply and repaired > 0:
+            self._invalidate_taste_cache()
+
+        return TrackFeatureRepairResult(
+            dry_run=not apply,
+            scanned=scanned,
+            repaired=repaired,
+            bpm_filled=bpm_filled,
+            key_filled=key_filled,
+            skipped_unrecoverable=skipped_unrecoverable,
+            batches=batches,
+        )
 
     async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
         """Delete tracks from SQLite and LanceDB by their IDs.

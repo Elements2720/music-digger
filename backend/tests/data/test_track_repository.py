@@ -2068,3 +2068,259 @@ async def test_cancel_during_paused_rollback_waits_for_cleanup_before_retry_save
     assert reloaded.embedding.values == pytest.approx(new_vec.values, abs=1e-3)
 
 
+async def test_metadata_refresh_preserves_bpm_and_key_while_reindex_updates(
+    repository: HybridTrackRepository,
+) -> None:
+    """Metadata-only upsert with absent BPM/key preserves analyzed values independently."""
+    vec = _embedding(0.35)
+    indexed = _track(
+        "itunes:1734360716",
+        title="Moses",
+        artist="Antix",
+        artwork_url="https://art.test/old.jpg",
+        album="Old Album",
+        bpm=BPM(125.0),
+        key=CamelotKey("6A"),
+        embedding=vec,
+    )
+    await repository.upsert_many([indexed])
+
+    # Catalog metadata refresh arrives without BPM, key, or embedding.
+    refreshed = _track(
+        "itunes:1734360716",
+        title="Moses (Öona Dahl remix)",
+        artist="Antix",
+        artwork_url="https://art.test/new.jpg",
+        album="New Album",
+        bpm=None,
+        key=None,
+        embedding=None,
+    )
+    await repository.upsert_many([refreshed])
+
+    after_refresh = await repository.get_by_id("itunes:1734360716")
+    assert after_refresh is not None
+    assert after_refresh.title == "Moses (Öona Dahl remix)"
+    assert after_refresh.artwork_url == "https://art.test/new.jpg"
+    assert after_refresh.album == "New Album"
+    assert after_refresh.bpm == BPM(125.0)
+    assert after_refresh.key == CamelotKey("6A")
+    assert after_refresh.embedding is not None
+    assert await repository.count_embedded() == 1
+
+    # Missing fields are preserved independently when only one is supplied.
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:1734360716",
+                title="Moses (Öona Dahl remix)",
+                artist="Antix",
+                bpm=BPM(126.0),
+                key=None,
+                embedding=None,
+            )
+        ]
+    )
+    only_bpm = await repository.get_by_id("itunes:1734360716")
+    assert only_bpm is not None
+    assert only_bpm.bpm == BPM(126.0)
+    assert only_bpm.key == CamelotKey("6A")
+
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:1734360716",
+                title="Moses (Öona Dahl remix)",
+                artist="Antix",
+                bpm=None,
+                key=CamelotKey("7A"),
+                embedding=None,
+            )
+        ]
+    )
+    only_key = await repository.get_by_id("itunes:1734360716")
+    assert only_key is not None
+    assert only_key.bpm == BPM(126.0)
+    assert only_key.key == CamelotKey("7A")
+
+    # Genuine reindex (with embedding) still updates BPM, key, and vector in both stores.
+    new_vec = _embedding(0.8)
+    reindexed = _track(
+        "itunes:1734360716",
+        title="Moses (Öona Dahl remix)",
+        artist="Antix",
+        bpm=BPM(129.0),
+        key=CamelotKey("4A"),
+        embedding=new_vec,
+    )
+    await repository.upsert_many([reindexed])
+
+    after_reindex = await repository.get_by_id("itunes:1734360716")
+    assert after_reindex is not None
+    assert after_reindex.bpm == BPM(129.0)
+    assert after_reindex.key == CamelotKey("4A")
+    assert after_reindex.embedding is not None
+    assert after_reindex.embedding.values == pytest.approx(new_vec.values, abs=1e-3)
+
+
+async def test_repair_missing_audio_features_dry_run_apply_and_idempotency(
+    repository: HybridTrackRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repair restores missing SQLite BPM/key from LanceDB without touching vectors."""
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:both_missing",
+                title="Visions",
+                artist="Dark Heart",
+                bpm=BPM(126.1),
+                key=CamelotKey("6A"),
+                embedding=_embedding(0.1),
+            ),
+            _track(
+                "itunes:only_key_missing",
+                title="Partial Key",
+                artist="Artist B",
+                bpm=BPM(132.0),
+                key=CamelotKey("8A"),
+                embedding=_embedding(0.2),
+            ),
+            _track(
+                "itunes:only_bpm_missing",
+                title="Partial BPM",
+                artist="Artist C",
+                bpm=BPM(128.0),
+                key=CamelotKey("9B"),
+                embedding=_embedding(0.3),
+            ),
+            _track(
+                "itunes:missing_lance",
+                title="No Lance Row",
+                artist="Artist D",
+                bpm=BPM(125.0),
+                key=CamelotKey("5A"),
+                embedding=_embedding(0.4),
+            ),
+            _track(
+                "itunes:invalid_lance",
+                title="Bad Lance Meta",
+                artist="Artist E",
+                bpm=BPM(125.0),
+                key=CamelotKey("5A"),
+                embedding=_embedding(0.5),
+            ),
+            _track(
+                "itunes:unindexed",
+                title="Not Embedded",
+                artist="Artist F",
+                bpm=None,
+                key=None,
+                embedding=None,
+            ),
+        ]
+    )
+
+    # Simulate legacy SQLite feature loss while LanceDB retains analyzed metadata.
+    await repository._sqlite.execute(
+        "UPDATE tracks SET bpm = NULL, camelot_key = NULL "
+        "WHERE id IN ('itunes:both_missing', 'itunes:missing_lance', 'itunes:invalid_lance')"
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET bpm = 124.0, camelot_key = NULL WHERE id = 'itunes:only_key_missing'"
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET bpm = NULL, camelot_key = '5A' WHERE id = 'itunes:only_bpm_missing'"
+    )
+
+    # Delete one LanceDB row and corrupt another's metadata to test unrecoverable handling.
+    await repository._vectors.delete_ids(["itunes:missing_lance"])
+    await repository._vectors.upsert_many(
+        [
+            {
+                "id": "itunes:invalid_lance",
+                "bpm": float("nan"),
+                "camelot_key": "99Z",
+                "genre": "Techno",
+                "vector": list(_embedding(0.5).values),
+            }
+        ]
+    )
+
+    # Ensure repair never rewrites vectors or reads full embeddings.
+    async def forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("repair must not read or rewrite vectors")
+
+    monkeypatch.setattr(repository._vectors, "upsert_many", forbid)
+    monkeypatch.setattr(repository._vectors, "delete_ids", forbid)
+    monkeypatch.setattr(repository._vectors, "get_vectors", forbid)
+    monkeypatch.setattr(repository._vectors, "get_vector", forbid)
+
+    dry = await repository.repair_missing_audio_features(apply=False, batch_size=2)
+    assert dry.dry_run is True
+    assert dry.scanned == 5
+    assert dry.repaired == 3
+    assert dry.bpm_filled == 2
+    assert dry.key_filled == 2
+    assert dry.skipped_unrecoverable == 2
+    assert dry.batches == 3
+
+    # Dry-run must write nothing.
+    row_before = await repository._sqlite.fetchone(
+        "SELECT bpm, camelot_key FROM tracks WHERE id = 'itunes:both_missing'"
+    )
+    assert row_before is not None
+    assert row_before["bpm"] is None
+    assert row_before["camelot_key"] is None
+
+    applied = await repository.repair_missing_audio_features(apply=True, batch_size=2)
+    assert applied.dry_run is False
+    assert applied.scanned == 5
+    assert applied.repaired == 3
+    assert applied.bpm_filled == 2
+    assert applied.key_filled == 2
+    assert applied.skipped_unrecoverable == 2
+    assert applied.batches == 3
+
+    repaired_both = await repository._sqlite.fetchone(
+        "SELECT bpm, camelot_key FROM tracks WHERE id = 'itunes:both_missing'"
+    )
+    assert repaired_both is not None
+    assert repaired_both["bpm"] == 126.1
+    assert repaired_both["camelot_key"] == "6A"
+
+    # Populated SQLite fields are preserved rather than overwritten by LanceDB.
+    preserved_bpm = await repository._sqlite.fetchone(
+        "SELECT bpm, camelot_key FROM tracks WHERE id = 'itunes:only_key_missing'"
+    )
+    assert preserved_bpm is not None
+    assert preserved_bpm["bpm"] == 124.0
+    assert preserved_bpm["camelot_key"] == "8A"
+
+    preserved_key = await repository._sqlite.fetchone(
+        "SELECT bpm, camelot_key FROM tracks WHERE id = 'itunes:only_bpm_missing'"
+    )
+    assert preserved_key is not None
+    assert preserved_key["bpm"] == 128.0
+    assert preserved_key["camelot_key"] == "5A"
+
+    # Unindexed track remains untouched.
+    unindexed = await repository._sqlite.fetchone(
+        "SELECT bpm, camelot_key, is_embedded FROM tracks WHERE id = 'itunes:unindexed'"
+    )
+    assert unindexed is not None
+    assert unindexed["bpm"] is None
+    assert unindexed["camelot_key"] is None
+    assert unindexed["is_embedded"] == 0
+
+    # Second apply repairs zero rows.
+    second = await repository.repair_missing_audio_features(apply=True, batch_size=2)
+    assert second.dry_run is False
+    assert second.scanned == 2
+    assert second.repaired == 0
+    assert second.bpm_filled == 0
+    assert second.key_filled == 0
+    assert second.skipped_unrecoverable == 2
+    assert second.batches == 1
+
+
+

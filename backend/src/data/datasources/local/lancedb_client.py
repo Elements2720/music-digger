@@ -466,6 +466,53 @@ class LanceDBClient:
         table = await self._ensure_table()
         return await asyncio.to_thread(self._get_vectors_sync, table, track_ids)
 
+    async def get_track_metadata(
+        self,
+        track_ids: Sequence[str],
+        *,
+        batch_size: int = 500,
+    ) -> dict[str, tuple[Any, Any]]:
+        """Fetch ``(bpm, camelot_key)`` per track ID without reading vectors or mutating disk."""
+        if not track_ids:
+            return {}
+        if self._db is None:
+            raise RuntimeError("LanceDBClient is not connected")
+        if self._table is None:
+            table_names = await asyncio.to_thread(self._list_tables)
+            if self._table_name not in table_names:
+                return {}
+            self._table = await asyncio.to_thread(self._db.open_table, self._table_name)
+        unique_ids = list(dict.fromkeys(str(tid) for tid in track_ids if tid))
+        if not unique_ids:
+            return {}
+        return await asyncio.to_thread(
+            self._get_track_metadata_sync,
+            self._table,
+            unique_ids,
+            max(1, batch_size),
+        )
+
+    def _get_track_metadata_sync(
+        self,
+        table: Any,
+        track_ids: Sequence[str],
+        batch_size: int,
+    ) -> dict[str, tuple[Any, Any]]:
+        lance_ds = table.to_lance()
+        results: dict[str, tuple[Any, Any]] = {}
+        for i in range(0, len(track_ids), batch_size):
+            chunk = track_ids[i : i + batch_size]
+            quoted_chunk = ", ".join(self._quote(tid) for tid in chunk)
+            sub_table = lance_ds.to_table(
+                filter=f"id IN ({quoted_chunk})",
+                columns=["id", "bpm", "camelot_key"],
+            )
+            for row in sub_table.to_pylist():
+                tid = row.get("id")
+                if tid is not None:
+                    results[str(tid)] = (row.get("bpm"), row.get("camelot_key"))
+        return results
+
     def _get_vectors_sync(
         self, table: Any, track_ids: Sequence[str]
     ) -> dict[str, tuple[float, ...]]:

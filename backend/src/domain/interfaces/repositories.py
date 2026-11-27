@@ -12,14 +12,45 @@ import base64
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
+from .._validation import require_int
 from ..entities.analytics import ArtistSummary, CatalogAnalytics, GenreStat, SeedBreakdown
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.set_plan import PlannedSet
 from ..entities.track import BlacklistEntry, LikedArtist, SeedArtist, SeedStatus, Track
 from ..value_objects.audio_features import EmbeddingVector
+
+
+@dataclass(frozen=True, slots=True)
+class TrackFeatureRepairResult:
+    """Summary of backfilling missing SQLite BPM/key values from vector metadata."""
+
+    dry_run: bool
+    scanned: int
+    repaired: int
+    bpm_filled: int
+    key_filled: int
+    skipped_unrecoverable: int
+    batches: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.dry_run, bool):
+            raise TypeError("dry_run must be a bool")
+        for field_name in (
+            "scanned",
+            "repaired",
+            "bpm_filled",
+            "key_filled",
+            "skipped_unrecoverable",
+            "batches",
+        ):
+            value = require_int(getattr(self, field_name), field_name)
+            if value < 0:
+                raise ValueError(f"{field_name} must not be negative")
+            object.__setattr__(self, field_name, value)
 
 
 class ITrackRepository(ABC):
@@ -380,6 +411,23 @@ class ITrackRepository(ABC):
             bpm_buckets=(),
             sources=(),
             top_keys=(),
+        )
+
+    async def repair_missing_audio_features(
+        self,
+        *,
+        apply: bool = False,
+        batch_size: int = 500,
+    ) -> TrackFeatureRepairResult:
+        """Backfill missing SQLite BPM/key on indexed tracks from vector metadata."""
+        return TrackFeatureRepairResult(
+            dry_run=not apply,
+            scanned=0,
+            repaired=0,
+            bpm_filled=0,
+            key_filled=0,
+            skipped_unrecoverable=0,
+            batches=0,
         )
 
 
