@@ -34,6 +34,10 @@ from data.colab_pilot.benchmark import (
     clone_disposable_snapshot,
     run_matched_benchmark,
 )
+from data.colab_pilot.bundle import (
+    export_upload_bundle_from_repo,
+    import_results_bundle_to_repo,
+)
 from data.colab_pilot.exporter import (
     export_batches_from_snapshot,
     export_failed_manifest,
@@ -57,6 +61,7 @@ from data.colab_pilot.search_verify import verify_catalog_search
 from data.colab_pilot.storage_guard import build_isolated_settings
 from data.colab_pilot.worker import (
     analyze_pcm as worker_analyze_pcm,
+    run_bundle,
     run_worker,
 )
 from data.datasources.local.lancedb_client import LanceDBClient
@@ -353,7 +358,12 @@ async def test_export_worker_import_end_to_end_and_idempotency(tmp_path: Path) -
     assert payload["format_version"] == RESULT_FORMAT_VERSION
     assert payload["manifest_sha256"] == manifest_sha
     assert payload["model"]["model_revision"] == EXPECTED_MODEL_REVISION
-    assert payload["runtime"]["counts"] == {"requested": 4, "succeeded": 3, "failed": 1}
+    assert payload["runtime"]["counts"] == {
+        "requested": 4,
+        "succeeded": 3,
+        "failed": 1,
+        "skipped": 0,
+    }
     outcomes = {o["track_id"]: o for o in payload["outcomes"]}
     assert outcomes["itunes:104_dead"]["status"] == "error"
     assert "404" in outcomes["itunes:104_dead"]["error"]
@@ -936,3 +946,171 @@ async def test_resumable_batches_retry_failed_transfer_and_offline_search_verifi
     assert no_fail_rep.written is False
     assert no_fail_rep.selected_count == 0
     assert not no_fail_out.exists()
+
+
+async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_import(
+    tmp_path: Path,
+) -> None:
+    import zipfile
+
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+
+    sqlite = SQLiteClient(snapshot_dir / "app.db")
+    vectors = LanceDBClient(snapshot_dir / "lancedb")
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        ledger = tmp_path / "ledger.json"
+        bundle = await export_upload_bundle_from_repo(
+            repo,
+            total_limit=4,
+            batch_size=2,
+            manifest_ledger_path=ledger,
+        )
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+    assert bundle.total_selected == 4
+    assert bundle.batch_count == 2
+    upload_zip = tmp_path / "digdeeper_colab_upload.zip"
+    upload_zip.write_bytes(bundle.zip_bytes)
+
+    pcm_by_id = {
+        "101": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+        "102": _click_plus_chord_pcm(bpm=126.0, seconds=12.0),
+        "103": _click_plus_chord_pcm(bpm=124.0, seconds=12.0),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rsplit("/", 1)[-1].split(".")[0]
+        if name == "104_dead":
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, content=name.encode("ascii"))
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm_by_id[payload.decode("ascii")]
+
+    factory_calls = 0
+
+    def counting_model_factory() -> _FakeBundle:
+        nonlocal factory_calls
+        factory_calls += 1
+        return _FakeBundle(model=_FakeModel(), processor=_FakeProcessor())
+
+    checkpoints_seen: list[Path] = []
+    progress_seen: list[dict[str, Any]] = []
+    results_zip = tmp_path / "digdeeper_colab_results.zip"
+    cp_zip = tmp_path / "digdeeper_colab_checkpoint.zip"
+
+    # Full run: model loaded ONCE across both batches; checkpoint created & callback triggered.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        summary = await run_bundle(
+            upload_path=upload_zip,
+            output_zip_path=results_zip,
+            checkpoint_zip_path=cp_zip,
+            require_gpu=True,
+            cuda_available=True,
+            decode_workers=4,
+            track_batch_size=16,
+            batch_size="auto",
+            checkpoint_interval_seconds=0.0001,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=counting_model_factory,
+            cpu_executor=pool,
+            cpu_workers=2,
+            checkpoint_callback=lambda p, rt: checkpoints_seen.append(p),
+            progress_callback=lambda info: progress_seen.append(info),
+        )
+
+    assert factory_calls == 1
+    assert summary["batches_completed"] == 2
+    assert summary["succeeded"] == 3
+    assert summary["failed"] == 1
+    assert cp_zip.is_file()
+    assert len(checkpoints_seen) >= 1
+    assert any("ok_tracks_per_min" in p and "eta_work_text" in p for p in progress_seen)
+
+    # Import results zip automatically on a disposable copy, then re-import to verify duplicate skip.
+    target_dir = tmp_path / "target_bundle"
+    shutil.copytree(snapshot_dir, target_dir)
+    sqlite_t = SQLiteClient(target_dir / "app.db")
+    vectors_t = LanceDBClient(target_dir / "lancedb", auto_index_on_upsert=False)
+    await sqlite_t.connect()
+    await vectors_t.connect()
+    try:
+        repo_t = HybridTrackRepository(sqlite_t, vectors_t)
+        imp = await import_results_bundle_to_repo(
+            repo_t,
+            results_zip.read_bytes(),
+            apply=True,
+            manifest_ledger_path=ledger,
+        )
+        assert imp.imported == 3
+        assert imp.failed == 1
+        assert imp.duplicates_skipped == 0
+        assert imp.remaining == 3  # 104_dead plus 2 ineligible-URL tracks remain unembedded
+        assert imp.batches_processed == 2
+        assert imp.upload_bytes == len(bundle.zip_bytes)
+        assert imp.transfer_mb_per_1k_imported is not None
+
+        imp_dup = await import_results_bundle_to_repo(
+            repo_t,
+            results_zip.read_bytes(),
+            apply=True,
+            manifest_ledger_path=ledger,
+        )
+        assert imp_dup.imported == 0
+        assert imp_dup.duplicates_skipped == 3
+        assert imp_dup.remaining == 3
+    finally:
+        await vectors_t.close()
+        await sqlite_t.close()
+
+    # Time-budget cutoff: simulated clock crosses stop_new_work_at after track 1.
+    tick = [0.0]
+
+    def gated_clock() -> float:
+        return tick[0]
+
+    def cutoff_handler(request: httpx.Request) -> httpx.Response:
+        tick[0] = 300.0
+        return handler(request)
+
+    cutoff_zip = tmp_path / "cutoff_results.zip"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cutoff_summary = await run_bundle(
+            upload_path=upload_zip,
+            output_zip_path=cutoff_zip,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            max_runtime_seconds=250.0,
+            stop_reserve_seconds=50.0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(cutoff_handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=counting_model_factory,
+            cpu_executor=pool,
+            cpu_workers=2,
+            clock=gated_clock,
+        )
+    assert cutoff_summary["stopped_early_time_budget"] is True
+    assert cutoff_summary["skipped_time_limit"] >= 1
+    assert cutoff_zip.is_file()
+    with zipfile.ZipFile(cutoff_zip, "r") as zf:
+        assert "results_index.json" in zf.namelist()
+
+    # Verify notebook form defaults match pilot requirements.
+    nb = json.loads(DEFAULT_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    run_cell_src = "".join(
+        "".join(c["source"]) if isinstance(c["source"], list) else c["source"]
+        for c in nb["cells"]
+        if c.get("metadata", {}).get("digdeeper_cell") == "run_worker"
+    )
+    assert "SESSION_HOURS = 3.0" in run_cell_src
+    assert "DECODE_WORKERS = 4" in run_cell_src
+    assert "TRACK_BATCH_SIZE = 16" in run_cell_src
+    assert "CLAP_BATCH_SIZE = 'auto'" in run_cell_src

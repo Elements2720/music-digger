@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
-import { Play, Square } from "lucide-react";
+import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, Play, Square, Upload } from "lucide-react";
+import { api } from "../api/client";
 import { ErrorState, PanelHead } from "../components/ui";
 import { useJobsStore } from "../stores/jobsStore";
-import type { JobSnapshot } from "../types/apiTypes";
+import type { JobSnapshot, PilotImportResponse, PilotStatusResponse } from "../types/apiTypes";
 import {
   JOBS,
   buildJobParams,
@@ -50,11 +51,30 @@ export function PipelineView() {
   const [dirtyKeys, setDirtyKeys] = useState<Set<string>>(() => new Set());
   const [starting, setStarting] = useState(false);
 
+  const [pilotStatus, setPilotStatus] = useState<PilotStatusResponse | null>(null);
+  const [pilotLimit, setPilotLimit] = useState<number>(20000);
+  const [pilotBatchSize, setPilotBatchSize] = useState<number>(1000);
+  const [pilotBusy, setPilotBusy] = useState<"export" | "import" | null>(null);
+  const [pilotError, setPilotError] = useState<string | null>(null);
+  const [pilotExportMsg, setPilotExportMsg] = useState<string | null>(null);
+  const [pilotImportReport, setPilotImportReport] = useState<PilotImportResponse | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshPilotStatus = useCallback(async () => {
+    try {
+      const s = await api.pilotStatus();
+      setPilotStatus(s);
+    } catch {
+      /* surface errors only on explicit user action */
+    }
+  }, []);
+
   const spec = JOBS.find((j) => j.kind === kind) ?? JOBS[0];
 
   useEffect(() => {
     refresh().catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, [refresh]);
+    void refreshPilotStatus();
+  }, [refresh, refreshPilotStatus]);
 
   useEffect(() => {
     setValues(defaultValuesForSpec(spec));
@@ -85,6 +105,52 @@ export function PipelineView() {
       setError(err instanceof Error ? err.message : "Failed to start job");
     } finally {
       setStarting(false);
+    }
+  };
+
+  const handlePilotExport = async () => {
+    setPilotError(null);
+    setPilotExportMsg(null);
+    setPilotBusy("export");
+    try {
+      const res = await api.exportColabBundle({
+        total_limit: Math.max(1, Number(pilotLimit) || 20000),
+        batch_size: Math.max(10, Number(pilotBatchSize) || 1000),
+      });
+      const url = URL.createObjectURL(res.blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = res.filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      const sizeKb = (res.blob.size / 1024).toFixed(1);
+      setPilotExportMsg(
+        `Exported ${res.selectedCount.toLocaleString()} tracks across ${res.batchCount} batch(es) into ${res.filename} (${sizeKb} KiB). Upload this single file in Colab Step 4.`,
+      );
+      await refreshPilotStatus();
+    } catch (err) {
+      setPilotError(err instanceof Error ? err.message : "Colab export failed");
+    } finally {
+      setPilotBusy(null);
+    }
+  };
+
+  const handlePilotFilePicked = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setPilotError(null);
+    setPilotBusy("import");
+    try {
+      const report = await api.importColabResults(file);
+      setPilotImportReport(report);
+      await refreshPilotStatus();
+    } catch (err) {
+      setPilotError(err instanceof Error ? err.message : "Colab results import failed");
+    } finally {
+      setPilotBusy(null);
     }
   };
 
@@ -300,6 +366,137 @@ export function PipelineView() {
           </div>
         </section>
       </div>
+
+      <section className="panel" aria-label="Colab pilot">
+        <PanelHead
+          title="COLAB PILOT (METERED WORKFLOW)"
+          right={
+            <span className="flex flex-wrap items-center gap-2 font-mono text-[9px] uppercase tracking-[0.12em] text-ink-faint">
+              <span>
+                PENDING:{" "}
+                <strong className="text-heading">
+                  {pilotStatus ? pilotStatus.eligible_pending.toLocaleString() : "—"}
+                </strong>
+              </span>
+              <span>
+                EMBEDDED:{" "}
+                <strong className="text-heading">
+                  {pilotStatus ? pilotStatus.embedded_tracks.toLocaleString() : "—"}
+                </strong>
+              </span>
+            </span>
+          }
+        />
+        <div className="flex flex-col gap-3 p-3.5">
+          <p className="text-xs text-ink-dim">
+            One export, one Colab upload (T4 · 3h default · 4 decoders · Auto GPU), and one results import.
+            Previews never download to your PC.
+          </p>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex flex-col gap-1 font-mono text-[9px] uppercase tracking-[0.1em] text-ink-dim">
+              MAX TRACKS
+              <input
+                type="number"
+                className="input !min-h-0 w-28 py-2 text-xs"
+                min={1}
+                max={50000}
+                value={pilotLimit}
+                onChange={(e) => setPilotLimit(Number(e.target.value) || 20000)}
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[9px] uppercase tracking-[0.1em] text-ink-dim">
+              BATCH SIZE
+              <input
+                type="number"
+                className="input !min-h-0 w-24 py-2 text-xs"
+                min={10}
+                max={5000}
+                value={pilotBatchSize}
+                onChange={(e) => setPilotBatchSize(Number(e.target.value) || 1000)}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary !min-h-0 py-2 font-mono text-[10px]"
+              onClick={() => void handlePilotExport()}
+              disabled={pilotBusy !== null}
+              data-testid="pilot-export-btn"
+            >
+              <Download size={13} />{" "}
+              {pilotBusy === "export" ? "EXPORTING…" : "EXPORT FOR COLAB"}
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".zip,.json,application/zip,application/json"
+              className="hidden"
+              onChange={(e) => void handlePilotFilePicked(e)}
+              data-testid="pilot-import-input"
+            />
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 py-2 font-mono text-[10px]"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={pilotBusy !== null || active}
+              data-testid="pilot-import-btn"
+            >
+              <Upload size={13} />{" "}
+              {pilotBusy === "import" ? "IMPORTING…" : "IMPORT COLAB RESULTS"}
+            </button>
+          </div>
+
+          {pilotError ? (
+            <p className="text-xs text-red-400" data-testid="pilot-error">
+              {pilotError}
+            </p>
+          ) : null}
+          {pilotExportMsg ? (
+            <p className="text-xs text-accent" data-testid="pilot-export-msg">
+              {pilotExportMsg}
+            </p>
+          ) : null}
+
+          {pilotImportReport ? (
+            <dl
+              className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-line pt-3 sm:grid-cols-5"
+              data-testid="pilot-import-report"
+            >
+              <div>
+                <dt className="eyebrow !text-[8px]">IMPORTED</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.imported.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">FAILED</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.failed.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">DUPLICATES SKIPPED</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.duplicates_skipped.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">REMAINING</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.remaining.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">TRANSFER / 1K</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.transfer_mb_per_1k_imported != null
+                    ? `${pilotImportReport.transfer_mb_per_1k_imported.toFixed(2)} MiB`
+                    : `${(pilotImportReport.total_transfer_bytes / (1024 * 1024)).toFixed(2)} MiB total`}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+        </div>
+      </section>
 
       <section className="panel" aria-label="Last result">
         <PanelHead

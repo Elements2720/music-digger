@@ -751,6 +751,46 @@ class Container:
         )
 
     @staticmethod
+    async def pilot_export_upload_bundle(
+        track_repository: Any,
+        *,
+        total_limit: int = 20_000,
+        batch_size: int = 1_000,
+        max_failures: int = 3,
+        manifest_ledger_path: Path | None = None,
+    ) -> object:
+        """Package eligible pending tracks from a repository into one Colab upload zip."""
+        from data.colab_pilot.bundle import export_upload_bundle_from_repo
+
+        return await export_upload_bundle_from_repo(
+            track_repository,
+            total_limit=total_limit,
+            batch_size=batch_size,
+            max_failures=max_failures,
+            manifest_ledger_path=manifest_ledger_path,
+        )
+
+    @staticmethod
+    async def pilot_import_results_bundle(
+        track_repository: Any,
+        *,
+        raw_bytes: bytes,
+        apply: bool = True,
+        batch_size: int = 16,
+        manifest_ledger_path: Path | None = None,
+    ) -> object:
+        """Validate and import a Colab results zip (or single JSON) automatically."""
+        from data.colab_pilot.bundle import import_results_bundle_to_repo
+
+        return await import_results_bundle_to_repo(
+            track_repository,
+            raw_bytes,
+            apply=apply,
+            batch_size=batch_size,
+            manifest_ledger_path=manifest_ledger_path,
+        )
+
+    @staticmethod
     async def pilot_import_results(
         *,
         manifest_path: Path,

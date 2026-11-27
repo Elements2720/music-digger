@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -173,9 +175,8 @@ def is_public_https_url(url: str) -> bool:
     )
 
 
-def load_manifest_jsonl(manifest_path: Path) -> tuple[tuple[ManifestItem, ...], str]:
-    """Load and validate frozen JSONL manifest rows and return ``(rows, sha256)``."""
-    raw_bytes = manifest_path.read_bytes()
+def parse_manifest_bytes(raw_bytes: bytes) -> tuple[tuple[ManifestItem, ...], str]:
+    """Parse and validate frozen JSONL manifest bytes and return ``(rows, sha256)``."""
     manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     text = raw_bytes.decode("utf-8")
     items: list[ManifestItem] = []
@@ -202,6 +203,51 @@ def load_manifest_jsonl(manifest_path: Path) -> tuple[tuple[ManifestItem, ...], 
     if not items:
         raise ValueError("Manifest contains zero rows")
     return tuple(items), manifest_sha256
+
+
+def load_manifest_jsonl(manifest_path: Path) -> tuple[tuple[ManifestItem, ...], str]:
+    """Load and validate frozen JSONL manifest rows and return ``(rows, sha256)``."""
+    return parse_manifest_bytes(manifest_path.read_bytes())
+
+
+def load_upload_bundle(
+    upload_path: Path,
+) -> tuple[list[tuple[str, tuple[ManifestItem, ...], str]], int]:
+    """Load either a ``.zip`` upload bundle or a single ``.jsonl`` manifest.
+
+    Returns ``(batches, upload_bytes)`` where each batch is ``(name, items, sha256)``.
+    """
+    raw_bytes = upload_path.read_bytes()
+    upload_bytes = len(raw_bytes)
+    if raw_bytes[:4] == b"PK\x03\x04":
+        batches: list[tuple[str, tuple[ManifestItem, ...], str]] = []
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
+            names = [n for n in zf.namelist() if not n.endswith("/")]
+            ordered_files: list[tuple[str, str | None]] = []
+            if "batches_index.json" in names:
+                idx_obj = json.loads(zf.read("batches_index.json").decode("utf-8"))
+                for entry in idx_obj.get("batches", []):
+                    ordered_files.append(
+                        (str(entry["filename"]), entry.get("manifest_sha256"))
+                    )
+            else:
+                for n in sorted(names):
+                    if n.lower().endswith(".jsonl"):
+                        ordered_files.append((n, None))
+            if not ordered_files:
+                raise ValueError(f"Upload zip contains no JSONL manifests: {upload_path}")
+            for fname, expected_sha in ordered_files:
+                m_bytes = zf.read(fname)
+                items, sha = parse_manifest_bytes(m_bytes)
+                if expected_sha is not None and sha != expected_sha:
+                    raise ValueError(
+                        f"Manifest SHA mismatch for {fname}: {sha} != {expected_sha}"
+                    )
+                batches.append((Path(fname).stem, items, sha))
+        return batches, upload_bytes
+
+    items, sha = parse_manifest_bytes(raw_bytes)
+    return [(upload_path.stem, items, sha)], upload_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1007,88 +1053,49 @@ def _embed_and_release(
         del buffers
 
 
-async def run_worker(
+async def _process_manifest_with_runtime(
     *,
-    manifest_path: Path,
-    output_path: Path,
-    provider: str = "colab",
-    model_id: str = DEFAULT_MODEL_ID,
-    model_revision: str = DEFAULT_MODEL_REVISION,
-    device: str = "cuda",
-    batch_size: int | Literal["auto"] = "auto",
-    track_batch_size: int = 16,
-    decode_workers: int = 16,
-    cpu_workers: int | None = None,
-    queue_maxsize: int = 64,
-    require_gpu: bool = True,
-    setup_and_model_load_seconds: float | None = None,
-    upload_wait_seconds: float | None = None,
-    http_client: Any | None = None,
-    process_runner: FFmpegRunner | None = None,
-    model_factory: Any | None = None,
-    cuda_available: bool | None = None,
-    cpu_executor: Executor | None = None,
+    items: Sequence[ManifestItem],
+    manifest_sha256: str,
+    embedder: WorkerClapEmbedder,
+    decoder: PreviewDecoder,
+    executor: Executor,
+    embed_executor: ThreadPoolExecutor,
+    dep_versions: Mapping[str, str | None],
+    model_id: str,
+    model_revision: str,
+    provider: str,
+    track_batch_size: int,
+    decode_workers: int,
+    cpu_workers: int,
+    queue_maxsize: int,
+    model_load_seconds: float,
+    setup_total_s: float,
+    upload_wait_seconds: float | None,
+    stop_new_work_at: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
     progress_callback: Callable[[int, int, int], None] | None = None,
-) -> dict[str, Any]:
-    """Run the full streaming preview indexing pipeline on a frozen manifest."""
-    import httpx
-
-    items, manifest_sha256 = load_manifest_jsonl(manifest_path)
-    effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
-
-    embedder = WorkerClapEmbedder(
-        model_id=model_id,
-        model_revision=model_revision,
-        device=device,
-        batch_size=batch_size,
-        require_gpu=require_gpu,
-        model_factory=model_factory,
-        cuda_available=cuda_available,
-    )
-
-    # Eagerly verify GPU & load model so GPU check fails before downloading previews.
-    t_load0 = time.monotonic()
-    embedder.ensure_loaded()
-    model_load_seconds = time.monotonic() - t_load0
-    setup_total_s = (
-        setup_and_model_load_seconds
-        if setup_and_model_load_seconds is not None
-        else model_load_seconds
-    )
-
-    owns_http = http_client is None
-    client = http_client or httpx.AsyncClient(
-        timeout=httpx.Timeout(30.0),
-        headers={"User-Agent": "DigDeeperLocal/0.1"},
-    )
-    decoder = PreviewDecoder(
-        http_client=client,
-        download_concurrency=decode_workers,
-        process_runner=process_runner,
-    )
-
-    owns_executor = cpu_executor is None
-    executor: Executor = cpu_executor or ProcessPoolExecutor(
-        max_workers=effective_cpu_workers,
-        initializer=configure_analysis_worker_process,
-    )
-    embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
-
+) -> tuple[dict[str, Any], bool]:
+    """Process one manifest reusing an already-loaded CLAP model and worker pools."""
     outcomes_by_id: dict[str, dict[str, Any]] = {}
     outcomes_lock = threading.Lock()
-    counters = {"ok": 0, "err": 0}
+    counters = {"ok": 0, "err": 0, "skip": 0}
     embed_call_seconds = 0.0
+    stopped_early = False
 
     def record_outcome(entry: dict[str, Any]) -> None:
         with outcomes_lock:
             outcomes_by_id[entry["track_id"]] = entry
             if entry["status"] == "ok":
                 counters["ok"] += 1
+            elif entry["status"] == "skipped":
+                counters["skip"] += 1
             else:
                 counters["err"] += 1
-            done = counters["ok"] + counters["err"]
+            done = counters["ok"] + counters["err"] + counters["skip"]
+            ok_n, err_n = counters["ok"], counters["err"]
         if progress_callback is not None:
-            progress_callback(done, counters["ok"], counters["err"])
+            progress_callback(done, ok_n, err_n)
 
     fetch_queue: asyncio.Queue[object] = asyncio.Queue(
         maxsize=max(32, decode_workers)
@@ -1100,7 +1107,19 @@ async def run_worker(
     loop = asyncio.get_running_loop()
 
     async def run_feeder() -> None:
-        for item in items:
+        nonlocal stopped_early
+        for idx, item in enumerate(items):
+            if stop_new_work_at is not None and clock() >= stop_new_work_at:
+                stopped_early = True
+                for rem in items[idx:]:
+                    record_outcome(
+                        {
+                            "track_id": rem.track_id,
+                            "status": "skipped",
+                            "error": "session time budget reached",
+                        }
+                    )
+                break
             await fetch_queue.put(item)
         for _ in range(decode_workers):
             await fetch_queue.put(_SENTINEL)
@@ -1126,7 +1145,7 @@ async def run_worker(
 
     async def run_decode_stage() -> None:
         await asyncio.gather(*(decode_worker() for _ in range(decode_workers)))
-        for _ in range(effective_cpu_workers):
+        for _ in range(cpu_workers):
             await decode_queue.put(_SENTINEL)
 
     async def cpu_worker() -> None:
@@ -1152,10 +1171,12 @@ async def run_worker(
             await embed_queue.put((tid, bpm, key, buf))
 
     async def run_cpu_stage() -> None:
-        await asyncio.gather(*(cpu_worker() for _ in range(effective_cpu_workers)))
+        await asyncio.gather(*(cpu_worker() for _ in range(cpu_workers)))
         await embed_queue.put(_SENTINEL)
 
-    async def collect_batch() -> tuple[list[tuple[str, float | None, str | None, WorkerAudioBuffer]], bool]:
+    async def collect_batch() -> tuple[
+        list[tuple[str, float | None, str | None, WorkerAudioBuffer]], bool
+    ]:
         batch: list[tuple[str, float | None, str | None, WorkerAudioBuffer]] = []
         saw_sentinel = False
         first = await embed_queue.get()
@@ -1191,7 +1212,7 @@ async def run_worker(
             payload_box = [tuple(buf for _, _, _, buf in batch)]
             batch.clear()
 
-            t_emb0 = time.monotonic()
+            t_emb0 = clock()
             try:
                 vectors = await asyncio.wrap_future(
                     embed_executor.submit(_embed_and_release, embedder, payload_box)
@@ -1208,7 +1229,7 @@ async def run_worker(
                 if saw_sentinel:
                     break
                 continue
-            embed_call_seconds += max(0.0, time.monotonic() - t_emb0)
+            embed_call_seconds += max(0.0, clock() - t_emb0)
 
             for (tid, bpm, key), vec in zip(meta, vectors, strict=True):
                 record_outcome(
@@ -1223,23 +1244,16 @@ async def run_worker(
             if saw_sentinel:
                 break
 
-    t_proc0 = time.monotonic()
-    try:
-        await asyncio.gather(
-            run_feeder(), run_decode_stage(), run_cpu_stage(), run_embed_stage()
-        )
-    finally:
-        embedder.release_cache()
-        embed_executor.shutdown(wait=True, cancel_futures=True)
-        if owns_executor:
-            executor.shutdown(wait=True, cancel_futures=True)
-        if owns_http:
-            await client.aclose()
+    t_proc0 = clock()
+    await asyncio.gather(
+        run_feeder(), run_decode_stage(), run_cpu_stage(), run_embed_stage()
+    )
+    processing_seconds = max(0.0, clock() - t_proc0)
 
-    processing_seconds = max(0.0, time.monotonic() - t_proc0)
     ordered_outcomes = [outcomes_by_id[item.track_id] for item in items]
     succeeded = sum(1 for o in ordered_outcomes if o["status"] == "ok")
-    failed = len(ordered_outcomes) - succeeded
+    failed = sum(1 for o in ordered_outcomes if o["status"] == "error")
+    skipped = sum(1 for o in ordered_outcomes if o["status"] == "skipped")
     tpm_processing = (
         round(succeeded / max(processing_seconds, 1e-6) * 60.0, 2)
         if succeeded > 0
@@ -1247,8 +1261,7 @@ async def run_worker(
     )
 
     embed_stats = embedder.stats()
-    dep_versions = _collect_dependency_versions()
-    result_payload: dict[str, Any] = {
+    payload: dict[str, Any] = {
         "format_version": RESULT_FORMAT_VERSION,
         "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "manifest_sha256": manifest_sha256,
@@ -1282,7 +1295,7 @@ async def run_worker(
             "oom_retries": embed_stats["oom_retries"],
             "cpu_fallbacks": embed_stats["cpu_fallbacks"],
             "window_batch_sizes": embed_stats["window_batch_sizes"],
-            "dependency_versions": dep_versions,
+            "dependency_versions": dict(dep_versions),
             "timings": {
                 "model_load_seconds": round(model_load_seconds, 3),
                 "setup_and_model_load_seconds": round(setup_total_s, 3),
@@ -1299,10 +1312,108 @@ async def run_worker(
                 "requested": len(items),
                 "succeeded": succeeded,
                 "failed": failed,
+                "skipped": skipped,
             },
         },
         "outcomes": ordered_outcomes,
     }
+    return payload, stopped_early
+
+
+async def run_worker(
+    *,
+    manifest_path: Path,
+    output_path: Path,
+    provider: str = "colab",
+    model_id: str = DEFAULT_MODEL_ID,
+    model_revision: str = DEFAULT_MODEL_REVISION,
+    device: str = "cuda",
+    batch_size: int | Literal["auto"] = "auto",
+    track_batch_size: int = 16,
+    decode_workers: int = 16,
+    cpu_workers: int | None = None,
+    queue_maxsize: int = 64,
+    require_gpu: bool = True,
+    setup_and_model_load_seconds: float | None = None,
+    upload_wait_seconds: float | None = None,
+    http_client: Any | None = None,
+    process_runner: FFmpegRunner | None = None,
+    model_factory: Any | None = None,
+    cuda_available: bool | None = None,
+    cpu_executor: Executor | None = None,
+    progress_callback: Callable[[int, int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Run the full streaming preview indexing pipeline on one frozen JSONL manifest."""
+    import httpx
+
+    items, manifest_sha256 = load_manifest_jsonl(manifest_path)
+    effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
+
+    embedder = WorkerClapEmbedder(
+        model_id=model_id,
+        model_revision=model_revision,
+        device=device,
+        batch_size=batch_size,
+        require_gpu=require_gpu,
+        model_factory=model_factory,
+        cuda_available=cuda_available,
+    )
+
+    t_load0 = time.monotonic()
+    embedder.ensure_loaded()
+    model_load_seconds = time.monotonic() - t_load0
+    setup_total_s = (
+        setup_and_model_load_seconds
+        if setup_and_model_load_seconds is not None
+        else model_load_seconds
+    )
+
+    owns_http = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0),
+        headers={"User-Agent": "DigDeeperLocal/0.1"},
+    )
+    decoder = PreviewDecoder(
+        http_client=client,
+        download_concurrency=decode_workers,
+        process_runner=process_runner,
+    )
+    owns_executor = cpu_executor is None
+    executor: Executor = cpu_executor or ProcessPoolExecutor(
+        max_workers=effective_cpu_workers,
+        initializer=configure_analysis_worker_process,
+    )
+    embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
+    dep_versions = _collect_dependency_versions()
+
+    try:
+        result_payload, _ = await _process_manifest_with_runtime(
+            items=items,
+            manifest_sha256=manifest_sha256,
+            embedder=embedder,
+            decoder=decoder,
+            executor=executor,
+            embed_executor=embed_executor,
+            dep_versions=dep_versions,
+            model_id=model_id,
+            model_revision=model_revision,
+            provider=provider,
+            track_batch_size=track_batch_size,
+            decode_workers=decode_workers,
+            cpu_workers=effective_cpu_workers,
+            queue_maxsize=queue_maxsize,
+            model_load_seconds=model_load_seconds,
+            setup_total_s=setup_total_s,
+            upload_wait_seconds=upload_wait_seconds,
+            progress_callback=progress_callback,
+        )
+    finally:
+        embedder.release_cache()
+        embed_executor.shutdown(wait=True, cancel_futures=True)
+        if owns_executor:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if owns_http:
+            await client.aclose()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
@@ -1310,6 +1421,282 @@ async def run_worker(
         encoding="utf-8",
     )
     return result_payload
+
+
+def _write_results_bundle_zip(
+    zip_path: Path,
+    batch_results: Sequence[tuple[str, dict[str, Any]]],
+    *,
+    upload_bundle_bytes: int,
+    summary_runtime: dict[str, Any],
+) -> None:
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = zip_path.with_suffix(".zip.tmp")
+    index_payload = {
+        "bundle_version": "digdeeper.colab_results_bundle.v1",
+        "upload_bundle_bytes": upload_bundle_bytes,
+        "batches_completed": len(batch_results),
+        "results_files": [f"{name}_results.json" for name, _ in batch_results],
+        "runtime_summary": summary_runtime,
+    }
+    with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("results_index.json", json.dumps(index_payload, indent=2).encode("utf-8"))
+        for name, payload in batch_results:
+            zf.writestr(
+                f"{name}_results.json",
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                ),
+            )
+    os.replace(tmp_zip, zip_path)
+
+
+def _format_eta(seconds: float | None) -> str:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return "unknown"
+    total_s = int(seconds)
+    hours, rem = divmod(total_s, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+async def run_bundle(
+    *,
+    upload_path: Path,
+    output_zip_path: Path,
+    checkpoint_zip_path: Path | None = None,
+    provider: str = "colab",
+    model_id: str = DEFAULT_MODEL_ID,
+    model_revision: str = DEFAULT_MODEL_REVISION,
+    device: str = "cuda",
+    batch_size: int | Literal["auto"] = "auto",
+    track_batch_size: int = 16,
+    decode_workers: int = 4,
+    cpu_workers: int | None = None,
+    queue_maxsize: int = 64,
+    require_gpu: bool = True,
+    max_runtime_seconds: float = 3.0 * 3600.0,
+    stop_reserve_seconds: float = 600.0,
+    checkpoint_interval_seconds: float = 2700.0,
+    setup_and_model_load_seconds: float | None = None,
+    upload_wait_seconds: float | None = None,
+    http_client: Any | None = None,
+    process_runner: FFmpegRunner | None = None,
+    model_factory: Any | None = None,
+    cuda_available: bool | None = None,
+    cpu_executor: Executor | None = None,
+    clock: Callable[[], float] | None = None,
+    checkpoint_callback: Callable[[Path, dict[str, Any]], None] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Process an upload ``.zip`` (or single ``.jsonl``) with one model load & time budget."""
+    import httpx
+
+    clk = clock or time.monotonic
+    session_t0 = clk()
+    effective_reserve = min(stop_reserve_seconds, max(0.0, max_runtime_seconds * 0.25))
+    stop_new_work_at = (
+        session_t0 + max(0.0, max_runtime_seconds - effective_reserve)
+        if max_runtime_seconds > 0
+        else None
+    )
+
+    batches, upload_bytes = load_upload_bundle(upload_path)
+    total_tracks = sum(len(items) for _, items, _ in batches)
+    effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
+
+    embedder = WorkerClapEmbedder(
+        model_id=model_id,
+        model_revision=model_revision,
+        device=device,
+        batch_size=batch_size,
+        require_gpu=require_gpu,
+        model_factory=model_factory,
+        cuda_available=cuda_available,
+        clock=clk,
+    )
+
+    t_load0 = clk()
+    embedder.ensure_loaded()
+    model_load_seconds = max(0.0, clk() - t_load0)
+    setup_total_s = (
+        setup_and_model_load_seconds
+        if setup_and_model_load_seconds is not None
+        else model_load_seconds
+    )
+
+    owns_http = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0),
+        headers={"User-Agent": "DigDeeperLocal/0.1"},
+    )
+    decoder = PreviewDecoder(
+        http_client=client,
+        download_concurrency=decode_workers,
+        process_runner=process_runner,
+    )
+    owns_executor = cpu_executor is None
+    executor: Executor = cpu_executor or ProcessPoolExecutor(
+        max_workers=effective_cpu_workers,
+        initializer=configure_analysis_worker_process,
+    )
+    embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
+    dep_versions = _collect_dependency_versions()
+
+    cp_path = checkpoint_zip_path or output_zip_path.with_name(
+        "digdeeper_colab_checkpoint.zip"
+    )
+    batch_results: list[tuple[str, dict[str, Any]]] = []
+    cumulative_ok = 0
+    cumulative_err = 0
+    cumulative_skip = 0
+    stopped_due_to_time_limit = False
+    proc_t0 = clk()
+    last_cp_notify = proc_t0
+
+    try:
+        for b_idx, (b_name, b_items, b_sha) in enumerate(batches, start=1):
+            if stop_new_work_at is not None and clk() >= stop_new_work_at:
+                stopped_due_to_time_limit = True
+                cumulative_skip += sum(len(rem_items) for _, rem_items, _ in batches[b_idx - 1 :])
+                break
+
+            def _on_batch_progress(done_in_batch: int, ok_in_batch: int, err_in_batch: int) -> None:
+                if progress_callback is None:
+                    return
+                now = clk()
+                elapsed = max(1e-6, now - proc_t0)
+                cur_ok = cumulative_ok + ok_in_batch
+                cur_err = cumulative_err + err_in_batch
+                cur_done = cumulative_ok + cumulative_err + cumulative_skip + done_in_batch
+                ok_tpm = cur_ok / (elapsed / 60.0)
+                rem_tracks = max(0, total_tracks - cur_done)
+                eta_work_s = (rem_tracks / (ok_tpm / 60.0)) if ok_tpm > 0 else None
+                budget_left_s = (
+                    max(0.0, stop_new_work_at - now)
+                    if stop_new_work_at is not None
+                    else None
+                )
+                progress_callback(
+                    {
+                        "batch_index": b_idx,
+                        "batch_count": len(batches),
+                        "done": cur_done,
+                        "total_tracks": total_tracks,
+                        "ok": cur_ok,
+                        "failed": cur_err,
+                        "ok_tracks_per_min": round(ok_tpm, 1),
+                        "eta_work_seconds": eta_work_s,
+                        "eta_work_text": _format_eta(eta_work_s),
+                        "budget_left_seconds": budget_left_s,
+                        "budget_left_text": _format_eta(budget_left_s),
+                    }
+                )
+
+            payload, batch_stopped = await _process_manifest_with_runtime(
+                items=b_items,
+                manifest_sha256=b_sha,
+                embedder=embedder,
+                decoder=decoder,
+                executor=executor,
+                embed_executor=embed_executor,
+                dep_versions=dep_versions,
+                model_id=model_id,
+                model_revision=model_revision,
+                provider=provider,
+                track_batch_size=track_batch_size,
+                decode_workers=decode_workers,
+                cpu_workers=effective_cpu_workers,
+                queue_maxsize=queue_maxsize,
+                model_load_seconds=model_load_seconds,
+                setup_total_s=setup_total_s,
+                upload_wait_seconds=upload_wait_seconds,
+                stop_new_work_at=stop_new_work_at,
+                clock=clk,
+                progress_callback=_on_batch_progress,
+            )
+            batch_results.append((b_name, payload))
+            counts = payload["runtime"]["counts"]
+            cumulative_ok += int(counts["succeeded"])
+            cumulative_err += int(counts["failed"])
+            cumulative_skip += int(counts.get("skipped", 0))
+
+            elapsed_so_far = max(1e-6, clk() - proc_t0)
+            summary_rt = {
+                "gpu_name": payload["runtime"]["gpu_name"],
+                "cpu_fallback": payload["runtime"]["cpu_fallback"],
+                "batches_completed": len(batch_results),
+                "batches_total": len(batches),
+                "total_tracks": total_tracks,
+                "succeeded": cumulative_ok,
+                "failed": cumulative_err,
+                "skipped_time_limit": cumulative_skip,
+                "stopped_early_time_budget": stopped_due_to_time_limit or batch_stopped,
+                "processing_seconds": round(elapsed_so_far, 3),
+                "ok_tracks_per_minute": round(
+                    cumulative_ok / (elapsed_so_far / 60.0), 2
+                ),
+            }
+            _write_results_bundle_zip(
+                cp_path,
+                batch_results,
+                upload_bundle_bytes=upload_bytes,
+                summary_runtime=summary_rt,
+            )
+            now = clk()
+            if (
+                checkpoint_callback is not None
+                and checkpoint_interval_seconds > 0
+                and (now - last_cp_notify) >= checkpoint_interval_seconds
+            ):
+                last_cp_notify = now
+                checkpoint_callback(cp_path, summary_rt)
+
+            if batch_stopped:
+                stopped_due_to_time_limit = True
+                cumulative_skip += sum(len(rem_items) for _, rem_items, _ in batches[b_idx:])
+                break
+    finally:
+        embedder.release_cache()
+        embed_executor.shutdown(wait=True, cancel_futures=True)
+        if owns_executor:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if owns_http:
+            await client.aclose()
+
+    total_proc_s = max(1e-6, clk() - proc_t0)
+    final_summary = {
+        "gpu_name": embedder.stats()["gpu_name"],
+        "cpu_fallback": embedder.stats()["cpu_fallback"],
+        "model_id": model_id,
+        "model_revision": model_revision,
+        "decode_workers": decode_workers,
+        "track_batch_size": track_batch_size,
+        "batch_size": batch_size,
+        "batches_completed": len(batch_results),
+        "batches_total": len(batches),
+        "total_tracks": total_tracks,
+        "succeeded": cumulative_ok,
+        "failed": cumulative_err,
+        "skipped_time_limit": cumulative_skip,
+        "stopped_early_time_budget": stopped_due_to_time_limit,
+        "processing_seconds": round(total_proc_s, 3),
+        "ok_tracks_per_minute": round(cumulative_ok / (total_proc_s / 60.0), 2),
+        "upload_bundle_bytes": upload_bytes,
+        "checkpoint_zip_path": str(cp_path),
+        "output_zip_path": str(output_zip_path),
+    }
+    _write_results_bundle_zip(
+        output_zip_path,
+        batch_results,
+        upload_bundle_bytes=upload_bytes,
+        summary_runtime=final_summary,
+    )
+    return final_summary
 
 
 def main() -> int:
@@ -1324,8 +1711,10 @@ def main() -> int:
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--batch-size", type=str, default="auto")
     parser.add_argument("--track-batch-size", type=int, default=16)
-    parser.add_argument("--decode-workers", type=int, default=16)
+    parser.add_argument("--decode-workers", type=int, default=4)
     parser.add_argument("--cpu-workers", type=int, default=None)
+    parser.add_argument("--max-hours", type=float, default=3.0)
+    parser.add_argument("--stop-reserve-minutes", type=float, default=10.0)
     parser.add_argument("--allow-cpu", action="store_true")
     parser.add_argument("--setup-seconds", type=float, default=None)
     parser.add_argument("--upload-seconds", type=float, default=None)
@@ -1337,11 +1726,53 @@ def main() -> int:
     else:
         batch_size = max(1, int(args.batch_size))
 
-    last_print = [0]
+    if args.output.suffix.lower() == ".zip" or args.manifest.suffix.lower() == ".zip":
+        last_print = [0.0]
+
+        def on_bundle_progress(info: dict[str, Any]) -> None:
+            now = time.monotonic()
+            if now - last_print[0] >= 10.0 or info["done"] == info["total_tracks"]:
+                last_print[0] = now
+                print(
+                    f"[worker] batch {info['batch_index']}/{info['batch_count']} | "
+                    f"ok={info['ok']} failed={info['failed']} | "
+                    f"{info['ok_tracks_per_min']:.1f} ok/min | "
+                    f"work_eta={info['eta_work_text']} | budget_left={info['budget_left_text']}",
+                    flush=True,
+                )
+
+        summary = asyncio.run(
+            run_bundle(
+                upload_path=args.manifest,
+                output_zip_path=args.output,
+                provider=args.provider,
+                model_id=args.model_id,
+                model_revision=args.model_revision,
+                device=args.device,
+                batch_size=batch_size,
+                track_batch_size=args.track_batch_size,
+                decode_workers=args.decode_workers,
+                cpu_workers=args.cpu_workers,
+                require_gpu=not args.allow_cpu,
+                max_runtime_seconds=args.max_hours * 3600.0,
+                stop_reserve_seconds=args.stop_reserve_minutes * 60.0,
+                setup_and_model_load_seconds=args.setup_seconds,
+                upload_wait_seconds=args.upload_seconds,
+                progress_callback=on_bundle_progress,
+            )
+        )
+        print(
+            f"Done: gpu={summary['gpu_name']} batches={summary['batches_completed']}/{summary['batches_total']} "
+            f"ok={summary['succeeded']} failed={summary['failed']} "
+            f"({summary['ok_tracks_per_minute']} ok/min)"
+        )
+        return 0
+
+    last_print_single = [0]
 
     def on_progress(done: int, ok: int, err: int) -> None:
-        if done - last_print[0] >= 25 or done == 1:
-            last_print[0] = done
+        if done - last_print_single[0] >= 25 or done == 1:
+            last_print_single[0] = done
             print(f"[worker] completed={done} ok={ok} failed={err}", flush=True)
 
     payload = asyncio.run(

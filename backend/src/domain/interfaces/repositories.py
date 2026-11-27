@@ -116,6 +116,10 @@ class ITrackRepository(ABC):
     async def count_embedded(self) -> int:
         """Return the number of tracks that have a stored embedding."""
 
+    async def count_indexable_pending(self, *, max_failures: int = 3) -> int:
+        """Return the number of pending non-local tracks eligible for preview indexing."""
+        return max(0, (await self.count()) - (await self.count_embedded()))
+
     async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
         """Return the subset of ``track_ids`` that have stored embeddings."""
         tracks = await self.get_many(track_ids)

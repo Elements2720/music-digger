@@ -32,7 +32,7 @@ class ValidatedOutcome:
     """One validated per-track result from the remote worker."""
 
     track_id: str
-    status: Literal["ok", "error"]
+    status: Literal["ok", "error", "skipped"]
     bpm: BPM | None = None
     key: CamelotKey | None = None
     embedding: EmbeddingVector | None = None
@@ -124,53 +124,19 @@ def _validate_embedding(raw_vec: Any, track_id: str) -> EmbeddingVector:
     return EmbeddingVector(values=tuple(values), dimension=EXPECTED_EMBEDDING_DIMENSION)
 
 
-def validate_results_payload(
-    payload: Any,
+def _validate_outcomes(
+    raw_outcomes: Any,
     *,
-    expected_manifest_sha256: str,
-    expected_track_ids: Sequence[str],
-) -> ValidatedResults:
-    """Validate an entire Colab result payload before any local database access."""
-    if not isinstance(payload, Mapping):
-        raise ValueError("Results file root must be a JSON object")
-
-    fmt = payload.get("format_version")
-    if fmt != RESULT_FORMAT_VERSION:
-        raise ValueError(
-            f"Unsupported results format_version {fmt!r}; expected {RESULT_FORMAT_VERSION!r}"
-        )
-
-    actual_sha = payload.get("manifest_sha256")
-    if not isinstance(actual_sha, str) or actual_sha != expected_manifest_sha256:
-        raise ValueError(
-            f"Manifest SHA-256 mismatch: results have {actual_sha!r}, "
-            f"manifest has {expected_manifest_sha256!r}"
-        )
-
-    manifest_count = payload.get("manifest_track_count")
-    if (
-        isinstance(manifest_count, bool)
-        or not isinstance(manifest_count, int)
-        or manifest_count != len(expected_track_ids)
-    ):
-        raise ValueError(
-            f"manifest_track_count mismatch: results have {manifest_count!r}, "
-            f"manifest has {len(expected_track_ids)}"
-        )
-
-    model = _validate_model_block(payload.get("model"))
-    preprocessing = _validate_preprocessing_block(payload.get("preprocessing"))
-    runtime = payload.get("runtime")
-    if not isinstance(runtime, Mapping):
-        raise ValueError("Results 'runtime' section must be a JSON object")
-
-    raw_outcomes = payload.get("outcomes")
+    expected_track_ids: Sequence[str] | None,
+) -> tuple[ValidatedOutcome, ...]:
     if not isinstance(raw_outcomes, list):
         raise ValueError("Results 'outcomes' must be a list")
 
-    expected_set = set(expected_track_ids)
-    if len(expected_set) != len(expected_track_ids):
-        raise ValueError("expected_track_ids contains duplicate IDs")
+    expected_set: set[str] | None = None
+    if expected_track_ids is not None:
+        expected_set = set(expected_track_ids)
+        if len(expected_set) != len(expected_track_ids):
+            raise ValueError("expected_track_ids contains duplicate IDs")
 
     seen_ids: set[str] = set()
     validated: list[ValidatedOutcome] = []
@@ -182,7 +148,7 @@ def validate_results_payload(
             raise ValueError(f"Outcome at index {idx} has invalid track_id")
         if track_id in seen_ids:
             raise ValueError(f"Duplicate track_id {track_id!r} in results outcomes")
-        if track_id not in expected_set:
+        if expected_set is not None and track_id not in expected_set:
             raise ValueError(f"Unknown track_id {track_id!r} not present in manifest")
         seen_ids.add(track_id)
 
@@ -212,34 +178,87 @@ def validate_results_payload(
                     embedding=emb,
                 )
             )
-        elif status == "error":
-            err = entry.get("error")
+        elif status in ("error", "skipped"):
+            err = entry.get("error") or entry.get("reason")
             if not isinstance(err, str) or not err.strip():
                 raise ValueError(
-                    f"Failed outcome for {track_id!r} must include a non-empty error string"
+                    f"Outcome ({status}) for {track_id!r} must include a non-empty error/reason string"
                 )
             validated.append(
                 ValidatedOutcome(
                     track_id=track_id,
-                    status="error",
+                    status=status,
                     error=err.strip(),
                 )
             )
         else:
             raise ValueError(
-                f"Track {track_id!r} has invalid status {status!r}; expected 'ok' or 'error'"
+                f"Track {track_id!r} has invalid status {status!r}; expected 'ok', 'error', or 'skipped'"
             )
 
-    missing_ids = [tid for tid in expected_track_ids if tid not in seen_ids]
-    if missing_ids:
-        sample = ", ".join(missing_ids[:5])
+    if expected_track_ids is not None:
+        missing_ids = [tid for tid in expected_track_ids if tid not in seen_ids]
+        if missing_ids:
+            sample = ", ".join(missing_ids[:5])
+            raise ValueError(
+                f"Results missing {len(missing_ids)} manifest track ID(s): {sample}"
+            )
+
+    return tuple(validated)
+
+
+def validate_results_payload(
+    payload: Any,
+    *,
+    expected_manifest_sha256: str | None = None,
+    expected_track_ids: Sequence[str] | None = None,
+) -> ValidatedResults:
+    """Validate an entire Colab result payload before any local database access."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Results file root must be a JSON object")
+
+    fmt = payload.get("format_version")
+    if fmt != RESULT_FORMAT_VERSION:
         raise ValueError(
-            f"Results missing {len(missing_ids)} manifest track ID(s): {sample}"
+            f"Unsupported results format_version {fmt!r}; expected {RESULT_FORMAT_VERSION!r}"
+        )
+
+    actual_sha = payload.get("manifest_sha256")
+    if not isinstance(actual_sha, str) or len(actual_sha) != 64:
+        raise ValueError(f"Invalid manifest_sha256 {actual_sha!r}")
+    if expected_manifest_sha256 is not None and actual_sha != expected_manifest_sha256:
+        raise ValueError(
+            f"Manifest SHA-256 mismatch: results have {actual_sha!r}, "
+            f"manifest has {expected_manifest_sha256!r}"
+        )
+
+    manifest_count = payload.get("manifest_track_count")
+    if isinstance(manifest_count, bool) or not isinstance(manifest_count, int) or manifest_count < 1:
+        raise ValueError(f"Invalid manifest_track_count {manifest_count!r}")
+    if expected_track_ids is not None and manifest_count != len(expected_track_ids):
+        raise ValueError(
+            f"manifest_track_count mismatch: results have {manifest_count!r}, "
+            f"manifest has {len(expected_track_ids)}"
+        )
+
+    model = _validate_model_block(payload.get("model"))
+    preprocessing = _validate_preprocessing_block(payload.get("preprocessing"))
+    runtime = payload.get("runtime")
+    if not isinstance(runtime, Mapping):
+        raise ValueError("Results 'runtime' section must be a JSON object")
+
+    validated = _validate_outcomes(
+        payload.get("outcomes"),
+        expected_track_ids=expected_track_ids,
+    )
+    if expected_track_ids is None and len(validated) != manifest_count:
+        raise ValueError(
+            f"manifest_track_count ({manifest_count}) does not match outcome count ({len(validated)})"
         )
 
     return ValidatedResults(
         manifest_sha256=actual_sha,
-        outcomes=tuple(validated),
+        outcomes=validated,
         model=model,
         preprocessing=preprocessing,
         runtime=dict(runtime),

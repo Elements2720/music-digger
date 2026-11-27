@@ -973,3 +973,92 @@ async def test_taste_ranking_approx_flag_uses_ann_only_when_requested(
         assert data["total"] == len(data["matches"])
         assert len(data["matches"]) >= 1
 
+
+async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
+    import io
+    import json
+    import math
+    import zipfile
+
+    from data.colab_pilot.results_format import (
+        EXPECTED_MODEL_ID,
+        EXPECTED_MODEL_REVISION,
+        EXPECTED_PREPROCESSING,
+        RESULT_FORMAT_VERSION,
+    )
+
+    pending_track = make_track(
+        "itunes:pending1",
+        embedding=None,
+        preview_url="https://audio-ssl.itunes.apple.com/pending1.m4a",
+    )
+    embedded_track = make_track("itunes:done1")
+    container = make_container(tracks=[pending_track, embedded_track])
+    container.settings = type("S", (), {"storage_dir": tmp_path})()
+
+    transport = httpx.ASGITransport(app=create_app(container=container))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        status_res = await client.get("/api/pilot/status")
+        assert status_res.status_code == 200
+        assert status_res.json()["eligible_pending"] == 1
+        assert status_res.json()["embedded_tracks"] == 1
+
+        exp_res = await client.post("/api/pilot/export")
+        assert exp_res.status_code == 200
+        assert exp_res.headers["x-pilot-selected-count"] == "1"
+        assert exp_res.headers["x-pilot-batch-count"] == "1"
+
+        with zipfile.ZipFile(io.BytesIO(exp_res.content), "r") as zf:
+            idx = json.loads(zf.read("batches_index.json").decode("utf-8"))
+            sha = idx["batches"][0]["manifest_sha256"]
+
+        unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+        result_obj = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "created_at_utc": "2026-11-27T19:00:00Z",
+            "manifest_sha256": sha,
+            "manifest_track_count": 1,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": 512,
+                "dtype": "float16",
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"provider": "colab", "counts": {"requested": 1, "succeeded": 1, "failed": 0}},
+            "outcomes": [
+                {
+                    "track_id": "itunes:pending1",
+                    "status": "ok",
+                    "bpm": 126.0,
+                    "camelot_key": "8A",
+                    "embedding": unit_vec,
+                }
+            ],
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "results_index.json",
+                json.dumps({"upload_bundle_bytes": len(exp_res.content)}),
+            )
+            zf.writestr("batch_001_results.json", json.dumps(result_obj))
+
+        imp_res = await client.post("/api/pilot/import", content=buf.getvalue())
+        assert imp_res.status_code == 200
+        imp_body = imp_res.json()
+        assert imp_body["imported"] == 1
+        assert imp_body["failed"] == 0
+        assert imp_body["duplicates_skipped"] == 0
+        assert imp_body["remaining"] == 0
+
+        # Repeat import skips duplicate.
+        dup_res = await client.post("/api/pilot/import", content=buf.getvalue())
+        assert dup_res.status_code == 200
+        assert dup_res.json()["imported"] == 0
+        assert dup_res.json()["duplicates_skipped"] == 1
+
+        # Malformed upload returns 422.
+        bad_res = await client.post("/api/pilot/import", content=b"not-a-zip-or-json")
+        assert bad_res.status_code == 422
+

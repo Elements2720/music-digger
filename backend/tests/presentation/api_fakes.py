@@ -319,10 +319,30 @@ class FakeTrackRepository(ITrackRepository):
             if track_id in self.tracks and self.tracks[track_id].embedding is not None
         )
 
+    async def count_indexable_pending(self, *, max_failures: int = 3) -> int:
+        return sum(
+            1
+            for t in self.tracks.values()
+            if t.embedding is None
+            and t.preview_url is not None
+            and t.preview_url.strip() != ""
+            and t.source != "local"
+            and not (t.local_path and t.local_path.strip())
+        )
+
     async def list_unembedded(
         self, limit: int = 100, *, max_failures: int = 3
     ) -> Sequence[Track]:
-        return ()
+        candidates = [
+            t
+            for t in self.tracks.values()
+            if t.embedding is None
+            and t.preview_url is not None
+            and t.preview_url.strip() != ""
+            and t.source != "local"
+            and not (t.local_path and t.local_path.strip())
+        ]
+        return tuple(candidates[: max(0, limit)])
 
     async def list_embedded(
         self, limit: int = 20, *, offset: int = 0, features_first: bool = False

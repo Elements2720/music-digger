@@ -31,6 +31,8 @@ import type {
   JobEvent,
   JobStartResponse,
   LikedArtistsResponse,
+  PilotImportResponse,
+  PilotStatusResponse,
   PlannedSet,
   RecentTracksResponse,
   ResetEmbeddingsResponse,
@@ -573,5 +575,77 @@ export const api = {
     };
     source.onerror = () => onError?.();
     return () => source.close();
+  },
+
+  // -------------------------------------------------------------- Colab pilot
+
+  pilotStatus(): Promise<PilotStatusResponse> {
+    return request("/api/pilot/status");
+  },
+
+  async exportColabBundle(params: {
+    total_limit?: number;
+    batch_size?: number;
+  } = {}): Promise<{
+    blob: Blob;
+    filename: string;
+    selectedCount: number;
+    batchCount: number;
+  }> {
+    let res: Response;
+    try {
+      res = await fetch(
+        `${BASE}/api/pilot/export${buildQuery(params)}`,
+        { method: "POST" },
+      );
+    } catch {
+      throw new ApiError("Cannot reach the local backend — is the server running?", 0);
+    }
+    if (!res.ok) {
+      let detail = `Export failed (${res.status})`;
+      try {
+        const data = (await res.json()) as { detail?: unknown };
+        if (typeof data?.detail === "string") detail = data.detail;
+      } catch {
+        /* keep default */
+      }
+      throw new ApiError(detail, res.status);
+    }
+    const blob = await res.blob();
+    const selectedCount = Number(res.headers.get("X-Pilot-Selected-Count") ?? "0") || 0;
+    const batchCount = Number(res.headers.get("X-Pilot-Batch-Count") ?? "0") || 0;
+    return {
+      blob,
+      filename: "digdeeper_colab_upload.zip",
+      selectedCount,
+      batchCount,
+    };
+  },
+
+  async importColabResults(file: File): Promise<PilotImportResponse> {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}/api/pilot/import`, {
+        method: "POST",
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+    } catch {
+      throw new ApiError("Cannot reach the local backend — is the server running?", 0);
+    }
+    if (!res.ok) {
+      let detail = `Import failed (${res.status})`;
+      try {
+        const data = (await res.json()) as { detail?: unknown };
+        if (typeof data?.detail === "string") detail = data.detail;
+        else if (data?.detail != null) detail = JSON.stringify(data.detail);
+      } catch {
+        /* keep default */
+      }
+      throw new ApiError(detail, res.status);
+    }
+    return (await res.json()) as PilotImportResponse;
   },
 };

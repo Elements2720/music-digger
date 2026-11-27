@@ -474,3 +474,27 @@ export type JobEvent =
   | { type: "done"; job: JobSnapshot; result?: Record<string, unknown> | null; message?: string | null }
   | { type: "error"; job: JobSnapshot; result?: null; message?: string | null }
   | { type: "cancelled"; job: JobSnapshot; result?: null; message?: string | null };
+
+// -------------------------------------------------------------- Colab pilot
+
+export interface PilotStatusResponse {
+  total_tracks: number;
+  embedded_tracks: number;
+  eligible_pending: number;
+  active_job: boolean;
+}
+
+export interface PilotImportResponse {
+  imported: number;
+  failed: number;
+  skipped_time_limit: number;
+  duplicates_skipped: number;
+  remaining: number;
+  total_tracks: number;
+  total_embedded: number;
+  batches_processed: number;
+  results_bytes: number;
+  upload_bytes: number;
+  total_transfer_bytes: number;
+  transfer_mb_per_1k_imported: number | null;
+}

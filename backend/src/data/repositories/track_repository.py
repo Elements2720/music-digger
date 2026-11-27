@@ -599,6 +599,22 @@ class HybridTrackRepository(ITrackRepository):
         )
         return int(row["total"]) if row is not None else 0
 
+    async def count_indexable_pending(self, *, max_failures: int = 3) -> int:
+        row = await self._sqlite.fetchone(
+            """
+            SELECT COUNT(*) AS total
+            FROM tracks
+            WHERE is_embedded = 0
+              AND index_failures < ?
+              AND preview_url IS NOT NULL
+              AND TRIM(preview_url) != ''
+              AND source != 'local'
+              AND (local_path IS NULL OR TRIM(local_path) = '')
+            """,
+            (max_failures,),
+        )
+        return int(row["total"]) if row is not None else 0
+
     async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
         if not track_ids:
             return frozenset()

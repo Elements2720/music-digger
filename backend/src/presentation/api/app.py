@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .job_manager import JobManager
-from .routes import catalog, hardware, jobs, set_helper, sets
+from .routes import catalog, hardware, jobs, pilot, set_helper, sets
 
 LOGGER = logging.getLogger(__name__)
 
@@ -112,6 +112,7 @@ def create_app(container: Any | None = None) -> FastAPI:
     app.include_router(sets.router)
     app.include_router(hardware.router)
     app.include_router(set_helper.router)
+    app.include_router(pilot.router)
 
     @app.api_route(
         "/api/{full_path:path}",
