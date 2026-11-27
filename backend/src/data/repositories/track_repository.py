@@ -129,16 +129,45 @@ class HybridTrackRepository(ITrackRepository):
         fresh_ids: Sequence[str],
         prior_rows: Sequence[dict[str, Any]],
     ) -> None:
-        try:
-            if fresh_ids:
+        errors: list[tuple[str, BaseException]] = []
+        if fresh_ids:
+            try:
                 await self._vectors.delete_ids(fresh_ids)
-            if prior_rows:
+            except BaseException as exc:
+                self.LOGGER.warning(
+                    "Compensating LanceDB delete_ids failed during rollback",
+                    exc_info=True,
+                )
+                errors.append(("delete_ids", exc))
+        if prior_rows:
+            try:
                 await self._vectors.upsert_many(prior_rows)
-        except Exception:
-            self.LOGGER.warning(
-                "Compensating LanceDB rollback failed after SQLite error",
-                exc_info=True,
+            except BaseException as exc:
+                self.LOGGER.warning(
+                    "Compensating LanceDB prior vector restore failed during rollback",
+                    exc_info=True,
+                )
+                errors.append(("restore_prior", exc))
+        if errors:
+            details = "; ".join(f"{step}: {err}" for step, err in errors)
+            raise RuntimeError(
+                f"Incomplete LanceDB rollback ({details})"
+            ) from errors[0][1]
+
+    async def _are_fresh_tracks_committed(self, fresh_ids: Sequence[str]) -> bool:
+        if not fresh_ids:
+            return False
+        committed = 0
+        unique_ids = list(dict.fromkeys(fresh_ids))
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
+                tuple(chunk),
             )
+            committed += len(rows)
+        return committed == len(unique_ids)
 
     async def _commit_vectors_atomically(
         self,
@@ -157,6 +186,12 @@ class HybridTrackRepository(ITrackRepository):
             if existing_meta
             else {}
         )
+        missing_prior = [tid for tid in existing_meta if tid not in prior_vectors]
+        if missing_prior:
+            raise RuntimeError(
+                "Incomplete prior vector snapshot before LanceDB upsert for "
+                f"{len(missing_prior)} reindexed track(s): {', '.join(missing_prior[:5])}"
+            )
         prior_rows = [
             {
                 "id": tid,
@@ -168,12 +203,41 @@ class HybridTrackRepository(ITrackRepository):
             for tid, vec in prior_vectors.items()
         ]
 
-        await self._vectors.upsert_many(
-            [track_to_vector_row(t) for t, _, _ in vector_entries]
+        upsert_task = asyncio.ensure_future(
+            self._vectors.upsert_many(
+                [track_to_vector_row(t) for t, _, _ in vector_entries]
+            )
         )
+        try:
+            try:
+                await asyncio.shield(upsert_task)
+            except asyncio.CancelledError:
+                while not upsert_task.done():
+                    try:
+                        await asyncio.shield(upsert_task)
+                    except asyncio.CancelledError:
+                        pass
+                raise
+        except BaseException as write_exc:
+            try:
+                await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))
+            except BaseException as rb_exc:
+                raise rb_exc from write_exc
+            raise
+
+        tx_outcome: dict[str, bool] = {"committed": False}
+        tx_kwargs: dict[str, Any] = {}
+        try:
+            # Support mocked SQLite clients whose test double defines transaction() without outcome.
+            import inspect
+
+            if "outcome" in inspect.signature(self._sqlite.transaction).parameters:
+                tx_kwargs["outcome"] = tx_outcome
+        except (TypeError, ValueError):
+            pass
 
         try:
-            async with self._sqlite.transaction() as connection:
+            async with self._sqlite.transaction(**tx_kwargs) as connection:
                 for entry_track, final_row, _ in vector_entries:
                     await connection.execute(
                         """
@@ -193,8 +257,28 @@ class HybridTrackRepository(ITrackRepository):
                             entry_track.id,
                         ),
                     )
-        except BaseException:
-            await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))
+        except BaseException as tx_exc:
+            sqlite_committed = tx_outcome["committed"]
+            if not sqlite_committed and isinstance(tx_exc, asyncio.CancelledError) and fresh_ids:
+                try:
+                    check_task = asyncio.ensure_future(
+                        self._are_fresh_tracks_committed(fresh_ids)
+                    )
+                    while not check_task.done():
+                        try:
+                            await asyncio.shield(check_task)
+                        except asyncio.CancelledError:
+                            pass
+                    if check_task.exception() is None:
+                        sqlite_committed = bool(check_task.result())
+                except Exception:
+                    sqlite_committed = False
+            if sqlite_committed:
+                raise
+            try:
+                await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))
+            except BaseException as rb_exc:
+                raise rb_exc from tx_exc
             raise
 
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
@@ -205,54 +289,71 @@ class HybridTrackRepository(ITrackRepository):
         if not tracks:
             return 0
 
-        vector_entries: list[tuple[Track, dict[str, Any], dict[str, Any] | None]] = []
+        committed_ids: set[str] = set()
+        vector_entries_by_id: dict[
+            str, tuple[Track, dict[str, Any], dict[str, Any] | None]
+        ] = {}
         async with self._sqlite.transaction() as connection:
             for track in tracks:
                 row = track_to_row(track)
                 existing_id = await self._find_existing_id(connection, row)
+                canon_id = existing_id if existing_id is not None else str(row["id"])
                 if existing_id is not None and existing_id != row["id"]:
                     row["id"] = existing_id
                     resolved_track = replace(track, id=existing_id)
                 else:
                     resolved_track = track
 
+                committed_ids.add(canon_id)
+
                 if resolved_track.embedding is None:
                     await connection.execute(_UPSERT_SQL, self._upsert_parameters(row))
                     continue
 
-                async with connection.execute(
-                    "SELECT is_embedded, bpm, camelot_key, genre FROM tracks WHERE id = ?",
-                    (row["id"],),
-                ) as cursor:
-                    existing_row = await cursor.fetchone()
-                was_embedded = (
-                    bool(existing_row["is_embedded"])
-                    if existing_row is not None
-                    else False
-                )
-                prior_meta: dict[str, Any] | None = None
-                staged_row = dict(row)
-                staged_row["is_embedded"] = 1 if was_embedded else 0
-                if was_embedded and existing_row is not None:
-                    # Keep prior analyzed metadata intact until LanceDB + final commit both succeed.
-                    prior_meta = {
-                        "bpm": existing_row["bpm"],
-                        "camelot_key": existing_row["camelot_key"],
-                        "genre": existing_row["genre"],
-                    }
-                    staged_row["bpm"] = existing_row["bpm"]
-                    staged_row["camelot_key"] = existing_row["camelot_key"]
-                    staged_row["genre"] = existing_row["genre"]
+                if canon_id in vector_entries_by_id:
+                    prior_meta = vector_entries_by_id[canon_id][2]
+                    was_embedded = prior_meta is not None
+                    staged_row = dict(row)
+                    staged_row["is_embedded"] = 1 if was_embedded else 0
+                    if prior_meta is not None:
+                        staged_row["bpm"] = prior_meta["bpm"]
+                        staged_row["camelot_key"] = prior_meta["camelot_key"]
+                        staged_row["genre"] = prior_meta["genre"]
+                else:
+                    async with connection.execute(
+                        "SELECT is_embedded, bpm, camelot_key, genre FROM tracks WHERE id = ?",
+                        (canon_id,),
+                    ) as cursor:
+                        existing_row = await cursor.fetchone()
+                    was_embedded = (
+                        bool(existing_row["is_embedded"])
+                        if existing_row is not None
+                        else False
+                    )
+                    prior_meta = None
+                    staged_row = dict(row)
+                    staged_row["is_embedded"] = 1 if was_embedded else 0
+                    if was_embedded and existing_row is not None:
+                        # Keep prior analyzed metadata intact until LanceDB + final commit both succeed.
+                        prior_meta = {
+                            "bpm": existing_row["bpm"],
+                            "camelot_key": existing_row["camelot_key"],
+                            "genre": existing_row["genre"],
+                        }
+                        staged_row["bpm"] = existing_row["bpm"]
+                        staged_row["camelot_key"] = existing_row["camelot_key"]
+                        staged_row["genre"] = existing_row["genre"]
                 await connection.execute(
                     _UPSERT_SQL, self._upsert_parameters(staged_row)
                 )
-                vector_entries.append((resolved_track, row, prior_meta))
+                vector_entries_by_id[canon_id] = (resolved_track, row, prior_meta)
 
+        vector_entries = list(vector_entries_by_id.values())
         if vector_entries:
             await self._commit_vectors_atomically(vector_entries)
 
         self._invalidate_taste_cache()
-        return len(tracks)
+        return len(committed_ids)
 
     async def get_by_id(self, track_id: str) -> Track | None:
         row = await self._sqlite.fetchone(
@@ -283,12 +384,17 @@ class HybridTrackRepository(ITrackRepository):
     async def get_many(self, track_ids: Sequence[str]) -> Sequence[Track]:
         if not track_ids:
             return ()
-        placeholders = ", ".join("?" for _ in track_ids)
-        rows = await self._sqlite.fetchall(
-            f"SELECT * FROM tracks WHERE id IN ({placeholders})",
-            tuple(track_ids),
-        )
-        by_id = {row["id"]: row_to_track(row) for row in rows}
+        unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
+        by_id: dict[str, Track] = {}
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT * FROM tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows:
+                by_id[str(row["id"])] = row_to_track(row)
         return tuple(by_id[track_id] for track_id in track_ids if track_id in by_id)
 
     async def find_similar(

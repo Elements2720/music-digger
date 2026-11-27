@@ -45,13 +45,24 @@ _THREAD_ENV_VARS = (
     "MKL_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
 )
+_THREADPOOL_LIMITER: Any = None
 
 
 def configure_analysis_worker_process() -> None:
     """Pin BLAS/OpenMP threads inside a worker process to avoid oversubscription."""
+    global _THREADPOOL_LIMITER
     for name in _THREAD_ENV_VARS:
         os.environ[name] = "1"
+    try:
+        import threadpoolctl
+
+        if _THREADPOOL_LIMITER is not None:
+            _THREADPOOL_LIMITER.unregister()
+        _THREADPOOL_LIMITER = threadpoolctl.ThreadpoolController().limit(limits=1)
+    except Exception:  # noqa: BLE001
+        LOGGER.debug("threadpoolctl thread limit setup failed", exc_info=True)
 
 
 #: Fold band for raw tempo estimates (see module docstring).

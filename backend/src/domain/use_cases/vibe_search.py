@@ -10,6 +10,7 @@ heard/genre filters).
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 
 from ..entities.dj_set import TrackMatch
@@ -45,7 +46,7 @@ class VibeSearch:
         if not text:
             raise ValueError("query must not be empty")
 
-        embedding = self._embedder.embed_text(text)
+        embedding = await asyncio.to_thread(self._embedder.embed_text, text)
         return await self._track_repository.find_similar(
             embedding,
             search_filter or SearchFilter(),

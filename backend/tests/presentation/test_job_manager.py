@@ -588,3 +588,120 @@ async def test_download_tracks_job_streams_progress_and_finishes() -> None:
         "failed": 0,
         "errors": [],
     }
+
+
+async def test_double_cancel_during_persistence_drain_blocks_restart_until_settled() -> None:
+    """Overlapping cancel() calls during drain emit one final frame and block restart until done."""
+    persist_entered = asyncio.Event()
+    persist_release = asyncio.Event()
+    persist_finished = asyncio.Event()
+    late_writes: list[str] = []
+    job1_finished = False
+
+    class DrainingCatalog(FakeIndexCatalog):
+        async def execute(self, **kwargs):  # type: ignore[no-untyped-def]
+            if not job1_finished:
+                try:
+                    await asyncio.sleep(0)
+                    persist_entered.set()
+                    await persist_release.wait()
+                    late_writes.append("job1-settled")
+                finally:
+                    # Simulate a bounded persistence drain inside finally on cancel.
+                    await asyncio.sleep(0.03)
+                    persist_finished.set()
+            return await super().execute(**kwargs)
+
+    container = make_container(index_catalog=DrainingCatalog())
+    manager = make_manager(container)
+    stream = manager.stream(FakeRequest())
+    await stream.__anext__()  # initial state
+
+    await manager.start("index", {"limit": 1})
+    await asyncio.wait_for(persist_entered.wait(), timeout=1.0)
+
+    c1 = asyncio.create_task(manager.cancel())
+    await asyncio.sleep(0.005)
+    c2 = asyncio.create_task(manager.cancel())
+    await asyncio.sleep(0.005)
+
+    # While persistence/teardown is still draining, job must still be active & block restart.
+    assert manager.active is True
+    with pytest.raises(JobConflictError, match="already running"):
+        await manager.start("index", {"limit": 1})
+
+    # Event loop/snapshot remains responsive during drain.
+    snap = manager.snapshot()
+    assert snap is not None and snap["status"] == "running"
+
+    persist_release.set()
+    r1, r2 = await asyncio.gather(c1, c2)
+    assert (r1, r2) == (True, True)
+    assert persist_finished.is_set()
+
+    events = [parse_frame(frame) async for frame in stream]
+    final_events = [e for e in events if e is not None and e.get("type") == "cancelled"]
+    assert len(final_events) == 1
+
+    # Now Job 2 restarts cleanly without interference from Job 1.
+    job1_finished = True
+    await manager.start("index", {"limit": 1})
+    await manager.wait()
+    snap2 = manager.snapshot()
+    assert snap2 is not None and snap2["status"] == "done"
+
+
+async def test_pipeline_turbo_payload_from_frontend_applies_turbo_and_explicit_edits() -> None:
+    """Round-trip frontend buildJobParams output through JobManager for Turbo & deliberate edits."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not found in PATH")
+
+    repo_root = Path(__file__).resolve().parents[3]
+    module_url = (repo_root / "frontend" / "src" / "views" / "pipelineParams.ts").as_uri()
+    js_script = (
+        f"import {{ JOBS, buildJobParams, defaultValuesForSpec }} from '{module_url}';"
+        "const spec = JOBS.find((j) => j.kind === 'index');"
+        "const turboDefault = buildJobParams(spec, { ...defaultValuesForSpec(spec), turbo: true }, new Set(['turbo']));"
+        "const turboEdited = buildJobParams(spec, { ...defaultValuesForSpec(spec), turbo: true, cpu_workers: '10', track_batch_size: '40', batch_size: '64' }, new Set(['turbo', 'cpu_workers', 'track_batch_size', 'batch_size']));"
+        "console.log(JSON.stringify({ turboDefault, turboEdited }));"
+    )
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", js_script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payloads = json.loads(proc.stdout)
+
+    recorded_factories: list[dict] = []
+    recorded_execs: list[dict] = []
+
+    class RecordingCatalog(FakeIndexCatalog):
+        def __init__(self, **kwargs) -> None:
+            super().__init__()
+            recorded_factories.append(kwargs)
+
+        async def execute(self, **kwargs):  # type: ignore[no-untyped-def]
+            recorded_execs.append(kwargs)
+            return await super().execute(**kwargs)
+
+    container = make_container()
+    manager = make_manager(container, index_factory=RecordingCatalog)
+
+    await manager.start("index", payloads["turboDefault"])
+    await manager.wait()
+    assert recorded_factories[-1]["cpu_workers"] == 8
+    assert recorded_factories[-1]["decode_workers"] == 24
+    assert recorded_execs[-1]["batch_size"] == 32
+    assert container.clap_embedder.batch_size == "auto"
+
+    await manager.start("index", payloads["turboEdited"])
+    await manager.wait()
+    assert recorded_factories[-1]["cpu_workers"] == 10
+    assert recorded_factories[-1]["decode_workers"] == 24
+    assert recorded_execs[-1]["batch_size"] == 40
+    assert container.clap_embedder.batch_size == "auto"  # restored on exit!

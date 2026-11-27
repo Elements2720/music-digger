@@ -1586,3 +1586,375 @@ async def test_get_embedded_ids_chunks_large_batches_and_get_many_stays_metadata
     assert all(t.embedding is None for t in meta_only)
 
 
+async def test_cancel_during_sqlite_final_commit_succeeds_keeps_vectors(
+    repository: HybridTrackRepository,
+) -> None:
+    """If CancelledError hits as final COMMIT succeeds, vectors must NOT be rolled back."""
+    fresh = _track("itunes:fresh_commit", title="Commit", artist="Art", embedding=None)
+    await repository.upsert_many([fresh])
+
+    real_tx = repository._sqlite.transaction
+    tx_calls = 0
+
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def commit_then_cancel_tx():  # type: ignore[no-untyped-def]
+        nonlocal tx_calls
+        tx_calls += 1
+        if tx_calls < 2:
+            async with real_tx() as conn:
+                yield conn
+            return
+        orig_commit: Any = None
+        patched_conn: Any = None
+        try:
+            async with real_tx() as conn:
+                patched_conn = conn
+                orig_commit = conn.commit
+
+                async def commit_and_cancel() -> None:
+                    await orig_commit()
+                    raise asyncio.CancelledError()
+
+                conn.commit = commit_and_cancel  # type: ignore[method-assign]
+                yield conn
+        finally:
+            if patched_conn is not None and orig_commit is not None:
+                patched_conn.commit = orig_commit  # type: ignore[method-assign]
+
+    repository._sqlite.transaction = commit_then_cancel_tx  # type: ignore[method-assign]
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await repository.upsert_many(
+                [
+                    _track(
+                        "itunes:fresh_commit",
+                        title="Commit",
+                        artist="Art",
+                        bpm=BPM(128.0),
+                        key=CamelotKey("8A"),
+                        embedding=_embedding(0.4),
+                    )
+                ]
+            )
+    finally:
+        repository._sqlite.transaction = real_tx  # type: ignore[method-assign]
+
+    assert await repository.count_embedded() == 1
+    assert await repository._vectors.get_vector("itunes:fresh_commit") is not None
+
+
+async def test_cancel_during_lancedb_merge_waits_and_rolls_back_mixed_batch(
+    repository: HybridTrackRepository,
+) -> None:
+    """Cancelling while LanceDB merge thread executes waits for settle, then rolls back."""
+    import threading
+
+    old_vec = _embedding(0.2)
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:existing",
+                title="Existing",
+                artist="Art A",
+                bpm=BPM(124.0),
+                key=CamelotKey("6A"),
+                embedding=old_vec,
+            ),
+            _track("itunes:fresh", title="Fresh", artist="Art B", embedding=None),
+        ]
+    )
+
+    table = repository._vectors._table
+    assert table is not None
+    merge_entered = threading.Event()
+    merge_release = threading.Event()
+    merge_finished = threading.Event()
+    orig_merge_insert = table.merge_insert
+
+    class SlowMerge:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def when_matched_update_all(self) -> SlowMerge:
+            self.inner = self.inner.when_matched_update_all()
+            return self
+
+        def when_not_matched_insert_all(self) -> SlowMerge:
+            self.inner = self.inner.when_not_matched_insert_all()
+            return self
+
+        def execute(self, rows: Any) -> Any:
+            merge_entered.set()
+            merge_release.wait(timeout=2.0)
+            try:
+                return self.inner.execute(rows)
+            finally:
+                merge_finished.set()
+
+    table.merge_insert = lambda col: SlowMerge(orig_merge_insert(col))  # type: ignore[method-assign]
+    task = asyncio.create_task(
+        repository.upsert_many(
+            [
+                _track(
+                    "itunes:existing",
+                    title="Existing",
+                    artist="Art A",
+                    bpm=BPM(134.0),
+                    key=CamelotKey("9A"),
+                    embedding=_embedding(0.85),
+                ),
+                _track(
+                    "itunes:fresh",
+                    title="Fresh",
+                    artist="Art B",
+                    bpm=BPM(129.0),
+                    embedding=_embedding(0.55),
+                ),
+            ]
+        )
+    )
+    try:
+        while not merge_entered.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done(), "upsert_many must wait for underlying LanceDB write to settle"
+        merge_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert merge_finished.is_set()
+    finally:
+        table.merge_insert = orig_merge_insert  # type: ignore[method-assign]
+
+    assert [t.id for t in await repository.list_unembedded(limit=10)] == ["itunes:fresh"]
+    assert await repository._vectors.get_vector("itunes:fresh") is None
+    reloaded = await repository.get_by_id("itunes:existing")
+    assert reloaded is not None
+    assert reloaded.bpm == BPM(124.0)
+    assert reloaded.key == CamelotKey("6A")
+    assert reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(old_vec.values, abs=1e-4)
+
+
+async def test_partial_lancedb_write_failure_rolls_back_mixed_batch(
+    repository: HybridTrackRepository,
+) -> None:
+    """If LanceDB mutates one track before raising, fresh stays retryable and existing restores."""
+    old_vec = _embedding(0.2)
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:existing",
+                title="Existing",
+                artist="Art A",
+                bpm=BPM(124.0),
+                key=CamelotKey("6A"),
+                embedding=old_vec,
+            ),
+            _track("itunes:fresh", title="Fresh", artist="Art B", embedding=None),
+        ]
+    )
+
+    real_upsert = repository._vectors.upsert_many
+
+    async def partial_failing_upsert(rows):  # type: ignore[no-untyped-def]
+        await real_upsert([rows[0]])  # overwrites existing partially!
+        raise RuntimeError("partial chunk boom")
+
+    repository._vectors.upsert_many = partial_failing_upsert  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="partial chunk boom"):
+            await repository.upsert_many(
+                [
+                    _track(
+                        "itunes:existing",
+                        title="Existing",
+                        artist="Art A",
+                        bpm=BPM(135.0),
+                        key=CamelotKey("9A"),
+                        embedding=_embedding(0.9),
+                    ),
+                    _track(
+                        "itunes:fresh",
+                        title="Fresh",
+                        artist="Art B",
+                        bpm=BPM(128.0),
+                        embedding=_embedding(0.5),
+                    ),
+                ]
+            )
+    finally:
+        repository._vectors.upsert_many = real_upsert  # type: ignore[method-assign]
+
+    assert [t.id for t in await repository.list_unembedded(limit=10)] == ["itunes:fresh"]
+    reloaded = await repository.get_by_id("itunes:existing")
+    assert reloaded is not None and reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(old_vec.values, abs=1e-4)
+    assert reloaded.bpm == BPM(124.0)
+
+
+async def test_incomplete_or_failing_prior_snapshot_aborts_before_overwrite(
+    repository: HybridTrackRepository,
+) -> None:
+    old_vec = _embedding(0.3)
+    await repository.upsert_many(
+        [_track("itunes:existing", title="Existing", artist="Art", embedding=old_vec)]
+    )
+
+    # Case 1: incomplete snapshot ({} returned instead of existing vector)
+    async def empty_snapshot(_ids):  # type: ignore[no-untyped-def]
+        return {}
+
+    write_called = False
+    orig_get_vectors = repository._vectors.get_vectors
+    orig_upsert = repository._vectors.upsert_many
+
+    async def spy_upsert(rows):  # type: ignore[no-untyped-def]
+        nonlocal write_called
+        write_called = True
+        return await orig_upsert(rows)
+
+    repository._vectors.get_vectors = empty_snapshot  # type: ignore[method-assign]
+    repository._vectors.upsert_many = spy_upsert  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="snapshot"):
+            await repository.upsert_many(
+                [_track("itunes:existing", title="Existing", artist="Art", embedding=_embedding(0.9))]
+            )
+    finally:
+        repository._vectors.get_vectors = orig_get_vectors  # type: ignore[method-assign]
+        repository._vectors.upsert_many = orig_upsert  # type: ignore[method-assign]
+    assert write_called is False
+
+
+async def test_failed_fresh_cleanup_still_restores_existing_and_surfaces_error(
+    repository: HybridTrackRepository,
+) -> None:
+    """A delete_ids failure on fresh cleanup must still restore prior vectors and surface error."""
+    old_vec = _embedding(0.25)
+    await repository.upsert_many(
+        [
+            _track("itunes:existing", title="Existing", artist="Art A", bpm=BPM(122.0), embedding=old_vec),
+            _track("itunes:fresh", title="Fresh", artist="Art B", embedding=None),
+        ]
+    )
+
+    real_tx = repository._sqlite.transaction
+    tx_calls = 0
+
+    def fail_tx2():  # type: ignore[no-untyped-def]
+        nonlocal tx_calls
+        tx_calls += 1
+        if tx_calls >= 2:
+            raise RuntimeError("sqlite tx2 down")
+        return real_tx()
+
+    async def fail_delete(_ids):  # type: ignore[no-untyped-def]
+        raise OSError("delete fresh failed")
+
+    repository._sqlite.transaction = fail_tx2  # type: ignore[method-assign]
+    orig_delete = repository._vectors.delete_ids
+    repository._vectors.delete_ids = fail_delete  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="rollback|recovery|delete fresh failed"):
+            await repository.upsert_many(
+                [
+                    _track("itunes:existing", title="Existing", artist="Art A", bpm=BPM(134.0), embedding=_embedding(0.9)),
+                    _track("itunes:fresh", title="Fresh", artist="Art B", embedding=_embedding(0.5)),
+                ]
+            )
+    finally:
+        repository._sqlite.transaction = real_tx  # type: ignore[method-assign]
+        repository._vectors.delete_ids = orig_delete  # type: ignore[method-assign]
+
+    reloaded = await repository.get_by_id("itunes:existing")
+    assert reloaded is not None and reloaded.embedding is not None
+    assert reloaded.embedding.values == pytest.approx(old_vec.values, abs=1e-4)
+    assert reloaded.bpm == BPM(122.0)
+
+
+async def test_merge_execute_errors_never_fall_back_to_destructive_delete(
+    tmp_path,
+) -> None:
+    """NotImplementedError/AttributeError inside merge.execute must not trigger delete+add."""
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await vectors.connect()
+    try:
+        await vectors.upsert_many([{"id": "itunes:1", "vector": list(_embedding(0.2).values)}])
+        table = vectors._table
+        assert table is not None
+        delete_called = False
+        orig_delete = table.delete
+
+        def spy_delete(expr: str) -> Any:
+            nonlocal delete_called
+            delete_called = True
+            return orig_delete(expr)
+
+        class BrokenExecMerge:
+            def when_matched_update_all(self) -> BrokenExecMerge:
+                return self
+
+            def when_not_matched_insert_all(self) -> BrokenExecMerge:
+                return self
+
+            def execute(self, _rows: Any) -> Any:
+                raise NotImplementedError("merge execute unsupported op")
+
+        table.delete = spy_delete  # type: ignore[method-assign]
+        orig_merge = table.merge_insert
+        table.merge_insert = lambda *_a, **_kw: BrokenExecMerge()  # type: ignore[method-assign]
+        try:
+            with pytest.raises(NotImplementedError):
+                await vectors.upsert_many([{"id": "itunes:1", "vector": list(_embedding(0.8).values)}])
+        finally:
+            table.merge_insert = orig_merge  # type: ignore[method-assign]
+            table.delete = orig_delete  # type: ignore[method-assign]
+
+        assert delete_called is False
+        assert await vectors.get_vector("itunes:1") == pytest.approx(_embedding(0.2).values, abs=1e-4)
+    finally:
+        await vectors.close()
+
+
+async def test_upsert_many_dedups_aliases_filters_blacklist_and_chunks_33000_ids(
+    tmp_path,
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from domain.entities.track import BlacklistEntry
+
+    sqlite = SQLiteClient(tmp_path / "app.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        await bl.add(BlacklistEntry(id=None, kind="artist", normalized_key="bad artist", display_name="Bad Artist"))
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+
+        alias1 = _track("itunes:1", title="Same Track", artist="DJ Alias", embedding=_embedding(0.2))
+        alias2 = _track("deezer:99", title="SAME TRACK", artist="dj alias", embedding=_embedding(0.7))
+        blocked = _track("itunes:bad", title="Blocked", artist="Bad Artist", embedding=_embedding(0.9))
+        good = _track("itunes:good", title="Clean Track", artist="Good Artist", embedding=_embedding(0.5))
+
+        committed = await repo.upsert_many([alias1, alias2, blocked, good])
+        assert committed == 2  # canonical collapsed (1) + good (1); blocked skipped
+        assert await repo.count_embedded() == 2
+        assert await vectors.count() == 2
+        loaded = await repo.get_by_id("itunes:1")
+        assert loaded is not None and loaded.embedding is not None
+        assert loaded.embedding.values == pytest.approx(_embedding(0.7).values, abs=1e-3)
+
+        # 33,000 IDs must exceed single SQLite variable budget cleanly via chunking
+        many_ids = ["itunes:good", *(f"itunes:{i}" for i in range(33_000))]
+        got = await repo.get_many(many_ids)
+        assert len(got) == 2
+        embedded = await repo.get_embedded_ids(many_ids)
+        assert embedded == frozenset({"itunes:1", "itunes:good"})
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+

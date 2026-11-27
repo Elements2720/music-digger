@@ -12,7 +12,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Sequence
-from concurrent.futures import Executor, ProcessPoolExecutor
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -123,19 +123,29 @@ class _CandidateSource:
             unique_ids = list(dict.fromkeys(tid for tid in self._track_ids if tid))
             if not unique_ids:
                 return
-            if not self._reindex:
-                embedded = await self._repository.get_embedded_ids(unique_ids)
-                unique_ids = [tid for tid in unique_ids if tid not in embedded]
-            if not unique_ids:
-                return
-            fetched = await self._repository.get_many(unique_ids)
-            eligible = [t for t in fetched if t.preview_url is not None]
-            if self._limit > 0:
-                eligible = eligible[: self._limit]
-            for track in eligible:
+            emitted = 0
+            chunk_size = 500
+            for start in range(0, len(unique_ids), chunk_size):
                 if stop_check():
                     return
-                await emit(track)
+                if self._limit > 0 and emitted >= self._limit:
+                    return
+                id_chunk = unique_ids[start : start + chunk_size]
+                if not self._reindex:
+                    embedded = await self._repository.get_embedded_ids(id_chunk)
+                    id_chunk = [tid for tid in id_chunk if tid not in embedded]
+                if not id_chunk:
+                    continue
+                fetched = await self._repository.get_many(id_chunk)
+                for track in fetched:
+                    if stop_check():
+                        return
+                    if track.preview_url is None:
+                        continue
+                    await emit(track)
+                    emitted += 1
+                    if self._limit > 0 and emitted >= self._limit:
+                        return
             return
 
         cursor: str | None = None
@@ -175,6 +185,17 @@ def _drain_queue_nowait(queue: asyncio.Queue[object]) -> None:
 
 def _shutdown_executor_sync(executor: Executor) -> None:
     executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _embed_and_release(
+    embedder: IAudioEmbedder,
+    payload_box: list[tuple[AudioBuffer, ...]],
+) -> Sequence[Any]:
+    buffers = payload_box.pop()
+    try:
+        return embedder.embed_batch(buffers)
+    finally:
+        del buffers
 
 
 class IndexCatalog:
@@ -297,7 +318,9 @@ class IndexCatalog:
 
         owns_executor = self._cpu_executor is None
         executor: Executor | None = self._cpu_executor
-        active_embed_done: threading.Event | None = None
+        embed_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="index-embed"
+        )
         active_persist_task: asyncio.Task[int] | None = None
 
         source = _CandidateSource(
@@ -321,19 +344,25 @@ class IndexCatalog:
                 if item is _SENTINEL:
                     return
                 track = item  # type: ignore[assignment]
+                del item
                 assert isinstance(track, Track)
                 assert track.preview_url is not None
                 try:
                     buffer = await self._audio_decoder.decode_url(track.preview_url)
                 except asyncio.CancelledError:
+                    del track
                     raise
                 except Exception as exc:
                     LOGGER.warning("Preview decode failed for %s: %s", track.id, exc)
-                    await record_failure(track.id)
+                    tid = track.id
+                    del track
+                    await record_failure(tid)
                     continue
                 if stop_event.is_set():
+                    del track, buffer
                     return
                 await decode_queue.put((track, buffer))
+                del track, buffer
 
         async def run_decode_stage() -> None:
             workers = [
@@ -358,26 +387,31 @@ class IndexCatalog:
                 if item is _SENTINEL:
                     return
                 track, buffer = item  # type: ignore[misc]
+                del item
                 try:
                     features = await loop.run_in_executor(
                         pool, self._feature_extractor.extract, buffer
                     )
                 except asyncio.CancelledError:
+                    del track, buffer
                     raise
                 except Exception as exc:
                     LOGGER.warning("CPU extraction failed for %s: %s", track.id, exc)
-                    del buffer
-                    await record_failure(track.id)
+                    tid = track.id
+                    del track, buffer
+                    await record_failure(tid)
                     continue
                 if stop_event.is_set():
-                    del buffer
+                    del track, buffer
                     return
                 enriched = replace(
                     track,
                     bpm=features.bpm or track.bpm,
                     key=features.key or track.key,
                 )
+                del track
                 await embed_queue.put((enriched, buffer))
+                del enriched, buffer
 
         async def run_cpu_stage(pool: Executor) -> None:
             workers = [
@@ -406,6 +440,7 @@ class IndexCatalog:
                 return (batch, True)
             counters.input_wait_seconds += max(0.0, wait_end - wait_start)
             batch.append(first)  # type: ignore[arg-type]
+            del first
 
             while len(batch) < effective_track_batch_size:
                 try:
@@ -416,6 +451,7 @@ class IndexCatalog:
                     saw_sentinel = True
                     return (batch, saw_sentinel)
                 batch.append(nxt)  # type: ignore[arg-type]
+                del nxt
 
             while len(batch) < effective_track_batch_size and not saw_sentinel:
                 w0 = clock()
@@ -435,6 +471,7 @@ class IndexCatalog:
                     saw_sentinel = True
                     break
                 batch.append(nxt)  # type: ignore[arg-type]
+                del nxt
 
             return (batch, saw_sentinel)
 
@@ -443,34 +480,27 @@ class IndexCatalog:
                 await record_failure(track.id)
 
         async def run_embed_persist_stage() -> None:
-            nonlocal active_embed_done, active_persist_task
+            nonlocal active_persist_task
             while not stop_event.is_set():
                 batch, saw_sentinel = await collect_batch()
                 if not batch:
                     break
 
                 tracks = [item[0] for item in batch]
-                embed_buffers = tuple(item[1] for item in batch)
+                payload_box = [tuple(item[1] for item in batch)]
                 batch.clear()
 
                 t_emb0 = clock()
-                done_evt = threading.Event()
-                active_embed_done = done_evt
-
-                def _run_embed_sync(
-                    payload: tuple[AudioBuffer, ...] = embed_buffers,
-                    evt: threading.Event = done_evt,
-                ) -> Sequence[Any]:
-                    try:
-                        return self._audio_embedder.embed_batch(payload)
-                    finally:
-                        evt.set()
-
-                embed_buffers = ()
+                embed_future = embed_executor.submit(
+                    _embed_and_release, self._audio_embedder, payload_box
+                )
+                del payload_box
+                wrapped_embed = asyncio.wrap_future(embed_future)
 
                 try:
-                    embeddings = await asyncio.to_thread(_run_embed_sync)
+                    embeddings = await wrapped_embed
                 except asyncio.CancelledError:
+                    embed_future.cancel()
                     raise
                 except Exception as exc:
                     LOGGER.warning("Audio embedding batch failed: %s", exc)
@@ -479,8 +509,8 @@ class IndexCatalog:
                         break
                     continue
                 finally:
-                    if done_evt.is_set():
-                        active_embed_done = None
+                    del wrapped_embed
+                    del embed_future
 
                 counters.embed_call_seconds += max(0.0, clock() - t_emb0)
 
@@ -498,7 +528,7 @@ class IndexCatalog:
                 )
                 active_persist_task = persist_task
                 try:
-                    await asyncio.shield(persist_task)
+                    committed = await asyncio.shield(persist_task)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -519,7 +549,7 @@ class IndexCatalog:
                 counters.persist_seconds += max(0.0, clock() - t_db0)
                 if counters.cold_start_seconds is None:
                     counters.cold_start_seconds = max(0.0, clock() - run_start)
-                counters.processed += len(hydrated)
+                counters.processed += max(0, int(committed))
                 notify()
 
                 if saw_sentinel:
@@ -566,8 +596,7 @@ class IndexCatalog:
             async def _settle_and_drain() -> None:
                 if stage_tasks:
                     await asyncio.gather(*stage_tasks, return_exceptions=True)
-                if active_embed_done is not None and not active_embed_done.is_set():
-                    await asyncio.to_thread(active_embed_done.wait)
+                await asyncio.to_thread(_shutdown_executor_sync, embed_executor)
                 if active_persist_task is not None and not active_persist_task.done():
                     await asyncio.gather(active_persist_task, return_exceptions=True)
                 _drain_queue_nowait(fetch_queue)
@@ -576,7 +605,15 @@ class IndexCatalog:
                 if owns_executor and executor is not None:
                     await asyncio.to_thread(_shutdown_executor_sync, executor)
 
-            await asyncio.shield(_settle_and_drain())
+            cleanup_task = asyncio.ensure_future(_settle_and_drain())
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup_exc = cleanup_task.exception()
+            if cleanup_exc is not None:
+                raise cleanup_exc
 
         if counters.processed > 0 and not cancelled:
             await self._track_repository.ensure_vector_index(wait=False)

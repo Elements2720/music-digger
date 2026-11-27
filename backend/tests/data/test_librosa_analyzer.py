@@ -257,3 +257,20 @@ def test_worker_initializer_pins_blas_and_omp_threads(
         "NUMEXPR_NUM_THREADS",
     ):
         assert os.environ[var] == "1"
+
+
+def test_worker_initializer_limits_already_loaded_blas_threads() -> None:
+    """Even when numpy is already imported before worker init, BLAS threads drop to 1."""
+    import numpy as np
+    import threadpoolctl
+
+    from data.ml.librosa_analyzer import configure_analysis_worker_process
+
+    _ = np.zeros(4)
+    # Force an initial thread count > 1 if the backend supports runtime resizing
+    with threadpoolctl.threadpool_limits(limits=2):
+        pass
+    configure_analysis_worker_process()
+    infos = threadpoolctl.threadpool_info()
+    assert infos, "expected threadpoolctl to inspect loaded BLAS runtime"
+    assert all(info["num_threads"] == 1 for info in infos)

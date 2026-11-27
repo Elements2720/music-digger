@@ -617,3 +617,132 @@ def test_batch_size_setter_honors_manual_and_validates() -> None:
         embedder.batch_size = True  # type: ignore[assignment]
     with pytest.raises(TypeError):
         embedder.batch_size = "16"  # type: ignore[assignment]
+
+
+def test_oom_retry_releases_failed_tensor_before_smaller_retry() -> None:
+    """Failed OOM frames and local tensors must be released before retrying smaller chunks."""
+    import gc
+    import weakref
+
+    class TensorSentinel:
+        pass
+
+    sentinel_refs: list[weakref.ref[TensorSentinel]] = []
+    live_during_retry: list[int] = []
+
+    class OomWithTensorModel(FakeModel):
+        def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+            tensor_local = TensorSentinel()
+            batch_n = int(inputs["input_features"].shape[0])
+            if batch_n > 4:
+                sentinel_refs.append(weakref.ref(tensor_local))
+                raise torch.cuda.OutOfMemoryError("cuda oom on large batch")
+            gc.collect()
+            live_during_retry.append(sum(1 for ref in sentinel_refs if ref() is not None))
+            return super().get_audio_features(**inputs)
+
+    embedder = ClapAudioEmbedder(
+        model_factory=lambda: FakeBundle(model=OomWithTensorModel(), processor=FakeProcessor()),
+        batch_size=8,
+        device="cpu",
+    )
+    vectors = embedder.embed_batch([make_buffer(i) for i in range(8)])
+    assert len(vectors) == 8
+    assert sentinel_refs, "expected at least one OOM attempt to create a sentinel"
+    assert live_during_retry and all(count == 0 for count in live_during_retry)
+
+
+def test_oom_after_proven_window_size_steps_back_to_proven_before_halving() -> None:
+    """When Auto proves 24 works and 32 OOMs, retry 24 first instead of halving to 16."""
+    clock_ticks = [0.0]
+
+    def fake_clock() -> float:
+        t = clock_ticks[0]
+        # Give larger chunks proportionally better throughput until 24 proves fast.
+        clock_ticks[0] += 0.05
+        return t
+
+    model = OomAboveThresholdModel(fail_above=24)
+    embedder = ClapAudioEmbedder(
+        model_factory=lambda: FakeBundle(model=model, processor=FakeProcessor()),
+        batch_size="auto",
+        device="cpu",
+        clock=fake_clock,
+    )
+    # Batch 1: 16 windows succeed (baseline proven). Batch 2: >=24 windows ramp to 24 (proven),
+    # Batch 3: 32 windows OOM -> must step back to proven 24, NOT halve to 16.
+    embedder.embed_batch([make_buffer(i) for i in range(16)])
+    embedder.embed_batch([make_buffer(i) for i in range(24)])
+    assert 24 in model.batch_sizes
+
+    before_batch3 = len(model.batch_sizes)
+    vectors = embedder.embed_batch([make_buffer(i) for i in range(32)])
+    assert len(vectors) == 32
+    stats = embedder.inference_stats()
+    assert stats["effective_window_cap"] == 24
+    batch3_sizes = model.batch_sizes[before_batch3:]
+    assert 24 in batch3_sizes
+    assert 16 not in batch3_sizes
+
+
+def test_reset_run_stats_moves_model_back_to_cuda_after_cpu_fallback() -> None:
+    """After a run falls back to CPU at floor 1, reset_run_stats moves back to CUDA next run."""
+
+    class _DevTensor:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self.inner = inner
+
+        def to(self, target_device: Any) -> _DevTensor | torch.Tensor:
+            if getattr(target_device, "type", "cpu") == "cpu":
+                return self.inner
+            return _DevTensor(self.inner)
+
+    class _DevProcessor(FakeProcessor):
+        def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            encoded = super().__call__(*args, **kwargs)
+            return {
+                k: _DevTensor(v) if isinstance(v, torch.Tensor) else v
+                for k, v in encoded.items()
+            }
+
+    class RecoverableCudaModel(FakeModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current_device_type = "cpu"
+            self.fail_on_cuda = True
+
+        def to(self, target_device: Any) -> Any:
+            self.current_device_type = getattr(target_device, "type", "cpu")
+            return super().to(target_device)
+
+        def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+            if self.current_device_type == "cuda" and self.fail_on_cuda:
+                raise torch.cuda.OutOfMemoryError("transient cuda failure")
+            unwrapped = {
+                k: v.inner if isinstance(v, _DevTensor) else v for k, v in inputs.items()
+            }
+            return super().get_audio_features(**unwrapped)
+
+    class FakeCudaEmbedder(ClapAudioEmbedder):
+        def _resolve_device(self, torch_mod: Any) -> Any:
+            class FakeCudaDevice:
+                type = "cuda"
+
+            return FakeCudaDevice()
+
+    model = RecoverableCudaModel()
+    embedder = FakeCudaEmbedder(
+        model_factory=lambda: FakeBundle(model=model, processor=_DevProcessor()),
+        batch_size=2,
+        device="cuda",
+    )
+    embedder.embed_batch([make_buffer(0)])
+    assert embedder.resolved_device is not None and embedder.resolved_device.type == "cpu"
+    assert embedder.inference_stats()["cpu_fallbacks"] == 1
+
+    model.fail_on_cuda = False
+    embedder.reset_run_stats()
+    embedder.embed_batch([make_buffer(1)])
+    assert embedder.resolved_device is not None and embedder.resolved_device.type == "cuda"
+    assert model.current_device_type == "cuda"
+    assert embedder.inference_stats()["cpu_fallbacks"] == 0

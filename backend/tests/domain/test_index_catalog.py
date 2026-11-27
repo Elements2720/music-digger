@@ -1017,3 +1017,196 @@ async def test_cancel_and_restart_leaves_event_loop_responsive_and_isolated(
     assert res2.processed == 1
     assert gpu_overlap_detected is False
     assert job1_late_write is False
+
+
+async def test_targeted_33000_ids_with_limit_1_and_alias_committed_count() -> None:
+    """Targeted 33k track_ids must chunk lookups and processed must match committed count."""
+
+    class RecordingRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.max_lookup_chunk = 0
+
+        async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
+            self.max_lookup_chunk = max(self.max_lookup_chunk, len(track_ids))
+            assert len(track_ids) <= 500
+            return await super().get_embedded_ids(track_ids)
+
+        async def get_many(self, track_ids: Sequence[str]) -> Sequence[Track]:
+            self.max_lookup_chunk = max(self.max_lookup_chunk, len(track_ids))
+            assert len(track_ids) <= 500
+            return await super().get_many(track_ids)
+
+    repo = RecordingRepo([make_track(0), make_track(1)])
+    many_ids = [f"track-{i}" for i in range(33_000)]
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res = await uc.execute(track_ids=many_ids, limit=1)
+    assert res.processed == 1
+    assert 0 < repo.max_lookup_chunk <= 500
+
+    class AliasCollapsingRepo(FakeTrackRepository):
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            # Simulate canonical alias collapse: 2 input tracks commit as 1 canonical row.
+            await super().upsert_many(tracks[:1])
+            return 1
+
+    alias_repo = AliasCollapsingRepo([make_track(10), make_track(11)])
+    uc_alias = IndexCatalog(
+        track_repository=alias_repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res_alias = await uc_alias.execute(batch_size=2)
+    assert res_alias.processed == 1
+
+
+async def test_cancel_before_queued_embed_starts_does_not_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling while an embed callable is still queued unstarted must exit promptly."""
+    import threading
+    import domain.use_cases.index_catalog as index_catalog_mod
+
+    blocker_started = threading.Event()
+    blocker_release = threading.Event()
+    queued_event = threading.Event()
+    embed_calls = 0
+
+    class BusyEmbedPool(concurrent.futures.ThreadPoolExecutor):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._blocker = super().submit(self._hold)
+
+        def _hold(self) -> None:
+            blocker_started.set()
+            blocker_release.wait(timeout=2.0)
+
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any):  # type: ignore[override]
+            queued_event.set()
+            return super().submit(fn, *args, **kwargs)
+
+    class CountingEmbedder(FakeEmbedder):
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            nonlocal embed_calls
+            embed_calls += 1
+            return super().embed_batch(audios)
+
+    monkeypatch.setattr(index_catalog_mod, "ThreadPoolExecutor", BusyEmbedPool)
+
+    uc = IndexCatalog(
+        track_repository=FakeTrackRepository([make_track(1)]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=CountingEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    task = asyncio.create_task(uc.execute(batch_size=1))
+    while not (blocker_started.is_set() and queued_event.is_set()):
+        await asyncio.sleep(0.005)
+
+    task.cancel()
+    await asyncio.sleep(0.02)
+    blocker_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+    assert embed_calls == 0
+
+
+async def test_double_cancel_while_persisting_waits_for_drain_and_keeps_loop_responsive() -> None:
+    """Second cancel during teardown must NOT abandon active persistence or block the loop."""
+    persist_entered = asyncio.Event()
+    persist_release = asyncio.Event()
+    persist_finished = asyncio.Event()
+
+    class SlowPersistRepo(FakeTrackRepository):
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            persist_entered.set()
+            await persist_release.wait()
+            try:
+                return await super().upsert_many(tracks)
+            finally:
+                persist_finished.set()
+
+    uc = IndexCatalog(
+        track_repository=SlowPersistRepo([make_track(1)]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    task = asyncio.create_task(uc.execute(batch_size=1))
+    await asyncio.wait_for(persist_entered.wait(), timeout=1.0)
+
+    task.cancel()
+    await asyncio.sleep(0.01)
+    task.cancel()  # Second cancel arrives while _settle_and_drain is waiting for persist_task.
+
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not persist_finished.is_set() and ticks < 30:
+            await asyncio.sleep(0.005)
+            ticks += 1
+
+    async def releaser() -> None:
+        await asyncio.sleep(0.04)
+        persist_release.set()
+
+    tick_task = asyncio.create_task(ticker())
+    rel_task = asyncio.create_task(releaser())
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.5)
+
+    assert persist_finished.is_set(), "Cancelled execute() returned before persistence settled!"
+    await rel_task
+    await tick_task
+    assert ticks >= 1
+
+
+async def test_pcm_buffers_released_before_persistence() -> None:
+    """Decoded PCM buffers must have zero live strong references once persistence starts."""
+    import gc
+    import weakref
+
+    class TrackableAudioBuffer(AudioBuffer):
+        pass
+
+    buffer_refs: list[weakref.ref[TrackableAudioBuffer]] = []
+    saw_live_refs_in_persist: list[int] = []
+
+    class TrackingDecoder(FakeDecoder):
+        async def decode_url(
+            self, url: str, *, sample_rate: int = 48_000, channels: int = 1
+        ) -> AudioBuffer:
+            buf = TrackableAudioBuffer(pcm_bytes=b"\x01" * 64, sample_rate=sample_rate)
+            buffer_refs.append(weakref.ref(buf))
+            return buf
+
+    class TrackingPersistRepo(FakeTrackRepository):
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            gc.collect()
+            saw_live_refs_in_persist.append(
+                sum(1 for ref in buffer_refs if ref() is not None)
+            )
+            return await super().upsert_many(tracks)
+
+    uc = IndexCatalog(
+        track_repository=TrackingPersistRepo([make_track(1), make_track(2)]),
+        audio_decoder=TrackingDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res = await uc.execute(batch_size=2)
+    assert res.processed == 2
+    assert len(buffer_refs) == 2
+    assert saw_live_refs_in_persist == [0]

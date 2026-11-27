@@ -116,3 +116,38 @@ async def test_embedder_without_text_support_surfaces_the_error() -> None:
     with pytest.raises(NotImplementedError):
         await use_case.execute("techno")
     assert repository.calls == []
+
+
+async def test_vibe_search_runs_embed_text_off_event_loop_while_lock_held() -> None:
+    """When another thread blocks embedder._infer_lock, VibeSearch must not freeze the loop."""
+    import asyncio
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingTextEmbedder(FakeEmbedder):
+        def embed_text(self, query: str) -> EmbeddingVector:
+            entered.set()
+            release.wait(timeout=2.0)
+            return super().embed_text(query)
+
+    use_case = VibeSearch(
+        embedder=BlockingTextEmbedder(),
+        track_repository=FakeTrackRepository(()),
+    )
+    search_task = asyncio.create_task(use_case.execute("melodic techno"))
+    while not entered.is_set():
+        await asyncio.sleep(0.005)
+
+    # If embed_text ran inline on the event loop, this task could never reach here
+    # while BlockingTextEmbedder holds the lock, nor could ticker advance.
+    ticks = 0
+    for _ in range(5):
+        await asyncio.sleep(0.005)
+        ticks += 1
+    assert ticks == 5
+    assert not search_task.done()
+
+    release.set()
+    await asyncio.wait_for(search_task, timeout=1.0)

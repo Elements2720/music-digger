@@ -99,6 +99,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
         self._best_window_throughput: float = 0.0
         self._auto_ceiling_locked: bool = False
         self._working_window_cap: int | None = None
+        self._last_proven_windows: int | None = None
         self._oom_retries: int = 0
         self._cpu_fallbacks: int = 0
         self._window_batch_sizes: list[int] = []
@@ -135,6 +136,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
             self._best_window_throughput = 0.0
             self._auto_ceiling_locked = False
             self._working_window_cap = None
+            self._last_proven_windows = None
 
     @property
     def window_batch_size(self) -> int | Literal["auto"]:
@@ -142,15 +144,23 @@ class ClapAudioEmbedder(IAudioEmbedder):
         return self._batch_size
 
     def reset_run_stats(self) -> None:
-        """Reset per-run OOM cap, Auto tuning counters, and recorded window batches."""
+        """Reset per-run OOM cap, Auto tuning counters, and restore preferred device."""
         with self._infer_lock:
             self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
             self._best_window_throughput = 0.0
             self._auto_ceiling_locked = False
             self._working_window_cap = None
+            self._last_proven_windows = None
             self._oom_retries = 0
             self._cpu_fallbacks = 0
             self._window_batch_sizes.clear()
+            if self._torch is not None and self._model is not None:
+                target = self._resolve_device(self._torch)
+                if getattr(self._device, "type", None) != getattr(
+                    target, "type", None
+                ) or self._device != target:
+                    self._model = self._model.to(target)
+                    self._device = target
 
     def inference_stats(self) -> dict[str, Any]:
         """Return runtime inference metrics without loading the model."""
@@ -248,27 +258,30 @@ class ClapAudioEmbedder(IAudioEmbedder):
                     cursor += chunk_len
 
                     if (
-                        self._batch_size == "auto"
-                        and self._oom_retries == oom_before
+                        self._oom_retries == oom_before
                         and getattr(device_before, "type", "cpu")
                         == getattr(self._device, "type", "cpu")
                     ):
-                        elapsed = max(t1 - t0, 1e-6)
-                        throughput = len(chunk) / elapsed
-                        if chunk_len > self._auto_window_size:
-                            if (
-                                self._best_window_throughput <= 0.0
-                                or throughput >= self._best_window_throughput * 1.02
+                        self._last_proven_windows = max(
+                            self._last_proven_windows or 0, chunk_len
+                        )
+                        if self._batch_size == "auto":
+                            elapsed = max(t1 - t0, 1e-6)
+                            throughput = len(chunk) / elapsed
+                            if chunk_len > self._auto_window_size:
+                                if (
+                                    self._best_window_throughput <= 0.0
+                                    or throughput >= self._best_window_throughput * 1.02
+                                ):
+                                    self._auto_window_size = chunk_len
+                                    self._best_window_throughput = throughput
+                                else:
+                                    self._auto_ceiling_locked = True
+                            elif (
+                                chunk_len == self._auto_window_size
+                                and throughput > self._best_window_throughput
                             ):
-                                self._auto_window_size = chunk_len
                                 self._best_window_throughput = throughput
-                            else:
-                                self._auto_ceiling_locked = True
-                        elif (
-                            chunk_len == self._auto_window_size
-                            and throughput > self._best_window_throughput
-                        ):
-                            self._best_window_throughput = throughput
 
             return self._average_windows(window_vectors, window_counts)
 
@@ -385,6 +398,24 @@ class ClapAudioEmbedder(IAudioEmbedder):
             )
         return tensor
 
+    def _try_embed_subchunk(
+        self,
+        torch: Any,
+        model: Any,
+        processor: Any,
+        active_device: Any,
+        subchunk: Sequence[Any],
+        sample_rate: int,
+    ) -> list[EmbeddingVector] | None:
+        try:
+            return self._embed_chunk(
+                torch, model, processor, active_device, subchunk, sample_rate
+            )
+        except torch.cuda.OutOfMemoryError:
+            if len(subchunk) <= 1 and getattr(active_device, "type", "cpu") != "cuda":
+                raise
+            return None
+
     def _embed_chunk_backoff(
         self,
         torch: Any,
@@ -394,17 +425,35 @@ class ClapAudioEmbedder(IAudioEmbedder):
         chunk: Sequence[Any],
         sample_rate: int,
     ) -> list[EmbeddingVector]:
-        """Embed one chunk, halving on CUDA OOM and latching the working cap."""
-        active_device = self._device or device
-        try:
-            return self._embed_chunk(
-                torch, model, processor, active_device, chunk, sample_rate
+        """Embed one chunk with iterative OOM backoff outside exception tracebacks."""
+        results: list[EmbeddingVector] = []
+        pending: list[Any] = list(chunk)
+        offset = 0
+
+        while offset < len(pending):
+            active_device = self._device or device
+            cap = self._working_window_cap
+            limit = len(pending) - offset
+            if cap is not None:
+                limit = min(limit, max(1, cap))
+            subchunk = pending[offset : offset + limit]
+            failed_len = len(subchunk)
+
+            chunk_vecs = self._try_embed_subchunk(
+                torch, model, processor, active_device, subchunk, sample_rate
             )
-        except torch.cuda.OutOfMemoryError:
+            del subchunk
+            if chunk_vecs is not None:
+                results.extend(chunk_vecs)
+                offset += failed_len
+                continue
+
+            # All recovery runs outside any `except` frame so failed CUDA tensors release first.
             self._oom_retries += 1
             torch.cuda.empty_cache()
             self._auto_ceiling_locked = True
-            if len(chunk) <= 1:
+
+            if failed_len <= 1:
                 if getattr(active_device, "type", "cpu") == "cuda":
                     LOGGER.warning(
                         "CUDA OOM at 1-window floor; falling back to CPU for remainder of run"
@@ -413,44 +462,31 @@ class ClapAudioEmbedder(IAudioEmbedder):
                     model.to(cpu_device)
                     self._device = cpu_device
                     self._cpu_fallbacks += 1
-                    return self._embed_chunk(
-                        torch, model, processor, cpu_device, chunk, sample_rate
-                    )
-                raise
+                    continue
 
-            midpoint = len(chunk) // 2
+            midpoint = failed_len // 2
+            proven = self._last_proven_windows
+            if proven is not None and midpoint < proven < failed_len:
+                next_cap = proven
+            else:
+                next_cap = midpoint
+
             self._working_window_cap = (
-                midpoint
+                next_cap
                 if self._working_window_cap is None
-                else min(self._working_window_cap, midpoint)
+                else min(self._working_window_cap, next_cap)
             )
-            self._auto_window_size = min(self._auto_window_size, self._working_window_cap)
+            self._auto_window_size = min(
+                self._auto_window_size, self._working_window_cap
+            )
             LOGGER.warning(
                 "CUDA OOM at %d windows; retrying same slice from %d (cap=%d)",
-                len(chunk),
-                midpoint,
+                failed_len,
+                self._working_window_cap,
                 self._working_window_cap,
             )
-            left = self._embed_chunk_backoff(
-                torch, model, processor, active_device, chunk[:midpoint], sample_rate
-            )
-            right: list[EmbeddingVector] = []
-            offset = midpoint
-            while offset < len(chunk):
-                cap = self._working_window_cap or len(chunk)
-                step = max(1, min(cap, len(chunk) - offset))
-                right.extend(
-                    self._embed_chunk_backoff(
-                        torch,
-                        model,
-                        processor,
-                        self._device or active_device,
-                        chunk[offset : offset + step],
-                        sample_rate,
-                    )
-                )
-                offset += step
-            return left + right
+
+        return results
 
     def _embed_chunk(
         self,

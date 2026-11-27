@@ -365,3 +365,27 @@ async def test_run_ffmpeg_cancellation_kills_and_reaps_subprocess(
 
     assert proc.killed is True
     assert proc.waited is True
+
+
+async def test_ffmpeg_decoder_threads_flag_before_input(tmp_path) -> None:
+    """FFmpeg `-threads 1` must precede `-i` for both preview pipe and file segment decoding."""
+    from pathlib import Path
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=FAKE_PREVIEW)
+
+    run, calls = fake_runner()
+    decoder = FFmpegAudioDecoder(
+        http_client=make_client(httpx.MockTransport(handler)),
+        process_runner=run,  # type: ignore[arg-type]
+    )
+
+    await decoder.decode_url("https://example.test/preview.m4a")
+    await decoder.decode_segment(Path(tmp_path / "set.mp3"), TimeRange(10.0, 20.0))
+
+    assert len(calls) == 2
+    for args in calls:
+        t_idx = args.index("-threads")
+        i_idx = args.index("-i")
+        assert args[t_idx + 1] == "1"
+        assert t_idx < i_idx

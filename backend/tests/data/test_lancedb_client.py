@@ -121,6 +121,31 @@ async def test_set_vectors_keeps_auto_index_on_upsert_true_and_fetch_artist_is_w
         await container.close()
 
 
+async def test_get_vectors_raises_on_corrupt_read_instead_of_returning_partial(
+    tmp_path: Path,
+) -> None:
+    client = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await client.connect()
+    try:
+        await client.upsert_many([{"id": "t:1", "vector": [0.1] * 8}])
+        orig_table = client._table
+        assert orig_table is not None
+
+        class CorruptDataset:
+            def to_table(self, **_kwargs):  # type: ignore[no-untyped-def]
+                raise OSError("lance fragment read error")
+
+        orig_to_lance = orig_table.to_lance
+        orig_table.to_lance = lambda: CorruptDataset()  # type: ignore[method-assign]
+        try:
+            with pytest.raises(OSError, match="lance fragment read error"):
+                await client.get_vectors(["t:1"])
+        finally:
+            orig_table.to_lance = orig_to_lance  # type: ignore[method-assign]
+    finally:
+        await client.close()
+
+
 async def test_container_startup_supports_auto_and_large_manual_clap_batches_unclamped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

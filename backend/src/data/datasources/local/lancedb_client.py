@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -144,23 +144,42 @@ class LanceDBClient:
                 )
 
         table = await self._ensure_table()
-        try:
-            merge = table.merge_insert("id")
-            merge = merge.when_matched_update_all()
-            merge = merge.when_not_matched_insert_all()
-            await asyncio.to_thread(merge.execute, list(rows))
-        except (AttributeError, NotImplementedError):
-            # Older LanceDB builds may not expose merge_insert. Deleting and
-            # appending keeps the operation idempotent only when merge_insert is absent;
-            # real I/O or runtime errors must never destroy existing vectors.
+        merge = None
+        if hasattr(table, "merge_insert"):
+            try:
+                candidate = table.merge_insert("id")
+                candidate = candidate.when_matched_update_all()
+                candidate = candidate.when_not_matched_insert_all()
+                merge = candidate
+            except (AttributeError, NotImplementedError):
+                merge = None
+
+        if merge is not None:
+            await self._run_blocking_write(merge.execute, list(rows))
+        else:
+            # Compatibility fallback ONLY when merge_insert is absent/unsupported on the table object.
             ids = [str(row["id"]) for row in rows]
             quoted = ", ".join(self._quote(value) for value in ids)
-            await asyncio.to_thread(table.delete, f"id IN ({quoted})")
-            await asyncio.to_thread(table.add, list(rows))
+            await self._run_blocking_write(table.delete, f"id IN ({quoted})")
+            await self._run_blocking_write(table.add, list(rows))
 
         if self._auto_index_on_upsert:
             await self.maybe_create_index()
         return len(rows)
+
+    @staticmethod
+    async def _run_blocking_write(fn: Callable[..., Any], *args: Any) -> Any:
+        """Run a blocking table write off-loop and wait for thread completion even if cancelled."""
+        write_future = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        try:
+            return await asyncio.shield(write_future)
+        except asyncio.CancelledError:
+            while not write_future.done():
+                try:
+                    await asyncio.shield(write_future)
+                except asyncio.CancelledError:
+                    pass
+            raise
 
     async def search(
         self,
@@ -455,17 +474,14 @@ class LanceDBClient:
         for i in range(0, len(track_ids), 500):
             chunk = track_ids[i : i + 500]
             quoted_chunk = ", ".join(self._quote(tid) for tid in chunk)
-            try:
-                sub_table = lance_ds.to_table(
-                    filter=f"id IN ({quoted_chunk})",
-                    columns=["id", "vector"],
-                )
-                rows = sub_table.to_pylist()
-                for r in rows:
-                    if r.get("vector") is not None:
-                        results[str(r["id"])] = tuple(float(v) for v in r["vector"])
-            except Exception:  # noqa: BLE001, S112
-                continue
+            sub_table = lance_ds.to_table(
+                filter=f"id IN ({quoted_chunk})",
+                columns=["id", "vector"],
+            )
+            rows = sub_table.to_pylist()
+            for r in rows:
+                if r.get("vector") is not None:
+                    results[str(r["id"])] = tuple(float(v) for v in r["vector"])
         return results
 
     async def count(self) -> int:

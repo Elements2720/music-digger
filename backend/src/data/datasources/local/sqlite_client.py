@@ -429,13 +429,47 @@ class SQLiteClient:
             return list(await cursor.fetchall())
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
-        """Run a group of statements atomically on the raw connection."""
+    async def transaction(
+        self,
+        *,
+        outcome: dict[str, bool] | None = None,
+    ) -> AsyncIterator[aiosqlite.Connection]:
+        """Run a group of statements atomically on the raw connection.
+
+        When ``outcome`` is provided, ``outcome["committed"]`` records whether
+        ``commit()`` actually completed even if ``CancelledError`` arrived while
+        commit was already executing.
+        """
         async with self._lock:
             connection = self.connection
+            if outcome is not None:
+                outcome["committed"] = False
+            committed = False
             try:
                 yield connection
-                await connection.commit()
+                commit_task = asyncio.ensure_future(connection.commit())
+                try:
+                    await asyncio.shield(commit_task)
+                    committed = True
+                    if outcome is not None:
+                        outcome["committed"] = True
+                except asyncio.CancelledError:
+                    while not commit_task.done():
+                        try:
+                            await asyncio.shield(commit_task)
+                        except asyncio.CancelledError:
+                            pass
+                    if not commit_task.cancelled() and commit_task.exception() is None:
+                        committed = True
+                        if outcome is not None:
+                            outcome["committed"] = True
+                    raise
             except BaseException:
-                await connection.rollback()
+                if not committed:
+                    rollback_task = asyncio.ensure_future(connection.rollback())
+                    while not rollback_task.done():
+                        try:
+                            await asyncio.shield(rollback_task)
+                        except asyncio.CancelledError:
+                            pass
                 raise

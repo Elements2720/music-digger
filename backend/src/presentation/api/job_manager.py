@@ -61,6 +61,7 @@ class JobState:
     total: int | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
+    _final_emitted: bool = field(default=False, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -92,6 +93,7 @@ class JobManager:
         self._index_factory = index_factory
         self._job: JobState | None = None
         self._task: asyncio.Task[None] | None = None
+        self._cancel_sent = False
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._started_monotonic = 0.0
 
@@ -114,6 +116,7 @@ class JobManager:
 
         job = JobState(kind=kind, params=config)
         self._job = job
+        self._cancel_sent = False
         self._started_monotonic = time.monotonic()
         self._task = asyncio.create_task(self._run(job, config), name=f"dig-job:{kind}")
         LOGGER.info("job %s started with %s", kind, config)
@@ -121,11 +124,13 @@ class JobManager:
 
     async def cancel(self) -> bool:
         """Request cancellation of the active task; False when idle."""
-        if not self.active:
+        task = self._task
+        if task is None or task.done():
             return False
-        assert self._task is not None
-        self._task.cancel()
-        await asyncio.gather(self._task, return_exceptions=True)
+        if not self._cancel_sent:
+            self._cancel_sent = True
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         job = self._job
         if job is not None and job.status == "running":
             # Cancelled before the coroutine's first step: ``_run`` never got
@@ -681,6 +686,9 @@ class JobManager:
                 LOGGER.debug("dropping SSE event for a slow client")
 
     def _emit_final(self, job: JobState) -> None:
+        if job._final_emitted:
+            return
+        job._final_emitted = True
         event_type = {
             "done": "done",
             "error": "error",

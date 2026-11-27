@@ -149,6 +149,8 @@ class FFmpegAudioDecoder(IAudioDecoder):
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "1",
             "-ss",
             f"{time_range.start_seconds:.3f}",
             "-i",
@@ -166,6 +168,8 @@ class FFmpegAudioDecoder(IAudioDecoder):
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "1",
             "-i",
             "pipe:0",
             "-vn",
@@ -175,8 +179,6 @@ class FFmpegAudioDecoder(IAudioDecoder):
     @staticmethod
     def _output_args(sample_rate: int, channels: int) -> list[str]:
         return [
-            "-threads",
-            "1",
             "-f",
             "f32le",
             "-acodec",
