@@ -288,6 +288,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
 
   const pageControllerRef = useRef<AbortController | null>(null);
   const badgeControllersRef = useRef<Set<AbortController>>(new Set());
+  const debounceTimerRef = useRef<number | null>(null);
   const filterGenRef = useRef(0);
   const pageSeqRef = useRef(0);
 
@@ -402,9 +403,14 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   }, [data, fetchPage, loadingMore, total]);
 
   useEffect(() => {
-    const t = window.setTimeout(load, 250);
+    const timer = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      load();
+    }, 250);
+    debounceTimerRef.current = timer;
     return () => {
-      window.clearTimeout(t);
+      window.clearTimeout(timer);
+      debounceTimerRef.current = null;
       pageControllerRef.current?.abort();
       pageSeqRef.current += 1;
       setLoadingMore(false);
@@ -528,6 +534,10 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
         className="panel flex flex-col gap-2 p-3"
         onSubmit={(e) => {
           e.preventDefault();
+          if (debounceTimerRef.current !== null) {
+            window.clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = null;
+          }
           load();
         }}
       >

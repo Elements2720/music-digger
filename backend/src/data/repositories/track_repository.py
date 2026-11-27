@@ -1213,6 +1213,7 @@ class HybridTrackRepository(ITrackRepository):
                 taste_scores=taste_scores,
                 liked_artist_keys=liked_artist_keys,
                 include_artwork=include_artwork,
+                include_total=False,
             )
             return (hydrated, total_artists)
 
@@ -1261,6 +1262,7 @@ class HybridTrackRepository(ITrackRepository):
         taste_scores: Mapping[str, float | None] | None = None,
         liked_artist_keys: frozenset[str] = frozenset(),
         include_artwork: bool = False,
+        include_total: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         """Summaries for the given artist names in caller order."""
         ordered_names = list(dict.fromkeys(n for n in artist_names if n))
@@ -1268,13 +1270,17 @@ class HybridTrackRepository(ITrackRepository):
             genre=genre, source=source, min_year=min_year
         )
         where_scope = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        count_row = await self._sqlite.fetchone(
-            f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where_scope}",
-            tuple(params),
-        )
-        total_in_scope = int(count_row["total"]) if count_row is not None else 0
-        if not ordered_names or total_in_scope == 0:
-            return ((), total_in_scope)
+        total_in_scope = 0
+        if include_total:
+            count_row = await self._sqlite.fetchone(
+                f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where_scope}",
+                tuple(params),
+            )
+            total_in_scope = int(count_row["total"]) if count_row is not None else 0
+            if not ordered_names or total_in_scope == 0:
+                return ((), total_in_scope)
+        elif not ordered_names:
+            return ((), 0)
 
         scores = taste_scores or {}
         rows_by_artist: dict[str, Any] = {}
@@ -1334,7 +1340,7 @@ class HybridTrackRepository(ITrackRepository):
             FROM tracks
             WHERE genre IS NOT NULL AND TRIM(genre) != ''
             GROUP BY genre
-            ORDER BY track_count DESC
+            ORDER BY track_count DESC, genre COLLATE NOCASE ASC
             LIMIT 500
             """
         )

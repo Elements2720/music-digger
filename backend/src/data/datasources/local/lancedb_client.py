@@ -113,16 +113,21 @@ class LanceDBClient:
     async def close(self) -> None:
         """Wait for any active index maintenance task, then release references."""
         task = self._maintenance_task
-        if task is not None and not task.done():
-            try:
-                await task
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                LOGGER.warning("Background LanceDB index maintenance failed on close", exc_info=True)
-        self._maintenance_task = None
-        self._table = None
-        self._db = None
+        try:
+            if task is not None and not task.done():
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    LOGGER.warning(
+                        "Background LanceDB index maintenance failed on close",
+                        exc_info=True,
+                    )
+        finally:
+            self._maintenance_task = None
+            self._table = None
+            self._db = None
 
     async def upsert_many(self, rows: Sequence[dict[str, Any]]) -> int:
         """Insert or update vector rows keyed by ``id``."""

@@ -272,18 +272,17 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
 
 
 class SQLiteClient:
-    """Thin async wrapper around one ``aiosqlite`` connection.
+    """Async SQLite client with one serialized write connection and a WAL read pool.
 
-    A single connection is intentional: SQLite serializes writes anyway, and a
-    single WAL connection keeps the CLI deterministic. Callers must use the
-    connection yielded by :meth:`transaction` for statements inside a
-    transaction; calling the client's own ``execute`` methods there would wait
-    on the same lock.
+    For file-backed databases, non-transactional reads (`fetchone`, `fetchall`)
+    check out a ``query_only=ON`` connection from a bounded read pool so UI and
+    catalog queries do not stall behind open write transactions. ``:memory:``
+    databases keep a single shared connection under ``_lock``.
     """
 
     def __init__(self, db_path: str | Path, *, read_pool_size: int = 2) -> None:
         raw_path = str(db_path)
-        self._is_memory = raw_path == ":memory:" or "mode=memory" in raw_path
+        self._is_memory = ":memory:" in raw_path or "mode=memory" in raw_path
         self._path = Path(db_path)
         self._read_pool_size = max(1, read_pool_size)
         self._connection: aiosqlite.Connection | None = None
@@ -330,54 +329,56 @@ class SQLiteClient:
         connection = await aiosqlite.connect(str(self._path))
         connection.row_factory = aiosqlite.Row
         self._connection = connection
-        await self._configure_connection(connection, read_only=False)
-        # Migrate BEFORE the schema script: SCHEMA creates indexes that
-        # reference columns (e.g. `source`) which a Phase 2 database may lack.
-        await _migrate(connection)
-        await connection.executescript(SCHEMA)
-        await connection.commit()
+        try:
+            await self._configure_connection(connection, read_only=False)
+            # Migrate BEFORE the schema script: SCHEMA creates indexes that
+            # reference columns (e.g. `source`) which a Phase 2 database may lack.
+            await _migrate(connection)
+            await connection.executescript(SCHEMA)
+            await connection.commit()
 
-        if not self._is_memory:
-            pool: asyncio.Queue[aiosqlite.Connection] = asyncio.Queue(
-                maxsize=self._read_pool_size
-            )
-            try:
+            if not self._is_memory:
+                pool: asyncio.Queue[aiosqlite.Connection] = asyncio.Queue(
+                    maxsize=self._read_pool_size
+                )
                 for _ in range(self._read_pool_size):
                     reader = await aiosqlite.connect(str(self._path))
                     reader.row_factory = aiosqlite.Row
-                    await self._configure_connection(reader, read_only=True)
                     self._read_connections.append(reader)
+                    await self._configure_connection(reader, read_only=True)
                     pool.put_nowait(reader)
                 self._read_pool = pool
-            except BaseException:
-                for reader in self._read_connections:
-                    await reader.close()
-                self._read_connections.clear()
-                self._read_pool = None
-                raise
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
-        """Close the write and pooled read connections."""
-        for reader in self._read_connections:
-            await reader.close()
-        self._read_connections.clear()
+        """Close the write and pooled read connections cleanly."""
         self._read_pool = None
-        if self._connection is None:
-            return
-        await self._connection.close()
+        readers = list(self._read_connections)
+        self._read_connections.clear()
+        conn = self._connection
         self._connection = None
+        for reader in readers:
+            try:
+                await reader.close()
+            except Exception:
+                pass
+        if conn is not None:
+            await conn.close()
 
     @asynccontextmanager
     async def _acquire_reader(self) -> AsyncIterator[aiosqlite.Connection]:
-        if self._read_pool is None:
+        pool = self._read_pool
+        if pool is None:
             async with self._lock:
                 yield self.connection
             return
-        reader = await self._read_pool.get()
+        reader = await pool.get()
         try:
             yield reader
         finally:
-            self._read_pool.put_nowait(reader)
+            pool.put_nowait(reader)
 
     async def execute(
         self,

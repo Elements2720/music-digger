@@ -1090,3 +1090,47 @@ async def test_browse_include_taste_false_and_liked_only_skip_global_scoring(
     )
 
 
+async def test_taste_asc_filtered_approx_and_cache_invalidation(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("local:seed", artist="Seed", source="local", bpm=124.0, embedding=_axis_vector(0, 1.0)),
+            _track("itunes:high", artist="High Artist", genre="Techno", bpm=124.0, embedding=_axis_vector(0, 0.99)),
+            _track("itunes:low", artist="Low Artist", genre="Techno", bpm=125.0, embedding=_axis_vector(1, 0.99)),
+            _track("itunes:fast", artist="Fast Artist", genre="House", bpm=140.0, embedding=_axis_vector(0, 0.98)),
+        ]
+    )
+
+    asc_rows, _ = await repository.list_artists_summary(sort="taste_asc", limit=10)
+    asc_names = [s.artist for s in asc_rows]
+    assert asc_names.index("Low Artist") < asc_names.index("High Artist")
+
+    await repository.set_heard("itunes:fast", True)
+    filtered = await repository.find_taste_matches(
+        mode="local",
+        genre="Techno",
+        hide_heard=True,
+        exclude_local=True,
+        bpm_min=120.0,
+        bpm_max=130.0,
+        max_per_artist=1,
+        limit=5,
+        approx=True,
+    )
+    filtered_ids = [tid for tid, _ in filtered]
+    assert "local:seed" not in filtered_ids
+    assert "itunes:fast" not in filtered_ids
+    assert "itunes:high" in filtered_ids
+
+    # Warm analytics & genres caches, then verify write invalidates them
+    _ = await repository.get_catalog_analytics()
+    _ = await repository.get_top_genres(limit=10)
+    assert await repository.get_cached_catalog_analytics() is not None
+    await repository.upsert_many(
+        [_track("itunes:new", artist="New Artist", genre="Ambient", embedding=_axis_vector(2, 0.9))]
+    )
+    assert await repository.get_cached_catalog_analytics() is None
+    assert any(g.genre == "Ambient" for g in await repository.get_top_genres(limit=10))
+
+

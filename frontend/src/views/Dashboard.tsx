@@ -46,7 +46,13 @@ function wedge(r0: number, r1: number, a0: number, a1: number): string {
   ].join(" ");
 }
 
-function CamelotWheel({ keys }: { keys: KeyCount[] }) {
+function CamelotWheel({
+  keys,
+  loading = false,
+}: {
+  keys: KeyCount[];
+  loading?: boolean;
+}) {
   const navigate = useNavigate();
   const [focusIdx, setFocusIdx] = useState(0);
   const wheelRef = useRef<SVGSVGElement | null>(null);
@@ -69,11 +75,15 @@ function CamelotWheel({ keys }: { keys: KeyCount[] }) {
         title="CAMELOT WHEEL"
         right={
           <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-ink-faint">
-            {fmtCount(total)} mapped
+            {loading ? "loading…" : `${fmtCount(total)} mapped`}
           </span>
         }
       />
-      {real.length === 0 ? (
+      {loading ? (
+        <div className="flex h-[220px] items-center justify-center p-4">
+          <div className="h-[168px] w-[168px] animate-pulse rounded-full bg-white/[0.04]" />
+        </div>
+      ) : real.length === 0 ? (
         <EmptyState
           title="No keys mapped yet"
           hint="Index tracks with BPM/key analysis to plot them on the wheel."
@@ -241,8 +251,10 @@ function bpmLabelToRange(label: string): { min?: number; max?: number } | null {
 
 function BpmHistogram({
   buckets,
+  loading = false,
 }: {
   buckets: { label: string; track_count: number }[];
+  loading?: boolean;
 }) {
   const max = buckets.length
     ? Math.max(...buckets.map((b) => b.track_count))
@@ -253,11 +265,25 @@ function BpmHistogram({
         title="BPM HISTOGRAM"
         right={
           <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-ink-faint">
-            {buckets.length ? `${buckets.length} buckets` : "no data"}
+            {loading
+              ? "loading…"
+              : buckets.length
+                ? `${buckets.length} buckets`
+                : "no data"}
           </span>
         }
       />
-      {buckets.length === 0 ? (
+      {loading ? (
+        <div className="flex h-[176px] items-end gap-2 px-3 pb-4 pt-6">
+          {[40, 72, 95, 64, 48, 30, 55].map((h, i) => (
+            <div
+              key={i}
+              className="flex-1 animate-pulse rounded-t-[3px] bg-white/[0.05]"
+              style={{ height: `${h}%` }}
+            />
+          ))}
+        </div>
+      ) : buckets.length === 0 ? (
         <EmptyState
           title="No tempo data yet"
           hint="Analyze tracks in the Pipeline to fill the histogram."
@@ -423,7 +449,13 @@ function TopPicks() {
 
 // ------------------------------------------------------------ top genres
 
-function TopGenres({ genres }: { genres: { genre: string; track_count: number }[] }) {
+function TopGenres({
+  genres,
+  loading = false,
+}: {
+  genres: { genre: string; track_count: number }[];
+  loading?: boolean;
+}) {
   const rows = genres.slice(0, 8);
   const max = rows.length ? Math.max(...rows.map((g) => g.track_count)) : 0;
   return (
@@ -432,11 +464,25 @@ function TopGenres({ genres }: { genres: { genre: string; track_count: number }[
         title="TOP GENRES"
         right={
           <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-ink-faint">
-            {genres.length ? `${genres.length} genres` : "no data"}
+            {loading
+              ? "loading…"
+              : genres.length
+                ? `${genres.length} genres`
+                : "no data"}
           </span>
         }
       />
-      {rows.length === 0 ? (
+      {loading ? (
+        <div className="flex flex-col gap-2.5 px-3 py-4">
+          {[88, 70, 56, 44, 34, 24].map((w, i) => (
+            <div
+              key={i}
+              className="h-3 animate-pulse rounded-[2px] bg-white/[0.05]"
+              style={{ width: `${w}%` }}
+            />
+          ))}
+        </div>
+      ) : rows.length === 0 ? (
         <EmptyState
           title="No genre data yet"
           hint="Index tracks to chart the genres in your crate."
@@ -492,15 +538,13 @@ function pct(part: number, whole: number): string {
 const KPIS: Kpi[] = [
   {
     label: "TOTAL TRACKS",
-    value: (d, a) => a?.total_tracks ?? d.stats.tracks.total,
-    sub: (d, a) =>
-      `${pct(a?.total_embedded ?? d.stats.tracks.embedded, a?.total_tracks ?? (d.stats.tracks.total || 1))} embedded`,
+    value: (d) => d.stats.tracks.total,
+    sub: (d) => `${pct(d.stats.tracks.embedded, d.stats.tracks.total || 1)} embedded`,
   },
   {
     label: "EMBEDDED",
-    value: (d, a) => a?.total_embedded ?? d.stats.tracks.embedded,
-    sub: (d, a) =>
-      `${pct(a?.total_embedded ?? d.stats.tracks.embedded, a?.total_tracks ?? (d.stats.tracks.total || 1))} ready`,
+    value: (d) => d.stats.tracks.embedded,
+    sub: (d) => `${pct(d.stats.tracks.embedded, d.stats.tracks.total || 1)} ready`,
   },
   {
     label: "TOTAL ARTISTS",
@@ -611,6 +655,7 @@ export function DashboardView() {
       alive = false;
       summaryCtrl.abort();
       analyticsCtrl.abort();
+      analyticsAbortRef.current?.abort();
     };
   }, [reloadKey, loadAnalytics]);
 
@@ -628,7 +673,7 @@ export function DashboardView() {
   if (!data) return <Loading label="LOADING DASHBOARD…" />;
 
   const { stats, recent_tracks: recent } = data;
-  const totalTracks = analytics?.total_tracks ?? stats.tracks.total;
+  const totalTracks = stats.tracks.total;
 
   return (
     <div className="flex flex-col gap-4">
@@ -712,7 +757,7 @@ export function DashboardView() {
             </Link>
           </div>
         </div>
-        {analyticsError && !analytics ? (
+        {analyticsError ? (
           <div
             className="panel flex flex-wrap items-center justify-between gap-3 border-danger/30 bg-danger/[0.05] px-4 py-2.5"
             role="status"
@@ -735,9 +780,9 @@ export function DashboardView() {
           </div>
         ) : null}
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,0.95fr)]">
-          <CamelotWheel keys={analytics?.top_keys ?? []} />
-          <BpmHistogram buckets={analytics?.bpm_buckets ?? []} />
-          <TopGenres genres={analytics?.genres ?? []} />
+          <CamelotWheel keys={analytics?.top_keys ?? []} loading={analyticsLoading && !analytics} />
+          <BpmHistogram buckets={analytics?.bpm_buckets ?? []} loading={analyticsLoading && !analytics} />
+          <TopGenres genres={analytics?.genres ?? []} loading={analyticsLoading && !analytics} />
         </div>
       </div>
 

@@ -176,3 +176,37 @@ async def test_index_maintenance_runs_off_event_loop(tmp_path: Path) -> None:
             assert await task is True
     finally:
         await client.close()
+
+
+async def test_ensure_index_rebuilds_when_table_grows_3x(tmp_path: Path) -> None:
+    client = LanceDBClient(
+        tmp_path / "lancedb",
+        vector_dimension=64,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        await client.upsert_many(
+            [
+                {"id": f"a:{i}", "vector": np.random.randn(64).astype(np.float16).tolist()}
+                for i in range(100)
+            ]
+        )
+        await client.ensure_index_up_to_date(min_unindexed=10, index_threshold=50, wait=True)
+        await client.upsert_many(
+            [
+                {"id": f"b:{i}", "vector": np.random.randn(64).astype(np.float16).tolist()}
+                for i in range(300)
+            ]
+        )
+        assert await client.ensure_index_up_to_date(min_unindexed=10, index_threshold=50, wait=True)
+        table = await client._ensure_table()
+        indices = list(table.list_indices())
+        stats = table.index_stats(indices[0].name)
+        assert stats is not None
+        assert stats.num_unindexed_rows == 0
+        assert stats.num_indexed_rows == 400
+    finally:
+        await client.close()
+        assert client._table is None
+        assert client._db is None
