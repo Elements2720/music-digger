@@ -262,19 +262,22 @@ function ArtistModal({
   );
 }
 
+const ARTISTS_PAGE_SIZE = 50;
+
 function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   const [q, setQ] = useState("");
   const [likedOnly, setLikedOnly] = useState(false);
   const [data, setData] = useState<ArtistSummary[] | null>(null);
   const [total, setTotal] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ArtistSummary | null>(null);
   const [genre, setGenre] = useState("");
   const [genres, setGenres] = useState<string[]>([]);
   const [source, setSource] = useState("");
   const [minYear, setMinYear] = useState("");
-  const [sort, setSort] = useState("tracks");
-  const [tasteMode, setTasteMode] = useState("both");
+  const [sort, setSort] = useState("tracks_desc");
+  const [tasteMode, setTasteMode] = useState<"both" | "local" | "liked">("both");
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [similar, setSimilar] = useState<SimilarArtistsResponse | null>(null);
   const [similarOpen, setSimilarOpen] = useState(false);
@@ -283,34 +286,142 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   const [fetchBusy, setFetchBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
+  const pageControllerRef = useRef<AbortController | null>(null);
+  const badgeControllersRef = useRef<Set<AbortController>>(new Set());
+  const filterGenRef = useRef(0);
+  const pageSeqRef = useRef(0);
+
+  const abortAllBadges = useCallback(() => {
+    for (const ctrl of badgeControllersRef.current) ctrl.abort();
+    badgeControllersRef.current.clear();
+  }, []);
+
+  const enrichBadges = useCallback(
+    (rows: ArtistSummary[], filterGen: number) => {
+      if (sort === "taste_desc" || sort === "taste_asc") return;
+      const needed = rows
+        .filter((r) => r.taste_match_percent == null && r.embedded_count > 0)
+        .map((r) => r.artist);
+      if (needed.length === 0) return;
+
+      const ctrl = new AbortController();
+      badgeControllersRef.current.add(ctrl);
+      api
+        .artistTasteBadges(
+          { artists: needed, taste_mode: tasteMode },
+          { signal: ctrl.signal },
+        )
+        .then((res) => {
+          if (filterGen !== filterGenRef.current) return;
+          const scores = res.scores ?? {};
+          setData((prev) =>
+            prev
+              ? prev.map((row) =>
+                  scores[row.artist] !== undefined
+                    ? { ...row, taste_match_percent: scores[row.artist] }
+                    : row,
+                )
+              : prev,
+          );
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          badgeControllersRef.current.delete(ctrl);
+        });
+    },
+    [sort, tasteMode],
+  );
+
+  const fetchPage = useCallback(
+    (offset: number, append: boolean) => {
+      if (!append) {
+        filterGenRef.current += 1;
+        abortAllBadges();
+        setLoadingMore(false);
+      }
+      pageControllerRef.current?.abort();
+      const ctrl = new AbortController();
+      pageControllerRef.current = ctrl;
+      const seq = ++pageSeqRef.current;
+      const filterGen = filterGenRef.current;
+      const includeTaste = sort === "taste_desc" || sort === "taste_asc";
+
+      if (append) setLoadingMore(true);
+
+      api
+        .artists(
+          {
+            q: q || undefined,
+            liked_only: likedOnly || undefined,
+            genre: genre || undefined,
+            source: source || undefined,
+            min_year: minYear ? Number(minYear) : undefined,
+            sort,
+            taste_mode: tasteMode,
+            limit: ARTISTS_PAGE_SIZE,
+            offset,
+            include_taste: includeTaste,
+          },
+          { signal: ctrl.signal },
+        )
+        .then((res) => {
+          if (seq !== pageSeqRef.current) return;
+          if (append) {
+            setData((prev) => {
+              const existing = prev ?? [];
+              const seen = new Set(existing.map((item) => item.artist));
+              const nextRows = res.artists.filter((item) => !seen.has(item.artist));
+              return [...existing, ...nextRows];
+            });
+          } else {
+            setData(res.artists);
+          }
+          setTotal(res.total);
+          setError(null);
+          enrichBadges(res.artists, filterGen);
+        })
+        .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          if (seq !== pageSeqRef.current) return;
+          if (err instanceof Error) setError(err.message);
+        })
+        .finally(() => {
+          if (seq === pageSeqRef.current && append) setLoadingMore(false);
+        });
+    },
+    [abortAllBadges, enrichBadges, q, likedOnly, genre, source, minYear, sort, tasteMode],
+  );
+
   const load = useCallback(() => {
-    api
-      .artists({
-        q: q || undefined,
-        liked_only: likedOnly || undefined,
-        genre: genre || undefined,
-        source: source || undefined,
-        min_year: minYear ? Number(minYear) : undefined,
-        sort,
-        taste_mode: tasteMode,
-        limit: 200,
-      })
-      .then((res) => {
-        setData(res.artists);
-        setTotal(res.total);
-        setError(null);
-      })
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, [q, likedOnly, genre, source, minYear, sort, tasteMode]);
+    fetchPage(0, false);
+  }, [fetchPage]);
+
+  const loadMore = useCallback(() => {
+    if (loadingMore || !data || data.length >= total) return;
+    fetchPage(data.length, true);
+  }, [data, fetchPage, loadingMore, total]);
 
   useEffect(() => {
     const t = window.setTimeout(load, 250);
-    return () => window.clearTimeout(t);
-  }, [load]);
+    return () => {
+      window.clearTimeout(t);
+      pageControllerRef.current?.abort();
+      pageSeqRef.current += 1;
+      setLoadingMore(false);
+      abortAllBadges();
+    };
+  }, [abortAllBadges, load]);
+
+  useEffect(() => {
+    return () => {
+      pageControllerRef.current?.abort();
+      abortAllBadges();
+    };
+  }, [abortAllBadges]);
 
   useEffect(() => {
     api
-      .analytics()
+      .genres(50)
       .then((res) => setGenres((res.genres ?? []).map((g) => g.genre)))
       .catch(() => undefined);
   }, []);
@@ -470,14 +581,16 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
             onChange={(e) => setSort(e.target.value)}
             aria-label="Sort artists"
           >
-            <option value="tracks">MOST TRACKS</option>
-            <option value="taste">TASTE</option>
-            <option value="name">NAME A–Z</option>
+            <option value="tracks_desc">MOST TRACKS</option>
+            <option value="taste_desc">TASTE</option>
+            <option value="artist_asc">NAME A–Z</option>
           </select>
           <select
             className="input col-span-2 w-full sm:col-span-1 sm:!w-auto sm:max-w-[180px]"
             value={tasteMode}
-            onChange={(e) => setTasteMode(e.target.value)}
+            onChange={(e) =>
+              setTasteMode(e.target.value as "both" | "local" | "liked")
+            }
             aria-label="Taste mode"
           >
             <option value="both">TASTE: AUTO (BOTH)</option>
@@ -874,6 +987,21 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
             );
           })}
           </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5">
+          <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
+            Showing {fmtCount(data.length)} of {fmtCount(total)}
+          </span>
+          {data.length < total ? (
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 px-3 py-1.5 font-mono text-[10px]"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+            >
+              {loadingMore ? "LOADING MORE…" : "LOAD MORE"}
+            </button>
+          ) : null}
         </div>
         </div>
       )}

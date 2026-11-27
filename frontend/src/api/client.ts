@@ -3,6 +3,7 @@
  * Every method maps 1:1 to a backend route — do not reshape responses here.
  */
 import type {
+  ArtistTasteBadgesResponse,
   ArtistTracksResponse,
   ArtistsSummaryResponse,
   AutoSequenceResponse,
@@ -14,6 +15,7 @@ import type {
   CatalogAnalytics,
   CatalogStatsResponse,
   DashboardResponse,
+  DashboardSummaryResponse,
   DeleteArtistResponse,
   DeleteTrackResponse,
   DigResponse,
@@ -21,6 +23,7 @@ import type {
   EvaluateSequenceResponse,
   FilterCatalogResponse,
   GenrePresetsResponse,
+  GenresResponse,
   HardwareResponse,
   HeardToggleResponse,
   JobCancelResponse,
@@ -169,8 +172,16 @@ export const api = {
     return request("/api/catalog/dashboard");
   },
 
-  analytics(): Promise<CatalogAnalytics> {
-    return request("/api/catalog/analytics");
+  dashboardSummary(options?: { signal?: AbortSignal }): Promise<DashboardSummaryResponse> {
+    return request("/api/catalog/dashboard/summary", options);
+  },
+
+  analytics(options?: { signal?: AbortSignal }): Promise<CatalogAnalytics> {
+    return request("/api/catalog/analytics", options);
+  },
+
+  genres(limit = 50): Promise<GenresResponse> {
+    return request("/api/catalog/genres", { params: { limit } });
   },
 
   searchTracks(q: string, limit = 30): Promise<SearchTracksResponse> {
@@ -260,18 +271,36 @@ export const api = {
 
   // -------------------------------------------------------------- artists
 
-  artists(params: {
-    q?: string;
-    genre?: string;
-    source?: string;
-    min_year?: number;
-    sort?: string;
-    limit?: number;
-    offset?: number;
-    taste_mode?: string;
-    liked_only?: boolean;
-  }): Promise<ArtistsSummaryResponse> {
-    return request("/api/catalog/artists", { params });
+  artists(
+    params: {
+      q?: string;
+      genre?: string;
+      source?: string;
+      min_year?: number;
+      sort?: string;
+      limit?: number;
+      offset?: number;
+      taste_mode?: string;
+      liked_only?: boolean;
+      include_taste?: boolean;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<ArtistsSummaryResponse> {
+    return request("/api/catalog/artists", { params, ...options });
+  },
+
+  artistTasteBadges(
+    payload: {
+      artists: string[];
+      taste_mode?: "both" | "local" | "liked";
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<ArtistTasteBadgesResponse> {
+    return request("/api/catalog/artists/taste-badges", {
+      method: "POST",
+      body: payload,
+      ...options,
+    });
   },
 
   artistTracks(artistName: string, limit = 100): Promise<ArtistTracksResponse> {
@@ -346,6 +375,7 @@ export const api = {
       bpm_min?: number;
       bpm_max?: number;
       artist?: string;
+      approx?: boolean;
     },
     options?: { signal?: AbortSignal },
   ): Promise<TasteRankingResponse> {

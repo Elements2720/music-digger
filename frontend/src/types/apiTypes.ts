@@ -93,6 +93,20 @@ export interface DashboardResponse {
   recent_tracks: Track[];
 }
 
+export interface DashboardSummaryResponse {
+  stats: DashboardResponse["stats"];
+  analytics: CatalogAnalytics | null;
+  recent_tracks: Track[];
+}
+
+export interface GenresResponse {
+  genres: GenreStat[];
+}
+
+export interface ArtistTasteBadgesResponse {
+  scores: Record<string, number>;
+}
+
 export interface CatalogStatsResponse {
   seeds: {
     total: number;

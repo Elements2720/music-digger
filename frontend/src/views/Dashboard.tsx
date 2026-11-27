@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { api } from "../api/client";
-import type { DashboardResponse, Track } from "../types/apiTypes";
+import type {
+  CatalogAnalytics,
+  DashboardSummaryResponse,
+  Track,
+} from "../types/apiTypes";
 import {
   AlbumCard,
   EmptyState,
@@ -362,7 +366,7 @@ function TopPicks() {
   useEffect(() => {
     let alive = true;
     api
-      .tasteRanking({ mode: "both", limit: 16 })
+      .tasteRanking({ mode: "both", limit: 16, approx: true })
       .then((res) => alive && setTracks(res.matches))
       .catch(() => alive && setFailed(true));
     return () => {
@@ -472,8 +476,13 @@ function TopGenres({ genres }: { genres: { genre: string; track_count: number }[
 
 type Kpi = {
   label: string;
-  value: (d: DashboardResponse) => number;
-  sub?: (d: DashboardResponse) => string;
+  value: (d: DashboardSummaryResponse, analytics: CatalogAnalytics | null) => number | null;
+  sub?: (
+    d: DashboardSummaryResponse,
+    analytics: CatalogAnalytics | null,
+    analyticsLoading: boolean,
+    analyticsError: string | null,
+  ) => string;
 };
 
 function pct(part: number, whole: number): string {
@@ -483,27 +492,33 @@ function pct(part: number, whole: number): string {
 const KPIS: Kpi[] = [
   {
     label: "TOTAL TRACKS",
-    value: (d) => d.analytics?.total_tracks ?? d.stats.tracks.total,
-    sub: (d) =>
-      `${pct(d.analytics?.total_embedded ?? 0, d.analytics?.total_tracks || 1)} embedded`,
+    value: (d, a) => a?.total_tracks ?? d.stats.tracks.total,
+    sub: (d, a) =>
+      `${pct(a?.total_embedded ?? d.stats.tracks.embedded, a?.total_tracks ?? (d.stats.tracks.total || 1))} embedded`,
   },
   {
     label: "EMBEDDED",
-    value: (d) => d.analytics?.total_embedded ?? d.stats.tracks.embedded,
-    sub: (d) =>
-      `${pct(d.analytics?.total_embedded ?? 0, d.analytics?.total_tracks || 1)} ready`,
+    value: (d, a) => a?.total_embedded ?? d.stats.tracks.embedded,
+    sub: (d, a) =>
+      `${pct(a?.total_embedded ?? d.stats.tracks.embedded, a?.total_tracks ?? (d.stats.tracks.total || 1))} ready`,
   },
   {
     label: "TOTAL ARTISTS",
-    value: (d) => d.analytics?.total_artists ?? 0,
+    value: (_d, a) => a?.total_artists ?? null,
+    sub: (_d, a, loading, err) =>
+      a ? "distinct" : err ? "unavailable" : loading ? "loading…" : "—",
   },
   {
     label: "LOCAL FILES",
-    value: (d) => d.analytics?.total_local ?? 0,
+    value: (_d, a) => a?.total_local ?? null,
+    sub: (_d, a, loading, err) =>
+      a ? "local" : err ? "unavailable" : loading ? "loading…" : "—",
   },
   {
     label: "ITUNES TRACKS",
-    value: (d) => d.analytics?.total_itunes ?? 0,
+    value: (_d, a) => a?.total_itunes ?? null,
+    sub: (_d, a, loading, err) =>
+      a ? "catalog" : err ? "unavailable" : loading ? "loading…" : "—",
   },
   {
     label: "DJ SETS",
@@ -517,37 +532,87 @@ const KPIS: Kpi[] = [
   },
   {
     label: "TASTE PROFILE",
-    value: (d) => d.analytics?.local_taste_count ?? 0,
-    sub: (d) => `${fmtCount(d.analytics?.local_taste_count ?? 0)} local tracks active`,
+    value: (_d, a) => a?.local_taste_count ?? null,
+    sub: (_d, a, loading, err) =>
+      a
+        ? `${fmtCount(a.local_taste_count)} local tracks active`
+        : err
+          ? "unavailable"
+          : loading
+            ? "loading…"
+            : "—",
   },
 ];
 
 export function DashboardView() {
-  const [data, setData] = useState<DashboardResponse | null>(null);
+  const [data, setData] = useState<DashboardSummaryResponse | null>(null);
+  const [analytics, setAnalytics] = useState<CatalogAnalytics | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const job = useJobsStore((s) => s.job);
   const active = useJobsStore((s) => s.active);
+  const analyticsAbortRef = useRef<AbortController | null>(null);
+
+  const loadAnalytics = useCallback((signal?: AbortSignal) => {
+    setAnalyticsLoading(true);
+    setAnalyticsError(null);
+    api
+      .analytics(signal ? { signal } : undefined)
+      .then((a) => {
+        if (signal?.aborted) return;
+        setAnalytics(a);
+        setAnalyticsError(null);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (signal?.aborted) return;
+        setAnalyticsError(
+          err instanceof Error ? err.message : "Could not load catalog analytics",
+        );
+      })
+      .finally(() => {
+        if (!signal?.aborted) setAnalyticsLoading(false);
+      });
+  }, []);
 
   useEffect(() => {
     let alive = true;
+    const summaryCtrl = new AbortController();
+    analyticsAbortRef.current?.abort();
+    const analyticsCtrl = new AbortController();
+    analyticsAbortRef.current = analyticsCtrl;
+
     setRefreshing(true);
     api
-      .dashboard()
+      .dashboardSummary({ signal: summaryCtrl.signal })
       .then((res) => {
         if (!alive) return;
         setData(res);
         setError(null);
+        if (res.analytics !== null && reloadKey === 0) {
+          setAnalytics(res.analytics);
+          setAnalyticsLoading(false);
+          setAnalyticsError(null);
+        } else {
+          if (res.analytics !== null) setAnalytics(res.analytics);
+          loadAnalytics(analyticsCtrl.signal);
+        }
       })
-      .catch((err: unknown) =>
-        alive && err instanceof Error ? setError(err.message) : undefined,
-      )
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (alive && err instanceof Error) setError(err.message);
+      })
       .finally(() => alive && setRefreshing(false));
+
     return () => {
       alive = false;
+      summaryCtrl.abort();
+      analyticsCtrl.abort();
     };
-  }, [reloadKey]);
+  }, [reloadKey, loadAnalytics]);
 
   if (error) {
     return (
@@ -562,7 +627,7 @@ export function DashboardView() {
   }
   if (!data) return <Loading label="LOADING DASHBOARD…" />;
 
-  const { stats, analytics, recent_tracks: recent } = data;
+  const { stats, recent_tracks: recent } = data;
   const totalTracks = analytics?.total_tracks ?? stats.tracks.total;
 
   return (
@@ -633,13 +698,42 @@ export function DashboardView() {
       <div id="console" className="flex scroll-mt-16 flex-col gap-2.5">
         <div className="flex flex-wrap items-end justify-between gap-2">
           <p className="eyebrow">Primary instruments</p>
-          <Link
-            to="/dig"
-            className="inline-flex min-h-7 items-center font-mono text-[9px] uppercase tracking-[0.14em] text-ink-dim underline-offset-4 hover:text-heading hover:underline"
-          >
-            Open Dig →
-          </Link>
+          <div className="flex items-center gap-3">
+            {analyticsLoading && !analytics ? (
+              <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-ink-faint">
+                Loading analytics…
+              </span>
+            ) : null}
+            <Link
+              to="/dig"
+              className="inline-flex min-h-7 items-center font-mono text-[9px] uppercase tracking-[0.14em] text-ink-dim underline-offset-4 hover:text-heading hover:underline"
+            >
+              Open Dig →
+            </Link>
+          </div>
         </div>
+        {analyticsError && !analytics ? (
+          <div
+            className="panel flex flex-wrap items-center justify-between gap-3 border-danger/30 bg-danger/[0.05] px-4 py-2.5"
+            role="status"
+          >
+            <p className="text-[12px] text-ink-dim">
+              Catalog distributions unavailable right now ({analyticsError}).
+            </p>
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+              onClick={() => {
+                analyticsAbortRef.current?.abort();
+                const ctrl = new AbortController();
+                analyticsAbortRef.current = ctrl;
+                loadAnalytics(ctrl.signal);
+              }}
+            >
+              RETRY ANALYTICS
+            </button>
+          </div>
+        ) : null}
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,0.95fr)]">
           <CamelotWheel keys={analytics?.top_keys ?? []} />
           <BpmHistogram buckets={analytics?.bpm_buckets ?? []} />
@@ -661,22 +755,25 @@ export function DashboardView() {
           </button>
         </div>
         <div className="grid grid-cols-2 gap-px border-t border-line bg-line sm:grid-cols-4 lg:grid-cols-8">
-          {KPIS.map((kpi) => (
-            <div key={kpi.label} className="bg-panel px-3 py-3">
-              <p className="eyebrow !text-[8.5px]">{kpi.label}</p>
-              <p
-                className="font-num mt-1.5 text-[21px] leading-none text-heading"
-                data-kpi={kpi.label}
-              >
-                {fmtCount(kpi.value(data))}
-              </p>
-              {kpi.sub ? (
-                <p className="mt-1.5 truncate text-[10px] leading-tight text-ink-faint">
-                  {kpi.sub(data)}
+          {KPIS.map((kpi) => {
+            const val = kpi.value(data, analytics);
+            return (
+              <div key={kpi.label} className="bg-panel px-3 py-3">
+                <p className="eyebrow !text-[8.5px]">{kpi.label}</p>
+                <p
+                  className="font-num mt-1.5 text-[21px] leading-none text-heading"
+                  data-kpi={kpi.label}
+                >
+                  {val != null ? fmtCount(val) : "—"}
                 </p>
-              ) : null}
-            </div>
-          ))}
+                {kpi.sub ? (
+                  <p className="mt-1.5 truncate text-[10px] leading-tight text-ink-faint">
+                    {kpi.sub(data, analytics, analyticsLoading, analyticsError)}
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </section>
 
