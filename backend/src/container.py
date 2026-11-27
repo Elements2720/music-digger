@@ -371,19 +371,29 @@ class Container:
                 f"LanceDB vector directory not found: {settings.lancedb_path}"
             )
 
-        sqlite = SQLiteClient(settings.sqlite_path, read_only=read_only)
+        required_columns = (
+            ("id", "bpm", "camelot_key", "is_embedded")
+            if read_only
+            else ("id", "bpm", "camelot_key", "is_embedded", "updated_at")
+        )
         vectors = LanceDBClient(
             settings.lancedb_path,
             auto_index_on_upsert=False,
             read_only=True,
         )
-        await sqlite.connect()
+        sqlite = SQLiteClient(
+            settings.sqlite_path,
+            read_only=read_only,
+            initialize_schema=False,
+            required_tracks_columns=required_columns,
+        )
+        await vectors.connect()
         try:
-            await vectors.connect()
+            await sqlite.connect()
             yield HybridTrackRepository(sqlite, vectors)
         finally:
-            await vectors.close()
             await sqlite.close()
+            await vectors.close()
 
     async def start(self) -> None:
         """Open storage, build adapters, and wire use cases."""

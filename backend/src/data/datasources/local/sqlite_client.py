@@ -288,14 +288,22 @@ class SQLiteClient:
         *,
         read_pool_size: int = 2,
         read_only: bool = False,
+        initialize_schema: bool = True,
+        required_tracks_columns: Sequence[str] = (),
     ) -> None:
         raw_path = str(db_path)
         self._is_memory = ":memory:" in raw_path or "mode=memory" in raw_path
         if read_only and self._is_memory:
             raise ValueError("read_only=True is not supported for :memory: databases")
+        if not initialize_schema and self._is_memory:
+            raise ValueError(
+                "initialize_schema=False is not supported for :memory: databases"
+            )
         self._path = Path(db_path)
         self._read_pool_size = max(1, read_pool_size)
         self._read_only = read_only
+        self._initialize_schema = initialize_schema
+        self._required_tracks_columns = tuple(required_tracks_columns)
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
         self._read_pool: asyncio.Queue[aiosqlite.Connection] | None = None
@@ -331,45 +339,80 @@ class SQLiteClient:
         if read_only:
             await connection.execute("PRAGMA query_only=ON")
 
+    @staticmethod
+    async def _configure_existing_connection(connection: aiosqlite.Connection) -> None:
+        """Apply runtime pragmas to an existing DB without changing journal_mode."""
+        await connection.execute("PRAGMA foreign_keys=ON")
+        await connection.execute("PRAGMA busy_timeout=5000")
+        await connection.execute("PRAGMA synchronous=NORMAL")
+        await connection.execute("PRAGMA cache_size=-65536")
+        await connection.execute("PRAGMA temp_store=MEMORY")
+        try:
+            await connection.execute("PRAGMA mmap_size=268435456")
+        except aiosqlite.Error:
+            pass
+
+    async def _validate_existing_tracks_schema(
+        self, connection: aiosqlite.Connection
+    ) -> None:
+        async with connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks'"
+        ) as cursor:
+            if await cursor.fetchone() is None:
+                raise FileNotFoundError(
+                    f"SQLite database missing 'tracks' table: {self._path}"
+                )
+        if not self._required_tracks_columns:
+            return
+        async with connection.execute("PRAGMA table_info(tracks)") as cursor:
+            columns = {str(row[1]) for row in await cursor.fetchall()}
+        missing = [c for c in self._required_tracks_columns if c not in columns]
+        if missing:
+            raise ValueError(
+                f"SQLite 'tracks' table missing required column(s) "
+                f"{', '.join(missing)} in {self._path}"
+            )
+
     async def connect(self) -> None:
-        """Open the database, enable WAL, and create missing tables unless read-only."""
+        """Open the database, optionally initializing/migrating schema."""
         if self._connection is not None:
             return
         if self._read_only:
             if not self._path.is_file():
                 raise FileNotFoundError(f"SQLite database not found: {self._path}")
             connection = await aiosqlite.connect(
-                f"file:{self._path.resolve()}?mode=ro",
+                f"{self._path.resolve().as_uri()}?mode=ro",
                 uri=True,
             )
             connection.row_factory = aiosqlite.Row
             self._connection = connection
             try:
                 await self._configure_connection(connection, read_only=True)
-                async with connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks'"
-                ) as cursor:
-                    if await cursor.fetchone() is None:
-                        raise FileNotFoundError(
-                            f"SQLite database missing 'tracks' table: {self._path}"
-                        )
+                await self._validate_existing_tracks_schema(connection)
             except BaseException:
                 await self.close()
                 raise
             return
 
-        if not self._is_memory:
+        if not self._initialize_schema:
+            if not self._path.is_file():
+                raise FileNotFoundError(f"SQLite database not found: {self._path}")
+        elif not self._is_memory:
             self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = await aiosqlite.connect(str(self._path))
         connection.row_factory = aiosqlite.Row
         self._connection = connection
         try:
-            await self._configure_connection(connection, read_only=False)
-            # Migrate BEFORE the schema script: SCHEMA creates indexes that
-            # reference columns (e.g. `source`) which a Phase 2 database may lack.
-            await _migrate(connection)
-            await connection.executescript(SCHEMA)
-            await connection.commit()
+            if self._initialize_schema:
+                await self._configure_connection(connection, read_only=False)
+                # Migrate BEFORE the schema script: SCHEMA creates indexes that
+                # reference columns (e.g. `source`) which a Phase 2 database may lack.
+                await _migrate(connection)
+                await connection.executescript(SCHEMA)
+                await connection.commit()
+            else:
+                await self._validate_existing_tracks_schema(connection)
+                await self._configure_existing_connection(connection)
 
             if not self._is_memory:
                 pool: asyncio.Queue[aiosqlite.Connection] = asyncio.Queue(

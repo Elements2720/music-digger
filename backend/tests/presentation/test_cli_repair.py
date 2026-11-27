@@ -285,3 +285,97 @@ def test_cli_dry_run_is_read_only_without_migration_and_rejects_missing_target(
     assert missing_apply.exit_code != 0
     assert not missing_dir.exists()
     assert "Error:" in missing_apply.output
+
+
+def test_cli_dry_run_handles_hash_in_path_without_sibling_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sandbox = tmp_path / "music#1"
+    asyncio.run(
+        _seed_broken_catalog(
+            sandbox, track_id="itunes:hash1", title="Hash Track", bpm=125.0, key="6A"
+        )
+    )
+    db_file = sandbox / "app.db"
+    before_sha = hashlib.sha256(db_file.read_bytes()).hexdigest()
+
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "decoy_env"))
+    monkeypatch.delenv("SQLITE_PATH", raising=False)
+    monkeypatch.delenv("LANCEDB_PATH", raising=False)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["repair-features", "--storage-dir", str(sandbox)])
+    assert res.exit_code == 0, res.output
+    assert re.search(r"Rows repairable\s*│\s*1\b", res.output)
+    assert [p.name for p in tmp_path.iterdir()] == ["music#1"]
+    assert hashlib.sha256(db_file.read_bytes()).hexdigest() == before_sha
+
+
+def test_cli_apply_rejects_unrelated_sqlite_and_empty_lancedb_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unrelated_dir = tmp_path / "unrelated"
+    unrelated_dir.mkdir()
+    db_path = unrelated_dir / "app.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        conn.execute("INSERT INTO notes (id, body) VALUES (1, 'keep me')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    lancedb_dir = unrelated_dir / "lancedb"
+    lancedb_dir.mkdir()
+
+    before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "decoy_env"))
+    monkeypatch.delenv("SQLITE_PATH", raising=False)
+    monkeypatch.delenv("LANCEDB_PATH", raising=False)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app, ["repair-features", "--apply", "--storage-dir", str(unrelated_dir)]
+    )
+    assert res.exit_code != 0
+    assert "Error:" in res.output
+    assert list(lancedb_dir.iterdir()) == []
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_sha
+
+    verify_conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in verify_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert tables == {"notes"}
+        assert verify_conn.execute("SELECT id, body FROM notes").fetchall() == [
+            (1, "keep me")
+        ]
+    finally:
+        verify_conn.close()
+
+    # Also verify apply rejects an unrelated app.db even when LanceDB has track_vectors.
+    lancedb_conn = lancedb.connect(str(lancedb_dir))
+    lancedb_conn.create_table(
+        "track_vectors",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.string()),
+                pa.field("bpm", pa.float32()),
+                pa.field("camelot_key", pa.string()),
+                pa.field("genre", pa.string()),
+                pa.field("vector", pa.list_(pa.float16(), 512)),
+            ]
+        ),
+    )
+    res_with_lance = runner.invoke(
+        app, ["repair-features", "--apply", "--storage-dir", str(unrelated_dir)]
+    )
+    assert res_with_lance.exit_code != 0
+    assert "Error:" in res_with_lance.output
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_sha
+
