@@ -157,6 +157,8 @@ class FakeTrackRepository(ITrackRepository):
         taste_mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_only: bool = False,
+        include_taste: bool = True,
+        include_artwork: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         from domain._validation import normalize_artist_key
 
@@ -206,8 +208,10 @@ class FakeTrackRepository(ITrackRepository):
         *,
         genre: str | None = None,
         source: str | None = None,
+        min_year: int | None = None,
         taste_scores: Mapping[str, float | None] | None = None,
         liked_artist_keys: frozenset[str] = frozenset(),
+        include_artwork: bool = False,
     ) -> tuple[Sequence[ArtistSummary], int]:
         wanted = {name for name in artist_names}
         in_scope, total = await self.list_artists_summary(

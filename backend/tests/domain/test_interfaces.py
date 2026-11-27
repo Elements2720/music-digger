@@ -142,3 +142,33 @@ def test_repository_interfaces_expose_phase3_operations() -> None:
         "list_reindexable",
         "reset_embeddings",
     } <= ITrackRepository.__abstractmethods__
+
+
+def test_track_repository_exposes_phase1_default_contracts() -> None:
+    import inspect
+
+    for method in (
+        "get_track_taste_ranking",
+        "find_taste_matches",
+        "get_artist_taste_scores_for_artists",
+        "get_top_genres",
+        "get_cached_catalog_analytics",
+        "get_heard_ids_for",
+        "count_heard",
+        "ensure_vector_index",
+    ):
+        assert hasattr(ITrackRepository, method)
+        assert method not in ITrackRepository.__abstractmethods__
+
+    sig_artists = inspect.signature(ITrackRepository.list_artists_summary)
+    assert "include_taste" in sig_artists.parameters
+    assert "include_artwork" in sig_artists.parameters
+    assert sig_artists.parameters["include_taste"].default is True
+    assert sig_artists.parameters["include_artwork"].default is True
+
+    sig_by_names = inspect.signature(ITrackRepository.list_artists_summary_by_names)
+    assert "min_year" in sig_by_names.parameters
+    assert "include_artwork" in sig_by_names.parameters
+
+    assert hasattr(ISeedRepository, "get_dashboard_counts")
+    assert "get_dashboard_counts" not in ISeedRepository.__abstractmethods__

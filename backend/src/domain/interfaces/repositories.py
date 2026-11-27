@@ -12,7 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
-from ..entities.analytics import ArtistSummary, CatalogAnalytics, SeedBreakdown
+from ..entities.analytics import ArtistSummary, CatalogAnalytics, GenreStat, SeedBreakdown
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.set_plan import PlannedSet
@@ -181,6 +181,8 @@ class ITrackRepository(ABC):
         taste_mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_only: bool = False,
+        include_taste: bool = True,
+        include_artwork: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         """List artists summary with counts and genres, returning (artists, total_count)."""
         return ((), 0)
@@ -191,10 +193,12 @@ class ITrackRepository(ABC):
         *,
         genre: str | None = None,
         source: str | None = None,
+        min_year: int | None = None,
         taste_scores: Mapping[str, float | None] | None = None,
         liked_artist_keys: frozenset[str] = frozenset(),
+        include_artwork: bool = False,
     ) -> tuple[Sequence[ArtistSummary], int]:
-        """Summaries for exactly these artist names, scoped by genre/source.
+        """Summaries for exactly these artist names, scoped by genre/source/min_year.
 
         Returns (summaries, total_in_scope) where ``total_in_scope`` counts all
         distinct artists matching the genre/source filters regardless of the
@@ -215,6 +219,96 @@ class ITrackRepository(ABC):
         catalog is to the user's taste profile.
         """
         return ({}, 0)
+
+    async def get_artist_taste_scores_for_artists(
+        self,
+        artist_names: Sequence[str],
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+    ) -> dict[str, float]:
+        """Return taste scores (0.0-100.0) only for the specified artists."""
+        return {}
+
+    async def get_track_taste_ranking(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        genre: str | None = None,
+        source: str | None = None,
+        liked_weight: float = 2.0,
+        local_weight: float = 1.0,
+        max_per_artist: int = 0,
+        hide_heard: bool = False,
+        exclude_local: bool = False,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        seed_artist: str | None = None,
+    ) -> dict[str, float]:
+        """Rank embedded catalog tracks against the taste profile."""
+        return {}
+
+    async def find_taste_matches(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        genre: str | None = None,
+        source: str | None = None,
+        liked_weight: float = 2.0,
+        local_weight: float = 1.0,
+        max_per_artist: int = 0,
+        hide_heard: bool = False,
+        exclude_local: bool = False,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        seed_artist: str | None = None,
+        limit: int = 50,
+        approx: bool = False,
+    ) -> Sequence[tuple[str, float]]:
+        """Return up to ``limit`` (track_id, similarity_percent) taste matches."""
+        if limit <= 0:
+            return ()
+        scores = await self.get_track_taste_ranking(
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            genre=genre,
+            source=source,
+            liked_weight=liked_weight,
+            local_weight=local_weight,
+            max_per_artist=max_per_artist,
+            hide_heard=hide_heard,
+            exclude_local=exclude_local,
+            bpm_min=bpm_min,
+            bpm_max=bpm_max,
+            seed_artist=seed_artist,
+        )
+        ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        return tuple(ordered[:limit])
+
+    async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
+        """Return top genres ordered by descending track count."""
+        return ()
+
+    async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
+        """Return cached catalog analytics if already warm, else ``None``."""
+        return None
+
+    async def get_heard_ids_for(self, track_ids: Sequence[str]) -> frozenset[str]:
+        """Return the subset of ``track_ids`` marked as heard."""
+        if not track_ids:
+            return frozenset()
+        heard = await self.get_heard_ids()
+        return frozenset(tid for tid in track_ids if tid in heard)
+
+    async def count_heard(self) -> int:
+        """Return the number of tracks marked as heard."""
+        return len(await self.get_heard_ids())
+
+    async def ensure_vector_index(self, *, wait: bool = False) -> bool:
+        """Ensure disk-backed vector index maintenance is scheduled or complete."""
+        return False
 
     async def get_embeddings_map(
         self, track_ids: Sequence[str]
@@ -371,6 +465,17 @@ class ISeedRepository(ABC):
     ) -> int:
         """Purge seeds matching criteria, returning the count of deleted seeds."""
         return 0
+
+    async def get_dashboard_counts(self) -> dict[str, int]:
+        """Return summary seed counts for Dashboard KPIs."""
+        return {
+            "total": await self.count(),
+            "pending": await self.count_by_status("pending"),
+            "fetched": await self.count_by_status("fetched"),
+            "failed": await self.count_by_status("failed"),
+            "electronic": await self.count_by_category("electronic"),
+            "general": await self.count_by_category("general"),
+        }
 
 
 class IBlacklistRepository(ABC):
