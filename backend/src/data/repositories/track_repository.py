@@ -181,11 +181,17 @@ class HybridTrackRepository(ITrackRepository):
                         SET is_embedded = 1,
                             bpm = ?,
                             camelot_key = ?,
+                            genre = ?,
                             index_failures = 0,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = ?
                         """,
-                        (final_row["bpm"], final_row["camelot_key"], entry_track.id),
+                        (
+                            final_row["bpm"],
+                            final_row["camelot_key"],
+                            final_row["genre"],
+                            entry_track.id,
+                        ),
                     )
         except BaseException:
             await asyncio.shield(self._rollback_vector_write(fresh_ids, prior_rows))

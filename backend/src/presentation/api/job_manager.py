@@ -207,19 +207,22 @@ class JobManager:
         catalog = container.index_catalog
         turbo = config["turbo"]
 
-        eff_window_batch = (
-            _TURBO_WINDOW_BATCH_SIZE if turbo else config["batch_size"]
-        )
-        eff_track_batch = (
-            _TURBO_TRACK_BATCH_SIZE
-            if turbo
-            else (config["track_batch_size"] or default_track_batch)
-        )
-        eff_concurrency = (
-            _TURBO_CONCURRENCY if turbo else config["download_concurrency"]
-        )
-        eff_cpu_workers = _TURBO_CPU_WORKERS if turbo else config["cpu_workers"]
-        eff_queue = _TURBO_QUEUE_MAXSIZE if turbo else default_queue
+        if turbo:
+            eff_window_batch = (
+                config["batch_size"]
+                if config["batch_size"] is not None
+                else _TURBO_WINDOW_BATCH_SIZE
+            )
+            eff_track_batch = config["track_batch_size"] or _TURBO_TRACK_BATCH_SIZE
+            eff_concurrency = config["download_concurrency"] or _TURBO_CONCURRENCY
+            eff_cpu_workers = config["cpu_workers"] or _TURBO_CPU_WORKERS
+            eff_queue = _TURBO_QUEUE_MAXSIZE
+        else:
+            eff_window_batch = config["batch_size"]
+            eff_track_batch = config["track_batch_size"] or default_track_batch
+            eff_concurrency = config["download_concurrency"]
+            eff_cpu_workers = config["cpu_workers"]
+            eff_queue = default_queue
 
         scoped_window = eff_window_batch is not None
         scoped_concurrency = eff_concurrency is not None
@@ -235,15 +238,26 @@ class JobManager:
                 or (eff_cpu_workers is not None and eff_cpu_workers != default_cpu_workers)
                 or (eff_concurrency is not None and eff_concurrency != default_concurrency)
             ):
-                catalog = self._index_factory(
-                    track_repository=repository,
-                    audio_decoder=decoder,
-                    feature_extractor=container.feature_extractor,
-                    audio_embedder=embedder,
-                    cpu_workers=eff_cpu_workers or default_cpu_workers,
-                    decode_workers=eff_concurrency or default_concurrency,
-                    queue_maxsize=eff_queue,
+                factory_kwargs: dict[str, Any] = {
+                    "track_repository": repository,
+                    "audio_decoder": decoder,
+                    "feature_extractor": container.feature_extractor,
+                    "audio_embedder": embedder,
+                    "cpu_workers": eff_cpu_workers or default_cpu_workers,
+                    "decode_workers": eff_concurrency or default_concurrency,
+                    "queue_maxsize": eff_queue,
+                }
+                worker_init = getattr(container, "worker_initializer", None) or getattr(
+                    container.index_catalog, "_worker_initializer", None
                 )
+                clock_fn = getattr(container, "clock", None) or getattr(
+                    container.index_catalog, "_clock", None
+                )
+                if worker_init is not None:
+                    factory_kwargs["worker_initializer"] = worker_init
+                if clock_fn is not None:
+                    factory_kwargs["clock"] = clock_fn
+                catalog = self._index_factory(**factory_kwargs)
 
             def on_progress(event: Any) -> None:
                 elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)

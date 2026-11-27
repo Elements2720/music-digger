@@ -155,12 +155,24 @@ async def test_turbo_overrides_shared_instances_then_restores_them() -> None:
     assert FakeIndexCatalog.instances[0]["cpu_workers"] == 8
     assert FakeIndexCatalog.instances[0]["decode_workers"] == 24
     assert FakeIndexCatalog.instances[0]["queue_maxsize"] == 128
+    assert callable(FakeIndexCatalog.instances[0].get("worker_initializer"))
+    assert callable(FakeIndexCatalog.instances[0].get("clock"))
     assert container.clap_embedder.batch_size == "auto", "batch size is restored"
     assert container.audio_decoder.concurrency == 16, "concurrency is restored"
 
     snapshot = manager.snapshot()
     assert snapshot is not None
     assert snapshot["status"] == "done"
+
+    # Explicit overrides win over turbo preset (parity with CLI)
+    FakeIndexCatalog.instances.clear()
+    await manager.start(
+        "index",
+        {"limit": 5, "turbo": True, "cpu_workers": 10, "download_concurrency": 20},
+    )
+    await manager.wait()
+    assert FakeIndexCatalog.instances[0]["cpu_workers"] == 10
+    assert FakeIndexCatalog.instances[0]["decode_workers"] == 20
 
 
 async def test_non_turbo_uses_the_shared_index_catalog() -> None:

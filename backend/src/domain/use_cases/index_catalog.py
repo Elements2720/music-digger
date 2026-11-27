@@ -450,18 +450,23 @@ class IndexCatalog:
                     break
 
                 tracks = [item[0] for item in batch]
-                buffers = [item[1] for item in batch]
+                embed_buffers = tuple(item[1] for item in batch)
                 batch.clear()
 
                 t_emb0 = clock()
                 done_evt = threading.Event()
                 active_embed_done = done_evt
 
-                def _run_embed_sync() -> Sequence[Any]:
+                def _run_embed_sync(
+                    payload: tuple[AudioBuffer, ...] = embed_buffers,
+                    evt: threading.Event = done_evt,
+                ) -> Sequence[Any]:
                     try:
-                        return self._audio_embedder.embed_batch(buffers)
+                        return self._audio_embedder.embed_batch(payload)
                     finally:
-                        done_evt.set()
+                        evt.set()
+
+                embed_buffers = ()
 
                 try:
                     embeddings = await asyncio.to_thread(_run_embed_sync)
@@ -469,13 +474,11 @@ class IndexCatalog:
                     raise
                 except Exception as exc:
                     LOGGER.warning("Audio embedding batch failed: %s", exc)
-                    buffers.clear()
                     await mark_batch_failed(tracks)
                     if saw_sentinel:
                         break
                     continue
                 finally:
-                    buffers.clear()
                     if done_evt.is_set():
                         active_embed_done = None
 

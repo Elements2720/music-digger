@@ -1440,4 +1440,6 @@ def make_container(
         audio_decoder=decoder,
         feature_extractor=object(),
         hardware_probe=FakeHardwareProbe(),
+        worker_initializer=lambda: None,
+        clock=lambda: 0.0,
     )

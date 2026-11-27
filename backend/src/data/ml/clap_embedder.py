@@ -334,21 +334,23 @@ class ClapAudioEmbedder(IAudioEmbedder):
         """Embed a free-text query into the audio-embedding space."""
         if not query.strip():
             raise ValueError("query must not be empty")
-        torch, model, processor, device = self._ensure_loaded()
-        try:
-            inputs = processor(text=query.strip(), return_tensors="pt", padding=True)
-        except TypeError:
-            inputs = processor(texts=[query.strip()], return_tensors="pt", padding=True)
-        inputs = {key: value.to(device) for key, value in inputs.items()}
-        with torch.inference_mode():
-            if device.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.float16):
+        with self._infer_lock:
+            torch, model, processor, device = self._ensure_loaded()
+            active_device = self._device or device
+            try:
+                inputs = processor(text=query.strip(), return_tensors="pt", padding=True)
+            except TypeError:
+                inputs = processor(texts=[query.strip()], return_tensors="pt", padding=True)
+            inputs = {key: value.to(active_device) for key, value in inputs.items()}
+            with torch.inference_mode():
+                if active_device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        features = model.get_text_features(**inputs)
+                else:
                     features = model.get_text_features(**inputs)
-            else:
-                features = model.get_text_features(**inputs)
-            features = self._extract_projection(torch, features, batch_size=1)
-            features = torch.nn.functional.normalize(features, p=2, dim=-1)
-            features = features.to(torch.float16).cpu()
+                features = self._extract_projection(torch, features, batch_size=1)
+                features = torch.nn.functional.normalize(features, p=2, dim=-1)
+                features = features.to(torch.float16).cpu()
         rows = features.tolist()
         return EmbeddingVector(
             values=tuple(rows[0]), dimension=self._embedding_dimension
@@ -424,17 +426,31 @@ class ClapAudioEmbedder(IAudioEmbedder):
             )
             self._auto_window_size = min(self._auto_window_size, self._working_window_cap)
             LOGGER.warning(
-                "CUDA OOM at %d windows; retrying same slice as %d + %d (cap=%d)",
+                "CUDA OOM at %d windows; retrying same slice from %d (cap=%d)",
                 len(chunk),
                 midpoint,
-                len(chunk) - midpoint,
                 self._working_window_cap,
             )
-            return self._embed_chunk_backoff(
+            left = self._embed_chunk_backoff(
                 torch, model, processor, active_device, chunk[:midpoint], sample_rate
-            ) + self._embed_chunk_backoff(
-                torch, model, processor, active_device, chunk[midpoint:], sample_rate
             )
+            right: list[EmbeddingVector] = []
+            offset = midpoint
+            while offset < len(chunk):
+                cap = self._working_window_cap or len(chunk)
+                step = max(1, min(cap, len(chunk) - offset))
+                right.extend(
+                    self._embed_chunk_backoff(
+                        torch,
+                        model,
+                        processor,
+                        self._device or active_device,
+                        chunk[offset : offset + step],
+                        sample_rate,
+                    )
+                )
+                offset += step
+            return left + right
 
     def _embed_chunk(
         self,

@@ -351,6 +351,8 @@ class Container:
         self.feature_extractor = feature_extractor
         self.clap_embedder = clap_embedder
         self.hardware_probe = hardware_probe
+        self.worker_initializer = configure_analysis_worker_process
+        self.clock = time.monotonic
         self.build_seed_list = BuildSeedList(
             discovery=deezer_crawler,
             seed_repository=seed_repository,

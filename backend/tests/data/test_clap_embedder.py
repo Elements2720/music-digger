@@ -400,6 +400,20 @@ def test_cuda_oom_halves_the_batch_and_remembers_working_cap(
     assert embedder.inference_stats()["oom_retries"] == 1
 
 
+def test_multi_level_oom_never_repeats_on_right_hand_subchunks() -> None:
+    """When left recursion narrows cap (48->24->12->6), right-hand subchunks jump straight to 6."""
+    model = OomAboveThresholdModel(fail_above=6)
+    embedder = ClapAudioEmbedder(
+        model_factory=lambda: FakeBundle(model=model, processor=FakeProcessor()),
+        batch_size=48,
+        device="cpu",
+    )
+    vectors = embedder.embed_batch([make_buffer(i) for i in range(48)])
+    assert len(vectors) == 48
+    assert model.oom_count == 3  # 48, 24, 12 ONLY — zero duplicate OOMs on right slices!
+    assert model.batch_sizes == [6] * 8
+
+
 def test_cuda_oom_down_to_floor_1_falls_back_to_cpu() -> None:
     """When even 1 window OOMs on CUDA, embedder falls back to CPU without losing tracks."""
 
