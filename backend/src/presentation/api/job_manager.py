@@ -30,9 +30,10 @@ LOGGER = logging.getLogger(__name__)
 _QUEUE_MAXSIZE = 256
 _HEARTBEAT_SECONDS = 15.0
 _UNLIMITED = 10**9
-_TURBO_BATCH_SIZE = 48
+_TURBO_WINDOW_BATCH_SIZE: str | int = "auto"
+_TURBO_TRACK_BATCH_SIZE = 32
 _TURBO_CONCURRENCY = 24
-_TURBO_CPU_WORKERS = 10
+_TURBO_CPU_WORKERS = 8
 _TURBO_QUEUE_MAXSIZE = 128
 
 
@@ -197,26 +198,70 @@ class JobManager:
 
         embedder = container.clap_embedder
         decoder = container.audio_decoder
-        default_batch = container.settings.clap_batch_size
-        default_concurrency = container.settings.preview_concurrency
+        settings = container.settings
+        default_window_batch = getattr(settings, "clap_batch_size", "auto")
+        default_track_batch = getattr(settings, "track_batch_size", 16)
+        default_concurrency = getattr(settings, "preview_concurrency", 16)
+        default_cpu_workers = getattr(settings, "cpu_workers", 6)
+        default_queue = getattr(settings, "index_queue_maxsize", 64)
         catalog = container.index_catalog
         turbo = config["turbo"]
 
+        eff_window_batch = (
+            _TURBO_WINDOW_BATCH_SIZE if turbo else config["batch_size"]
+        )
+        eff_track_batch = (
+            _TURBO_TRACK_BATCH_SIZE
+            if turbo
+            else (config["track_batch_size"] or default_track_batch)
+        )
+        eff_concurrency = (
+            _TURBO_CONCURRENCY if turbo else config["download_concurrency"]
+        )
+        eff_cpu_workers = _TURBO_CPU_WORKERS if turbo else config["cpu_workers"]
+        eff_queue = _TURBO_QUEUE_MAXSIZE if turbo else default_queue
+
+        scoped_window = eff_window_batch is not None
+        scoped_concurrency = eff_concurrency is not None
+
         try:
-            if turbo:
-                embedder.batch_size = _TURBO_BATCH_SIZE
-                decoder.set_concurrency(_TURBO_CONCURRENCY)
+            if scoped_window:
+                embedder.batch_size = eff_window_batch
+            if scoped_concurrency:
+                assert eff_concurrency is not None
+                decoder.set_concurrency(eff_concurrency)
+            if (
+                turbo
+                or (eff_cpu_workers is not None and eff_cpu_workers != default_cpu_workers)
+                or (eff_concurrency is not None and eff_concurrency != default_concurrency)
+            ):
                 catalog = self._index_factory(
                     track_repository=repository,
                     audio_decoder=decoder,
                     feature_extractor=container.feature_extractor,
                     audio_embedder=embedder,
-                    cpu_workers=_TURBO_CPU_WORKERS,
-                    queue_maxsize=_TURBO_QUEUE_MAXSIZE,
+                    cpu_workers=eff_cpu_workers or default_cpu_workers,
+                    decode_workers=eff_concurrency or default_concurrency,
+                    queue_maxsize=eff_queue,
                 )
 
             def on_progress(event: Any) -> None:
                 elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
+                tpm = getattr(event, "tracks_per_minute", None)
+                if tpm is None:
+                    tpm = event.processed / elapsed * 60.0
+                telemetry = {
+                    "tracks_per_minute": round(float(tpm), 1),
+                    "input_wait_seconds": round(
+                        float(getattr(event, "input_wait_seconds", 0.0)), 2
+                    ),
+                    "embed_call_seconds": round(
+                        float(getattr(event, "embed_call_seconds", 0.0)), 2
+                    ),
+                    "persist_seconds": round(
+                        float(getattr(event, "persist_seconds", 0.0)), 2
+                    ),
+                }
                 self._progress(
                     job,
                     stage="indexing",
@@ -224,23 +269,47 @@ class JobManager:
                     failed=event.failed,
                     speed=round(event.processed / elapsed, 2),
                     memory=self._memory(container),
+                    telemetry=telemetry,
                 )
 
             result = await catalog.execute(
                 limit=limit,
-                batch_size=_TURBO_BATCH_SIZE if turbo else config["batch_size"],
+                batch_size=eff_track_batch,
                 max_failures=_UNLIMITED if config["retry_failed"] else 3,
                 reindex=config["reindex"],
                 progress=on_progress,
+            )
+            elapsed_total = round(
+                float(getattr(result, "elapsed_seconds", 0.0)), 2
+            )
+            tpm_total = round(
+                float(getattr(result, "tracks_per_minute", 0.0)), 1
             )
             job.result = {
                 "processed": result.processed,
                 "failed": result.failed,
                 "embedded_total": result.embedded_total,
+                "elapsed_seconds": elapsed_total,
+                "tracks_per_minute": tpm_total,
+                "cold_start_seconds": round(
+                    float(getattr(result, "cold_start_seconds", 0.0)), 2
+                ),
+                "input_wait_seconds": round(
+                    float(getattr(result, "input_wait_seconds", 0.0)), 2
+                ),
+                "embed_call_seconds": round(
+                    float(getattr(result, "embed_call_seconds", 0.0)), 2
+                ),
+                "persist_seconds": round(
+                    float(getattr(result, "persist_seconds", 0.0)), 2
+                ),
+                "oom_retries": int(getattr(result, "oom_retries", 0)),
+                "cpu_fallbacks": int(getattr(result, "cpu_fallbacks", 0)),
             }
         finally:
-            if turbo:
-                embedder.batch_size = default_batch
+            if scoped_window:
+                embedder.batch_size = default_window_batch
+            if scoped_concurrency:
                 decoder.set_concurrency(default_concurrency)
 
     async def _run_seed_crawl(
@@ -556,6 +625,7 @@ class JobManager:
         message: str = "",
         speed: float | None = None,
         memory: dict[str, Any] | None = None,
+        telemetry: dict[str, Any] | None = None,
     ) -> None:
         job.stage = stage
         job.processed = processed
@@ -563,14 +633,15 @@ class JobManager:
         if total is not None:
             job.total = total
         job.message = message
-        self._emit(
-            {
-                "type": "progress",
-                "job": job.snapshot(),
-                "speed": speed,
-                "memory": memory,
-            }
-        )
+        payload: dict[str, Any] = {
+            "type": "progress",
+            "job": job.snapshot(),
+            "speed": speed,
+            "memory": memory,
+        }
+        if telemetry:
+            payload.update(telemetry)
+        self._emit(payload)
 
     def _memory(self, container: Any) -> dict[str, Any] | None:
         probe = getattr(container, "hardware_probe", None)
@@ -650,7 +721,14 @@ class JobManager:
     def _validate_index(params: dict[str, Any]) -> dict[str, Any]:
         return {
             "limit": _as_int(params, "limit", 500, minimum=0),
-            "batch_size": _as_int(params, "batch_size", 16, minimum=1, maximum=48),
+            "track_batch_size": _as_optional_int(
+                params, "track_batch_size", minimum=1
+            ),
+            "batch_size": _as_optional_window_batch_size(params, "batch_size"),
+            "cpu_workers": _as_optional_int(params, "cpu_workers", minimum=1),
+            "download_concurrency": _as_optional_int(
+                params, "download_concurrency", minimum=1
+            ),
             "turbo": _as_bool(params, "turbo", False),
             "reindex": _as_bool(params, "reindex", False),
             "retry_failed": _as_bool(params, "retry_failed", False),
@@ -853,6 +931,39 @@ def _as_genres_tuple(
         parts = [str(p).strip() for p in raw if str(p).strip()]
         return tuple(parts) if parts else None
     return None
+
+
+def _as_optional_int(
+    params: dict[str, Any],
+    key: str,
+    *,
+    minimum: int | None = None,
+) -> int | None:
+    if key not in params or params[key] is None or params[key] == "":
+        return None
+    raw = params[key]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise JobParamError(f"{key} must be an integer")
+    if minimum is not None and raw < minimum:
+        raise JobParamError(f"{key} must be at least {minimum}")
+    return raw
+
+
+def _as_optional_window_batch_size(
+    params: dict[str, Any], key: str = "batch_size"
+) -> int | str | None:
+    if key not in params or params[key] is None or params[key] == "":
+        return None
+    raw = params[key]
+    if isinstance(raw, str):
+        if raw.strip().lower() == "auto":
+            return "auto"
+        raise JobParamError(f"{key} must be 'auto' or a positive integer")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise JobParamError(f"{key} must be 'auto' or a positive integer")
+    if raw < 1:
+        raise JobParamError(f"{key} must be at least 1")
+    return raw
 
 
 def _sse(event: dict[str, Any]) -> str:

@@ -1030,16 +1030,16 @@ class FakeEmbedder:
 class FakeClapEmbedder(FakeEmbedder):
     """Adds the runtime batch-size knob used by turbo mode."""
 
-    def __init__(self, batch_size: int = 16) -> None:
+    def __init__(self, batch_size: int | str = "auto") -> None:
         super().__init__()
-        self._batch_size = batch_size
+        self._batch_size: int | str = batch_size
 
     @property
-    def batch_size(self) -> int:
+    def batch_size(self) -> int | str:
         return self._batch_size
 
     @batch_size.setter
-    def batch_size(self, value: int) -> None:
+    def batch_size(self, value: int | str) -> None:
         self._batch_size = value
 
 
@@ -1063,9 +1063,41 @@ class FakeIndexCatalog:
     async def execute(self, **kwargs: Any) -> Any:
         progress = kwargs.get("progress")
         if progress is not None:
-            progress(SimpleNamespace(processed=1, failed=0))
-            progress(SimpleNamespace(processed=2, failed=1))
-        return SimpleNamespace(processed=2, failed=1, embedded_total=9)
+            progress(
+                SimpleNamespace(
+                    processed=1,
+                    failed=0,
+                    elapsed_seconds=0.5,
+                    tracks_per_minute=120.0,
+                    input_wait_seconds=0.1,
+                    embed_call_seconds=0.3,
+                    persist_seconds=0.1,
+                )
+            )
+            progress(
+                SimpleNamespace(
+                    processed=2,
+                    failed=1,
+                    elapsed_seconds=1.0,
+                    tracks_per_minute=120.0,
+                    input_wait_seconds=0.2,
+                    embed_call_seconds=0.6,
+                    persist_seconds=0.2,
+                )
+            )
+        return SimpleNamespace(
+            processed=2,
+            failed=1,
+            embedded_total=9,
+            elapsed_seconds=1.0,
+            tracks_per_minute=120.0,
+            cold_start_seconds=0.5,
+            input_wait_seconds=0.2,
+            embed_call_seconds=0.6,
+            persist_seconds=0.2,
+            oom_retries=0,
+            cpu_fallbacks=0,
+        )
 
 
 class SlowIndexCatalog(FakeIndexCatalog):
@@ -1366,8 +1398,11 @@ def make_container(
 
     return SimpleNamespace(
         settings=SimpleNamespace(
-            clap_batch_size=16,
+            clap_batch_size="auto",
+            track_batch_size=16,
+            cpu_workers=6,
             preview_concurrency=16,
+            index_queue_maxsize=64,
             set_cache_dir=Path("cache"),
             download_dir=Path("storage/downloads"),
             amdl_base_url="https://am-dl.pages.dev",

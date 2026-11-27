@@ -121,6 +121,64 @@ async def test_set_vectors_keeps_auto_index_on_upsert_true_and_fetch_artist_is_w
         await container.close()
 
 
+async def test_container_startup_supports_auto_and_large_manual_clap_batches_unclamped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full Container startup handles CLAP_BATCH_SIZE=auto (keeping DJ-set batch int)
+    and large manual worker/window/concurrency overrides without silent clamping."""
+    iso_auto = tmp_path / "auto_root"
+    monkeypatch.setenv("STORAGE_DIR", str(iso_auto / "storage"))
+    monkeypatch.setenv("SQLITE_PATH", str(iso_auto / "storage" / "app.db"))
+    monkeypatch.setenv("LANCEDB_PATH", str(iso_auto / "storage" / "lancedb"))
+    monkeypatch.delenv("CLAP_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("ANALYSIS_MAX_WORKERS", raising=False)
+    monkeypatch.delenv("PREVIEW_CONCURRENCY", raising=False)
+    monkeypatch.delenv("INDEX_TRACK_BATCH_SIZE", raising=False)
+
+    s_auto = Settings.from_env(iso_auto)
+    assert s_auto.clap_batch_size == "auto"
+    assert s_auto.cpu_workers == 6
+    assert s_auto.preview_concurrency == 16
+    assert s_auto.track_batch_size == 16
+
+    c_auto = Container(_isolated_settings(iso_auto))
+    await c_auto.start()
+    try:
+        assert c_auto.clap_embedder is not None and c_auto.clap_embedder.batch_size == "auto"
+        assert c_auto.analyze_dj_set is not None
+        assert isinstance(c_auto.analyze_dj_set._embed_batch_size, int)
+        assert c_auto.analyze_dj_set._embed_batch_size == 16
+        assert c_auto.index_catalog is not None
+        assert c_auto.index_catalog._cpu_workers == 6
+        assert c_auto.index_catalog._decode_workers == 16
+    finally:
+        await c_auto.close()
+
+    iso_manual = tmp_path / "manual_root"
+    monkeypatch.setenv("CLAP_BATCH_SIZE", "72")
+    monkeypatch.setenv("ANALYSIS_MAX_WORKERS", "8")
+    monkeypatch.setenv("PREVIEW_CONCURRENCY", "20")
+    monkeypatch.setenv("INDEX_TRACK_BATCH_SIZE", "24")
+
+    s_manual = Settings.from_env(iso_manual)
+    assert s_manual.clap_batch_size == 72
+    assert s_manual.cpu_workers == 8
+    assert s_manual.preview_concurrency == 20
+    assert s_manual.track_batch_size == 24
+
+    c_manual = Container(_isolated_settings(iso_manual))
+    await c_manual.start()
+    try:
+        assert c_manual.clap_embedder is not None and c_manual.clap_embedder.batch_size == 72
+        assert c_manual.audio_decoder is not None and c_manual.audio_decoder.download_concurrency == 20
+        assert c_manual.analyze_dj_set is not None and c_manual.analyze_dj_set._embed_batch_size == 16
+        assert c_manual.index_catalog is not None
+        assert c_manual.index_catalog._cpu_workers == 8
+        assert c_manual.index_catalog._decode_workers == 20
+    finally:
+        await c_manual.close()
+
+
 async def test_taste_vector_and_score_track_ids_stream_bounded_batches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

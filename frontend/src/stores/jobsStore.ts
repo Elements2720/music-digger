@@ -8,6 +8,10 @@ interface JobsState {
   logLines: string[];
   error: string | null;
   speed: number | null;
+  tracksPerMinute: number | null;
+  inputWaitSeconds: number | null;
+  embedCallSeconds: number | null;
+  persistSeconds: number | null;
   memory: Record<string, number | null> | null;
   refresh: () => Promise<void>;
   start: (kind: string, params: Record<string, unknown>) => Promise<void>;
@@ -56,6 +60,10 @@ export const useJobsStore = create<JobsState>()((set, get) => ({
   logLines: [],
   error: null,
   speed: null,
+  tracksPerMinute: null,
+  inputWaitSeconds: null,
+  embedCallSeconds: null,
+  persistSeconds: null,
   memory: null,
 
   refresh: async () => {
@@ -68,7 +76,16 @@ export const useJobsStore = create<JobsState>()((set, get) => ({
   },
 
   start: async (kind, params) => {
-    set({ logLines: [], error: null, speed: null, memory: null });
+    set({
+      logLines: [],
+      error: null,
+      speed: null,
+      tracksPerMinute: null,
+      inputWaitSeconds: null,
+      embedCallSeconds: null,
+      persistSeconds: null,
+      memory: null,
+    });
     const res = await api.startJob(kind, params);
     set({ job: res.job, active: res.job.status === "running" });
   },
@@ -89,6 +106,10 @@ export const useJobsStore = create<JobsState>()((set, get) => ({
             job: event.job,
             active: event.job?.status === "running",
             speed: event.speed ?? null,
+            tracksPerMinute: event.tracks_per_minute ?? null,
+            inputWaitSeconds: event.input_wait_seconds ?? null,
+            embedCallSeconds: event.embed_call_seconds ?? null,
+            persistSeconds: event.persist_seconds ?? null,
             memory: event.memory ?? get().memory,
             error: null,
             logLines: nextLog,
@@ -101,12 +122,19 @@ export const useJobsStore = create<JobsState>()((set, get) => ({
             logLines: nextLog,
           });
         } else if (event.type === "done" || event.type === "cancelled") {
-          set({ job: event.job, active: false, speed: null, logLines: nextLog });
+          set({
+            job: event.job,
+            active: false,
+            speed: null,
+            tracksPerMinute: null,
+            logLines: nextLog,
+          });
         } else if (event.type === "error") {
           set({
             job: event.job,
             active: false,
             speed: null,
+            tracksPerMinute: null,
             error: event.message ?? event.job?.error ?? "Job failed",
             logLines: nextLog,
           });

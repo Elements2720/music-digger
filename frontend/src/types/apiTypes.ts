@@ -461,7 +461,16 @@ export interface JobCancelResponse {
 
 export type JobEvent =
   | { type: "state"; job: JobSnapshot | null }
-  | { type: "progress"; job: JobSnapshot; speed?: number; memory?: Record<string, number> | null }
+  | {
+      type: "progress";
+      job: JobSnapshot;
+      speed?: number;
+      tracks_per_minute?: number;
+      input_wait_seconds?: number;
+      embed_call_seconds?: number;
+      persist_seconds?: number;
+      memory?: Record<string, number> | null;
+    }
   | { type: "done"; job: JobSnapshot; result?: Record<string, unknown> | null; message?: string | null }
   | { type: "error"; job: JobSnapshot; result?: null; message?: string | null }
   | { type: "cancelled"; job: JobSnapshot; result?: null; message?: string | null };

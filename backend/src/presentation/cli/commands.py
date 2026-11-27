@@ -106,12 +106,28 @@ def index(
         min=0,
         help="Maximum tracks to index in this run (0 = all pending).",
     ),
-    batch_size: int = typer.Option(
-        16,
+    batch_size: str | None = typer.Option(
+        None,
         "--batch-size",
+        help="CLAP 10 s window batch size ('auto' or positive integer).",
+    ),
+    track_batch_size: int | None = typer.Option(
+        None,
+        "--track-batch-size",
         min=1,
-        max=48,
-        help="GPU micro-batch size (cap 48; lower it if VRAM runs out).",
+        help="Tracks per pipeline batch/commit (default 16).",
+    ),
+    workers: int | None = typer.Option(
+        None,
+        "--workers",
+        min=1,
+        help="Bounded CPU analysis workers (default 6; no clamping).",
+    ),
+    download_concurrency: int | None = typer.Option(
+        None,
+        "--download-concurrency",
+        min=1,
+        help="Concurrent preview download/FFmpeg decode slots (default 16).",
     ),
     retry_failed: bool = typer.Option(
         False,
@@ -126,7 +142,7 @@ def index(
     turbo: bool = typer.Option(
         False,
         "--turbo",
-        help="Max out the hardware: 10 analysis workers, batch 48, "
+        help="High-throughput preset: 8 workers, Auto CLAP windows, track batch 32, "
         "24 concurrent downloads.",
     ),
 ) -> None:
@@ -135,9 +151,32 @@ def index(
     if turbo:
         # Must be set before Container() builds Settings, which reads env at
         # instantiation time (.env values never override the process env).
-        os.environ["ANALYSIS_MAX_WORKERS"] = "10"
-        os.environ["CLAP_BATCH_SIZE"] = "48"
+        os.environ["ANALYSIS_MAX_WORKERS"] = "8"
+        os.environ["CLAP_BATCH_SIZE"] = "auto"
+        os.environ["INDEX_TRACK_BATCH_SIZE"] = "32"
         os.environ["PREVIEW_CONCURRENCY"] = "24"
+        os.environ["INDEX_QUEUE_MAXSIZE"] = "128"
+
+    if batch_size is not None:
+        raw_bs = batch_size.strip().lower()
+        if raw_bs == "auto":
+            os.environ["CLAP_BATCH_SIZE"] = "auto"
+        else:
+            try:
+                parsed_bs = int(raw_bs)
+            except ValueError as exc:
+                raise typer.BadParameter(
+                    "--batch-size must be 'auto' or a positive integer"
+                ) from exc
+            if parsed_bs < 1:
+                raise typer.BadParameter("--batch-size must be at least 1")
+            os.environ["CLAP_BATCH_SIZE"] = str(parsed_bs)
+    if track_batch_size is not None:
+        os.environ["INDEX_TRACK_BATCH_SIZE"] = str(track_batch_size)
+    if workers is not None:
+        os.environ["ANALYSIS_MAX_WORKERS"] = str(workers)
+    if download_concurrency is not None:
+        os.environ["PREVIEW_CONCURRENCY"] = str(download_concurrency)
 
     async def run() -> None:
         async with Container() as container:
@@ -174,12 +213,15 @@ def index(
 
                 def on_progress(event: Any) -> None:
                     elapsed = max(time.monotonic() - start, 1e-6)
-                    speed = event.processed / elapsed
+                    tpm = getattr(event, "tracks_per_minute", None)
+                    if tpm is None:
+                        tpm = event.processed / elapsed * 60.0
+                    in_wait = float(getattr(event, "input_wait_seconds", 0.0))
                     progress.update(
                         task,
                         completed=event.processed,
                         description="[cyan]Indexing previews[/]",
-                        speed=f"[blue]{speed:.1f} tracks/s[/]",
+                        speed=f"[blue]{tpm:.0f} tracks/min · wait {in_wait:.1f}s[/]",
                         failed=f"[red]failed: {event.failed}[/]"
                         if event.failed
                         else "",
@@ -189,7 +231,7 @@ def index(
                 result = await container.index_catalog.execute(
                     # `--limit 0` means "no cap": translate to a huge number.
                     limit=limit or 10**9,
-                    batch_size=batch_size,
+                    batch_size=container.settings.track_batch_size,
                     # `--retry-failed` re-queues tracks regardless of how many
                     # times they have failed before (transient-bug recovery).
                     max_failures=10**9 if retry_failed else 3,
@@ -203,6 +245,20 @@ def index(
             table.add_row("Tracks indexed", str(result.processed))
             table.add_row("Tracks failed", str(result.failed))
             table.add_row("Embedded total", str(result.embedded_total))
+            table.add_row("Committed (tracks/min)", f"{result.tracks_per_minute:.1f}")
+            table.add_row("Elapsed (s)", f"{result.elapsed_seconds:.2f}")
+            table.add_row("Cold start (s)", f"{result.cold_start_seconds:.2f}")
+            table.add_row("Input wait (s)", f"{result.input_wait_seconds:.2f}")
+            table.add_row("Embed call (incl. preproc, s)", f"{result.embed_call_seconds:.2f}")
+            table.add_row("Persist blocked (s)", f"{result.persist_seconds:.2f}")
+            table.add_row(
+                "Workers / Downloads",
+                f"{result.effective_cpu_workers} CPU / {result.effective_decode_workers} dl",
+            )
+            table.add_row(
+                "OOM retries / CPU fallback",
+                f"{result.oom_retries} / {result.cpu_fallbacks}",
+            )
             console.print(table)
 
     _run(run())

@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 import httpx
 from dotenv import load_dotenv
@@ -28,7 +29,10 @@ from data.llm.multi_llm_client import MultiLLMClient
 from data.ml.clap_embedder import ClapAudioEmbedder
 from data.ml.ffmpeg_decoder import FFmpegAudioDecoder
 from data.ml.hardware_probe import HardwareProbe
-from data.ml.librosa_analyzer import LibrosaFeatureExtractor
+from data.ml.librosa_analyzer import (
+    LibrosaFeatureExtractor,
+    configure_analysis_worker_process,
+)
 from data.ml.set_segmenter import SetSegmenter
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository
 from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
@@ -78,7 +82,7 @@ class Settings:
     catalog_electronic_ratio: float
     device: str
     clap_model_id: str
-    clap_batch_size: int
+    clap_batch_size: int | Literal["auto"]
     cpu_workers: int
     preview_concurrency: int
     preview_timeout_seconds: float
@@ -92,6 +96,7 @@ class Settings:
     playwright_idle_timeout_seconds: float
     ytdlp_cookies_file: Path | None
     ytdlp_cookies_from_browser: str | None
+    track_batch_size: int = 16
 
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> Settings:
@@ -124,27 +129,22 @@ class Settings:
                 "DEEZER_RATE_LIMIT_PER_SEC=%s exceeds the hard 8/sec ceiling; clamping",
                 deezer_rate,
             )
-        clap_batch_size = _env_int("CLAP_BATCH_SIZE", 16)
-        if clap_batch_size > 48:
-            LOGGER.warning(
-                "CLAP_BATCH_SIZE=%s exceeds the hard 48 cap (6 GB VRAM budget); clamping",
-                clap_batch_size,
-            )
-        # Default 4 of the 10-worker ceiling: leaves RAM headroom on 16 GB
-        # machines when browsers/DAWs are open alongside the indexer.
-        cpu_workers = _env_int("ANALYSIS_MAX_WORKERS", 4)
-        if cpu_workers > 10:
-            LOGGER.warning(
-                "ANALYSIS_MAX_WORKERS=%s exceeds the 10-worker budget for a "
-                "6C/12T CPU; clamping",
-                cpu_workers,
-            )
-        preview_concurrency = _env_int("PREVIEW_CONCURRENCY", 16)
-        if preview_concurrency > 24:
-            LOGGER.warning(
-                "PREVIEW_CONCURRENCY=%s exceeds the 24-download budget; clamping",
-                preview_concurrency,
-            )
+        raw_clap_batch = os.getenv("CLAP_BATCH_SIZE", "auto").strip().lower()
+        clap_batch_size: int | Literal["auto"]
+        if not raw_clap_batch or raw_clap_batch == "auto":
+            clap_batch_size = "auto"
+        else:
+            try:
+                clap_batch_size = max(1, int(raw_clap_batch))
+            except ValueError:
+                LOGGER.warning(
+                    "Invalid CLAP_BATCH_SIZE=%r; falling back to 'auto'",
+                    raw_clap_batch,
+                )
+                clap_batch_size = "auto"
+        cpu_workers = max(1, _env_int("ANALYSIS_MAX_WORKERS", 6))
+        preview_concurrency = max(1, _env_int("PREVIEW_CONCURRENCY", 16))
+        track_batch_size = max(1, _env_int("INDEX_TRACK_BATCH_SIZE", 16))
         # YouTube bot-gate bypass: a Netscape cookies.txt wins over the
         # browser name (mirrors yt-dlp's own --cookies precedence).
         cookies_file_raw = os.getenv("YTDLP_COOKIES_FILE")
@@ -167,9 +167,9 @@ class Settings:
             catalog_electronic_ratio=_env_float("CATALOG_ELECTRONIC_RATIO", 0.75),
             device=os.getenv("DEVICE", "cuda"),
             clap_model_id=os.getenv("CLAP_MODEL_ID", "laion/clap-htsat-unfused"),
-            clap_batch_size=max(1, min(48, clap_batch_size)),
-            cpu_workers=max(1, min(10, cpu_workers)),
-            preview_concurrency=max(1, min(24, preview_concurrency)),
+            clap_batch_size=clap_batch_size,
+            cpu_workers=cpu_workers,
+            preview_concurrency=preview_concurrency,
             preview_timeout_seconds=_env_float("PREVIEW_TIMEOUT_SECONDS", 30.0),
             ffmpeg_timeout_seconds=_env_float("FFMPEG_TIMEOUT_SECONDS", 60.0),
             index_queue_maxsize=max(1, _env_int("INDEX_QUEUE_MAXSIZE", 64)),
@@ -200,6 +200,7 @@ class Settings:
             ytdlp_cookies_from_browser=(
                 cookies_browser_raw if cookies_browser_raw else None
             ),
+            track_batch_size=track_batch_size,
         )
 
 
@@ -373,7 +374,10 @@ class Container:
             feature_extractor=feature_extractor,
             audio_embedder=clap_embedder,
             cpu_workers=settings.cpu_workers,
+            decode_workers=settings.preview_concurrency,
             queue_maxsize=settings.index_queue_maxsize,
+            worker_initializer=configure_analysis_worker_process,
+            clock=time.monotonic,
         )
         self.fetch_artist_tracks = FetchArtistTracks(
             catalog_provider=itunes_provider,
@@ -466,7 +470,11 @@ class Container:
             # `cpu_executor` stays None: AnalyzeDJSet spins up a bounded
             # ProcessPoolExecutor per run and shuts it down afterwards.
             cpu_workers=settings.cpu_workers,
-            embed_batch_size=min(settings.clap_batch_size, 16),
+            embed_batch_size=(
+                min(settings.clap_batch_size, 16)
+                if isinstance(settings.clap_batch_size, int)
+                else 16
+            ),
         )
         self.find_similar_for_set = FindSimilarForSet(
             track_repository=track_repository,

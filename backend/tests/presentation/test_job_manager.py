@@ -56,11 +56,14 @@ async def test_index_job_streams_progress_and_finishes() -> None:
     snapshot = manager.snapshot()
     assert snapshot is not None
     assert snapshot["status"] == "done"
-    assert snapshot["result"] == {
-        "processed": 2,
-        "failed": 1,
-        "embedded_total": 9,
-    }
+    assert snapshot["result"]["processed"] == 2
+    assert snapshot["result"]["failed"] == 1
+    assert snapshot["result"]["embedded_total"] == 9
+    assert "tracks_per_minute" in snapshot["result"]
+    assert "input_wait_seconds" in snapshot["result"]
+    assert "embed_call_seconds" in snapshot["result"]
+    assert "persist_seconds" in snapshot["result"]
+    assert progress[-1]["tracks_per_minute"] is not None
     assert manager.active is False
 
 
@@ -124,7 +127,11 @@ async def test_invalid_parameters_are_rejected_before_starting() -> None:
     manager = make_manager(make_container())
 
     with pytest.raises(JobParamError):
-        await manager.start("index", {"batch_size": 99})
+        await manager.start("index", {"batch_size": 0})
+    with pytest.raises(JobParamError):
+        await manager.start("index", {"batch_size": "bogus"})
+    with pytest.raises(JobParamError):
+        await manager.start("index", {"cpu_workers": 0})
     with pytest.raises(JobParamError):
         await manager.start("seed-llm", {"genre": "   "})
     with pytest.raises(JobParamError):
@@ -145,9 +152,10 @@ async def test_turbo_overrides_shared_instances_then_restores_them() -> None:
     await manager.start("index", {"limit": 5, "turbo": True})
     await manager.wait()
 
-    assert FakeIndexCatalog.instances[0]["cpu_workers"] == 10
+    assert FakeIndexCatalog.instances[0]["cpu_workers"] == 8
+    assert FakeIndexCatalog.instances[0]["decode_workers"] == 24
     assert FakeIndexCatalog.instances[0]["queue_maxsize"] == 128
-    assert container.clap_embedder.batch_size == 16, "batch size is restored"
+    assert container.clap_embedder.batch_size == "auto", "batch size is restored"
     assert container.audio_decoder.concurrency == 16, "concurrency is restored"
 
     snapshot = manager.snapshot()
@@ -161,12 +169,88 @@ async def test_non_turbo_uses_the_shared_index_catalog() -> None:
     FakeIndexCatalog.instances.clear()
     manager = make_manager(container, index_factory=FakeIndexCatalog)
 
-    await manager.start("index", {"limit": 5, "batch_size": 8})
+    await manager.start("index", {"limit": 5, "track_batch_size": 8})
     await manager.wait()
 
     assert FakeIndexCatalog.instances == [], "no fresh catalog for a normal run"
-    assert container.clap_embedder.batch_size == 16
+    assert container.clap_embedder.batch_size == "auto"
     assert container.audio_decoder.concurrency == 16
+
+
+async def test_index_honors_custom_cpu_workers_large_batch_and_blocks_overlap_during_cancel() -> None:
+    """Custom overrides >= 48/6 are honored, and second job cannot start until cancel finishes."""
+    import concurrent.futures
+    import threading
+    import time
+
+    from domain.entities.track import Track
+    from domain.use_cases.index_catalog import IndexCatalog
+    from domain.value_objects.audio_features import BPM, AudioFeatures, CamelotKey, EmbeddingVector
+
+    container = make_container()
+    FakeIndexCatalog.instances.clear()
+    manager = make_manager(container, index_factory=FakeIndexCatalog)
+
+    await manager.start(
+        "index",
+        {
+            "limit": 5,
+            "batch_size": 72,
+            "track_batch_size": 24,
+            "cpu_workers": 8,
+            "download_concurrency": 20,
+        },
+    )
+    await manager.wait()
+    assert FakeIndexCatalog.instances[-1]["cpu_workers"] == 8
+    assert FakeIndexCatalog.instances[-1]["decode_workers"] == 20
+    assert container.clap_embedder.batch_size == "auto"
+    assert container.audio_decoder.concurrency == 16
+
+    # Now verify slow shutdown during cancel keeps event loop responsive and rejects start()
+    entered = asyncio.Event()
+    release_sync = threading.Event()
+
+    class SlowCancelCatalog:
+        def __init__(self) -> None:
+            self.stopped = False
+            self.calls = 0
+
+        async def execute(self, **_kwargs):  # type: ignore[no-untyped-def]
+            from types import SimpleNamespace
+
+            self.calls += 1
+            if self.calls >= 2:
+                return SimpleNamespace(processed=1, failed=0, embedded_total=1)
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.to_thread(release_sync.wait, 2.0)
+                self.stopped = True
+
+    slow = SlowCancelCatalog()
+    cancel_manager = make_manager(make_container(index_catalog=slow))
+    await cancel_manager.start("index", {"limit": 5})
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+    cancel_task = asyncio.create_task(cancel_manager.cancel())
+    await asyncio.sleep(0.02)
+    # While Job 1 is still draining in cancel(), starting Job 2 must raise JobConflictError
+    with pytest.raises(JobConflictError):
+        await cancel_manager.start("index", {"limit": 1})
+
+    # Event loop stays responsive while draining off-loop
+    pong = await asyncio.wait_for(asyncio.sleep(0.01, result="ok"), timeout=0.5)
+    assert pong == "ok"
+    assert slow.stopped is False
+
+    release_sync.set()
+    assert await asyncio.wait_for(cancel_task, timeout=1.0) is True
+    assert slow.stopped is True
+    # Now Job 2 starts cleanly
+    await cancel_manager.start("index", {"limit": 1})
+    await cancel_manager.wait()
 
 
 async def test_analyze_set_cookie_overrides_are_scoped_and_restored() -> None:

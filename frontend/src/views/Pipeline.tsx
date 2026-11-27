@@ -33,16 +33,36 @@ const JOBS: JobSpec[] = [
     fields: [
       { key: "limit", label: "LIMIT (0 = ALL)", type: "number", default_: 0, min: 0 },
       {
-        key: "batch_size",
-        label: "GPU BATCH SIZE (MAX 48)",
+        key: "track_batch_size",
+        label: "TRACK BATCH SIZE",
         type: "number",
-        default_: 48,
+        default_: 16,
         min: 1,
-        max: 48,
+      },
+      {
+        key: "batch_size",
+        label: "CLAP WINDOW BATCH ('auto' OR INT)",
+        type: "text",
+        default_: "auto",
+        placeholder: "auto or positive int",
+      },
+      {
+        key: "cpu_workers",
+        label: "CPU WORKERS",
+        type: "number",
+        default_: 6,
+        min: 1,
+      },
+      {
+        key: "download_concurrency",
+        label: "DOWNLOAD CONCURRENCY",
+        type: "number",
+        default_: 16,
+        min: 1,
       },
       {
         key: "turbo",
-        label: "TURBO MODE — 10 WORKERS · BATCH 48 · 24 DOWNLOADS",
+        label: "TURBO MODE — 8 WORKERS · AUTO WINDOWS · BATCH 32 · 24 DOWNLOADS",
         type: "checkbox",
         default_: false,
       },
@@ -303,6 +323,10 @@ export function PipelineView() {
   const job = useJobsStore((s) => s.job);
   const active = useJobsStore((s) => s.active);
   const speed = useJobsStore((s) => s.speed);
+  const tracksPerMinute = useJobsStore((s) => s.tracksPerMinute);
+  const inputWaitSeconds = useJobsStore((s) => s.inputWaitSeconds);
+  const embedCallSeconds = useJobsStore((s) => s.embedCallSeconds);
+  const persistSeconds = useJobsStore((s) => s.persistSeconds);
   const memory = useJobsStore((s) => s.memory);
   const logLines = useJobsStore((s) => s.logLines);
   const jobError = useJobsStore((s) => s.error);
@@ -343,10 +367,15 @@ export function PipelineView() {
       } else {
         const s = String(v ?? "").trim();
         if (s) {
-          params[f.key] =
-            f.key === "track_ids" || f.key === "terms"
-              ? s.split(",").map((x) => x.trim()).filter(Boolean)
-              : s;
+          if (f.key === "batch_size") {
+            const parsed = Number(s);
+            params[f.key] = s.toLowerCase() === "auto" ? "auto" : Number.isInteger(parsed) ? parsed : s;
+          } else {
+            params[f.key] =
+              f.key === "track_ids" || f.key === "terms"
+                ? s.split(",").map((x) => x.trim()).filter(Boolean)
+                : s;
+          }
         }
       }
     }
@@ -541,9 +570,21 @@ export function PipelineView() {
               <div>
                 <p className="eyebrow !text-[8px]">SPEED</p>
                 <p className="font-num mt-1 text-xs text-heading" data-testid="job-speed">
-                  {speed != null ? `${speed.toFixed(2)} tracks/s` : "—"}
+                  {tracksPerMinute != null
+                    ? `${tracksPerMinute.toFixed(1)} tracks/min`
+                    : speed != null
+                      ? `${speed.toFixed(2)} tracks/s`
+                      : "—"}
                 </p>
               </div>
+              {inputWaitSeconds != null || embedCallSeconds != null || persistSeconds != null ? (
+                <div>
+                  <p className="eyebrow !text-[8px]">WAIT / EMBED / DB</p>
+                  <p className="font-num mt-1 text-xs text-heading" data-testid="job-timings">
+                    {`${(inputWaitSeconds ?? 0).toFixed(1)}s / ${(embedCallSeconds ?? 0).toFixed(1)}s / ${(persistSeconds ?? 0).toFixed(1)}s`}
+                  </p>
+                </div>
+              ) : null}
               <div>
                 <p className="eyebrow !text-[8px]">VRAM FREE</p>
                 <p className="font-num mt-1 text-xs text-heading" data-testid="job-vram">
