@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -21,6 +22,7 @@ from domain.use_cases import (
 )
 
 from ..schemas import (
+    ArtistTasteBadgesRequest,
     BlacklistCreateRequest,
     BulkCleanupCriteriaRequest,
     BulkCleanupExecuteRequest,
@@ -33,6 +35,7 @@ from ..schemas import (
     blacklist_entry_payload,
     bulk_delete_artists_result_payload,
     catalog_analytics_payload,
+    genre_stat_payload,
     liked_artist_payload,
     match_payload,
     seed_breakdown_payload,
@@ -330,13 +333,86 @@ async def get_catalog_analytics(
     return catalog_analytics_payload(analytics)
 
 
+@router.get("/catalog/genres")
+async def get_catalog_genres(
+    limit: int = Query(50, ge=1, le=200),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Top catalog genres for Library dropdown filters."""
+    genres = await container.track_repository.get_top_genres(limit=limit)
+    return {"genres": [genre_stat_payload(g) for g in genres]}
+
+
+async def _dashboard_summary_payload(container: Any) -> dict[str, Any]:
+    """Fast dashboard summary: single-query seed counts, track KPIs, cached analytics, and 12 recent tracks."""
+    seeds = container.seed_repository
+    tracks = container.track_repository
+    (
+        seed_counts,
+        track_count,
+        embedded_count,
+        heard_count,
+        recent,
+        analytics,
+    ) = await asyncio.gather(
+        seeds.get_dashboard_counts(),
+        tracks.count(),
+        tracks.count_embedded(),
+        tracks.count_heard(),
+        tracks.list_embedded(12, features_first=True),
+        tracks.get_cached_catalog_analytics(),
+    )
+    set_counts = (
+        await container.set_repository.count()
+        if getattr(container, "set_repository", None)
+        else 0
+    )
+    recent_heard = await tracks.get_heard_ids_for([t.id for t in recent])
+    return {
+        "stats": {
+            "seeds": seed_counts,
+            "tracks": {
+                "total": track_count,
+                "embedded": embedded_count,
+                "heard": heard_count,
+            },
+            "sets": {"total": set_counts},
+        },
+        "analytics": (
+            catalog_analytics_payload(analytics) if analytics is not None else None
+        ),
+        "recent_tracks": [track_payload(t, heard=recent_heard) for t in recent],
+    }
+
+
+@router.get("/catalog/dashboard/summary")
+async def get_catalog_dashboard_summary(
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Fast non-blocking dashboard summary with cached analytics when warm."""
+    return await _dashboard_summary_payload(container)
+
+
 async def _dashboard_sections(container: Any) -> dict[str, Any]:
     """Compose the dashboard payload from existing repositories (additive)."""
     seeds = container.seed_repository
     tracks = container.track_repository
-    analytics = await tracks.get_catalog_analytics()
-    heard = await tracks.get_heard_ids()
-    recent = await tracks.list_embedded(12, features_first=True)
+    (
+        seed_counts,
+        track_count,
+        embedded_count,
+        heard_count,
+        analytics,
+        recent,
+    ) = await asyncio.gather(
+        seeds.get_dashboard_counts(),
+        tracks.count(),
+        tracks.count_embedded(),
+        tracks.count_heard(),
+        tracks.get_catalog_analytics(),
+        tracks.list_embedded(12, features_first=True),
+    )
+    recent_heard = await tracks.get_heard_ids_for([t.id for t in recent])
     set_counts = (
         await container.set_repository.count()
         if getattr(container, "set_repository", None)
@@ -344,23 +420,16 @@ async def _dashboard_sections(container: Any) -> dict[str, Any]:
     )
     return {
         "stats": {
-            "seeds": {
-                "total": await seeds.count(),
-                "pending": await seeds.count_by_status("pending"),
-                "fetched": await seeds.count_by_status("fetched"),
-                "failed": await seeds.count_by_status("failed"),
-                "electronic": await seeds.count_by_category("electronic"),
-                "general": await seeds.count_by_category("general"),
-            },
+            "seeds": seed_counts,
             "tracks": {
-                "total": await tracks.count(),
-                "embedded": await tracks.count_embedded(),
-                "heard": len(heard),
+                "total": track_count,
+                "embedded": embedded_count,
+                "heard": heard_count,
             },
             "sets": {"total": set_counts},
         },
         "analytics": catalog_analytics_payload(analytics),
-        "recent_tracks": [track_payload(t, heard=heard) for t in recent],
+        "recent_tracks": [track_payload(t, heard=recent_heard) for t in recent],
     }
 
 
@@ -383,6 +452,7 @@ async def get_artists_summary(
     offset: int = Query(0, ge=0),
     taste_mode: str = Query("both"),
     liked_only: bool = Query(False),
+    include_taste: bool = Query(True),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Search and browse aggregated artist summaries."""
@@ -403,11 +473,31 @@ async def get_artists_summary(
         taste_mode=mode,
         liked_artist_keys=liked_keys,
         liked_only=liked_only,
+        include_taste=include_taste,
     )
     return {
         "artists": [artist_summary_payload(s) for s in summaries],
         "total": total,
     }
+
+
+@router.post("/catalog/artists/taste-badges")
+async def get_artist_taste_badges(
+    req: ArtistTasteBadgesRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Score taste match percentages for an already-selected page of artists."""
+    liked_keys = (
+        await container.liked_artist_repository.get_liked_keys()
+        if getattr(container, "liked_artist_repository", None)
+        else frozenset()
+    )
+    scores = await container.track_repository.get_artist_taste_scores_for_artists(
+        req.artists,
+        mode=req.taste_mode,
+        liked_artist_keys=liked_keys,
+    )
+    return {"scores": scores}
 
 
 @router.get("/catalog/taste-ranking")
@@ -424,16 +514,14 @@ async def get_taste_ranking(
     bpm_min: float | None = Query(None, ge=20.0, le=300.0),
     bpm_max: float | None = Query(None, ge=20.0, le=300.0),
     artist: str | None = Query(None),
+    approx: bool = Query(False),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Rank the full embedded catalog against the CLAP taste vector.
+    """Rank embedded catalog tracks against the CLAP taste vector.
 
-    ``mode`` selects the taste profile seeds: ``local`` (downloaded tracks),
-    ``liked`` (liked artists' catalog tracks) or ``both`` (liked weighted 2x by
-    default; ``liked_weight``/``local_weight`` tune that blend for
-    ``mode="both"``). ``artist`` overrides those seeds with a specific artist's
-    embedded tracks. ``bpm_min``/``bpm_max``, ``max_per_artist``,
-    ``hide_heard``, and ``exclude_local`` narrow the ranked candidates.
+    When ``approx`` is ``True``, uses the indexed ANN fast path (`find_taste_matches`)
+    suitable for Dashboard Top Picks. Defaults to ``False`` to preserve exact
+    full-catalog filtering for Dig -> For You and existing callers.
     """
     if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
         raise HTTPException(status_code=422, detail="bpm_min must be <= bpm_max")
@@ -444,26 +532,46 @@ async def get_taste_ranking(
     )
     taste_mode = mode if mode in ("local", "liked", "both") else "both"
     try:
-        ranking = await container.track_repository.get_track_taste_ranking(
-            mode=taste_mode,
-            liked_artist_keys=liked_keys,
-            genre=genre,
-            source=source,
-            liked_weight=liked_weight,
-            local_weight=local_weight,
-            max_per_artist=max_per_artist,
-            hide_heard=hide_heard,
-            exclude_local=exclude_local,
-            bpm_min=bpm_min,
-            bpm_max=bpm_max,
-            seed_artist=artist,
-        )
+        if approx:
+            ordered = list(
+                await container.track_repository.find_taste_matches(
+                    mode=taste_mode,
+                    liked_artist_keys=liked_keys,
+                    genre=genre,
+                    source=source,
+                    liked_weight=liked_weight,
+                    local_weight=local_weight,
+                    max_per_artist=max_per_artist,
+                    hide_heard=hide_heard,
+                    exclude_local=exclude_local,
+                    bpm_min=bpm_min,
+                    bpm_max=bpm_max,
+                    seed_artist=artist,
+                    limit=limit,
+                    approx=True,
+                )
+            )
+        else:
+            ranking = await container.track_repository.get_track_taste_ranking(
+                mode=taste_mode,
+                liked_artist_keys=liked_keys,
+                genre=genre,
+                source=source,
+                liked_weight=liked_weight,
+                local_weight=local_weight,
+                max_per_artist=max_per_artist,
+                hide_heard=hide_heard,
+                exclude_local=exclude_local,
+                bpm_min=bpm_min,
+                bpm_max=bpm_max,
+                seed_artist=artist,
+            )
+            ordered = sorted(ranking.items(), key=lambda kv: kv[1], reverse=True)[:limit]
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    ordered = sorted(ranking.items(), key=lambda kv: kv[1], reverse=True)[:limit]
     tracks = await container.track_repository.get_many([tid for tid, _ in ordered])
     scores = dict(ordered)
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     matches = [
         {**track_payload(t, heard=heard), "taste_percent": scores[t.id]}
         for t in tracks

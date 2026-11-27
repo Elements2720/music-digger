@@ -86,6 +86,13 @@ class BulkDeleteArtistsRequest(BaseModel):
     reason: str | None = None
 
 
+class ArtistTasteBadgesRequest(BaseModel):
+    """Payload to fetch taste badges for a bounded page of artists."""
+
+    artists: list[str] = Field(..., min_length=1, max_length=500)
+    taste_mode: Literal["both", "local", "liked"] = "both"
+
+
 class BulkCleanupCriteriaRequest(BaseModel):
     """Payload to filter catalog artists for bulk cleanup."""
 

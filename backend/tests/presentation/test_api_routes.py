@@ -905,3 +905,71 @@ async def test_dig_accepts_harmonic_mode_and_max_per_artist(
     for params in ({"harmonic_mode": "smooth"}, {"max_per_artist": -1}):
         rejected = await client.get("/api/dig/itunes:1", params=params)
         assert rejected.status_code == 422, params
+
+
+async def test_dashboard_summary_genres_and_cold_artists_endpoints() -> None:
+    container = make_container(
+        tracks=[
+            replace(make_track("local:1", artist="Seed Artist"), source="local", genre="Techno"),
+            replace(make_track("itunes:2", artist="Alpha"), genre="Techno"),
+            replace(make_track("itunes:3", artist="Beta"), genre="House"),
+        ]
+    )
+    transport = httpx.ASGITransport(app=create_app(container=container))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        summary_res = await client.get("/api/catalog/dashboard/summary")
+        assert summary_res.status_code == 200
+        body = summary_res.json()
+        assert body["analytics"] is None
+        assert body["stats"]["tracks"] == {"total": 3, "embedded": 3, "heard": 0}
+        assert "pending" in body["stats"]["seeds"]
+        assert isinstance(body["recent_tracks"], list)
+
+        genres_res = await client.get("/api/catalog/genres")
+        assert genres_res.status_code == 200
+        genres_body = genres_res.json()["genres"]
+        assert [g["genre"] for g in genres_body[:2]] == ["Techno", "House"]
+
+        artists_res = await client.get(
+            "/api/catalog/artists",
+            params={"sort": "tracks_desc", "limit": 50, "include_taste": "false"},
+        )
+        assert artists_res.status_code == 200
+        assert container.track_repository.last_include_taste is False
+
+        badges_res = await client.post(
+            "/api/catalog/artists/taste-badges",
+            json={"artists": ["Alpha", "Beta"], "taste_mode": "local"},
+        )
+        assert badges_res.status_code == 200
+        assert set(badges_res.json()["scores"]) <= {"Alpha", "Beta"}
+
+        empty_badges = await client.post(
+            "/api/catalog/artists/taste-badges",
+            json={"artists": [], "taste_mode": "both"},
+        )
+        assert empty_badges.status_code == 422
+
+
+async def test_taste_ranking_approx_flag_uses_ann_only_when_requested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = make_container(tracks=_taste_tracks())
+
+    async def fail_exact(*args, **kwargs):
+        raise AssertionError("approx=true must use find_taste_matches, not get_track_taste_ranking")
+
+    monkeypatch.setattr(
+        container.track_repository, "get_track_taste_ranking", fail_exact
+    )
+    transport = httpx.ASGITransport(app=create_app(container=container))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        approx_res = await client.get(
+            "/api/catalog/taste-ranking",
+            params={"mode": "both", "limit": 16, "approx": "true"},
+        )
+        assert approx_res.status_code == 200
+        data = approx_res.json()
+        assert data["total"] == len(data["matches"])
+        assert len(data["matches"]) >= 1
+

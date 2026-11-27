@@ -87,6 +87,7 @@ class FakeTrackRepository(ITrackRepository):
         self.tracks: dict[str, Track] = {track.id: track for track in tracks}
         self.heard: set[str] = set(heard)
         self.taste_kwargs: dict[str, object] = {}
+        self.last_include_taste: bool | None = None
 
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
         for track in tracks:
@@ -157,15 +158,13 @@ class FakeTrackRepository(ITrackRepository):
     async def get_heard_ids(self) -> frozenset[str]:
         return frozenset(self.heard)
 
-    async def get_track_taste_ranking(
+    def _score_taste_tracks(
         self,
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
         genre: str | None = None,
         source: str | None = None,
-        liked_weight: float = 2.0,
-        local_weight: float = 1.0,
         max_per_artist: int = 0,
         hide_heard: bool = False,
         exclude_local: bool = False,
@@ -178,19 +177,6 @@ class FakeTrackRepository(ITrackRepository):
         if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
             raise ValueError("bpm_min must be <= bpm_max")
 
-        self.taste_kwargs = {
-            "mode": mode,
-            "genre": genre,
-            "source": source,
-            "liked_weight": liked_weight,
-            "local_weight": local_weight,
-            "max_per_artist": max_per_artist,
-            "hide_heard": hide_heard,
-            "exclude_local": exclude_local,
-            "bpm_min": bpm_min,
-            "bpm_max": bpm_max,
-            "seed_artist": seed_artist,
-        }
         liked_norm = {normalize_artist_key(k) for k in liked_artist_keys}
         seed_norm = (
             normalize_artist_key(seed_artist)
@@ -244,6 +230,81 @@ class FakeTrackRepository(ITrackRepository):
                 kept[tid] = score
             scores = kept
         return scores
+
+    async def get_track_taste_ranking(
+        self,
+        *,
+        mode: str = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        genre: str | None = None,
+        source: str | None = None,
+        liked_weight: float = 2.0,
+        local_weight: float = 1.0,
+        max_per_artist: int = 0,
+        hide_heard: bool = False,
+        exclude_local: bool = False,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        seed_artist: str | None = None,
+    ) -> dict[str, float]:
+        self.taste_kwargs = {
+            "mode": mode,
+            "genre": genre,
+            "source": source,
+            "liked_weight": liked_weight,
+            "local_weight": local_weight,
+            "max_per_artist": max_per_artist,
+            "hide_heard": hide_heard,
+            "exclude_local": exclude_local,
+            "bpm_min": bpm_min,
+            "bpm_max": bpm_max,
+            "seed_artist": seed_artist,
+        }
+        return self._score_taste_tracks(
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            genre=genre,
+            source=source,
+            max_per_artist=max_per_artist,
+            hide_heard=hide_heard,
+            exclude_local=exclude_local,
+            bpm_min=bpm_min,
+            bpm_max=bpm_max,
+            seed_artist=seed_artist,
+        )
+
+    async def find_taste_matches(
+        self,
+        *,
+        mode: str = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+        genre: str | None = None,
+        source: str | None = None,
+        liked_weight: float = 2.0,
+        local_weight: float = 1.0,
+        max_per_artist: int = 0,
+        hide_heard: bool = False,
+        exclude_local: bool = False,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        seed_artist: str | None = None,
+        limit: int = 50,
+        approx: bool = False,
+    ) -> Sequence[tuple[str, float]]:
+        scores = self._score_taste_tracks(
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            genre=genre,
+            source=source,
+            max_per_artist=max_per_artist,
+            hide_heard=hide_heard,
+            exclude_local=exclude_local,
+            bpm_min=bpm_min,
+            bpm_max=bpm_max,
+            seed_artist=seed_artist,
+        )
+        ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        return tuple(ordered[:limit])
 
     async def count(self) -> int:
         return len(self.tracks)
@@ -352,6 +413,8 @@ class FakeTrackRepository(ITrackRepository):
         include_artwork: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         from domain._validation import normalize_artist_key
+
+        self.last_include_taste = include_taste
 
         by_artist: dict[str, list[Track]] = {}
         for t in self.tracks.values():
@@ -474,6 +537,22 @@ class FakeTrackRepository(ITrackRepository):
     ) -> tuple[dict[str, float], int]:
         local_count = sum(1 for t in self.tracks.values() if t.source == "local")
         return ({}, local_count)
+
+    async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
+        genres_map: dict[str, list[Track]] = {}
+        for t in self.tracks.values():
+            if t.genre:
+                genres_map.setdefault(t.genre, []).append(t)
+        stats = [
+            GenreStat(
+                genre=g,
+                track_count=len(trks),
+                embedded_count=sum(1 for tr in trks if tr.embedding is not None),
+            )
+            for g, trks in genres_map.items()
+        ]
+        stats.sort(key=lambda s: (-s.track_count, s.genre))
+        return tuple(stats[:limit])
 
     async def get_catalog_analytics(self) -> CatalogAnalytics:
         genres_map: dict[str, list[Track]] = {}
