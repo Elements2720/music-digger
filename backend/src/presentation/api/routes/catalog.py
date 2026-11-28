@@ -266,6 +266,14 @@ async def reset_embeddings(
             status_code=400, detail='send {"confirm": true} to drop embeddings'
         )
     async with acquire_catalog_write_lock(container, "reset_embeddings"):
+        tracker = getattr(container, "colab_work_tracker", None)
+        if tracker is not None:
+            outstanding = await tracker.list_outstanding_track_ids()
+            if outstanding:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot reset embeddings while a Colab export is active or partial; discard or complete it first.",
+                )
         cleared = await container.track_repository.reset_embeddings()
     return {"cleared": cleared}
 
@@ -688,32 +696,16 @@ def _raise_cleanup_http_error(err: Exception) -> None:
     raise err
 
 
+_MASS_DELETE_GATE_MSG = "Mass deletion is disabled until Phase C disposable proofs pass."
+
+
 @router.post("/catalog/artists/bulk-delete")
 async def bulk_delete_artists_endpoint(
     req: BulkDeleteArtistsRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Execute a persisted preview-bound selection deletion.
-
-    Strictly requires ``preview_id`` and ``preview_digest`` from
-    ``POST /api/catalog/artists/bulk-cleanup/preview``. Never deletes or
-    previews directly from raw ``artist_names``.
-    """
-    if not req.preview_id or not req.preview_id.strip() or not req.preview_digest or not req.preview_digest.strip():
-        raise HTTPException(
-            status_code=422,
-            detail="Preview required: call POST /api/catalog/artists/bulk-cleanup/preview first and pass preview_id and preview_digest.",
-        )
-    try:
-        res = await container.manage_catalog.execute_cleanup_run(
-            req.preview_id.strip(),
-            expected_preview_digest=req.preview_digest.strip(),
-            blacklist_override=req.blacklist,
-        )
-    except Exception as err:
-        _raise_cleanup_http_error(err)
-        raise
-    return bulk_delete_artists_result_payload(res)
+    """Execute a persisted preview-bound selection deletion (gated until Phase C passes)."""
+    raise HTTPException(status_code=503, detail=_MASS_DELETE_GATE_MSG)
 
 
 @router.post("/catalog/artists/bulk-cleanup/preview")
@@ -775,16 +767,7 @@ async def execute_bulk_cleanup_endpoint(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Execute bulk deletion strictly for a persisted preview run and digest."""
-    try:
-        res = await container.manage_catalog.execute_cleanup_run(
-            req.preview_id,
-            expected_preview_digest=req.preview_digest,
-            blacklist_override=req.blacklist,
-        )
-    except Exception as err:
-        _raise_cleanup_http_error(err)
-        raise
-    return bulk_delete_artists_result_payload(res)
+    raise HTTPException(status_code=503, detail=_MASS_DELETE_GATE_MSG)
 
 
 @router.get("/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks")

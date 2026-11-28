@@ -10,8 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -334,6 +333,7 @@ class ManageCatalog:
         cleanup_run_repository: ICleanupRunRepository | None = None,
         colab_work_tracker: IColabWorkTracker | None = None,
         write_lock: ICatalogWriteLock | None = None,
+        run_id_factory: Callable[[], str] | None = None,
     ) -> None:
         self._track_repository = track_repository
         self._seed_repository = seed_repository
@@ -342,6 +342,8 @@ class ManageCatalog:
         self._cleanup_run_repository = cleanup_run_repository
         self._colab_work_tracker = colab_work_tracker
         self._write_lock = write_lock
+        self._run_id_factory = run_id_factory
+        self._preview_seq = 0
 
     @contextlib.asynccontextmanager
     async def _lock_context(self, operation: str):
@@ -429,13 +431,21 @@ class ManageCatalog:
         if self._colab_work_tracker is not None:
             outstanding = await self._colab_work_tracker.list_outstanding_track_ids()
             if outstanding:
-                refs = await self._track_repository.list_cleanup_track_refs_page(
-                    [clean_artist], limit=100_000, offset=0
-                )
-                if any(r.track_id in outstanding for r in refs):
-                    raise CleanupProtectedError(
-                        f"Artist '{clean_artist}' has tracks in an active Colab export; discard or finish it first."
+                # Match case-insensitively across all tracks that delete_by_artist would remove
+                offset = 0
+                while True:
+                    ci_tracks = await self._track_repository.list_by_artist(
+                        clean_artist, limit=1000, offset=offset
                     )
+                    if not ci_tracks:
+                        break
+                    if any(t.id in outstanding for t in ci_tracks):
+                        raise CleanupProtectedError(
+                            f"Artist '{clean_artist}' has tracks in an active Colab export; discard or finish it first."
+                        )
+                    if len(ci_tracks) < 1000:
+                        break
+                    offset += len(ci_tracks)
 
         tracks_deleted, _ = await self._track_repository.delete_by_artist(clean_artist)
         norm_key = normalize_artist_key(clean_artist)
@@ -593,9 +603,16 @@ class ManageCatalog:
             )
             in_scope = len(summaries)
         else:
+            extra_summary_kwargs: dict[str, Any] = {}
+            if criteria.min_year is not None or criteria.max_year is not None:
+                if criteria.max_year is not None:
+                    extra_summary_kwargs["max_year"] = criteria.max_year
+                if criteria.include_unknown_year:
+                    extra_summary_kwargs["include_unknown_year"] = True
             summaries, in_scope = await self._track_repository.list_artists_summary(
                 genre=None,
                 source=criteria.source,
+                min_year=criteria.min_year,
                 taste_mode=criteria.taste_mode,
                 liked_artist_keys=liked_keys,
                 liked_only=criteria.liked_only,
@@ -604,6 +621,7 @@ class ManageCatalog:
                 limit=100_000,
                 offset=0,
                 include_artwork=False,
+                **extra_summary_kwargs,
             )
 
         # Hydrate taste scores & scored_track_count consistently onto summaries
@@ -656,6 +674,11 @@ class ManageCatalog:
                     break
                 offset += len(chunk)
 
+        local_artist_keys = (
+            await self._track_repository.get_artists_with_local_tracks()
+            if criteria.protect_local
+            else frozenset()
+        )
         for artist in hydrated:
             if not self._artist_matches_metadata(artist, criteria):
                 continue
@@ -682,7 +705,9 @@ class ManageCatalog:
             norm_k = normalize_artist_key(artist.artist)
             if criteria.protect_liked and (artist.is_liked or norm_k in liked_keys):
                 continue
-            if criteria.protect_local and "local" in artist.sources:
+            if criteria.protect_local and (
+                "local" in artist.sources or norm_k in local_artist_keys
+            ):
                 continue
             if criteria.protect_colab and artist.artist in colab_protected_artists:
                 protected_colab_artists += 1
@@ -742,7 +767,13 @@ class ManageCatalog:
         digest = compute_preview_digest(criteria, all_refs)
         run_id: str | None = None
         if self._cleanup_run_repository is not None:
-            run_id = uuid.uuid4().hex
+            if self._run_id_factory is not None:
+                run_id = self._run_id_factory()
+            else:
+                self._preview_seq += 1
+                run_id = hashlib.sha256(
+                    f"{digest}:{self._preview_seq}".encode("utf-8")
+                ).hexdigest()[:32]
             record = CleanupRunRecord(
                 run_id=run_id,
                 preview_digest=digest,
@@ -855,7 +886,7 @@ class ManageCatalog:
                     "Blacklist option changed after preview; re-run preview before deleting."
                 )
 
-            # Re-verify protections and whole-artist sibling drift INSIDE write lock
+            # Re-verify exact track membership, embeddings, local/liked/colab/planned-set protections INSIDE write lock
             criteria = BulkCleanupCriteria.from_canonical_dict(json.loads(run.criteria_json))
             queued_artists = await self._cleanup_run_repository.list_preview_artists(
                 preview_id
@@ -870,26 +901,22 @@ class ManageCatalog:
                         "Catalog tracks changed for previewed artist(s) after preview; re-run preview."
                     )
 
-                if criteria.protect_colab and self._colab_work_tracker is not None:
-                    outstanding = (
-                        await self._colab_work_tracker.list_outstanding_track_ids()
+                outstanding = (
+                    await self._colab_work_tracker.list_outstanding_track_ids()
+                    if criteria.protect_colab and self._colab_work_tracker is not None
+                    else frozenset()
+                )
+                liked_keys = (
+                    await self._liked_artist_repository.get_liked_keys()
+                    if criteria.protect_liked and self._liked_artist_repository is not None
+                    else frozenset()
+                )
+                if liked_keys and any(
+                    normalize_artist_key(a) in liked_keys for a in queued_artists
+                ):
+                    raise CleanupDriftError(
+                        "An artist in this preview was liked after preview; re-run preview."
                     )
-                    if outstanding:
-                        refs = await self._track_repository.list_cleanup_track_refs_page(
-                            queued_artists, limit=100_000, offset=0
-                        )
-                        if any(r.track_id in outstanding for r in refs):
-                            raise CleanupDriftError(
-                                "Colab export protection changed after preview; re-run preview."
-                            )
-
-                if criteria.protect_liked and self._liked_artist_repository is not None:
-                    liked_keys = await self._liked_artist_repository.get_liked_keys()
-                    if any(normalize_artist_key(a) in liked_keys for a in queued_artists):
-                        raise CleanupDriftError(
-                            "An artist in this preview was liked after preview; re-run preview."
-                        )
-
                 if criteria.protect_planned_sets:
                     planned_keys = (
                         await self._track_repository.get_artists_with_planned_set_tracks()
@@ -898,6 +925,59 @@ class ManageCatalog:
                         raise CleanupDriftError(
                             "An artist in this preview was added to a planned set; re-run preview."
                         )
+
+                # Stream EVERY queued row (no 100k cap) and verify exact (track_id, artist, is_embedded) + protections
+                verify_seq = 0
+                while True:
+                    chunk = await self._cleanup_run_repository.fetch_track_chunk(
+                        preview_id, start_seq=verify_seq, limit=_CHUNK_SIZE
+                    )
+                    if not chunk:
+                        break
+                    live_tracks = await self._track_repository.get_many(
+                        [e.track_id for e in chunk]
+                    )
+                    live_by_id = {t.id: t for t in live_tracks}
+                    ref_getter = getattr(
+                        self._track_repository, "get_cleanup_track_refs_by_ids", None
+                    )
+                    live_refs = (
+                        await ref_getter([e.track_id for e in chunk])
+                        if callable(ref_getter)
+                        else {}
+                    )
+                    for entry in chunk:
+                        live = live_by_id.get(entry.track_id)
+                        if live is None:
+                            raise CleanupDriftError(
+                                "A previewed track no longer exists; re-run preview."
+                            )
+                        if live.artist != entry.artist:
+                            raise CleanupDriftError(
+                                "A previewed track changed artist after preview; re-run preview."
+                            )
+                        live_ref = live_refs.get(entry.track_id)
+                        live_embedded = (
+                            live_ref.is_embedded
+                            if live_ref is not None
+                            else (live.embedding is not None)
+                        )
+                        if live_embedded != entry.is_embedded:
+                            raise CleanupDriftError(
+                                "A previewed track was indexed/unindexed after preview; re-run preview."
+                            )
+                        if criteria.protect_local and (
+                            live.source == "local"
+                            or (live.local_path is not None and bool(live.local_path.strip()))
+                        ):
+                            raise CleanupDriftError(
+                                "A previewed track became local-protected after preview; re-run preview."
+                            )
+                        if outstanding and entry.track_id in outstanding:
+                            raise CleanupDriftError(
+                                "Colab export protection changed after preview; re-run preview."
+                            )
+                    verify_seq = chunk[-1].seq + 1
 
             claimed = await self._cleanup_run_repository.claim_run_for_execution(
                 preview_id, allow_resume=False
@@ -945,6 +1025,7 @@ class ManageCatalog:
         criteria = BulkCleanupCriteria.from_canonical_dict(json.loads(run.criteria_json))
 
         try:
+            seeds_removed_total = 0
             current_phase = run.phase
             if current_phase == "deleting_vectors":
                 cursor = run.vector_cursor
@@ -1031,7 +1112,9 @@ class ManageCatalog:
                             await self._liked_artist_repository.unlike(artist_name)
 
                     if safe_to_prune:
-                        await self._seed_repository.delete_by_names(safe_to_prune)
+                        seeds_removed_total += await self._seed_repository.delete_by_names(
+                            safe_to_prune
+                        )
 
                     seed_cursor += len(artist_chunk)
                     await repo.advance_seed_cursor(
@@ -1052,7 +1135,7 @@ class ManageCatalog:
                 artists_requested=final.total_artists,
                 artists_deleted=final.artists_deleted_count,
                 tracks_deleted=final.tracks_deleted_count,
-                seeds_removed=final.artists_deleted_count,
+                seeds_removed=seeds_removed_total,
                 blacklisted_count=final.artists_blacklisted_count,
                 blocks_withheld=final.blocks_withheld_count,
                 withheld_artists=tuple(withheld_artists),

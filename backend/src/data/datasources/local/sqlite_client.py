@@ -333,6 +333,22 @@ BEGIN
     ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_tracks_rev_ins AFTER INSERT ON tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tracks_rev_upd AFTER UPDATE ON tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tracks_rev_del AFTER DELETE ON tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
 """
 
 
@@ -461,6 +477,7 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
 
     if migrated_any:
         await connection.commit()
+    await connection.execute("PRAGMA foreign_keys = ON")
 
 
 class SQLiteClient:

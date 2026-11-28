@@ -1157,7 +1157,7 @@ class HybridTrackRepository(ITrackRepository):
     async def get_artists_with_local_tracks(self) -> frozenset[str]:
         """Return normalized artist keys for artists who have local tracks."""
         rows = await self._sqlite.fetchall(
-            "SELECT DISTINCT artist FROM tracks WHERE source = 'local' OR local_path IS NOT NULL"
+            "SELECT DISTINCT artist FROM tracks WHERE source = 'local' OR (local_path IS NOT NULL AND TRIM(local_path) != '')"
         )
         return frozenset(normalize_artist_key(str(r["artist"])) for r in rows)
 
@@ -1705,6 +1705,29 @@ class HybridTrackRepository(ITrackRepository):
         await self._vectors.delete_ids(track_ids)
         return len(track_ids)
 
+    async def get_cleanup_track_refs_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, CleanupTrackRef]:
+        ids = list(dict.fromkeys(track_ids))
+        if not ids:
+            return {}
+        out: dict[str, CleanupTrackRef] = {}
+        for start in range(0, len(ids), 800):
+            chunk = ids[start : start + 800]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id, artist, is_embedded FROM tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for r in rows:
+                tid = str(r["id"])
+                out[tid] = CleanupTrackRef(
+                    track_id=tid,
+                    artist=str(r["artist"]),
+                    is_embedded=bool(r["is_embedded"]),
+                )
+        return out
+
     async def get_artist_taste_scores_for_artists(
         self,
         artist_names: Sequence[str],
@@ -1714,6 +1737,7 @@ class HybridTrackRepository(ITrackRepository):
         track_batch_size: int = 500,
     ) -> dict[str, float]:
         """Compute taste scores for ``artist_names`` in bounded track batches."""
+        await self._sync_catalog_revision()
         names = list(dict.fromkeys(a for a in artist_names if a))
         if not names:
             return {}
@@ -1830,7 +1854,7 @@ class HybridTrackRepository(ITrackRepository):
                 )
             else:
                 clauses.append(
-                    "(COUNT(release_year) > 0 AND MAX(CASE WHEN release_year BETWEEN ? AND ? THEN 1 ELSE 0 END) = 1)"
+                    "(COUNT(release_year) > 0 AND SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) = 0 AND MAX(CASE WHEN release_year BETWEEN ? AND ? THEN 1 ELSE 0 END) = 1)"
                 )
             params.extend([min_year, max_year])
         elif min_year is not None:
@@ -1840,7 +1864,7 @@ class HybridTrackRepository(ITrackRepository):
                 )
             else:
                 clauses.append(
-                    "(COUNT(release_year) > 0 AND MAX(CASE WHEN release_year >= ? THEN 1 ELSE 0 END) = 1)"
+                    "(COUNT(release_year) > 0 AND SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) = 0 AND MAX(CASE WHEN release_year >= ? THEN 1 ELSE 0 END) = 1)"
                 )
             params.append(min_year)
         elif max_year is not None:
@@ -1850,7 +1874,7 @@ class HybridTrackRepository(ITrackRepository):
                 )
             else:
                 clauses.append(
-                    "(COUNT(release_year) > 0 AND MAX(CASE WHEN release_year <= ? THEN 1 ELSE 0 END) = 1)"
+                    "(COUNT(release_year) > 0 AND SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) = 0 AND MAX(CASE WHEN release_year <= ? THEN 1 ELSE 0 END) = 1)"
                 )
             params.append(max_year)
         return clauses, params
@@ -2202,11 +2226,9 @@ class HybridTrackRepository(ITrackRepository):
                 MAX(CASE WHEN preview_url IS NOT NULL AND TRIM(preview_url) != '' THEN preview_url END) AS sample_preview_url
             FROM tracks
             WHERE artist IN ({placeholders})
+            GROUP BY artist
             """
-            if clauses:
-                sql += f" AND {' AND '.join(clauses)} "
-            sql += " GROUP BY artist"
-            rows = await self._sqlite.fetchall(sql, (*chunk, *params))
+            rows = await self._sqlite.fetchall(sql, tuple(chunk))
             for row in rows:
                 rows_by_artist[str(row["artist"])] = row
 

@@ -1,0 +1,359 @@
+"""Disposable regression tests reproducing every finding in the 2026-11-28 audit."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from data.colab_pilot.bundle import (
+    ColabExportLedgerStore,
+    export_upload_bundle_from_repo,
+    import_results_bundle_to_repo,
+)
+from data.colab_pilot.results_format import (
+    EXPECTED_DTYPE,
+    EXPECTED_EMBEDDING_DIMENSION,
+    EXPECTED_MODEL_ID,
+    EXPECTED_MODEL_REVISION,
+    EXPECTED_PREPROCESSING,
+)
+from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.sqlite_client import SQLiteClient
+from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
+from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
+from data.repositories.seed_repository import SQLiteSeedRepository
+from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
+from data.repositories.track_repository import HybridTrackRepository
+from data.repositories.write_lock import CrossProcessCatalogWriteLock
+from domain.entities.track import Track
+from domain.interfaces.repositories import (
+    AmbiguousExportAttributionError,
+    CleanupDriftError,
+    CleanupProtectedError,
+    ColabProtectionUnavailableError,
+)
+from domain.use_cases.fetch_artist_tracks import FetchArtistTracks
+from domain.use_cases.manage_catalog import BulkCleanupCriteria, ManageCatalog
+from domain.value_objects.audio_features import EmbeddingVector
+
+
+def _vec(idx: int = 0) -> EmbeddingVector:
+    arr = [0.0] * 512
+    arr[idx % 512] = 1.0
+    return EmbeddingVector(values=tuple(arr))
+
+
+def _make_results_zip(
+    manifest_sha: str,
+    track_ids: list[str],
+    *,
+    export_id: str | None = None,
+) -> bytes:
+    records = []
+    vec = [0.0] * 512
+    vec[0] = 1.0
+    for tid in track_ids:
+        records.append(
+            {
+                "schema_version": "digdeeper.colab_index_result.v1",
+                "track_id": tid,
+                "status": "ok",
+                "bpm": 128.0,
+                "camelot_key": "8A",
+                "embedding": vec,
+            }
+        )
+    batch_payload: dict[str, object] = {
+        "format_version": "digdeeper.colab_index_result.v1",
+        "manifest_sha256": manifest_sha,
+        "manifest_track_count": len(track_ids),
+        "model": {
+            "model_id": EXPECTED_MODEL_ID,
+            "model_revision": EXPECTED_MODEL_REVISION,
+            "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+            "dtype": EXPECTED_DTYPE,
+        },
+        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "runtime": {"device": "cuda", "elapsed_seconds": 1.0},
+        "outcomes": records,
+    }
+    if export_id is not None:
+        batch_payload["export_id"] = export_id
+    idx_payload: dict[str, object] = {
+        "schema_version": "digdeeper.colab_index_result.v1",
+        "batches": [{"batch_file": "batch_0000.json", "manifest_sha256": manifest_sha}],
+    }
+    if export_id is not None:
+        idx_payload["export_id"] = export_id
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("results_index.json", json.dumps(idx_payload))
+        zf.writestr("batch_0000.json", json.dumps(batch_payload))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_repro_count_preserving_drift_and_unindexed_to_indexed_drift(
+    tmp_path: Path,
+) -> None:
+    sqlite = SQLiteClient(tmp_path / "drift.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        liked = SQLiteLikedArtistRepository(sqlite)
+        seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
+        runs = SQLiteCleanupRunRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        lock = CrossProcessCatalogWriteLock(sqlite, tmp_path / "catalog.write.lock")
+        manage = ManageCatalog(
+            track_repository=repo,
+            seed_repository=seeds,
+            blacklist_repository=bl,
+            liked_artist_repository=liked,
+            cleanup_run_repository=runs,
+            write_lock=lock,
+        )
+
+        # Case 1: Count-preserving drift (reassign track t1 to Liked Guy, add t2 for Artist A)
+        await liked.like("Liked Guy")
+        await repo.upsert_many(
+            [Track(id="t1", title="One", artist="Artist A", genre="Pop", source="itunes")]
+        )
+        p1 = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+        assert p1.preview_id is not None and p1.preview_digest is not None
+
+        # Mutate artist of t1 to Liked Guy and insert t2 for Artist A (count stays 1!)
+        await sqlite.execute("UPDATE tracks SET artist = 'Liked Guy' WHERE id = 't1'")
+        await repo.upsert_many(
+            [Track(id="t2", title="Two", artist="Artist A", genre="Pop", source="itunes")]
+        )
+        with pytest.raises(CleanupDriftError):
+            await manage.execute_cleanup_run(
+                p1.preview_id, expected_preview_digest=p1.preview_digest
+            )
+        assert await repo.get_by_id("t1") is not None
+        assert await repo.get_by_id("t2") is not None
+
+        # Case 2: Preview unindexed track, then index it before confirm -> must raise CleanupDriftError (no orphan vector!)
+        await repo.upsert_many(
+            [Track(id="t3", title="Three", artist="Artist B", genre="Rock", source="itunes")]
+        )
+        p2 = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Rock"))
+        assert p2.preview_id is not None and p2.preview_digest is not None
+        await repo.upsert_many(
+            [
+                Track(
+                    id="t3",
+                    title="Three",
+                    artist="Artist B",
+                    genre="Rock",
+                    source="itunes",
+                    embedding=_vec(0),
+                )
+            ]
+        )
+        with pytest.raises(CleanupDriftError):
+            await manage.execute_cleanup_run(
+                p2.preview_id, expected_preview_digest=p2.preview_digest
+            )
+        assert await repo.get_by_id("t3") is not None
+        assert await vectors.count() == 1
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_repro_whole_artist_local_protection_and_mixed_year(tmp_path: Path) -> None:
+    sqlite = SQLiteClient(tmp_path / "whole.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
+        runs = SQLiteCleanupRunRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        manage = ManageCatalog(
+            track_repository=repo,
+            seed_repository=seeds,
+            blacklist_repository=bl,
+            cleanup_run_repository=runs,
+        )
+        await repo.upsert_many(
+            [
+                # Mixed iTunes + local-library artist
+                Track(id="m1", title="Remote", artist="Mixed Local", genre="Pop", source="itunes"),
+                Track(
+                    id="m2",
+                    title="Local",
+                    artist="Mixed Local",
+                    genre="Pop",
+                    source="local",
+                    local_path="C:/music/m2.mp3",
+                ),
+                # iTunes track with downloaded local_path
+                Track(
+                    id="d1",
+                    title="Downloaded",
+                    artist="Downloaded ITunes",
+                    genre="Pop",
+                    source="itunes",
+                    local_path="C:/downloads/d1.m4a",
+                ),
+                # Dated + undated pair under min_year=2020 with include_unknown_year=False
+                Track(
+                    id="y1",
+                    title="Dated",
+                    artist="Mixed Year",
+                    genre="Pop",
+                    source="itunes",
+                    release_year=2022,
+                ),
+                Track(
+                    id="y2",
+                    title="Undated",
+                    artist="Mixed Year",
+                    genre="Pop",
+                    source="itunes",
+                    release_year=None,
+                ),
+            ]
+        )
+        p_src = await manage.prepare_cleanup_preview(
+            BulkCleanupCriteria(source="itunes", protect_local=True)
+        )
+        assert p_src.artist_count == 1
+        assert [a.artist for a in p_src.sample_artists] == ["Mixed Year"]
+
+        p_year = await manage.prepare_cleanup_preview(
+            BulkCleanupCriteria(min_year=2020, include_unknown_year=False)
+        )
+        assert p_year.artist_count == 0
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_repro_colab_case_variant_delete_and_full_export_disambiguation(
+    tmp_path: Path,
+) -> None:
+    sqlite = SQLiteClient(tmp_path / "colab_repro.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
+        runs = SQLiteCleanupRunRepository(sqlite)
+        ledger = tmp_path / ".colab_pilot_manifests.json"
+        colab = ColabExportLedgerStore(sqlite, ledger)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        manage = ManageCatalog(
+            track_repository=repo,
+            seed_repository=seeds,
+            blacklist_repository=bl,
+            cleanup_run_repository=runs,
+            colab_work_tracker=colab,
+        )
+
+        tracks = [
+            Track(
+                id=f"itunes:v{i:02d}",
+                title=f"Var {i:02d}",
+                artist="Case Variant Artist",
+                genre="Techno",
+                source="itunes",
+                preview_url=f"https://audio-ssl.itunes.apple.com/v{i:02d}.m4a",
+            )
+            for i in range(20)
+        ]
+        await repo.upsert_many(tracks)
+
+        e1 = await export_upload_bundle_from_repo(
+            repo, total_limit=20, batch_size=10, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        await repo.delete_by_ids([f"itunes:v{i:02d}" for i in range(10, 20)])
+        e2 = await export_upload_bundle_from_repo(
+            repo, total_limit=10, batch_size=10, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        await repo.upsert_many(tracks[10:])
+
+        # Case variant single delete must be blocked by Colab protection
+        with pytest.raises(CleanupProtectedError):
+            await manage.delete_artist("case variant artist")
+
+        # Contradictory export_id + upload_bytes (E1 result + E2 upload ZIP) must fail without mutation
+        res_e1 = _make_results_zip(e1.batch_shas[0], [f"itunes:v{i:02d}" for i in range(10)], export_id=e1.export_id)
+        with pytest.raises(ValueError):
+            await import_results_bundle_to_repo(
+                repo,
+                raw_bytes=res_e1,
+                upload_bytes=e2.zip_bytes,
+                apply=True,
+                manifest_ledger_path=ledger,
+                colab_tracker=colab,
+            )
+
+        # Discard e2 and re-export identical 10 tracks -> must create a new active hold, NOT reuse discarded
+        await colab.discard_export(e1.export_id)
+        await colab.discard_export(e2.export_id)
+        await repo.delete_by_ids([f"itunes:v{i:02d}" for i in range(10, 20)])
+        e3 = await export_upload_bundle_from_repo(
+            repo, total_limit=10, batch_size=10, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        assert e3.export_id != e2.export_id
+        assert "itunes:v00" in await colab.list_outstanding_track_ids()
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_repro_rejected_fetch_must_not_create_fetched_seed(tmp_path: Path) -> None:
+    sqlite = SQLiteClient(tmp_path / "fetch_repro.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
+        staged = SQLiteStagedReviewRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+
+        class _PopProvider:
+            async def list_artist_tracks(self, artist: str, *, limit: int = 50):
+                return (
+                    Track(
+                        id="itunes:pop1",
+                        title="Pop Cut",
+                        artist=artist,
+                        genre="Pop",
+                        release_year=2023,
+                        source="itunes",
+                        preview_url="https://example.com/pop.m4a",
+                    ),
+                )
+
+        uc = FetchArtistTracks(
+            catalog_provider=_PopProvider(),  # type: ignore[arg-type]
+            track_repository=repo,
+            seed_repository=seeds,
+            blacklist_repository=bl,
+            staged_review_repository=staged,
+        )
+        res = await uc.execute("Pop Only Artist", electronic_only=True)
+        assert res.saved == 0
+        assert await seeds.get_by_name("Pop Only Artist") is None
+    finally:
+        await vectors.close()
+        await sqlite.close()
