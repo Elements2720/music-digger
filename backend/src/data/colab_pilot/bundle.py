@@ -216,11 +216,20 @@ def _load_manifest_ledger(
                 shas = exp_obj.get("batch_shas")
                 if not isinstance(shas, list):
                     continue
+                try:
+                    total_sel = int(exp_obj.get("total_selected", 0) or 0)
+                    up_bytes = max(0, int(exp_obj.get("upload_bytes", 0) or 0))
+                except (TypeError, ValueError) as exc:
+                    if strict:
+                        raise ColabProtectionUnavailableError(
+                            f"Colab manifest ledger export {exp_id!r} has invalid numeric field."
+                        ) from exc
+                    continue
                 exports[exp_id] = _ExportGroupInfo(
                     export_id=exp_id,
-                    total_selected=int(exp_obj.get("total_selected", 0) or 0),
+                    total_selected=total_sel,
                     batch_shas=tuple(str(s) for s in shas),
-                    upload_bytes=max(0, int(exp_obj.get("upload_bytes", 0) or 0)),
+                    upload_bytes=up_bytes,
                 )
         return manifests, exports
 
@@ -550,6 +559,10 @@ class ColabExportLedgerStore(IColabWorkTracker):
         candidate_ids = [str(r["export_id"]) for r in rows]
         if len(candidate_ids) > 1:
             raise AmbiguousExportAttributionError(candidate_ids)
+        if len(candidate_ids) == 0 and len(unique_shas) > 1:
+            raise ValueError(
+                "Multi-batch results bundle has no common export; attach the original upload ZIP or import batches per export."
+            )
         if len(candidate_ids) == 1:
             exp_id = candidate_ids[0]
             exp_row = await self._sqlite.fetchone(
@@ -636,7 +649,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         )
 
             async with conn.execute(
-                "SELECT status, source_format FROM colab_exports WHERE export_id = ?",
+                "SELECT status, source_format, total_selected FROM colab_exports WHERE export_id = ?",
                 (export_id,),
             ) as cur:
                 exp_row = await cur.fetchone()
@@ -644,6 +657,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 return
             current_status = str(exp_row[0])
             source_format = str(exp_row[1]) if exp_row[1] is not None else "v2_zip"
+            total_selected = int(exp_row[2] or 0)
             # Never downgrade an already completed export on stale partial replay
             if current_status == "completed":
                 return
@@ -673,18 +687,23 @@ class ColabExportLedgerStore(IColabWorkTracker):
 
             async with conn.execute(
                 """
-                SELECT COUNT(*)
+                SELECT
+                    COUNT(*),
+                    SUM(CASE WHEN outcome IN ('pending', 'error', 'skipped_time_limit') THEN 1 ELSE 0 END)
                 FROM colab_export_tracks
                 WHERE export_id = ?
-                  AND outcome IN ('pending', 'error', 'skipped_time_limit')
                 """,
                 (export_id,),
             ) as cur:
-                unresolved_row = await cur.fetchone()
-            unresolved = int(unresolved_row[0]) if unresolved_row else 0
+                counts_row = await cur.fetchone()
+            total_rows = int(counts_row[0] or 0) if counts_row else 0
+            unresolved = int(counts_row[1] or 0) if counts_row else 0
+            membership_complete = (
+                total_rows >= total_selected if total_selected > 0 else total_rows > 0
+            )
             if current_status == "discarded":
                 new_status = "discarded"
-            elif unresolved == 0 and not stopped_early:
+            elif unresolved == 0 and not stopped_early and membership_complete:
                 new_status = "completed"
             else:
                 new_status = "partial"
@@ -1219,12 +1238,20 @@ def _prepare_and_validate_bundle_sync(
     payloads, upload_bytes_from_index, runtime_summary = _extract_result_payloads(
         raw_bytes
     )
-    ledger_manifests, ledger_exports = _load_manifest_ledger(manifest_ledger_path)
 
     verified_export: _ExportGroupInfo | None = None
     verified_upload_manifests: dict[str, _LedgerManifestEntry] | None = None
     if upload_bytes is not None:
         verified_upload_manifests, verified_export = _parse_upload_manifests(upload_bytes)
+
+    if verified_upload_manifests is not None:
+        ledger_manifests: dict[str, _LedgerManifestEntry] = {}
+        ledger_exports: dict[str, _ExportGroupInfo] = {}
+    elif db_manifests:
+        ledger_manifests = {}
+        ledger_exports = {}
+    else:
+        ledger_manifests, ledger_exports = _load_manifest_ledger(manifest_ledger_path)
 
     manifest_source = (
         verified_upload_manifests
@@ -1673,10 +1700,10 @@ async def import_results_bundle_to_repo(
         and colab_tracker is not None
         and hasattr(colab_tracker, "record_import_outcomes")
     ):
-        target_export_id = (
+        target_export_id = resolved_export_id or (
             verified_export.export_id
             if verified_export is not None
-            else (export_group.export_id if export_group is not None else resolved_export_id)
+            else (export_group.export_id if export_group is not None else None)
         )
         if target_export_id is not None:
             outcomes_to_record: list[tuple[str, str]] = []

@@ -431,25 +431,15 @@ def repair_features(
 
     async def run() -> None:
         async with Container.open_track_repository(
-            settings, read_only=not apply
+            settings,
+            read_only=not apply,
+            acquire_write_lock=apply,
+            lock_operation="repair_features",
         ) as track_repository:
-            if apply:
-                from data.repositories.write_lock import CrossProcessCatalogWriteLock
-
-                lock = CrossProcessCatalogWriteLock(
-                    track_repository._sqlite,  # type: ignore[attr-defined]
-                    settings.storage_dir / "catalog.write.lock",
-                )
-                async with lock.acquire("repair_features"):
-                    result = await track_repository.repair_missing_audio_features(
-                        apply=True,
-                        batch_size=batch_size,
-                    )
-            else:
-                result = await track_repository.repair_missing_audio_features(
-                    apply=False,
-                    batch_size=batch_size,
-                )
+            result = await track_repository.repair_missing_audio_features(
+                apply=apply,
+                batch_size=batch_size,
+            )
 
         mode_label = "Apply" if not result.dry_run else "Dry-run"
         table = Table(title=f"Repair features ({mode_label})")
@@ -822,13 +812,15 @@ def mark_heard(
     async def run() -> None:
         async with Container() as container:
             assert container.track_repository is not None
-            found = await container.track_repository.get_by_id(track_id)
-            if found is None:
-                console.print(
-                    f"[red]Error:[/] track {track_id!r} is not in the catalog"
-                )
-                raise typer.Exit(1)
-            await container.track_repository.mark_heard(track_id)
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("mark_heard"):
+                found = await container.track_repository.get_by_id(track_id)
+                if found is None:
+                    console.print(
+                        f"[red]Error:[/] track {track_id!r} is not in the catalog"
+                    )
+                    raise typer.Exit(1)
+                await container.track_repository.mark_heard(track_id)
         console.print(f"[green]Marked {found.display_name} as heard.[/]")
 
     _run(run())
@@ -1111,15 +1103,17 @@ def seed_itunes(
                         description=f"[cyan]{term}[/] ({tracks_found} tracks)",
                     )
 
-                result = await container.crawl_itunes_seeds.execute(
-                    terms=parsed_terms,
-                    tracks_per_term=tracks_per_term,
-                    expand_compilations=expand_compilations,
-                    save_tracks=save_tracks,
-                    min_year=min_year,
-                    electronic_only=electronic_only,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("seed_itunes"):
+                    result = await container.crawl_itunes_seeds.execute(
+                        terms=parsed_terms,
+                        tracks_per_term=tracks_per_term,
+                        expand_compilations=expand_compilations,
+                        save_tracks=save_tracks,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        progress=on_progress,
+                    )
 
             table = Table(title="iTunes keyword crawl")
             table.add_column("Metric")
@@ -1479,7 +1473,9 @@ def blacklist_remove(
     async def run() -> None:
         async with Container() as container:
             assert container.manage_catalog is not None
-            removed = await container.manage_catalog.remove_blacklist_entry(entry_id)
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("blacklist_remove"):
+                removed = await container.manage_catalog.remove_blacklist_entry(entry_id)
             if not removed:
                 console.print(f"[red]Error:[/] Blacklist entry {entry_id} not found.")
                 raise typer.Exit(1)
@@ -2549,16 +2545,15 @@ def cleanup_retry(
 @pilot_app.command("discard")
 def pilot_discard(
     export_id: str = typer.Argument(..., help="Active/partial Colab export ID to discard."),
-    storage_dir: Path | None = typer.Option(
-        None,
+    storage_dir: Path = typer.Option(
+        ...,
         "--storage-dir",
         help="Explicit disposable catalog directory containing app.db and lancedb/.",
     ),
 ) -> None:
     """Explicitly discard an active/partial Colab export in disposable storage."""
-    target_dir = storage_dir if storage_dir is not None else Settings.from_env().storage_dir
     resolved_dir, sqlite_path, lancedb_path = _pilot_guard(
-        lambda: Container.pilot_resolve_storage(target_dir)
+        lambda: Container.pilot_resolve_storage(storage_dir)
     )
     settings = replace(
         Settings.from_env(),

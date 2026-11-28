@@ -140,6 +140,7 @@ class HybridTrackRepository(ITrackRepository):
 
     async def _bump_catalog_revision(self) -> None:
         try:
+            await self._sync_catalog_revision()
             await self._sqlite.execute(
                 """
                 INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)

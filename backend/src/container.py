@@ -361,6 +361,8 @@ class Container:
         settings: Settings,
         *,
         read_only: bool = False,
+        acquire_write_lock: bool = False,
+        lock_operation: str = "maintenance",
     ) -> AsyncIterator[HybridTrackRepository]:
         """Open only SQLite + ``track_vectors`` LanceDB for maintenance/dry-run.
 
@@ -395,7 +397,15 @@ class Container:
         await vectors.connect()
         try:
             await sqlite.connect()
-            yield HybridTrackRepository(sqlite, vectors)
+            repo = HybridTrackRepository(sqlite, vectors)
+            if acquire_write_lock and not read_only:
+                lock = CrossProcessCatalogWriteLock(
+                    sqlite, settings.storage_dir / "catalog.write.lock"
+                )
+                async with lock.acquire(lock_operation):
+                    yield repo
+            else:
+                yield repo
         finally:
             await sqlite.close()
             await vectors.close()

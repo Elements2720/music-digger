@@ -123,7 +123,11 @@ class CrossProcessCatalogWriteLock(ICatalogWriteLock):
         depth_map[self._lock_key] = 1
         token = _HELD_DEPTH.set(depth_map)
         try:
-            if operation != "cleanup_retry":
+            tables_rows = await self._sqlite.fetchall(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('cleanup_runs', 'catalog_write_locks')"
+            )
+            existing_tables = {str(r["name"]) for r in tables_rows}
+            if operation != "cleanup_retry" and "cleanup_runs" in existing_tables:
                 dirty_row = await self._sqlite.fetchone(
                     """
                     SELECT run_id, phase, status
@@ -137,19 +141,21 @@ class CrossProcessCatalogWriteLock(ICatalogWriteLock):
                 if dirty_row is not None:
                     raise DirtyCleanupRecoveryError(str(dirty_row["run_id"]))
 
-            await self._sqlite.execute(
-                """
-                INSERT INTO catalog_write_locks (lock_name, owner_id, operation, pid)
-                VALUES ('catalog_write', ?, ?, ?)
-                ON CONFLICT(lock_name) DO UPDATE SET
-                    owner_id = excluded.owner_id,
-                    operation = excluded.operation,
-                    pid = excluded.pid,
-                    acquired_at = CURRENT_TIMESTAMP,
-                    heartbeat_at = CURRENT_TIMESTAMP
-                """,
-                (owner_id, operation, os.getpid()),
-            )
+            has_locks_table = "catalog_write_locks" in existing_tables
+            if has_locks_table:
+                await self._sqlite.execute(
+                    """
+                    INSERT INTO catalog_write_locks (lock_name, owner_id, operation, pid)
+                    VALUES ('catalog_write', ?, ?, ?)
+                    ON CONFLICT(lock_name) DO UPDATE SET
+                        owner_id = excluded.owner_id,
+                        operation = excluded.operation,
+                        pid = excluded.pid,
+                        acquired_at = CURRENT_TIMESTAMP,
+                        heartbeat_at = CURRENT_TIMESTAMP
+                    """,
+                    (owner_id, operation, os.getpid()),
+                )
             yield
         finally:
             _HELD_DEPTH.reset(token)

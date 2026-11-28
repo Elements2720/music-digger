@@ -173,7 +173,9 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
         await self._sqlite.execute(
             """
             UPDATE cleanup_runs
-            SET preview_digest = ?,
+            SET status = 'previewed',
+                phase = 'previewed',
+                preview_digest = ?,
                 total_tracks = ?,
                 total_artists = ?,
                 updated_at = CURRENT_TIMESTAMP
@@ -194,7 +196,15 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
 
     async def get_latest_run(self) -> CleanupRunRecord | None:
         row = await self._sqlite.fetchone(
-            "SELECT * FROM cleanup_runs ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            """
+            SELECT * FROM cleanup_runs
+            WHERE preview_digest != 'pending'
+            ORDER BY
+                CASE WHEN status IN ('failed', 'running') THEN 0 ELSE 1 END ASC,
+                created_at DESC,
+                rowid DESC
+            LIMIT 1
+            """
         )
         return _row_to_run(row) if row is not None else None
 
@@ -263,7 +273,10 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
                         phase = 'deleting_vectors',
                         error_message = NULL,
                         updated_at = CURRENT_TIMESTAMP
-                    WHERE run_id = ? AND status = 'previewed' AND phase = 'previewed'
+                    WHERE run_id = ?
+                      AND status = 'previewed'
+                      AND phase = 'previewed'
+                      AND preview_digest != 'pending'
                     """,
                     (run_id,),
                 )
@@ -411,6 +424,73 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
                 run_id,
             ),
         )
+
+    async def apply_seed_chunk_atomic(
+        self,
+        run_id: str,
+        *,
+        new_cursor: int,
+        artists_deleted_delta: int,
+        blocks_withheld_delta: int,
+        blacklist_entries: Sequence[Any],
+        unlike_normalized_keys: Sequence[str],
+        prune_seed_normalized_keys: Sequence[str],
+    ) -> tuple[int, int]:
+        """Atomically apply blacklist, unlike, seed deletion, and cursor/count updates."""
+        blacklisted_delta = 0
+        seeds_removed_delta = 0
+        async with self._sqlite.transaction() as conn:
+            for entry in blacklist_entries:
+                cur = await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO blacklist (
+                        kind, normalized_key, display_name, artist_name, reason
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entry.kind,
+                        entry.normalized_key,
+                        entry.display_name,
+                        entry.artist_name,
+                        entry.reason,
+                    ),
+                )
+                blacklisted_delta += int(cur.rowcount or 0)
+            if unlike_normalized_keys:
+                placeholders = ", ".join("?" for _ in unlike_normalized_keys)
+                await conn.execute(
+                    f"DELETE FROM liked_artists WHERE normalized_key IN ({placeholders})",
+                    tuple(unlike_normalized_keys),
+                )
+            if prune_seed_normalized_keys:
+                placeholders = ", ".join("?" for _ in prune_seed_normalized_keys)
+                cur = await conn.execute(
+                    f"DELETE FROM seed_artists WHERE name_normalized IN ({placeholders})",
+                    tuple(prune_seed_normalized_keys),
+                )
+                seeds_removed_delta = int(cur.rowcount or 0)
+            await conn.execute(
+                """
+                UPDATE cleanup_runs
+                SET seed_cursor = ?,
+                    artists_deleted_count = artists_deleted_count + ?,
+                    artists_blacklisted_count = artists_blacklisted_count + ?,
+                    blocks_withheld_count = blocks_withheld_count + ?,
+                    seeds_removed_count = seeds_removed_count + ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE run_id = ?
+                """,
+                (
+                    new_cursor,
+                    artists_deleted_delta,
+                    blacklisted_delta,
+                    blocks_withheld_delta,
+                    seeds_removed_delta,
+                    run_id,
+                ),
+            )
+        return blacklisted_delta, seeds_removed_delta
 
     async def mark_completed(self, run_id: str) -> None:
         await self._sqlite.execute(

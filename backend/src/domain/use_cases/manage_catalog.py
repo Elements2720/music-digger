@@ -950,6 +950,10 @@ class ManageCatalog:
             run = await self._cleanup_run_repository.get_run(preview_id)
             if run is None:
                 raise CleanupStateError(f"Cleanup preview {preview_id!r} not found")
+            if run.preview_digest == "pending" or run.status == "preparing":
+                raise CleanupStateError(
+                    "Cleanup preview is still preparing; wait for preview to finish."
+                )
             if run.status != "previewed" or run.phase != "previewed":
                 raise CleanupStateError(
                     f"Cleanup preview {preview_id!r} is already {run.status} ({run.phase})"
@@ -1171,7 +1175,8 @@ class ManageCatalog:
                         )
                     )
                     safe_to_prune: list[str] = []
-                    blacklisted_delta = 0
+                    blacklist_to_add: list[BlacklistEntry] = []
+                    unlike_to_apply: list[str] = []
                     withheld_delta = 0
                     for artist_name in artist_chunk:
                         nk = normalize_artist_key(artist_name)
@@ -1186,7 +1191,7 @@ class ManageCatalog:
                         else:
                             safe_to_prune.append(artist_name)
                             if run.blacklist_artists:
-                                await self._blacklist_repository.add(
+                                blacklist_to_add.append(
                                     BlacklistEntry(
                                         id=None,
                                         kind="artist",
@@ -1196,26 +1201,49 @@ class ManageCatalog:
                                         reason=run.reason or "Bulk cleanup",
                                     )
                                 )
-                                blacklisted_delta += 1
                         if not criteria.protect_liked and self._liked_artist_repository is not None:
-                            await self._liked_artist_repository.unlike(artist_name)
-
-                    seeds_removed_delta = 0
-                    if safe_to_prune:
-                        seeds_removed_delta = await self._seed_repository.delete_by_names(
-                            safe_to_prune
-                        )
-                        seeds_removed_total += seeds_removed_delta
+                            unlike_to_apply.append(artist_name)
 
                     seed_cursor += len(artist_chunk)
-                    await repo.advance_seed_cursor(
-                        run.run_id,
-                        new_cursor=seed_cursor,
-                        artists_deleted_delta=len(artist_chunk),
-                        artists_blacklisted_delta=blacklisted_delta,
-                        blocks_withheld_delta=withheld_delta,
-                        seeds_removed_delta=seeds_removed_delta,
-                    )
+                    atomic_fn = getattr(repo, "apply_seed_chunk_atomic", None)
+                    if callable(atomic_fn):
+                        _bl_d, seeds_removed_delta = await atomic_fn(
+                            run.run_id,
+                            new_cursor=seed_cursor,
+                            artists_deleted_delta=len(artist_chunk),
+                            blocks_withheld_delta=withheld_delta,
+                            blacklist_entries=blacklist_to_add,
+                            unlike_normalized_keys=[
+                                normalize_artist_key(a) for a in unlike_to_apply
+                            ],
+                            prune_seed_normalized_keys=[
+                                normalize_artist_key(a) for a in safe_to_prune
+                            ],
+                        )
+                        seeds_removed_total += seeds_removed_delta
+                    else:
+                        blacklisted_delta = 0
+                        for entry in blacklist_to_add:
+                            await self._blacklist_repository.add(entry)
+                            blacklisted_delta += 1
+                        for artist_name in unlike_to_apply:
+                            assert self._liked_artist_repository is not None
+                            await self._liked_artist_repository.unlike(artist_name)
+                        seeds_removed_delta = 0
+                        if safe_to_prune:
+                            seeds_removed_delta = await self._seed_repository.delete_by_names(
+                                safe_to_prune
+                            )
+                            seeds_removed_total += seeds_removed_delta
+
+                        await repo.advance_seed_cursor(
+                            run.run_id,
+                            new_cursor=seed_cursor,
+                            artists_deleted_delta=len(artist_chunk),
+                            artists_blacklisted_delta=blacklisted_delta,
+                            blocks_withheld_delta=withheld_delta,
+                            seeds_removed_delta=seeds_removed_delta,
+                        )
 
             await repo.mark_completed(run.run_id)
             self._track_repository.invalidate_all_caches()

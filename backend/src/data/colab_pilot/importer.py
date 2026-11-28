@@ -118,42 +118,62 @@ async def import_results_to_catalog(
             await vectors.connect()
         repo = HybridTrackRepository(sqlite, vectors)
 
-        # Resolve all manifest tracks from local metadata BEFORE any writes.
-        local_tracks = await repo.get_many(manifest_ids)
-        by_id = {track.id: track for track in local_tracks}
-        missing_in_db = [tid for tid in manifest_ids if tid not in by_id]
-        if missing_in_db:
-            sample = ", ".join(missing_in_db[:5])
-            raise ValueError(
-                f"{len(missing_in_db)} manifest track ID(s) do not exist in {sqlite_path}: {sample}"
+        async def _load_and_prepare() -> tuple[
+            int, list[Track], list[str], int, int, int, float | None
+        ]:
+            local_tracks = await repo.get_many(manifest_ids)
+            by_id = {track.id: track for track in local_tracks}
+            missing_in_db = [tid for tid in manifest_ids if tid not in by_id]
+            if missing_in_db:
+                sample = ", ".join(missing_in_db[:5])
+                raise ValueError(
+                    f"{len(missing_in_db)} manifest track ID(s) do not exist in {sqlite_path}: {sample}"
+                )
+
+            embedded_before = await repo.count_embedded()
+            already_embedded_ids = await repo.get_embedded_ids(manifest_ids)
+
+            ok_outcomes = [o for o in validated.outcomes if o.status == "ok"]
+            error_outcomes = [o for o in validated.outcomes if o.status == "error"]
+
+            to_upsert: list[Track] = []
+            remote_failed_ids: list[str] = []
+            already_embedded_count = 0
+
+            for outcome in validated.outcomes:
+                if outcome.track_id in already_embedded_ids:
+                    already_embedded_count += 1
+                    continue
+                if outcome.status == "ok":
+                    to_upsert.append(_hydrate_track(by_id[outcome.track_id], outcome))
+                else:
+                    remote_failed_ids.append(outcome.track_id)
+
+            projected_mb_per_1k = (
+                round((total_transfer_bytes / (1024 * 1024)) * 1000.0 / len(ok_outcomes), 3)
+                if ok_outcomes
+                else None
+            )
+            return (
+                embedded_before,
+                to_upsert,
+                remote_failed_ids,
+                already_embedded_count,
+                len(ok_outcomes),
+                len(error_outcomes),
+                projected_mb_per_1k,
             )
 
-        embedded_before = await repo.count_embedded()
-        already_embedded_ids = await repo.get_embedded_ids(manifest_ids)
-
-        ok_outcomes = [o for o in validated.outcomes if o.status == "ok"]
-        error_outcomes = [o for o in validated.outcomes if o.status == "error"]
-
-        to_upsert: list[Track] = []
-        remote_failed_ids: list[str] = []
-        already_embedded_count = 0
-
-        for outcome in validated.outcomes:
-            if outcome.track_id in already_embedded_ids:
-                already_embedded_count += 1
-                continue
-            if outcome.status == "ok":
-                to_upsert.append(_hydrate_track(by_id[outcome.track_id], outcome))
-            else:
-                remote_failed_ids.append(outcome.track_id)
-
-        projected_mb_per_1k = (
-            round((total_transfer_bytes / (1024 * 1024)) * 1000.0 / len(ok_outcomes), 3)
-            if ok_outcomes
-            else None
-        )
-
         if not apply:
+            (
+                embedded_before,
+                _to_upsert,
+                remote_failed_ids,
+                already_embedded_count,
+                ok_count,
+                err_count,
+                projected_mb_per_1k,
+            ) = await _load_and_prepare()
             return ImportReport(
                 dry_run=True,
                 storage_dir=resolved_dir,
@@ -163,8 +183,8 @@ async def import_results_to_catalog(
                 results_path=resolved_results,
                 manifest_sha256=manifest_sha256,
                 requested_count=len(manifest_ids),
-                ok_outcomes=len(ok_outcomes),
-                error_outcomes=len(error_outcomes),
+                ok_outcomes=ok_count,
+                error_outcomes=err_count,
                 already_embedded=already_embedded_count,
                 newly_committed=0,
                 remote_failed_reported=len(remote_failed_ids),
@@ -184,14 +204,22 @@ async def import_results_to_catalog(
         )
         newly_committed = 0
         async with write_lock.acquire("pilot_import"):
+            (
+                embedded_before,
+                to_upsert,
+                remote_failed_ids,
+                already_embedded_count,
+                ok_count,
+                err_count,
+                projected_mb_per_1k,
+            ) = await _load_and_prepare()
             for start in range(0, len(to_upsert), batch_size):
                 chunk = to_upsert[start : start + batch_size]
                 newly_committed += await repo.upsert_many(chunk)
 
             if newly_committed > 0:
                 await repo.ensure_vector_index(wait=False)
-
-        embedded_after = await repo.count_embedded()
+            embedded_after = await repo.count_embedded()
         actual_mb_per_1k = (
             round((total_transfer_bytes / (1024 * 1024)) * 1000.0 / newly_committed, 3)
             if newly_committed > 0
@@ -206,8 +234,8 @@ async def import_results_to_catalog(
             results_path=resolved_results,
             manifest_sha256=manifest_sha256,
             requested_count=len(manifest_ids),
-            ok_outcomes=len(ok_outcomes),
-            error_outcomes=len(error_outcomes),
+            ok_outcomes=ok_count,
+            error_outcomes=err_count,
             already_embedded=already_embedded_count,
             newly_committed=newly_committed,
             remote_failed_reported=len(remote_failed_ids),
