@@ -1,0 +1,81 @@
+# Database & UI Performance Architecture
+
+Covers Phase 1 storage and responsiveness optimizations ([spec](file:///g:/AI/Projects/muisc-digger/docs/superpowers/specs/2026-11-27-phase1-db-ui-performance-design.md)), concurrency hardening, TTL repository caching, deferred vector indexing, and split/paged frontend loading.
+
+## Key Files
+
+- SQLite client: [sqlite_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/sqlite_client.py)
+- LanceDB client: [lancedb_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/lancedb_client.py)
+- Repository caching & taste queries: [track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)
+- App startup/shutdown lifecycle: [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py), [container.py](file:///g:/AI/Projects/muisc-digger/backend/src/container.py)
+- Catalog REST endpoints: [catalog.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/routes/catalog.py)
+- Dashboard & Library views: [Dashboard.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Dashboard.tsx), [Library.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Library.tsx)
+
+## 1. SQLite Read Pool, PRAGMAs & Additive Indexes
+
+`SQLiteClient` separates writes from read concurrency:
+
+- **PRAGMAs applied**:
+  - `journal_mode=WAL` for concurrent reads alongside a writer.
+  - `cache_size=-65536` (~64 MiB page cache).
+  - `temp_store=MEMORY` and `mmap_size=268435456` (256 MiB memory-mapped reads).
+- **Read connection pool (`_read_pool`)**: Dedicated 2-connection pool opened with `PRAGMA query_only=ON`, preventing read endpoints (Dashboard, Library, Dig queries) from queuing on write locks during indexing or import jobs.
+- **Additive Indexes (`sqlite_client.py`)**:
+  - `idx_tracks_artist`
+  - `idx_tracks_artist_art`
+  - `idx_tracks_embedded_recent`
+  - `idx_tracks_embedded_updated`
+  - `idx_tracks_camelot_nonempty`
+  - `idx_tracks_genre_nonempty`
+  - `idx_tracks_unembedded_queue`
+  - `idx_tracks_reindex_queue`
+- **Read-only Maintenance Seams**: `SQLiteClient` accepts `initialize_schema=False` and `read_only=True` (`uri=True`) for safe inspection commands such as `dig repair-features` dry-runs.
+
+## 2. LanceDB Storage & Deferred Index Maintenance
+
+`LanceDBClient` manages two disk-backed `float16` `512`-dim vector tables: `track_vectors` and `set_vectors`.
+
+- **`auto_index_on_upsert=False`**: Upserts during `IndexCatalog` or `ImportLocalLibrary` write rows quickly without stopping every batch to rebuild IVF-PQ indices or run compaction (`optimize()`).
+- **Background Maintenance Lifecycle**:
+  - `schedule_index_maintenance()` / `ensure_index_up_to_date()` runs IVF-PQ index creation / `optimize()` asynchronously off hot write and request paths.
+  - Triggered cleanly at FastAPI startup (`app.py` runs `ensure_vector_index(wait=False)`) and after `IndexCatalog` / `ImportLocalLibrary` finishes.
+  - FastAPI shutdown and `LanceDBClient.close()` await/drain pending background maintenance tasks cleanly so DB handles never close mid-compaction.
+- **Never full-RAM scan**: Vector similarity queries execute directly via LanceDB's disk-backed ANN/search paths.
+
+## 3. Repository TTL Caching & Epoch Race Guard
+
+`HybridTrackRepository` caches expensive catalog aggregates with a **5-minute TTL**:
+
+- Catalog analytics (`get_analytics`)
+- Genre summaries (`get_genre_summary`)
+- Liked-artist taste centroid vector
+
+To prevent stale-read races (where an aggregate read started *before* a mutation finishes *after* cache invalidation and writes stale data back into the cache), cache stores track a monotonic **`_cache_epoch`**:
+
+- Every cache invalidation increments `_cache_epoch`.
+- Any cache computation records the epoch at start and skips populating the cache if `_cache_epoch` changed while computing.
+
+## 4. Exact vs. Opt-in Approximate Taste Ranking (`approx=true`)
+
+`GET /api/catalog/taste-ranking` computes catalog tracks aligned with the user's liked-artist CLAP taste centroid:
+
+- **Default (`approx=false`)**: Exact full scoring against embedded tracks.
+- **Opt-in ANN (`approx=true`)**: Fast LanceDB approximate nearest-neighbor candidate lookup before enrichment/filtering, keeping Dashboard `<TopPicks />` responsive on large catalogs without touching default exact accuracy elsewhere.
+
+## 5. Split Dashboard & Chunked Library UI
+
+To eliminate monolithic first-paint hangs when navigating to `/` or `/library`:
+
+- **Split Dashboard (`Dashboard.tsx`)**:
+  - Immediately loads lightweight scalar summary metrics via `GET /api/catalog/dashboard/summary`.
+  - Independently loads chart breakdowns via `GET /api/catalog/analytics`.
+  - Loads `<TopPicks />` via `GET /api/catalog/taste-ranking?approx=true`.
+- **Decoupled Genre Endpoint**: `GET /api/catalog/genres` separates genre statistics from the main analytics payload.
+- **Chunked Library (`Library.tsx`)**:
+  - Loads artists in **50-row pages** with explicit `LOAD MORE` pagination instead of fetching every artist and badge in a single payload.
+  - Fetches artist taste badges asynchronously in the background via `POST /api/catalog/artists/taste-badges`, decoupling initial artist row render from vector taste lookups.
+  - Mutation race protection (`tests/presentation/test_library_pagination_races.py`) prevents stale page responses from overwriting newer filters/deletes.
+
+## 6. Container Wiring Fix
+
+`Container` instantiates `IndexCatalog` before `FetchArtistTracks` so `dig fetch-artist ... --index-now` and API artist fetches receive a live `IndexCatalog` use case rather than `None`.
