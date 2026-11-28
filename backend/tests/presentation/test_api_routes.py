@@ -1448,3 +1448,51 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
         assert await c_val.track_repository.count_embedded() == 0
 
 
+async def test_purge_malformed_seeds_and_comma_safe_fetch_artist_job() -> None:
+    from types import SimpleNamespace
+    from typing import Any
+
+    from api_fakes import make_container
+    from domain.entities.track import SeedArtist
+
+    c = make_container()
+    c.seed_repository.seeds.extend(
+        [
+            SeedArtist("HealthyDJ", 0.8, "electronic", status="pending", source="user"),
+            SeedArtist("Bad) [DJ", 0.8, "electronic", status="pending", source="user"),
+        ]
+    )
+    called_with: list[tuple[str, bool]] = []
+
+    class StubFetchArtist:
+        async def execute(self, artist_name: str, **kwargs: Any) -> Any:
+            called_with.append((artist_name, bool(kwargs.get("electronic_only", True))))
+            return SimpleNamespace(
+                artist=artist_name,
+                tracks_found=1,
+                tracks_saved=1,
+                tracks_indexed=0,
+                related_seeds_found=0,
+            )
+
+    c.fetch_artist_tracks = StubFetchArtist()
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        purge_res = await client.post("/api/catalog/seeds/purge-malformed")
+        assert purge_res.status_code == 200
+        assert purge_res.json()["purged"] == 1
+        assert all(s.name != "Bad) [DJ" for s in c.seed_repository.seeds)
+
+        job_res = await client.post(
+            "/api/jobs",
+            json={"kind": "fetch-artist", "params": {"artist": "Earth, Wind & Fire"}},
+        )
+        assert job_res.status_code == 200
+        await app.state.job_manager.wait()
+
+    assert called_with == [("Earth, Wind & Fire", True)]
+
+

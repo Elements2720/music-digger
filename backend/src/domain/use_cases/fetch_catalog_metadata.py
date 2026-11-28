@@ -1,9 +1,4 @@
-"""Use case: fetch catalog metadata for the highest-priority pending seeds.
-
-The use case is resumable: a seed is marked ``fetched`` only after its tracks
-have been written, and a failure leaves the seed as ``failed`` so the next run
-can retry it explicitly.
-"""
+"""Use case: fetch catalog metadata for the highest-priority pending seeds."""
 
 from __future__ import annotations
 
@@ -12,12 +7,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from .._validation import normalize_artist_key
-from ..entities.track import SeedArtist
-from ..genres import track_matches_genre_guard, track_matches_year
+from ..entities.track import SeedArtist, SeedStatus, Track
+from ..genres import classify_fetched_track, is_trusted_seed_source
 from ..interfaces.catalog import ICatalogProvider
 from ..interfaces.repositories import (
     IBlacklistRepository,
     ISeedRepository,
+    IStagedReviewRepository,
     ITrackRepository,
 )
 
@@ -33,6 +29,7 @@ class FetchMetadataResult:
     artists_skipped: int
     tracks_found: int
     tracks_saved: int
+    tracks_staged: int = 0
 
 
 class FetchCatalogMetadata:
@@ -45,37 +42,43 @@ class FetchCatalogMetadata:
         catalog_provider: ICatalogProvider,
         track_repository: ITrackRepository,
         blacklist_repository: IBlacklistRepository | None = None,
+        staged_review_repository: IStagedReviewRepository | None = None,
+        collaborator_extractor: Callable[[str, str], tuple[str, ...]] | None = None,
     ) -> None:
         self._seed_repository = seed_repository
         self._catalog_provider = catalog_provider
         self._track_repository = track_repository
         self._blacklist_repository = blacklist_repository
+        self._staged_review_repository = staged_review_repository
+        self._collaborator_extractor = collaborator_extractor
 
     async def execute(
         self,
         *,
         artists_limit: int = 50,
-        # 200 matches ITUNES_SEARCH_LIMIT: one search request already returns
-        # up to 200 tracks per artist, so keeping fewer would discard rows we
-        # paid a rate-limited request for.
         tracks_per_artist: int = 200,
         retry_failed: bool = False,
+        retry_filtered: bool = False,
         min_year: int | None = None,
-        electronic_only: bool = False,
+        electronic_only: bool = True,
         allowed_genres: Sequence[str] | None = None,
+        strict_artist_match: bool = True,
+        trusted_seeds_only: bool = True,
+        strict_review_broad_electronic: bool = True,
         progress: Callable[[SeedArtist, int, int], None] | None = None,
     ) -> FetchMetadataResult:
-        """Fetch metadata for up to ``artists_limit`` seeds.
-
-        ``progress`` receives ``(seed, index, total)`` before each provider call.
-        It is deliberately synchronous so CLI progress rendering stays simple.
-        """
+        """Fetch metadata for up to ``artists_limit`` seeds."""
         if artists_limit <= 0:
             raise ValueError("artists_limit must be positive")
         if tracks_per_artist <= 0:
             raise ValueError("tracks_per_artist must be positive")
 
-        seeds = await self._select_seeds(artists_limit, retry_failed)
+        seeds = await self._select_seeds(
+            artists_limit,
+            retry_failed=retry_failed,
+            retry_filtered=retry_filtered,
+            trusted_seeds_only=trusted_seeds_only,
+        )
         blocked_artists: frozenset[str] = frozenset()
         if self._blacklist_repository is not None:
             blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
@@ -84,6 +87,7 @@ class FetchCatalogMetadata:
         failed = 0
         tracks_found = 0
         tracks_saved = 0
+        tracks_staged = 0
 
         for index, seed in enumerate(seeds, start=1):
             if blocked_artists and normalize_artist_key(seed.name) in blocked_artists:
@@ -99,27 +103,52 @@ class FetchCatalogMetadata:
                     limit=tracks_per_artist,
                 )
                 tracks_found += len(tracks)
-                if min_year is not None or electronic_only or allowed_genres:
-                    filtered_tracks = [
-                        t
-                        for t in tracks
-                        if track_matches_year(t.release_year, min_year=min_year)
-                        and track_matches_genre_guard(
-                            t.genre,
-                            allowed_genres=allowed_genres or (),
-                            electronic_only=electronic_only,
+                trusted = is_trusted_seed_source(seed.source)
+
+                accepted_tracks: list[Track] = []
+                review_items: list[tuple[Track, str, str | None]] = []
+                for t in tracks:
+                    disposition, reason = classify_fetched_track(
+                        t.artist,
+                        t.title,
+                        t.genre,
+                        t.release_year,
+                        query_artist=seed.name if strict_artist_match else None,
+                        trusted_artist=trusted,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        allowed_genres=allowed_genres or (),
+                        strict_review_broad_electronic=strict_review_broad_electronic,
+                    )
+                    if disposition == "accept":
+                        accepted_tracks.append(t)
+                    elif disposition == "review":
+                        review_items.append((t, reason, seed.name))
+
+                if review_items and self._staged_review_repository is not None:
+                    tracks_staged += await self._staged_review_repository.stage_tracks(
+                        review_items
+                    )
+
+                if accepted_tracks:
+                    tracks_saved += await self._track_repository.upsert_many(
+                        accepted_tracks
+                    )
+                    if self._collaborator_extractor is not None:
+                        await self._record_accepted_collaborators(
+                            accepted_tracks,
+                            seed_name=seed.name,
+                            blocked_artists=blocked_artists,
                         )
-                    ]
+                    await self._seed_repository.update_status(seed.name, "fetched")
+                elif review_items:
+                    await self._seed_repository.update_status(seed.name, "review_only")
                 else:
-                    filtered_tracks = tracks
-                tracks_saved += await self._track_repository.upsert_many(
-                    filtered_tracks
-                )
-                await self._seed_repository.update_status(seed.name, "fetched")
+                    await self._seed_repository.update_status(
+                        seed.name, "filtered_empty"
+                    )
                 processed += 1
             except Exception:
-                # Keep the run resumable instead of aborting the whole batch on
-                # one malformed artist response or one transient provider error.
                 LOGGER.exception("Could not fetch metadata for seed %s", seed.name)
                 await self._seed_repository.update_status(seed.name, "failed")
                 failed += 1
@@ -130,21 +159,60 @@ class FetchCatalogMetadata:
             artists_skipped=max(0, artists_limit - len(seeds)),
             tracks_found=tracks_found,
             tracks_saved=tracks_saved,
+            tracks_staged=tracks_staged,
         )
+
+    async def _record_accepted_collaborators(
+        self,
+        accepted_tracks: Sequence[Track],
+        *,
+        seed_name: str,
+        blocked_artists: frozenset[str],
+    ) -> None:
+        assert self._collaborator_extractor is not None
+        seed_key = normalize_artist_key(seed_name)
+        discovered: list[SeedArtist] = []
+        seen: set[str] = set()
+        for track in accepted_tracks:
+            for name in self._collaborator_extractor(track.artist, track.title):
+                key = normalize_artist_key(name)
+                if not key or key == seed_key or key in seen or key in blocked_artists:
+                    continue
+                seen.add(key)
+                discovered.append(
+                    SeedArtist(
+                        name=name,
+                        priority_score=0.55,
+                        category="electronic",
+                        status="pending",
+                        source="itunes-snowball",
+                    )
+                )
+        if discovered:
+            await self._seed_repository.record_discovery(discovered)
 
     async def _select_seeds(
         self,
         artists_limit: int,
+        *,
         retry_failed: bool,
+        retry_filtered: bool,
+        trusted_seeds_only: bool,
     ) -> Sequence[SeedArtist]:
         blocked_artists: frozenset[str] = frozenset()
         if self._blacklist_repository is not None:
             blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
 
-        statuses = ("failed", "pending") if retry_failed else ("pending",)
+        statuses_list: list[SeedStatus] = []
+        if retry_failed:
+            statuses_list.append("failed")
+        if retry_filtered:
+            statuses_list.extend(("filtered_empty", "review_only"))
+        statuses_list.append("pending")
+
         selected: list[SeedArtist] = []
         seen: set[str] = set()
-        for status in statuses:
+        for status in statuses_list:
             remaining = artists_limit - len(selected)
             if remaining <= 0:
                 break
@@ -154,17 +222,17 @@ class FetchCatalogMetadata:
                 else remaining
             )
             batch = await self._seed_repository.list_by_status(
-                status, limit=fetch_limit
+                status,
+                limit=fetch_limit,
+                exclude_malformed=True,
+                trusted_only=trusted_seeds_only,
             )
             for seed in batch:
                 if len(selected) >= artists_limit:
                     break
-                if (
-                    blocked_artists
-                    and normalize_artist_key(seed.name) in blocked_artists
-                ):
-                    continue
                 key = normalize_artist_key(seed.name)
+                if blocked_artists and key in blocked_artists:
+                    continue
                 if key in seen:
                     continue
                 seen.add(key)

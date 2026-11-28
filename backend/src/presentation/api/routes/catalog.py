@@ -835,6 +835,16 @@ async def purge_seeds(
     return {"purged": purged}
 
 
+@router.post("/catalog/seeds/purge-malformed")
+async def purge_malformed_seeds(
+    status: str | None = Query("pending"),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Purge only malformed bracketed seed names (never aliases /purge)."""
+    purged = await container.seed_repository.purge_malformed_seeds(status=status)
+    return {"purged": purged}
+
+
 @router.get("/catalog/liked-artists")
 async def list_liked_artists(
     container: Any = Depends(get_container),

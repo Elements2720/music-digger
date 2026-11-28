@@ -100,3 +100,10 @@ A 30-second preview typically spans multiple 10-second windows, so batching 16 t
   - Flags: `--apply` (dry-run by default), `--batch-size`, `--storage-dir`.
 - **Benchmark Harness (`backend/scripts/bench_index_pipeline.py`)**:
   - Run from `backend/` via `uv run python scripts/bench_index_pipeline.py` to benchmark synthetic `IndexCatalog` pipeline stages locally.
+
+## 8. Fetch Guard, Metadata Staging & Backlog Gates (Phase A)
+
+- **Side-Effect-Free Provider Reads**: `ITunesProvider` (`search_tracks`, `lookup_track`, `list_artist_tracks`, `crawl_keyword`) performs zero writes to `seed_artists`; collaborator discovery runs post-filter inside `FetchCatalogMetadata` strictly on `"accept"` tracks.
+- **Unified Disposition & Trust (`domain/genres.py`)**: `classify_fetched_track` enforces top-down precedence (`reject` on artist mismatch, blocked non-electronic token incl. `ambient`/`downtempo`, `< min_year`, specific off-allowlist genre; `review` to `staged_review_tracks` on untrusted broad `"Dance"`/`"Electronic"` or missing genre/year with zero audio downloads). `is_trusted_seed_source` distinguishes explicit `TRUSTED_SEED_SOURCES` from `itunes-crawl` / `itunes-snowball` / unknown.
+- **Seed Queue & Comma Safety**: `SQLiteSeedRepository` preserves `'electronic'` and trusted sources on conflict, caps `general` priority at `0.55`, migrates `seed_artists.status` (`filtered_empty`, `review_only`), filters `trusted_only=True` & `exclude_malformed=True` before `LIMIT` on `pending`/`failed`, and exposes `POST /api/catalog/seeds/purge-malformed`. `JobManager` + `buildArtistFetchJobParams` default `electronic_only=True` and preserve comma group names (`"Earth, Wind & Fire"`).
+- **Index & Colab Backlog Gates**: `IndexCatalog.execute` and `export_upload_bundle_from_repo` (`POST /api/pilot/export`) accept optional `min_year`, `allowed_genres` (family-aware), `electronic_only`, and `allow_missing_genre` via `track_passes_backlog_gate`.

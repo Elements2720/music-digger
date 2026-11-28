@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { buildArtistFetchJobParams } from "./pipelineParams";
 import type {
   ArtistSummary,
   ArtistTracksResponse,
@@ -94,14 +95,13 @@ function ArtistModal({
     setFetchState("busy");
     setFetchMessage(null);
     try {
-      await api.startJob("fetch-artist", {
-        artist: summary.artist,
-        tracks_per_artist: 50,
-        auto_index: true,
-        discover_related: false,
-        related_limit: 10,
-        min_year: summary.year_min ?? undefined,
-      });
+      await api.startJob(
+        "fetch-artist",
+        buildArtistFetchJobParams({
+          artist: summary.artist,
+          minYear: summary.year_min ?? undefined,
+        }),
+      );
       setFetchState("done");
       setFetchMessage(`Fetch started for ${summary.artist} — follow it in Pipeline.`);
     } catch (err) {
@@ -495,15 +495,13 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
     setFetchBusy(true);
     setStatus(null);
     try {
-      await api.startJob("fetch-artist", {
-        artist: clean,
-        tracks_per_artist: 50,
-        auto_index: true,
-        discover_related: false,
-        related_limit: 10,
-        min_year: minYear ? Number(minYear) : undefined,
-        electronic_only: false,
-      });
+      await api.startJob(
+        "fetch-artist",
+        buildArtistFetchJobParams({
+          artist: clean,
+          minYear: minYear ? Number(minYear) : undefined,
+        }),
+      );
       setStatus(`Fetch started for “${clean}” — follow it in Pipeline.`);
       setFetchName("");
       setFetchOpen(false);

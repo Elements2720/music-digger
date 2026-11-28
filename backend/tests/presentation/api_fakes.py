@@ -732,6 +732,18 @@ class FakeSeedRepository:
         self.seeds = [s for s in self.seeds if s.name.lower() not in names_lower]
         return before - len(self.seeds)
 
+    async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
+        before = len(self.seeds)
+        self.seeds = [
+            s
+            for s in self.seeds
+            if not (
+                (status is None or s.status == status)
+                and any(ch in s.name for ch in ("(", ")", "[", "]"))
+            )
+        ]
+        return before - len(self.seeds)
+
     async def list_seeds(
         self,
         *,
@@ -809,6 +821,18 @@ class FakeSeedRepository:
                     not exclude_sources
                     or (s.source or "unknown") not in exclude_sources
                 )
+            )
+        ]
+        return before - len(self.seeds)
+
+    async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
+        before = len(self.seeds)
+        self.seeds = [
+            s
+            for s in self.seeds
+            if not (
+                (status is None or s.status == status)
+                and any(ch in s.name for ch in ("(", ")", "[", "]"))
             )
         ]
         return before - len(self.seeds)

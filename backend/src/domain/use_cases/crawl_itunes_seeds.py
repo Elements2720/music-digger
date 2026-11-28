@@ -1,9 +1,4 @@
-"""Use case: crawl iTunes catalog by techno subgenres, labels, and compilations.
-
-Discovers tracks and electronic seed artists for underground club keywords,
-enforcing the 18 requests/minute rate ceiling through the injected catalog
-provider.
-"""
+"""Use case: crawl iTunes catalog by techno subgenres, labels, and compilations."""
 
 from __future__ import annotations
 
@@ -11,10 +6,14 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from ..entities.track import SeedArtist
-from ..genres import track_matches_genre_guard, track_matches_year
+from ..entities.track import SeedArtist, Track
+from ..genres import classify_fetched_track
 from ..interfaces.catalog import ICatalogProvider
-from ..interfaces.repositories import ISeedRepository, ITrackRepository
+from ..interfaces.repositories import (
+    ISeedRepository,
+    IStagedReviewRepository,
+    ITrackRepository,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +50,7 @@ class CrawlITunesResult:
     tracks_found: int
     tracks_saved: int
     artists_discovered: int
+    tracks_staged: int = 0
 
 
 class CrawlITunesSeeds:
@@ -62,10 +62,12 @@ class CrawlITunesSeeds:
         catalog_provider: ICatalogProvider,
         track_repository: ITrackRepository,
         seed_repository: ISeedRepository,
+        staged_review_repository: IStagedReviewRepository | None = None,
     ) -> None:
         self._catalog_provider = catalog_provider
         self._track_repository = track_repository
         self._seed_repository = seed_repository
+        self._staged_review_repository = staged_review_repository
 
     async def execute(
         self,
@@ -76,14 +78,12 @@ class CrawlITunesSeeds:
         save_tracks: bool = True,
         priority_score: float = 0.85,
         min_year: int | None = None,
-        electronic_only: bool = False,
+        electronic_only: bool = True,
         allowed_genres: Sequence[str] | None = None,
+        strict_review_broad_electronic: bool = True,
         progress: Callable[[str, int, int, int], None] | None = None,
     ) -> CrawlITunesResult:
-        """Crawl iTunes by keyword/label/compilation.
-
-        Per-term errors are isolated so one failed term never aborts the run.
-        """
+        """Crawl iTunes by keyword/label/compilation."""
         if not 1 <= tracks_per_term <= 200:
             raise ValueError("tracks_per_term must be between 1 and 200")
         if not 0.0 <= priority_score <= 1.0:
@@ -110,6 +110,7 @@ class CrawlITunesSeeds:
         terms_failed = 0
         tracks_found = 0
         tracks_saved = 0
+        tracks_staged = 0
         seen_artists_overall: set[str] = set()
 
         total = len(terms_tuple)
@@ -124,28 +125,39 @@ class CrawlITunesSeeds:
                 term_tracks_found = len(tracks)
                 tracks_found += term_tracks_found
 
-                if min_year is not None or electronic_only or allowed_genres:
-                    filtered_tracks = [
-                        t
-                        for t in tracks
-                        if track_matches_year(t.release_year, min_year=min_year)
-                        and track_matches_genre_guard(
-                            t.genre,
-                            allowed_genres=allowed_genres or (),
-                            electronic_only=electronic_only,
-                        )
-                    ]
-                else:
-                    filtered_tracks = list(tracks)
+                accepted_tracks: list[Track] = []
+                review_items: list[tuple[Track, str, str | None]] = []
+                for t in tracks:
+                    disposition, reason = classify_fetched_track(
+                        t.artist,
+                        t.title,
+                        t.genre,
+                        t.release_year,
+                        query_artist=None,
+                        trusted_artist=False,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        allowed_genres=allowed_genres or (),
+                        strict_review_broad_electronic=strict_review_broad_electronic,
+                    )
+                    if disposition == "accept":
+                        accepted_tracks.append(t)
+                    elif disposition == "review":
+                        review_items.append((t, reason, None))
 
-                if save_tracks and filtered_tracks:
+                if review_items and self._staged_review_repository is not None:
+                    tracks_staged += await self._staged_review_repository.stage_tracks(
+                        review_items
+                    )
+
+                if save_tracks and accepted_tracks:
                     tracks_saved += await self._track_repository.upsert_many(
-                        filtered_tracks
+                        accepted_tracks
                     )
 
                 seen_in_term: set[str] = set()
                 artists_to_record: list[SeedArtist] = []
-                for track in filtered_tracks:
+                for track in accepted_tracks:
                     name = track.artist.strip()
                     key = name.casefold()
                     if not key or key in seen_in_term:
@@ -178,4 +190,5 @@ class CrawlITunesSeeds:
             tracks_found=tracks_found,
             tracks_saved=tracks_saved,
             artists_discovered=len(seen_artists_overall),
+            tracks_staged=tracks_staged,
         )

@@ -49,9 +49,18 @@ async def pilot_status(
 async def pilot_export_bundle(
     total_limit: int = Query(20_000, ge=1, le=50_000),
     batch_size: int = Query(1_000, ge=10, le=5_000),
+    min_year: int | None = Query(None, ge=1900, le=2100),
+    allowed_genres: str | None = Query(None),
+    electronic_only: bool = Query(False),
+    allow_missing_genre: bool = Query(True),
     container: Any = Depends(get_container),
 ) -> Response:
     """Export one zip bundle of validated JSONL manifests for Colab."""
+    genres_list = (
+        tuple(g.strip() for g in allowed_genres.split(",") if g.strip())
+        if allowed_genres
+        else ()
+    )
     try:
         result: Any = await Container.pilot_export_upload_bundle(
             container.track_repository,
@@ -59,6 +68,10 @@ async def pilot_export_bundle(
             batch_size=batch_size,
             manifest_ledger_path=_manifest_ledger_path(container),
             blacklist_repository=getattr(container, "blacklist_repository", None),
+            min_year=min_year,
+            allowed_genres=genres_list or None,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

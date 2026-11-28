@@ -291,7 +291,7 @@ async def test_blacklist_integration_blocks_seed_track_and_fetch_metadata(
         blacklist_repository=repository,
     )
 
-    result = await fetch_use_case.execute(artists_limit=10)
+    result = await fetch_use_case.execute(artists_limit=10, trusted_seeds_only=False)
     # Adam Beyer was skipped without an API call; Ben Klock was processed
     assert "Adam Beyer" not in calls
     assert "Ben Klock" in calls

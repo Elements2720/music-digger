@@ -41,6 +41,7 @@ from data.repositories.liked_artist_repository import SQLiteLikedArtistRepositor
 from data.repositories.planned_set_repository import SQLitePlannedSetRepository
 from data.repositories.seed_repository import SQLiteSeedRepository
 from data.repositories.set_repository import HybridSetRepository
+from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
 from data.repositories.track_repository import HybridTrackRepository
 from domain.use_cases import (
     AnalyzeDJSet,
@@ -457,6 +458,8 @@ class Container:
         self.liked_artist_repository = liked_artist_repository
         self.planned_set_repository = planned_set_repository
         self.seed_repository = seed_repository
+        staged_review_repository = SQLiteStagedReviewRepository(sqlite)
+        self.staged_review_repository = staged_review_repository
         self.track_repository = track_repository
         self.http_client = http_client
         self.itunes_provider = itunes_provider
@@ -478,12 +481,15 @@ class Container:
             catalog_provider=itunes_provider,
             track_repository=track_repository,
             seed_repository=seed_repository,
+            staged_review_repository=staged_review_repository,
         )
         self.fetch_catalog_metadata = FetchCatalogMetadata(
             seed_repository=seed_repository,
             catalog_provider=itunes_provider,
             track_repository=track_repository,
             blacklist_repository=blacklist_repository,
+            staged_review_repository=staged_review_repository,
+            collaborator_extractor=parse_collaborators,
         )
         self.index_catalog = IndexCatalog(
             track_repository=track_repository,
@@ -503,6 +509,7 @@ class Container:
             seed_discovery=deezer_crawler,
             index_catalog=self.index_catalog,
             blacklist_repository=blacklist_repository,
+            staged_review_repository=staged_review_repository,
         )
         self.manage_catalog = ManageCatalog(
             track_repository=track_repository,
@@ -759,6 +766,10 @@ class Container:
         max_failures: int = 3,
         manifest_ledger_path: Path | None = None,
         blacklist_repository: Any = None,
+        min_year: int | None = None,
+        allowed_genres: Any = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
     ) -> object:
         """Package eligible pending tracks from a repository into one Colab upload zip."""
         from data.colab_pilot.bundle import export_upload_bundle_from_repo
@@ -770,6 +781,10 @@ class Container:
             max_failures=max_failures,
             manifest_ledger_path=manifest_ledger_path,
             blacklist_repository=blacklist_repository,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
         )
 
     @staticmethod

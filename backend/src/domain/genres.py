@@ -529,3 +529,25 @@ def classify_fetched_track(
             return ("reject", "non_electronic_genre")
 
     return ("accept", "accepted")
+
+
+def track_passes_backlog_gate(
+    genre: str | None,
+    release_year: int | None,
+    *,
+    min_year: int | None = None,
+    allowed_genres: Sequence[str] = (),
+    electronic_only: bool = False,
+    allow_missing_genre: bool = True,
+) -> bool:
+    """Optional backlog gate shared by IndexCatalog and Colab upload export."""
+    if not track_matches_year(release_year, min_year=min_year):
+        return False
+    clean_genre = genre.strip() if genre and genre.strip() else None
+    if clean_genre is None:
+        return allow_missing_genre and not allowed_genres
+    return track_matches_genre_guard(
+        clean_genre,
+        allowed_genres=allowed_genres,
+        electronic_only=electronic_only,
+    )

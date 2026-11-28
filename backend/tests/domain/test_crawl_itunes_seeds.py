@@ -16,11 +16,20 @@ from domain.use_cases.crawl_itunes_seeds import (
 )
 
 
-def _make_track(track_id: str, *, title: str, artist: str) -> Track:
+def _make_track(
+    track_id: str,
+    *,
+    title: str,
+    artist: str,
+    genre: str | None = "Techno",
+    release_year: int | None = 2023,
+) -> Track:
     return Track(
         id=track_id,
         title=title,
         artist=artist,
+        genre=genre,
+        release_year=release_year,
         duration_seconds=300.0,
         preview_url="https://preview.test/track.m4a",
         source="itunes",
@@ -275,3 +284,61 @@ async def test_crawl_itunes_seeds_uses_default_terms_when_none() -> None:
     assert result.terms_processed == len(DEFAULT_TECHNO_TERMS)
     assert len(provider.calls) == len(DEFAULT_TECHNO_TERMS)
     assert provider.calls[0][0] == DEFAULT_TECHNO_TERMS[0]
+
+
+async def test_crawl_itunes_seeds_stages_broad_dance_without_track_or_seed_writes() -> None:
+    broad_dance = Track(
+        id="10",
+        title="Broad Club",
+        artist="Dance DJ",
+        genre="Dance",
+        release_year=2023,
+        preview_url="https://example.com/10.m4a",
+        source="itunes",
+        external_id="10",
+    )
+    missing_genre = Track(
+        id="11",
+        title="No Genre",
+        artist="Unknown DJ",
+        genre=None,
+        release_year=2023,
+        preview_url="https://example.com/11.m4a",
+        source="itunes",
+        external_id="11",
+    )
+    club_techno = Track(
+        id="12",
+        title="Warehouse",
+        artist="Techno DJ",
+        genre="Melodic Techno",
+        release_year=2023,
+        preview_url="https://example.com/12.m4a",
+        source="itunes",
+        external_id="12",
+    )
+    provider = FakeCatalogProvider({"Drumcode": [broad_dance, missing_genre, club_techno]})
+    track_repo = FakeTrackRepository()
+    seed_repo = FakeSeedRepository()
+
+    class FakeStagedRepo:
+        def __init__(self) -> None:
+            self.items: list[tuple[Track, str, str | None]] = []
+
+        async def stage_tracks(self, items: Sequence[tuple[Track, str, str | None]]) -> int:
+            self.items.extend(items)
+            return len(items)
+
+    staged = FakeStagedRepo()
+    use_case = CrawlITunesSeeds(
+        catalog_provider=provider,
+        track_repository=track_repo,
+        seed_repository=seed_repo,
+        staged_review_repository=staged,  # type: ignore[arg-type]
+    )
+    res = await use_case.execute(terms=["Drumcode"])
+    assert res.tracks_saved == 1
+    assert [t.id for t in track_repo.saved] == ["12"]
+    assert [s.name for s in seed_repo.discovered] == ["Techno DJ"]
+    assert [t.id for t, _, _ in staged.items] == ["10", "11"]
+    assert res.tracks_staged == 2

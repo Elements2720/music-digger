@@ -1210,3 +1210,29 @@ async def test_pcm_buffers_released_before_persistence() -> None:
     assert res.processed == 2
     assert len(buffer_refs) == 2
     assert saw_live_refs_in_persist == [0]
+
+
+async def test_index_catalog_backlog_gates_filter_year_and_genre_family() -> None:
+    tracks = [
+        replace(make_track(1), genre="Melodic Techno", release_year=2023),
+        replace(make_track(2), genre="Techno", release_year=1998),
+        replace(make_track(3), genre="Pop", release_year=2023),
+        replace(make_track(4), genre=None, release_year=2023),
+    ]
+    repo = FakeTrackRepository(tracks)
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res = await uc.execute(
+        min_year=2018,
+        allowed_genres=("Techno",),
+        electronic_only=True,
+        allow_missing_genre=False,
+    )
+    assert res.processed == 1
+    embedded = await repo.get_embedded_ids(["track-1", "track-2", "track-3", "track-4"])
+    assert embedded == {"track-1"}

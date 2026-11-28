@@ -1043,8 +1043,8 @@ def seed_itunes(
         help="Only keep tracks released in or after this year.",
     ),
     electronic_only: bool = typer.Option(
-        False,
-        "--electronic-only",
+        True,
+        "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
 ) -> None:
@@ -1133,8 +1133,8 @@ def fetch_metadata(
         help="Only keep tracks released in or after this year.",
     ),
     electronic_only: bool = typer.Option(
-        False,
-        "--electronic-only",
+        True,
+        "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
 ) -> None:
@@ -1220,8 +1220,8 @@ def fetch_artist(
         help="Only keep tracks released in or after this year.",
     ),
     electronic_only: bool = typer.Option(
-        False,
-        "--electronic-only",
+        True,
+        "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
 ) -> None:
@@ -1617,6 +1617,11 @@ def seeds_purge(
         "--category",
         help="Purge seeds matching category.",
     ),
+    malformed: bool = typer.Option(
+        False,
+        "--malformed",
+        help="Purge only malformed bracketed seed names.",
+    ),
     force: bool = typer.Option(
         False,
         "--force",
@@ -1629,14 +1634,19 @@ def seeds_purge(
         async with Container() as container:
             assert container.seed_repository is not None
             if not force:
-                prompt_msg = f"Purge seeds (status={status}, source={source}, category={category})?"
+                prompt_msg = f"Purge seeds (status={status}, source={source}, category={category}, malformed={malformed})?"
                 if not typer.confirm(prompt_msg):
                     raise typer.Abort()
-            purged = await container.seed_repository.purge_seeds(
-                status=status,
-                source=source,
-                category=category,
-            )
+            if malformed:
+                purged = await container.seed_repository.purge_malformed_seeds(
+                    status=status or "pending"
+                )
+            else:
+                purged = await container.seed_repository.purge_seeds(
+                    status=status or "pending",
+                    source=source,
+                    category=category,
+                )
             console.print(f"[green]Purged {purged} seed(s).[/]")
 
     _run(run())

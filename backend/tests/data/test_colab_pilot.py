@@ -1667,3 +1667,54 @@ async def test_import_stalled_batch_sampling_blocked_artist_and_mismatched_uploa
         await vectors_m.close()
         await sqlite_m.close()
 
+
+async def test_colab_export_backlog_gates_filter_year_and_genre_family(tmp_path) -> None:
+    sqlite_c = SQLiteClient(tmp_path / "gate.db")
+    vectors_c = LanceDBClient(tmp_path / "gate_lance", auto_index_on_upsert=False)
+    await sqlite_c.connect()
+    await vectors_c.connect()
+    try:
+        repo_c = HybridTrackRepository(sqlite_c, vectors_c)
+        await repo_c.upsert_many(
+            [
+                Track(
+                    id="g_ok",
+                    title="Melodic",
+                    artist="A",
+                    genre="Melodic Techno",
+                    release_year=2023,
+                    preview_url="https://example.com/1.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="g_old",
+                    title="Old",
+                    artist="B",
+                    genre="Techno",
+                    release_year=1997,
+                    preview_url="https://example.com/2.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="g_pop",
+                    title="Pop",
+                    artist="C",
+                    genre="Pop",
+                    release_year=2023,
+                    preview_url="https://example.com/3.m4a",
+                    source="itunes",
+                ),
+            ]
+        )
+        res = await export_upload_bundle_from_repo(
+            repo_c,
+            min_year=2018,
+            allowed_genres=("Techno",),
+            electronic_only=True,
+            allow_missing_genre=False,
+        )
+        assert res.total_selected == 1
+    finally:
+        await vectors_c.close()
+        await sqlite_c.close()
+

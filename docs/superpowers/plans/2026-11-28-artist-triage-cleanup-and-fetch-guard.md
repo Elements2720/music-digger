@@ -51,7 +51,7 @@
     5. `not trusted_artist` + `strict_review_broad_electronic=True` with missing `release_year` (`min_year` set), missing `genre`, OR broad-only `"Dance"`/`"Electronic"` (even when `allowed_genres=("Techno",)`!) -> **`review`**
     6. Trusted artist (with `electronic_only=True, allowed_genres=()`) or explicit `strict_review_broad_electronic=False` `"all genres"` / relaxed mode -> `accept` (or `reject` only if `allowed_genres` non-empty and unfulfilled).
 
-- [ ] **Step 1: Write failing tests in `backend/tests/domain/test_genres.py`**
+- [x] **Step 1: Write failing tests in `backend/tests/domain/test_genres.py`**
   - Verify existing `"Ambient"` / `"Downtempo Chill"` rejection under `electronic_only=True` stays intact while `allowed_genres=("Ambient",)` stays allowed.
   - Verify `genre_matches_token_or_family("Melodic Techno", ("Techno",))` is `True` and `"Dance"` is `False`.
   - Verify `is_trusted_seed_source`: `"itunes-crawl"`, `"itunes-snowball"`, `"unknown"`, and `"random-unlisted"` -> `False`; `"user"`, `"liked-artist"`, `"llm"`, `"deezer"` -> `True`.
@@ -64,13 +64,13 @@
     - Relaxed opt-out: untrusted + `"Dance"` with `strict_review_broad_electronic=False, electronic_only=True` -> `"accept"`; `"all genres"` (`electronic_only=False, allowed_genres=(), strict_review_broad_electronic=False`) accepts `"Pop"` when year passes.
     - Group identity: `"Above & Beyond"`, `"Earth, Wind & Fire"` -> `True`; `"Colton Dixon"` for `"Time"` -> `False`.
 
-- [ ] **Step 2: Run domain tests to confirm FAIL**
+- [x] **Step 2: Run domain tests to confirm FAIL**
   Run: `cd backend && uv run pytest tests/domain/test_genres.py -v`
 
-- [ ] **Step 3: Implement in `backend/src/domain/genres.py` and verify AST purity**
+- [x] **Step 3: Implement in `backend/src/domain/genres.py` and verify AST purity**
   Run: `cd backend && uv run pytest tests/domain/test_genres.py tests/domain/test_domain_purity.py -v`
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   `git commit -m "feat(domain): unify fetch precedence, trust classification, genre families, and group-safe matching"`
 
 ---
@@ -99,13 +99,13 @@
   - `SQLiteStagedReviewRepository.approve_tracks(track_ids, *, blacklist_repo, track_repo, seed_repo, promote_seed=True)`: acquires fresh blacklist keys (`blacklist_repo.get_blocked_artist_keys()` / `get_blocked_track_keys()`), skips already-removed/approved rows idempotently, skips tracks blocked by blacklist (reporting `skipped_blacklisted`), saves non-blocked tracks cleanly, deletes processed rows from `staged_review_tracks` (never downloading previews automatically).
   - `dismiss_tracks(track_ids, *, blacklist_artist=False, blacklist_repo, track_repo, liked_repo, reason=None)`: idempotent removal with normalized-key collision check (`withheld` count if surviving/liked artist shares key).
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `test_artist_parser.py`, `test_itunes_provider.py` (0 seed writes across all read methods), `test_sqlite_client.py` (pre-existing `seed_artists` table migrates cleanly to accept `'filtered_empty'` and `'review_only'`), `test_sqlite_seed_repository.py` (`itunes-crawl` & `itunes-snowball` skipped under `trusted_only=True` before `LIMIT` for `"pending"` and `"failed"`), `test_staged_review_repository.py` (stage/list, idempotent double-approve, blacklist re-check skips track blacklisted after staging).
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement parser, side-effect-free `ITunesProvider`, `seed_artists` migration & trust SQL, and `SQLiteStagedReviewRepository`**
-- [ ] **Step 4: Run tests & domain purity**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement parser, side-effect-free `ITunesProvider`, `seed_artists` migration & trust SQL, and `SQLiteStagedReviewRepository`**
+- [x] **Step 4: Run tests & domain purity**
   Run: `cd backend && uv run pytest tests/domain/test_domain_purity.py tests/domain/test_interfaces.py tests/data/test_artist_parser.py tests/data/test_itunes_provider.py tests/data/test_sqlite_seed_repository.py tests/data/test_staged_review_repository.py tests/data/test_sqlite_client.py -v`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "fix(crawler): make provider reads side-effect-free, migrate seed statuses, and add staged review repo"`
 
 ---
@@ -128,15 +128,15 @@
   - Support optional `artists: list[str] | None = None` in `JobRequest.params` (and treat CLI single `artist` arg verbatim). When `artists` list is provided, iterate `[a.strip() for a in artists if a.strip()]` WITHOUT `.split(",")`! When only string `artist` is given from a single-artist action or exact match in repository, preserve commas intact (`"Earth, Wind & Fire"` reaches `FetchArtistTracks.execute("Earth, Wind & Fire")` unsplit!).
 - **Safe Distinct `POST /api/catalog/seeds/purge-malformed`:** Deletes ONLY malformed pending/filtered seeds; never aliases `/api/catalog/seeds/purge`.
 
-- [ ] **Step 1: Write failing acceptance tests**
+- [x] **Step 1: Write failing acceptance tests**
   - `test_crawl_itunes_seeds.py` + `test_use_cases.py`: broad `"Dance"` / missing-tag hit from keyword crawl (`itunes-crawl`) is staged to `staged_review_tracks` with 0 `tracks` writes, 0 `seed_artists` writes, and 0 audio writes — and remains un-leaked across a subsequent `FetchCatalogMetadata` run (both with `trusted_seeds_only=True` and `trusted_seeds_only=False`)! Also test `filtered_empty` & `review_only` seed transitions.
   - `test_api_routes.py`: test `JobManager._run_fetch_artist` / `fetch-artist` job preserves `"Earth, Wind & Fire"` verbatim without splitting on `,`; test `POST /api/catalog/seeds/purge-malformed` (and verify missing route on simulated old server gives `404` with 0 seed deletions).
-- [ ] **Step 2: Run failing tests**
-- [ ] **Step 3: Implement use cases, comma-safe `JobManager`, distinct `/purge-malformed`, CLI & `pipelineParams.ts`**
-- [ ] **Step 4: Run backend & frontend param tests**
+- [x] **Step 2: Run failing tests**
+- [x] **Step 3: Implement use cases, comma-safe `JobManager`, distinct `/purge-malformed`, CLI & `pipelineParams.ts`**
+- [x] **Step 4: Run backend & frontend param tests**
   Run: `cd backend && uv run pytest tests/domain/ tests/presentation/ -v`
   Run: `cd frontend && npm run build && node --experimental-strip-types --test tests/pipelineParams.test.ts`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "fix(fetch): enforce unified disposition, untrusted crawl isolation, comma-safe jobs, and distinct purge-malformed"`
 
 ---
@@ -150,13 +150,13 @@
 - Modify: `backend/tests/domain/test_index_catalog.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/data/test_colab_pilot.py`, `backend/tests/presentation/test_api_routes.py`, `frontend/tests/pipelineParams.test.ts`
 - Sync docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `docs/features/streaming-index-pipeline.md` (mark Phase A shipped; keep Phase B–D explicitly pending!).
 
-- [ ] **Step 1: Write failing tests for `min_year`, `allowed_genres` (genre-family), `electronic_only`, `allow_missing_genre` on `IndexCatalog` & `export_upload_bundle_from_repo`**
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement backlog gates across domain, repo, bundle, API, CLI & Pipeline controls**
-- [ ] **Step 4: Run tests + update Phase A docs**
+- [x] **Step 1: Write failing tests for `min_year`, `allowed_genres` (genre-family), `electronic_only`, `allow_missing_genre` on `IndexCatalog` & `export_upload_bundle_from_repo`**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement backlog gates across domain, repo, bundle, API, CLI & Pipeline controls**
+- [x] **Step 4: Run tests + update Phase A docs**
   Run: `cd backend && uv run pytest -q && uv run pytest tests/domain/test_domain_purity.py -q`
   Run: `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "feat(backlog): gate IndexCatalog and Colab export by year and genre family + sync Phase A docs"`
 
 ---

@@ -17,6 +17,7 @@ from typing import Any
 
 from domain._validation import normalize_artist_key, normalize_track_key
 from domain.entities.track import Track
+from domain.genres import track_passes_backlog_gate
 from domain.interfaces.repositories import IBlacklistRepository, ITrackRepository
 
 from .disk_io import DiskWriteMonitor
@@ -279,6 +280,10 @@ async def export_upload_bundle_from_repo(
     max_failures: int = 3,
     manifest_ledger_path: Path | None = None,
     blacklist_repository: IBlacklistRepository | None = None,
+    min_year: int | None = None,
+    allowed_genres: Sequence[str] | None = None,
+    electronic_only: bool = False,
+    allow_missing_genre: bool = True,
 ) -> UploadBundleResult:
     """Package up to ``total_limit`` pending public-HTTPS tracks into one upload zip.
 
@@ -314,6 +319,20 @@ async def export_upload_bundle_from_repo(
             if track.source == "local" or (track.local_path and track.local_path.strip()):
                 continue
             if _is_track_blocked(track, blocked_artists, blocked_tracks):
+                continue
+            if (
+                min_year is not None
+                or allowed_genres
+                or electronic_only
+                or not allow_missing_genre
+            ) and not track_passes_backlog_gate(
+                track.genre,
+                track.release_year,
+                min_year=min_year,
+                allowed_genres=allowed_genres or (),
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            ):
                 continue
             url = (track.preview_url or "").strip()
             if not is_public_https_preview_url(url):
