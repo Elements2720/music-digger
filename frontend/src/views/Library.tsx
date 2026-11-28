@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   CheckSquare,
@@ -304,6 +304,7 @@ function ArtistsHub({
   const [sort, setSort] = useState("tracks_desc");
   const [tasteMode, setTasteMode] = useState<"both" | "local" | "liked">("both");
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const selectedArtists = useMemo(() => [...checked], [checked]);
   const [similar, setSimilar] = useState<SimilarArtistsResponse | null>(null);
   const [similarOpen, setSimilarOpen] = useState(false);
   const [fetchOpen, setFetchOpen] = useState(false);
@@ -1172,7 +1173,7 @@ function ArtistsHub({
       )}
       {selectionCleanupOpen && checked.size > 0 ? (
         <ArtistCleanupPanel
-          explicitArtists={[...checked]}
+          explicitArtists={selectedArtists}
           onCancelSelection={() => setSelectionCleanupOpen(false)}
           onExecuted={() => {
             setSelectionCleanupOpen(false);

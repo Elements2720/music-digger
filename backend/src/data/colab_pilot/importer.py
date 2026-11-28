@@ -189,8 +189,7 @@ async def import_results_to_catalog(
                 newly_committed += await repo.upsert_many(chunk)
 
             if newly_committed > 0:
-                await repo.ensure_index_up_to_date(wait=True)
-            await repo.ensure_vector_index(wait=False)
+                await repo.ensure_vector_index(wait=False)
 
         embedded_after = await repo.count_embedded()
         actual_mb_per_1k = (

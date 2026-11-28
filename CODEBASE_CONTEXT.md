@@ -120,7 +120,7 @@ Run from `backend/` via `uv run dig <command>`:
 - **Seeding & Ingestion**: `seed-crawl` (`--use-local-seeds`, `--use-liked-seeds`, `--electronic-limit`, `--general-limit`), `seed-llm`, `seed-itunes` (`--min-year`, `--electronic-only`), `fetch-metadata`, `fetch-artist` (`--index-now`), `import-local`
 - **Indexing & Maintenance**: `index` (`--track-batch-size`, `--batch-size`, `--workers`, `--download-concurrency`, `--turbo`, `--retry-failed`, `--reindex`), `repair-features` (`--apply`, `--batch-size`, `--storage-dir`), `reset-embeddings`
 - **Search, Sets & Downloads**: `dig` (`--limit`, `--bpm-tolerance`, `--harmonic`), `list-tracks`, `analyze-set` (`--shazam-probes 1..5`), `show-set`, `list-sets`, `mark-heard`, `download`
-- **Curation**: `delete-track`, `delete-artist`, `cleanup-retry <run_id>`, `blacklist-list`, `blacklist-remove`, `like-artist`, `unlike-artist`, `liked-artists`, `seeds-list`, `seeds-purge`
+- **Curation**: `delete-track`, `delete-artist`, `cleanup-preview`, `cleanup-confirm <preview_id> <preview_digest>`, `cleanup-retry <run_id>`, `blacklist-list`, `blacklist-remove`, `like-artist`, `unlike-artist`, `liked-artists`, `seeds-list`, `seeds-purge`
 - **Colab Pilot (`dig pilot`)**: `export`, `export-batches`, `export-failed`, `clone-snapshot`, `verify-search`, `import`, `discard`, `record-timings`, `compare` (`storage_guard.py` blocks mutation of live `storage/`)
 
 ---

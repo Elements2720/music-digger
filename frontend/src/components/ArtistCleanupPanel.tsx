@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import type {
@@ -72,6 +72,15 @@ export function ArtistCleanupPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const [selectionFilter, setSelectionFilter] = useState("");
+  const [selectionPage, setSelectionPage] = useState(0);
+
+  const explicitSelectionKey = useMemo(
+    () => (explicitArtists ? [...explicitArtists].sort().join("\x1f") : ""),
+    [explicitArtists],
+  );
+  const prevSelectionKeyRef = useRef<string>(explicitSelectionKey);
+  const previewSeqRef = useRef(0);
 
   const loadLatestRun = useCallback(() => {
     api
@@ -85,10 +94,13 @@ export function ArtistCleanupPanel({
   }, [loadLatestRun]);
 
   useEffect(() => {
+    if (prevSelectionKeyRef.current === explicitSelectionKey) return;
+    prevSelectionKeyRef.current = explicitSelectionKey;
     setExcludedArtists([]);
     setPreview(null);
     setPreviewKey(null);
-  }, [explicitArtists]);
+    setSelectionPage(0);
+  }, [explicitSelectionKey]);
 
   const currentPayload = useMemo<BulkCleanupPreviewPayload>(() => {
     const parsedTaste = maxTaste.trim() === "" ? null : Number(maxTaste);
@@ -157,6 +169,7 @@ export function ArtistCleanupPanel({
 
   const runPreview = useCallback(
     async (overrideExcluded?: string[]) => {
+      const reqSeq = ++previewSeqRef.current;
       setBusy(true);
       setError(null);
       setStatus(null);
@@ -166,12 +179,16 @@ export function ArtistCleanupPanel({
           : currentPayload;
       try {
         const res = await api.bulkCleanupPreview(payload);
+        if (reqSeq !== previewSeqRef.current) return;
         setPreview(res);
         setPreviewKey(JSON.stringify(payload));
       } catch (err) {
+        if (reqSeq !== previewSeqRef.current) return;
         if (err instanceof Error) setError(err.message);
       } finally {
-        setBusy(false);
+        if (reqSeq === previewSeqRef.current) {
+          setBusy(false);
+        }
       }
     },
     [currentPayload],
@@ -179,10 +196,10 @@ export function ArtistCleanupPanel({
 
   useEffect(() => {
     if (isSelection && explicitArtists && explicitArtists.length > 0) {
-      void runPreview([]);
+      void runPreview(excludedArtists);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [explicitArtists, isSelection]);
+  }, [explicitSelectionKey, isSelection]);
 
   const keepArtist = (artistName: string) => {
     if (excludedArtists.includes(artistName)) return;
@@ -606,6 +623,90 @@ export function ArtistCleanupPanel({
               ))}
             </ul>
           )}
+          {isSelection &&
+          explicitArtists &&
+          explicitArtists.length > (preview.sample_artists?.length ?? 0) ? (
+            <div className="border-t border-line px-3 py-2 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[10px] uppercase text-ink-dim">
+                  Browse full selection ({explicitArtists.length} selected)
+                </span>
+                <input
+                  type="text"
+                  value={selectionFilter}
+                  onChange={(e) => {
+                    setSelectionFilter(e.target.value);
+                    setSelectionPage(0);
+                  }}
+                  placeholder="Filter selected artists…"
+                  className="input !h-7 w-56 text-xs"
+                />
+              </div>
+              {(() => {
+                const excludedSet = new Set(excludedArtists);
+                const q = selectionFilter.trim().toLowerCase();
+                const remaining = explicitArtists.filter(
+                  (name) =>
+                    !excludedSet.has(name) &&
+                    (!q || name.toLowerCase().includes(q)),
+                );
+                const pageSize = 25;
+                const totalPages = Math.max(1, Math.ceil(remaining.length / pageSize));
+                const safePage = Math.min(selectionPage, totalPages - 1);
+                const slice = remaining.slice(
+                  safePage * pageSize,
+                  (safePage + 1) * pageSize,
+                );
+                return (
+                  <>
+                    <ul className="divide-y divide-line border border-line">
+                      {slice.map((name) => (
+                        <li key={name} className="flex items-center gap-3 px-2.5 py-1.5">
+                          <span className="min-w-0 flex-1 truncate text-xs text-heading">
+                            {name}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost !min-h-0 px-2 py-0.5 font-mono text-[10px]"
+                            onClick={() => keepArtist(name)}
+                          >
+                            <ShieldCheck size={11} /> KEEP
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    {totalPages > 1 ? (
+                      <div className="flex items-center justify-between font-mono text-[10px] text-ink-dim">
+                        <span>
+                          Page {safePage + 1} / {totalPages}
+                        </span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            className="btn btn-ghost !min-h-0 px-2 py-0.5"
+                            disabled={safePage <= 0}
+                            onClick={() => setSelectionPage((p) => Math.max(0, p - 1))}
+                          >
+                            PREV
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost !min-h-0 px-2 py-0.5"
+                            disabled={safePage >= totalPages - 1}
+                            onClick={() =>
+                              setSelectionPage((p) => Math.min(totalPages - 1, p + 1))
+                            }
+                          >
+                            NEXT
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                );
+              })()}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

@@ -430,18 +430,22 @@ def repair_features(
     console.print(f"[dim]LanceDB:[/] {settings.lancedb_path}", soft_wrap=True)
 
     async def run() -> None:
-        if apply:
-            async with Container(settings) as container:
-                assert container.catalog_write_lock is not None
-                async with container.catalog_write_lock.acquire("repair_features"):
-                    result = await container.track_repository.repair_missing_audio_features(
+        async with Container.open_track_repository(
+            settings, read_only=not apply
+        ) as track_repository:
+            if apply:
+                from data.repositories.write_lock import CrossProcessCatalogWriteLock
+
+                lock = CrossProcessCatalogWriteLock(
+                    track_repository._sqlite,  # type: ignore[attr-defined]
+                    settings.storage_dir / "catalog.write.lock",
+                )
+                async with lock.acquire("repair_features"):
+                    result = await track_repository.repair_missing_audio_features(
                         apply=True,
                         batch_size=batch_size,
                     )
-        else:
-            async with Container.open_track_repository(
-                settings, read_only=True
-            ) as track_repository:
+            else:
                 result = await track_repository.repair_missing_audio_features(
                     apply=False,
                     batch_size=batch_size,

@@ -1596,6 +1596,7 @@ def make_container(
             artists_deleted_delta,
             artists_blacklisted_delta,
             blocks_withheld_delta,
+            seeds_removed_delta=0,
         ):
             from dataclasses import replace
 
@@ -1607,6 +1608,7 @@ def make_container(
                 artists_blacklisted_count=rec.artists_blacklisted_count
                 + artists_blacklisted_delta,
                 blocks_withheld_count=rec.blocks_withheld_count + blocks_withheld_delta,
+                seeds_removed_count=rec.seeds_removed_count + seeds_removed_delta,
             )
 
         async def mark_completed(self, run_id):
