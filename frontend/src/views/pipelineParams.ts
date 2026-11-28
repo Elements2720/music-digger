@@ -72,6 +72,9 @@ export const JOBS: JobSpec[] = [
         type: "checkbox",
         default_: false,
       },
+      { key: "min_year", label: "MINIMUM RELEASE YEAR", type: "number", default_: "", min: 1900, max: 2100 },
+      { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: false },
+      { key: "allow_missing_genre", label: "ALLOW MISSING GENRE", type: "checkbox", default_: true },
     ],
   },
   {
@@ -201,7 +204,7 @@ export const JOBS: JobSpec[] = [
         max: 200,
       },
       { key: "min_year", label: "MINIMUM RELEASE YEAR", type: "number", default_: "", min: 1900, max: 2100 },
-      { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: false },
+      { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: true },
       { key: "retry_failed", label: "RETRY SEEDS MARKED FAILED", type: "checkbox", default_: false },
     ],
   },
@@ -227,7 +230,7 @@ export const JOBS: JobSpec[] = [
         max: 200,
       },
       { key: "min_year", label: "MINIMUM RELEASE YEAR", type: "number", default_: "", min: 1900, max: 2100 },
-      { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: false },
+      { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: true },
       {
         key: "auto_index",
         label: "AUTO-INDEX EMBEDDINGS IMMEDIATELY",
@@ -354,4 +357,28 @@ export function buildJobParams(
     }
   }
   return params;
+}
+
+export function buildArtistFetchJobParams(opts: {
+  artist: string;
+  tracksPerArtist?: number;
+  minYear?: number;
+  electronicOnly?: boolean;
+  autoIndex?: boolean;
+  discoverRelated?: boolean;
+  relatedLimit?: number;
+}): Record<string, unknown> {
+  const clean = opts.artist.trim();
+  const payload: Record<string, unknown> = {
+    artists: clean ? [clean] : [],
+    tracks_per_artist: opts.tracksPerArtist ?? 50,
+    auto_index: opts.autoIndex ?? true,
+    discover_related: opts.discoverRelated ?? false,
+    related_limit: opts.relatedLimit ?? 10,
+    electronic_only: opts.electronicOnly ?? true,
+  };
+  if (opts.minYear !== undefined && Number.isFinite(opts.minYear)) {
+    payload.min_year = opts.minYear;
+  }
+  return payload;
 }

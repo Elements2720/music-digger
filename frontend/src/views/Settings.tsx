@@ -10,12 +10,14 @@ import {
   Upload,
 } from "lucide-react";
 import {
+  ARTISTS_PER_PAGE_OPTIONS,
   PROFILE_LIMITS,
   useActiveProfile,
   useSettingsStore,
 } from "../stores/settingsStore";
 import type {
   AccentTheme,
+  ArtistsPerPage,
   HarmonicMode,
   RowDensity,
   TasteMode,
@@ -650,6 +652,20 @@ export function SettingsView() {
                 { value: "roomy", label: "Roomy" },
               ]}
               onChange={(v) => settings.update({ rowDensity: v })}
+            />
+          </Field>
+          <Field
+            label="Artists per page"
+            hint="Number of artists loaded per page in the Library Artists Hub."
+          >
+            <Chips<ArtistsPerPage>
+              label="Artists per page"
+              value={settings.artistsPerPage}
+              options={ARTISTS_PER_PAGE_OPTIONS.map((n: ArtistsPerPage) => ({
+                value: n,
+                label: String(n),
+              }))}
+              onChange={(v) => settings.update({ artistsPerPage: v })}
             />
           </Field>
           <Field label="Open Set Crate on load" hint="Keep the crate drawer ready while digging.">

@@ -183,8 +183,6 @@ class ITunesProvider(ICatalogProvider):
             if candidate.external_id == provider_track_id:
                 track = candidate
                 break
-        if track is not None:
-            await self._discover_from_tracks((track,), seed_name=None)
         self._cache_set(self._lookup_cache, cache_key, track)
         return track
 
@@ -283,7 +281,6 @@ class ITunesProvider(ICatalogProvider):
                             raw_results.append(item)
 
         tracks = self._filter_and_dedup(raw_results)
-        await self._discover_from_tracks(tracks, seed_name=None)
         return tuple(tracks[:limit])
 
     async def fetch_preview(self, track: Track) -> bytes | None:
@@ -320,7 +317,6 @@ class ITunesProvider(ICatalogProvider):
             },
         )
         tracks = self._filter_and_dedup(payload.get("results", []))
-        await self._discover_from_tracks(tracks, seed_name=query)
         result = tuple(tracks)
         self._cache_set(self._search_cache, cache_key, result)
         return result

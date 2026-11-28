@@ -17,7 +17,15 @@ from typing import Any
 
 from domain._validation import normalize_artist_key, normalize_track_key
 from domain.entities.track import Track
-from domain.interfaces.repositories import IBlacklistRepository, ITrackRepository
+from domain.genres import track_passes_backlog_gate
+from domain.interfaces.repositories import (
+    AmbiguousExportAttributionError,
+    ColabExportSummary,
+    ColabProtectionUnavailableError,
+    IBlacklistRepository,
+    IColabWorkTracker,
+    ITrackRepository,
+)
 
 from .disk_io import DiskWriteMonitor
 from .manifest import is_public_https_preview_url, read_manifest_bytes
@@ -84,6 +92,11 @@ class UploadBundleResult:
     batch_count: int
     skipped_non_public_url: int
     batches: tuple[UploadBundleBatch, ...]
+    export_id: str = ""
+
+    @property
+    def batch_shas(self) -> tuple[str, ...]:
+        return tuple(b.manifest_sha256 for b in self.batches)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,20 +168,36 @@ def _encode_manifest_jsonl(rows: Sequence[tuple[str, str]]) -> tuple[bytes, str]
 
 def _load_manifest_ledger(
     ledger_path: Path | None,
+    *,
+    strict: bool = False,
 ) -> tuple[dict[str, _LedgerManifestEntry], dict[str, _ExportGroupInfo]]:
     if ledger_path is None or not ledger_path.is_file():
         return {}, {}
     try:
         raw = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ColabProtectionUnavailableError(
+                f"Corrupt Colab manifest ledger at {ledger_path}: {exc}"
+            ) from exc
         return {}, {}
     if not isinstance(raw, dict):
+        if strict:
+            raise ColabProtectionUnavailableError(
+                f"Invalid Colab manifest ledger root at {ledger_path}"
+            )
         return {}, {}
 
     manifests: dict[str, _LedgerManifestEntry] = {}
     exports: dict[str, _ExportGroupInfo] = {}
 
-    if raw.get("version") == 2 and isinstance(raw.get("manifests"), dict):
+    if raw.get("version") == 2:
+        if not isinstance(raw.get("manifests"), dict):
+            if strict:
+                raise ColabProtectionUnavailableError(
+                    "Colab manifest ledger v2 is missing 'manifests' map."
+                )
+            return manifests, exports
         for sha, entry in raw["manifests"].items():
             if not isinstance(sha, str) or not isinstance(entry, dict):
                 continue
@@ -187,11 +216,20 @@ def _load_manifest_ledger(
                 shas = exp_obj.get("batch_shas")
                 if not isinstance(shas, list):
                     continue
+                try:
+                    total_sel = int(exp_obj.get("total_selected", 0) or 0)
+                    up_bytes = max(0, int(exp_obj.get("upload_bytes", 0) or 0))
+                except (TypeError, ValueError) as exc:
+                    if strict:
+                        raise ColabProtectionUnavailableError(
+                            f"Colab manifest ledger export {exp_id!r} has invalid numeric field."
+                        ) from exc
+                    continue
                 exports[exp_id] = _ExportGroupInfo(
                     export_id=exp_id,
-                    total_selected=int(exp_obj.get("total_selected", 0) or 0),
+                    total_selected=total_sel,
                     batch_shas=tuple(str(s) for s in shas),
-                    upload_bytes=max(0, int(exp_obj.get("upload_bytes", 0) or 0)),
+                    upload_bytes=up_bytes,
                 )
         return manifests, exports
 
@@ -238,10 +276,570 @@ def _save_manifest_ledger(
         },
     }
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    ledger_path.write_text(
+    tmp_path = ledger_path.with_suffix(".json.tmp")
+    tmp_path.write_text(
         json.dumps(serialized, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
     )
+    import os
+
+    os.replace(tmp_path, ledger_path)
+
+
+class ColabExportLedgerStore(IColabWorkTracker):
+    """SQLite-authoritative Colab export lifecycle tracker with fail-closed legacy migration."""
+
+    def __init__(
+        self,
+        sqlite: Any,
+        ledger_path: Path | None = None,
+    ) -> None:
+        self._sqlite = sqlite
+        self._ledger_path = ledger_path
+
+    async def ensure_legacy_migrated(self) -> None:
+        if self._ledger_path is None or not self._ledger_path.is_file():
+            return
+        migrated_row = await self._sqlite.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'colab_ledger_migrated'"
+        )
+        if migrated_row is not None:
+            return
+        # Validate JSON strictly BEFORE trusting protection state whenever ledger exists
+        manifests, exports = _load_manifest_ledger(self._ledger_path, strict=True)
+
+        async with self._sqlite.transaction() as conn:
+            assigned_shas: set[str] = set()
+            for exp_id, g in exports.items():
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO colab_exports (
+                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format
+                    )
+                    VALUES (?, 'legacy_unattributed', ?, ?, ?, 'v2_legacy')
+                    """,
+                    (exp_id, g.total_selected, g.upload_bytes, json.dumps(list(g.batch_shas))),
+                )
+                for idx, bsha in enumerate(g.batch_shas, start=1):
+                    assigned_shas.add(bsha)
+                    entry = manifests.get(bsha)
+                    tids = entry.track_ids if entry else []
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO colab_export_batches (
+                            export_id, batch_index, manifest_sha256, track_count
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (exp_id, idx, bsha, len(tids)),
+                    )
+                    for tid in tids:
+                        await conn.execute(
+                            """
+                            INSERT OR IGNORE INTO colab_export_tracks (
+                                export_id, manifest_sha256, track_id, outcome
+                            )
+                            VALUES (?, ?, ?, 'pending')
+                            """,
+                            (exp_id, bsha, tid),
+                        )
+
+            for sha, entry in manifests.items():
+                if sha in assigned_shas and entry.export_id in exports:
+                    continue
+                synth_id = entry.export_id or f"legacy_manifest_{sha}"
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO colab_exports (
+                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format
+                    )
+                    VALUES (?, 'legacy_unattributed', ?, 0, ?, 'v1_legacy')
+                    """,
+                    (synth_id, len(entry.track_ids), json.dumps([sha])),
+                )
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO colab_export_batches (
+                        export_id, batch_index, manifest_sha256, track_count
+                    )
+                    VALUES (?, 1, ?, ?)
+                    """,
+                    (synth_id, sha, len(entry.track_ids)),
+                )
+                for tid in entry.track_ids:
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO colab_export_tracks (
+                            export_id, manifest_sha256, track_id, outcome
+                        )
+                        VALUES (?, ?, ?, 'pending')
+                        """,
+                        (synth_id, sha, tid),
+                    )
+            await conn.execute(
+                """
+                INSERT INTO cache_revisions (scope, revision) VALUES ('colab_ledger_migrated', 1)
+                ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+                """
+            )
+
+    async def record_export(
+        self,
+        *,
+        export_id: str,
+        batches: Sequence[UploadBundleBatch],
+        ledger_entries: Sequence[tuple[str, list[str]]],
+        total_selected: int,
+        upload_bytes: int,
+    ) -> None:
+        await self.ensure_legacy_migrated()
+        shas = [b.manifest_sha256 for b in batches]
+        async with self._sqlite.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO colab_exports (
+                    export_id, status, total_selected, upload_bytes, batch_shas_json, source_format
+                )
+                VALUES (?, 'active', ?, ?, ?, 'v2_zip')
+                ON CONFLICT(export_id) DO UPDATE SET
+                    total_selected = excluded.total_selected,
+                    upload_bytes = excluded.upload_bytes,
+                    batch_shas_json = excluded.batch_shas_json,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (export_id, total_selected, upload_bytes, json.dumps(shas)),
+            )
+            for b, (sha, tids) in zip(batches, ledger_entries, strict=True):
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO colab_export_batches (
+                        export_id, batch_index, manifest_sha256, track_count
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (export_id, b.batch_index, sha, len(tids)),
+                )
+                for tid in tids:
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO colab_export_tracks (
+                            export_id, manifest_sha256, track_id, outcome
+                        )
+                        VALUES (?, ?, ?, 'pending')
+                        """,
+                        (export_id, sha, tid),
+                    )
+            await conn.execute(
+                """
+                INSERT INTO cache_revisions (scope, revision) VALUES ('colab_exports', 1)
+                ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+                """
+            )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO cache_revisions (scope, revision) VALUES ('colab_ledger_migrated', 1)
+                """
+            )
+        if self._ledger_path is not None:
+            _save_manifest_ledger(
+                self._ledger_path,
+                ledger_entries,
+                export_group=_ExportGroupInfo(
+                    export_id=export_id,
+                    total_selected=total_selected,
+                    batch_shas=tuple(shas),
+                    upload_bytes=upload_bytes,
+                ),
+            )
+
+    async def resolve_export_attribution(
+        self,
+        batch_shas: Sequence[str],
+        *,
+        explicit_export_id: str | None = None,
+        verified_export: _ExportGroupInfo | None = None,
+    ) -> tuple[str | None, dict[str, list[str]], _ExportGroupInfo | None]:
+        """Resolve which export owns ``batch_shas``, failing closed on shared-batch ambiguity."""
+        await self.ensure_legacy_migrated()
+        unique_shas = [s for s in dict.fromkeys(batch_shas) if s]
+        if (
+            explicit_export_id
+            and verified_export is not None
+            and explicit_export_id != verified_export.export_id
+        ):
+            raise ValueError(
+                f"Contradictory export_id: results reference {explicit_export_id!r}, "
+                f"but attached upload ZIP is {verified_export.export_id!r}."
+            )
+        if verified_export is not None:
+            if unique_shas and not set(unique_shas).issubset(set(verified_export.batch_shas)):
+                raise ValueError(
+                    "Attached upload ZIP does not contain all result batch manifests."
+                )
+            exp_row = await self._sqlite.fetchone(
+                "SELECT * FROM colab_exports WHERE export_id = ?",
+                (verified_export.export_id,),
+            )
+            if exp_row is not None:
+                return verified_export.export_id, {}, verified_export
+            if explicit_export_id:
+                raise ValueError(
+                    f"Export {explicit_export_id!r} was not found in this catalog's export ledger."
+                )
+            if unique_shas:
+                placeholders = ", ".join("?" for _ in unique_shas)
+                leg_rows = await self._sqlite.fetchall(
+                    f"""
+                    SELECT DISTINCT b.export_id
+                    FROM colab_export_batches b
+                    JOIN colab_exports e ON e.export_id = b.export_id
+                    WHERE b.manifest_sha256 IN ({placeholders})
+                      AND e.status = 'legacy_unattributed'
+                    """,
+                    tuple(unique_shas),
+                )
+                if len(leg_rows) == 1:
+                    leg_id = str(leg_rows[0]["export_id"])
+                    leg_row = await self._sqlite.fetchone(
+                        "SELECT * FROM colab_exports WHERE export_id = ?",
+                        (leg_id,),
+                    )
+                    if leg_row is not None:
+                        shas = tuple(json.loads(str(leg_row["batch_shas_json"])))
+                        return (
+                            leg_id,
+                            {},
+                            _ExportGroupInfo(
+                                export_id=leg_id,
+                                total_selected=int(leg_row["total_selected"]),
+                                batch_shas=shas,
+                                upload_bytes=int(leg_row["upload_bytes"]),
+                            ),
+                        )
+            return verified_export.export_id, {}, verified_export
+
+        if explicit_export_id:
+            row = await self._sqlite.fetchone(
+                "SELECT * FROM colab_exports WHERE export_id = ?",
+                (explicit_export_id,),
+            )
+            if row is not None:
+                tracks_by_sha = await self._load_export_tracks_by_sha(explicit_export_id)
+                shas = tuple(json.loads(str(row["batch_shas_json"])))
+                return (
+                    explicit_export_id,
+                    tracks_by_sha,
+                    _ExportGroupInfo(
+                        export_id=explicit_export_id,
+                        total_selected=int(row["total_selected"]),
+                        batch_shas=shas,
+                        upload_bytes=int(row["upload_bytes"]),
+                    ),
+                )
+            raise ValueError(
+                f"Export {explicit_export_id!r} was not found in this catalog's export ledger."
+            )
+
+        if not unique_shas:
+            return None, {}, None
+
+        placeholders = ", ".join("?" for _ in unique_shas)
+        # Intersect evidence across ALL known exports (active, partial, completed, discarded, legacy):
+        # an export is only a candidate if it contains EVERY batch SHA in the uploaded results.
+        rows = await self._sqlite.fetchall(
+            f"""
+            SELECT export_id
+            FROM colab_export_batches
+            WHERE manifest_sha256 IN ({placeholders})
+            GROUP BY export_id
+            HAVING COUNT(DISTINCT manifest_sha256) = ?
+            """,
+            (*unique_shas, len(unique_shas)),
+        )
+        candidate_ids = [str(r["export_id"]) for r in rows]
+        if len(candidate_ids) > 1:
+            raise AmbiguousExportAttributionError(candidate_ids)
+        if len(candidate_ids) == 0 and len(unique_shas) > 1:
+            raise ValueError(
+                "Multi-batch results bundle has no common export; attach the original upload ZIP or import batches per export."
+            )
+        if len(candidate_ids) == 1:
+            exp_id = candidate_ids[0]
+            exp_row = await self._sqlite.fetchone(
+                "SELECT * FROM colab_exports WHERE export_id = ?",
+                (exp_id,),
+            )
+            tracks_by_sha = await self._load_export_tracks_by_sha(exp_id)
+            if exp_row is not None:
+                shas = tuple(json.loads(str(exp_row["batch_shas_json"])))
+                return (
+                    exp_id,
+                    tracks_by_sha,
+                    _ExportGroupInfo(
+                        export_id=exp_id,
+                        total_selected=int(exp_row["total_selected"]),
+                        batch_shas=shas,
+                        upload_bytes=int(exp_row["upload_bytes"]),
+                    ),
+                )
+        return None, {}, None
+
+    async def _load_export_tracks_by_sha(self, export_id: str) -> dict[str, list[str]]:
+        rows = await self._sqlite.fetchall(
+            """
+            SELECT manifest_sha256, track_id
+            FROM colab_export_tracks
+            WHERE export_id = ?
+            ORDER BY rowid ASC
+            """,
+            (export_id,),
+        )
+        by_sha: dict[str, list[str]] = {}
+        for r in rows:
+            by_sha.setdefault(str(r["manifest_sha256"]), []).append(str(r["track_id"]))
+        return by_sha
+
+    async def record_import_outcomes(
+        self,
+        *,
+        export_id: str | None,
+        outcomes_by_track: Sequence[tuple[str, str]],
+        stopped_early: bool = False,
+        verified_upload_manifests: dict[str, _LedgerManifestEntry] | None = None,
+        verified_export: _ExportGroupInfo | None = None,
+    ) -> None:
+        if export_id is None:
+            return
+        async with self._sqlite.transaction() as conn:
+            if verified_export is not None and verified_upload_manifests is not None:
+                shas = list(verified_export.batch_shas)
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO colab_exports (
+                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format
+                    )
+                    VALUES (?, 'active', ?, ?, ?, 'v2_zip')
+                    """,
+                    (
+                        export_id,
+                        verified_export.total_selected,
+                        verified_export.upload_bytes,
+                        json.dumps(shas),
+                    ),
+                )
+                for idx, (sha, entry) in enumerate(verified_upload_manifests.items(), start=1):
+                    await conn.execute(
+                        """
+                        INSERT OR IGNORE INTO colab_export_batches (
+                            export_id, batch_index, manifest_sha256, track_count
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (export_id, idx, sha, len(entry.track_ids)),
+                    )
+                    for tid in entry.track_ids:
+                        await conn.execute(
+                            """
+                            INSERT OR IGNORE INTO colab_export_tracks (
+                                export_id, manifest_sha256, track_id, outcome
+                            )
+                            VALUES (?, ?, ?, 'pending')
+                            """,
+                            (export_id, sha, tid),
+                        )
+
+            async with conn.execute(
+                "SELECT status, source_format, total_selected FROM colab_exports WHERE export_id = ?",
+                (export_id,),
+            ) as cur:
+                exp_row = await cur.fetchone()
+            if exp_row is None:
+                return
+            current_status = str(exp_row[0])
+            source_format = str(exp_row[1]) if exp_row[1] is not None else "v2_zip"
+            total_selected = int(exp_row[2] or 0)
+            # Never downgrade an already completed export on stale partial replay
+            if current_status == "completed":
+                return
+
+            if verified_upload_manifests and source_format != "v2_zip":
+                for sha, entry in verified_upload_manifests.items():
+                    for tid in entry.track_ids:
+                        await conn.execute(
+                            """
+                            INSERT OR IGNORE INTO colab_export_tracks (
+                                export_id, manifest_sha256, track_id, outcome
+                            )
+                            VALUES (?, ?, ?, 'pending')
+                            """,
+                            (export_id, sha, tid),
+                        )
+
+            for tid, outcome in outcomes_by_track:
+                await conn.execute(
+                    """
+                    UPDATE colab_export_tracks
+                    SET outcome = ?
+                    WHERE export_id = ? AND track_id = ?
+                    """,
+                    (outcome, export_id, tid),
+                )
+
+            async with conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    SUM(CASE WHEN outcome IN ('pending', 'error', 'skipped_time_limit') THEN 1 ELSE 0 END)
+                FROM colab_export_tracks
+                WHERE export_id = ?
+                """,
+                (export_id,),
+            ) as cur:
+                counts_row = await cur.fetchone()
+            total_rows = int(counts_row[0] or 0) if counts_row else 0
+            unresolved = int(counts_row[1] or 0) if counts_row else 0
+            membership_complete = (
+                total_rows >= total_selected if total_selected > 0 else total_rows > 0
+            )
+            if current_status == "discarded":
+                new_status = "discarded"
+            elif unresolved == 0 and not stopped_early and membership_complete:
+                new_status = "completed"
+            else:
+                new_status = "partial"
+
+            await conn.execute(
+                """
+                UPDATE colab_exports
+                SET status = ?,
+                    resolved_at = CASE WHEN ? IN ('completed', 'discarded') THEN CURRENT_TIMESTAMP ELSE resolved_at END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE export_id = ?
+                """,
+                (new_status, new_status, export_id),
+            )
+            # Reconcile any synthetic legacy_manifest_<sha> holds when original legacy upload ZIP resolves them
+            if (
+                new_status == "completed"
+                and verified_upload_manifests
+                and source_format != "v2_zip"
+            ):
+                for sha in verified_upload_manifests:
+                    legacy_id = f"legacy_manifest_{sha}"
+                    if legacy_id != export_id:
+                        await conn.execute(
+                            """
+                            UPDATE colab_export_tracks
+                            SET outcome = 'ok'
+                            WHERE export_id = ? AND outcome IN ('pending', 'skipped_time_limit')
+                            """,
+                            (legacy_id,),
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE colab_exports
+                            SET status = 'completed',
+                                resolved_at = CURRENT_TIMESTAMP,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE export_id = ? AND status = 'legacy_unattributed'
+                            """,
+                            (legacy_id,),
+                        )
+            await conn.execute(
+                """
+                INSERT INTO cache_revisions (scope, revision) VALUES ('colab_exports', 1)
+                ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+                """
+            )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO cache_revisions (scope, revision) VALUES ('colab_ledger_migrated', 1)
+                """
+            )
+
+    async def list_outstanding_track_ids(self) -> frozenset[str]:
+        await self.ensure_legacy_migrated()
+        incomplete = await self._sqlite.fetchone(
+            """
+            SELECT e.export_id
+            FROM colab_exports e
+            LEFT JOIN colab_export_tracks t ON t.export_id = e.export_id
+            WHERE e.status IN ('active', 'partial', 'legacy_unattributed')
+              AND e.total_selected > 0
+            GROUP BY e.export_id
+            HAVING COUNT(t.track_id) < e.total_selected
+            LIMIT 1
+            """
+        )
+        if incomplete is not None:
+            raise ColabProtectionUnavailableError(
+                f"Colab export {incomplete['export_id']!r} has incomplete track membership; "
+                "attach the original upload ZIP or discard it before deleting."
+            )
+        rows = await self._sqlite.fetchall(
+            """
+            SELECT DISTINCT t.track_id
+            FROM colab_export_tracks t
+            JOIN colab_exports e ON e.export_id = t.export_id
+            WHERE e.status IN ('active', 'partial', 'legacy_unattributed')
+            """
+        )
+        return frozenset(str(r["track_id"]) for r in rows)
+
+    async def list_exports(self) -> Sequence[ColabExportSummary]:
+        await self.ensure_legacy_migrated()
+        rows = await self._sqlite.fetchall(
+            """
+            SELECT
+                e.export_id,
+                e.status,
+                e.total_selected,
+                e.created_at,
+                e.updated_at,
+                SUM(CASE WHEN t.outcome IN ('ok', 'duplicate_ok', 'blocked_locally') THEN 1 ELSE 0 END) AS resolved_tracks,
+                SUM(CASE WHEN t.outcome IN ('pending', 'skipped_time_limit') THEN 1 ELSE 0 END) AS pending_tracks,
+                SUM(CASE WHEN t.outcome = 'error' THEN 1 ELSE 0 END) AS error_tracks
+            FROM colab_exports e
+            LEFT JOIN colab_export_tracks t ON t.export_id = e.export_id
+            GROUP BY e.export_id
+            ORDER BY e.created_at DESC, e.export_id ASC
+            """
+        )
+        return tuple(
+            ColabExportSummary(
+                export_id=str(r["export_id"]),
+                status=str(r["status"]),  # type: ignore[arg-type]
+                total_selected=int(r["total_selected"] or 0),
+                resolved_tracks=int(r["resolved_tracks"] or 0),
+                pending_tracks=int(r["pending_tracks"] or 0),
+                error_tracks=int(r["error_tracks"] or 0),
+                created_at=str(r["created_at"]),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        )
+
+    async def discard_export(self, export_id: str) -> bool:
+        await self.ensure_legacy_migrated()
+        cursor = await self._sqlite.execute(
+            """
+            UPDATE colab_exports
+            SET status = 'discarded',
+                resolved_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE export_id = ? AND status != 'discarded'
+            """,
+            (export_id,),
+        )
+        changed = (cursor.rowcount or 0) > 0
+        if changed:
+            await self._sqlite.execute(
+                """
+                INSERT INTO cache_revisions (scope, revision) VALUES ('colab_exports', 1)
+                ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+                """
+            )
+        return changed
 
 
 async def _load_blacklist_keys(
@@ -279,6 +877,11 @@ async def export_upload_bundle_from_repo(
     max_failures: int = 3,
     manifest_ledger_path: Path | None = None,
     blacklist_repository: IBlacklistRepository | None = None,
+    min_year: int | None = None,
+    allowed_genres: Sequence[str] | None = None,
+    electronic_only: bool = False,
+    allow_missing_genre: bool = True,
+    colab_tracker: ColabExportLedgerStore | None = None,
 ) -> UploadBundleResult:
     """Package up to ``total_limit`` pending public-HTTPS tracks into one upload zip.
 
@@ -314,6 +917,20 @@ async def export_upload_bundle_from_repo(
             if track.source == "local" or (track.local_path and track.local_path.strip()):
                 continue
             if _is_track_blocked(track, blocked_artists, blocked_tracks):
+                continue
+            if (
+                min_year is not None
+                or allowed_genres
+                or electronic_only
+                or not allow_missing_genre
+            ) and not track_passes_backlog_gate(
+                track.genre,
+                track.release_year,
+                min_year=min_year,
+                allowed_genres=allowed_genres or (),
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            ):
                 continue
             url = (track.preview_url or "").strip()
             if not is_public_https_preview_url(url):
@@ -364,7 +981,10 @@ async def export_upload_bundle_from_repo(
             for b in batches
         ]
         export_id = hashlib.sha256(
-            json.dumps(batches_meta, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                {"nonce": time.time_ns(), "batches": batches_meta},
+                separators=(",", ":"),
+            ).encode("utf-8")
         ).hexdigest()
         index_payload = {
             "bundle_version": UPLOAD_BUNDLE_VERSION,
@@ -380,7 +1000,15 @@ async def export_upload_bundle_from_repo(
         )
 
     zip_bytes = buf.getvalue()
-    if manifest_ledger_path is not None:
+    if colab_tracker is not None and hasattr(colab_tracker, "record_export"):
+        await colab_tracker.record_export(
+            export_id=export_id,
+            batches=batches,
+            ledger_entries=ledger_entries,
+            total_selected=len(selected),
+            upload_bytes=len(zip_bytes),
+        )
+    elif manifest_ledger_path is not None:
         _save_manifest_ledger(
             manifest_ledger_path,
             ledger_entries,
@@ -399,6 +1027,7 @@ async def export_upload_bundle_from_repo(
         batch_count=len(batches),
         skipped_non_public_url=skipped_non_public,
         batches=tuple(batches),
+        export_id=export_id,
     )
 
 
@@ -566,25 +1195,68 @@ class _PreparedBundleData:
     export_group: _ExportGroupInfo | None
 
 
+def _extract_explicit_export_id(
+    payloads: Sequence[dict[str, Any]],
+    raw_bytes: bytes,
+) -> str | None:
+    index_exp_id: str | None = None
+    if raw_bytes[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
+                if "results_index.json" in zf.namelist():
+                    idx_raw = json.loads(zf.read("results_index.json").decode("utf-8"))
+                    exp = idx_raw.get("export_id")
+                    if isinstance(exp, str) and exp.strip():
+                        index_exp_id = exp.strip()
+        except Exception:
+            pass
+    batch_exp_ids = {
+        str(p["export_id"]).strip()
+        for p in payloads
+        if isinstance(p, dict) and isinstance(p.get("export_id"), str) and p["export_id"].strip()
+    }
+    all_exp_ids = set(batch_exp_ids)
+    if index_exp_id is not None:
+        all_exp_ids.add(index_exp_id)
+    if len(all_exp_ids) > 1:
+        raise ValueError(
+            f"Conflicting export_id values in results bundle: {sorted(all_exp_ids)}"
+        )
+    if len(all_exp_ids) == 1:
+        return next(iter(all_exp_ids))
+    return None
+
+
 def _prepare_and_validate_bundle_sync(
     raw_bytes: bytes,
     upload_bytes: bytes | None,
     manifest_ledger_path: Path | None,
+    *,
+    db_manifests: dict[str, _LedgerManifestEntry] | None = None,
+    db_export_group: _ExportGroupInfo | None = None,
 ) -> _PreparedBundleData:
     payloads, upload_bytes_from_index, runtime_summary = _extract_result_payloads(
         raw_bytes
     )
-    ledger_manifests, ledger_exports = _load_manifest_ledger(manifest_ledger_path)
 
     verified_export: _ExportGroupInfo | None = None
     verified_upload_manifests: dict[str, _LedgerManifestEntry] | None = None
     if upload_bytes is not None:
         verified_upload_manifests, verified_export = _parse_upload_manifests(upload_bytes)
 
+    if verified_upload_manifests is not None:
+        ledger_manifests: dict[str, _LedgerManifestEntry] = {}
+        ledger_exports: dict[str, _ExportGroupInfo] = {}
+    elif db_manifests:
+        ledger_manifests = {}
+        ledger_exports = {}
+    else:
+        ledger_manifests, ledger_exports = _load_manifest_ledger(manifest_ledger_path)
+
     manifest_source = (
         verified_upload_manifests
         if verified_upload_manifests is not None
-        else ledger_manifests
+        else (db_manifests if db_manifests else ledger_manifests)
     )
 
     missing_digests: list[str] = []
@@ -623,6 +1295,8 @@ def _prepare_and_validate_bundle_sync(
     export_group: _ExportGroupInfo | None = None
     if verified_export is not None:
         export_group = verified_export
+    elif db_export_group is not None:
+        export_group = db_export_group
     elif len(matched_export_ids) == 1:
         exp_id = next(iter(matched_export_ids))
         export_group = ledger_exports.get(exp_id)
@@ -671,6 +1345,7 @@ async def import_results_bundle_to_repo(
     clock: Callable[[], float] | None = None,
     telemetry_interval_seconds: float = 1.0,
     disk_monitor: DiskWriteMonitor | None = None,
+    colab_tracker: ColabExportLedgerStore | None = None,
 ) -> BundleImportReport:
     """Validate and automatically import a Colab results zip (or single JSON) into ``track_repository``."""
     if batch_size < 1:
@@ -695,13 +1370,43 @@ async def import_results_bundle_to_repo(
         )
     )
 
+    db_manifests: dict[str, _LedgerManifestEntry] | None = None
+    db_export_group: _ExportGroupInfo | None = None
+    resolved_export_id: str | None = None
+    if colab_tracker is not None and hasattr(colab_tracker, "resolve_export_attribution"):
+        payloads_preview, _, _ = _extract_result_payloads(raw_bytes)
+        batch_shas = [
+            str(p["manifest_sha256"])
+            for p in payloads_preview
+            if isinstance(p, dict) and isinstance(p.get("manifest_sha256"), str)
+        ]
+        explicit_exp = _extract_explicit_export_id(payloads_preview, raw_bytes)
+        pre_verified_export: _ExportGroupInfo | None = None
+        if upload_bytes is not None:
+            _, pre_verified_export = _parse_upload_manifests(upload_bytes)
+        resolved_export_id, db_tracks_by_sha, db_export_group = (
+            await colab_tracker.resolve_export_attribution(
+                batch_shas,
+                explicit_export_id=explicit_exp,
+                verified_export=pre_verified_export,
+            )
+        )
+        if db_tracks_by_sha:
+            db_manifests = {
+                sha: _LedgerManifestEntry(track_ids=tids, export_id=resolved_export_id)
+                for sha, tids in db_tracks_by_sha.items()
+            }
+
     loop = asyncio.get_running_loop()
     validation_future = loop.run_in_executor(
         None,
-        _prepare_and_validate_bundle_sync,
-        raw_bytes,
-        upload_bytes,
-        manifest_ledger_path,
+        lambda: _prepare_and_validate_bundle_sync(
+            raw_bytes,
+            upload_bytes,
+            manifest_ledger_path,
+            db_manifests=db_manifests,
+            db_export_group=db_export_group,
+        ),
     )
     cancelled_during_validation = False
     while not validation_future.done():
@@ -992,6 +1697,38 @@ async def import_results_bundle_to_repo(
 
     if (
         apply
+        and colab_tracker is not None
+        and hasattr(colab_tracker, "record_import_outcomes")
+    ):
+        target_export_id = resolved_export_id or (
+            verified_export.export_id
+            if verified_export is not None
+            else (export_group.export_id if export_group is not None else None)
+        )
+        if target_export_id is not None:
+            outcomes_to_record: list[tuple[str, str]] = []
+            for tid in all_ids_ordered:
+                if tid in ok_by_id:
+                    if tid in already_embedded_ids:
+                        outcomes_to_record.append((tid, "duplicate_ok"))
+                    elif _is_track_blocked(by_id[tid], blocked_artists, blocked_tracks):
+                        outcomes_to_record.append((tid, "blocked_locally"))
+                    else:
+                        outcomes_to_record.append((tid, "ok"))
+                elif tid in error_ids:
+                    outcomes_to_record.append((tid, "error"))
+                elif tid in time_skipped_ids:
+                    outcomes_to_record.append((tid, "skipped_time_limit"))
+            await colab_tracker.record_import_outcomes(
+                export_id=target_export_id,
+                outcomes_by_track=outcomes_to_record,
+                stopped_early=stopped_early,
+                verified_upload_manifests=verified_upload_manifests,
+                verified_export=verified_export,
+            )
+
+    if (
+        apply
         and manifest_ledger_path is not None
         and verified_upload_manifests is not None
         and verified_export is not None
@@ -1054,6 +1791,7 @@ __all__ = [
     "UPLOAD_BUNDLE_VERSION",
     "BundleImportProgress",
     "BundleImportReport",
+    "ColabExportLedgerStore",
     "MismatchedUploadArchiveError",
     "UnknownManifestDigestError",
     "UploadBundleBatch",

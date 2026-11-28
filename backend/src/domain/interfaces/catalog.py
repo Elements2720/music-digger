@@ -17,7 +17,12 @@ if TYPE_CHECKING:
 
 
 class ICatalogProvider(ABC):
-    """A source of track metadata and 30-second preview payloads."""
+    """A source of track metadata and 30-second preview payloads.
+
+    Metadata read methods (``search_tracks``, ``lookup_track``,
+    ``list_artist_tracks``, ``crawl_keyword``) MUST be strictly side-effect-free
+    with respect to local seed/catalog repositories.
+    """
 
     @property
     @abstractmethod

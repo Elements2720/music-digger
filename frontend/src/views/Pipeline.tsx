@@ -3,7 +3,12 @@ import { Download, Play, Square, Upload } from "lucide-react";
 import { api } from "../api/client";
 import { ErrorState, PanelHead } from "../components/ui";
 import { useJobsStore } from "../stores/jobsStore";
-import type { JobSnapshot, PilotImportResponse, PilotStatusResponse } from "../types/apiTypes";
+import type {
+  JobSnapshot,
+  PilotExportSummary,
+  PilotImportResponse,
+  PilotStatusResponse,
+} from "../types/apiTypes";
 import {
   JOBS,
   buildJobParams,
@@ -72,6 +77,7 @@ export function PipelineView() {
   const [starting, setStarting] = useState(false);
 
   const [pilotStatus, setPilotStatus] = useState<PilotStatusResponse | null>(null);
+  const [pilotExports, setPilotExports] = useState<PilotExportSummary[]>([]);
   const [pilotLimit, setPilotLimit] = useState<number>(20000);
   const [pilotBatchSize, setPilotBatchSize] = useState<number>(1000);
   const [pilotBusy, setPilotBusy] = useState<"export" | "import" | null>(null);
@@ -100,8 +106,9 @@ export function PipelineView() {
 
   const refreshPilotStatus = useCallback(async () => {
     try {
-      const s = await api.pilotStatus();
+      const [s, ex] = await Promise.all([api.pilotStatus(), api.pilotExports()]);
       setPilotStatus(s);
+      setPilotExports(ex.exports ?? []);
     } catch {
       /* surface errors only on explicit user action */
     }
@@ -556,6 +563,39 @@ export function PipelineView() {
               data-testid="pilot-verify-upload-input"
             />
           </div>
+
+          {pilotExports.filter((e) => e.status === "active" || e.status === "partial" || e.status === "legacy_unattributed").length > 0 ? (
+            <div className="rounded border border-line bg-black/20 p-2.5">
+              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                Protected Active / Partial Colab Exports
+              </p>
+              <ul className="divide-y divide-line">
+                {pilotExports
+                  .filter((e) => e.status === "active" || e.status === "partial" || e.status === "legacy_unattributed")
+                  .map((exp) => (
+                    <li key={exp.export_id} className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-xs">
+                      <span className="font-mono text-[11px] text-heading">
+                        {exp.export_id.slice(0, 12)}… · {exp.status} ({exp.resolved_tracks}/{exp.total_selected} resolved, {exp.pending_tracks} pending)
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px] text-danger"
+                        onClick={() => {
+                          api
+                            .pilotDiscardExport(exp.export_id)
+                            .then(() => refreshPilotStatus())
+                            .catch((err: unknown) =>
+                              setPilotError(err instanceof Error ? err.message : "Discard failed"),
+                            );
+                        }}
+                      >
+                        DISCARD
+                      </button>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ) : null}
 
           {pilotError && !(showRecoveryPrompt && isDigestRecoveryError) ? (
             <p className="text-xs text-red-400" data-testid="pilot-error">

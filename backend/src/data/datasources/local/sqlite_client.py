@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS seed_artists (
     category TEXT NOT NULL
         CHECK (category IN ('electronic', 'general')),
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'fetched', 'failed')),
+        CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
     source TEXT NOT NULL DEFAULT 'unknown',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -185,6 +185,171 @@ CREATE TABLE IF NOT EXISTS planned_set_tracks (
 CREATE INDEX IF NOT EXISTS idx_planned_set_tracks_set_id
     ON planned_set_tracks(set_id);
 
+CREATE TABLE IF NOT EXISTS staged_review_tracks (
+    id TEXT PRIMARY KEY,
+    external_id TEXT,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT,
+    genre TEXT,
+    release_year INTEGER,
+    duration_sec REAL,
+    preview_url TEXT,
+    artwork_url TEXT,
+    store_url TEXT,
+    isrc TEXT,
+    source TEXT NOT NULL DEFAULT 'itunes',
+    seed_name TEXT,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_staged_review_reason
+    ON staged_review_tracks(reason, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_staged_review_artist
+    ON staged_review_tracks(artist);
+
+CREATE TABLE IF NOT EXISTS colab_exports (
+    export_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+        CHECK (status IN ('active', 'partial', 'completed', 'discarded', 'legacy_unattributed')),
+    total_selected INTEGER NOT NULL,
+    upload_bytes INTEGER NOT NULL DEFAULT 0,
+    batch_shas_json TEXT NOT NULL,
+    source_format TEXT NOT NULL DEFAULT 'v2_zip',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS colab_export_batches (
+    export_id TEXT NOT NULL REFERENCES colab_exports(export_id) ON DELETE CASCADE,
+    batch_index INTEGER NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    track_count INTEGER NOT NULL,
+    PRIMARY KEY (export_id, manifest_sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_colab_export_batches_sha
+    ON colab_export_batches(manifest_sha256);
+
+CREATE TABLE IF NOT EXISTS colab_export_tracks (
+    export_id TEXT NOT NULL REFERENCES colab_exports(export_id) ON DELETE CASCADE,
+    manifest_sha256 TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (export_id, track_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_colab_export_tracks_track_id
+    ON colab_export_tracks(track_id);
+
+CREATE TABLE IF NOT EXISTS cleanup_runs (
+    run_id TEXT PRIMARY KEY,
+    preview_digest TEXT NOT NULL,
+    criteria_json TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('previewed', 'running', 'failed', 'completed')),
+    phase TEXT NOT NULL
+        CHECK (phase IN ('previewed', 'deleting_vectors', 'deleting_tracks', 'updating_seeds', 'completed')),
+    blacklist_artists INTEGER NOT NULL DEFAULT 1,
+    reason TEXT,
+    total_tracks INTEGER NOT NULL,
+    total_artists INTEGER NOT NULL,
+    vector_cursor INTEGER NOT NULL DEFAULT 0,
+    track_cursor INTEGER NOT NULL DEFAULT 0,
+    seed_cursor INTEGER NOT NULL DEFAULT 0,
+    tracks_deleted_count INTEGER NOT NULL DEFAULT 0,
+    artists_deleted_count INTEGER NOT NULL DEFAULT 0,
+    artists_blacklisted_count INTEGER NOT NULL DEFAULT 0,
+    blocks_withheld_count INTEGER NOT NULL DEFAULT 0,
+    seeds_removed_count INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cleanup_run_tracks (
+    run_id TEXT NOT NULL REFERENCES cleanup_runs(run_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    track_id TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    is_embedded INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cleanup_run_tracks_run_artist
+    ON cleanup_run_tracks(run_id, artist);
+
+CREATE TABLE IF NOT EXISTS catalog_write_locks (
+    lock_name TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    heartbeat_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cache_revisions (
+    scope TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_blacklist_rev_ins AFTER INSERT ON blacklist
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('blacklist', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_blacklist_rev_upd AFTER UPDATE ON blacklist
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('blacklist', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_blacklist_rev_del AFTER DELETE ON blacklist
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('blacklist', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_ins AFTER INSERT ON liked_artists
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_del AFTER DELETE ON liked_artists
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_planned_sets_rev_ins AFTER INSERT ON planned_set_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('planned_sets', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_planned_sets_rev_del AFTER DELETE ON planned_set_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('planned_sets', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tracks_rev_ins AFTER INSERT ON tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tracks_rev_upd AFTER UPDATE ON tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tracks_rev_del AFTER DELETE ON tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
 """
 
 
@@ -212,6 +377,10 @@ _SET_PASSAGE_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("embedding", "BLOB"),
 )
 
+_CLEANUP_RUN_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("seeds_removed_count", "INTEGER NOT NULL DEFAULT 0"),
+)
+
 
 async def _migrate(connection: aiosqlite.Connection) -> None:
     """Apply additive migrations for databases created by earlier phases."""
@@ -219,6 +388,7 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         "tracks": _TRACK_COLUMN_MIGRATIONS,
         "dj_sets": _DJ_SET_COLUMN_MIGRATIONS,
         "set_passages": _SET_PASSAGE_COLUMN_MIGRATIONS,
+        "cleanup_runs": _CLEANUP_RUN_COLUMN_MIGRATIONS,
     }
     migrated_any = False
     for table, columns in migrations.items():
@@ -269,8 +439,51 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         await connection.execute("PRAGMA foreign_keys = ON")
         migrated_any = True
 
+    # Ensure seed_artists supports 'filtered_empty' and 'review_only' statuses
+    async with connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='seed_artists'"
+    ) as cursor:
+        sa_row = await cursor.fetchone()
+    if sa_row and sa_row[0] and "'filtered_empty'" not in sa_row[0]:
+        await connection.execute("PRAGMA foreign_keys = OFF")
+        await connection.execute("""
+            CREATE TABLE seed_artists_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_normalized TEXT NOT NULL UNIQUE,
+                deezer_id TEXT,
+                priority_score REAL NOT NULL DEFAULT 0.0
+                    CHECK (priority_score >= 0.0 AND priority_score <= 1.0),
+                category TEXT NOT NULL
+                    CHECK (category IN ('electronic', 'general')),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
+                source TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await connection.execute("""
+            INSERT INTO seed_artists_migrated (
+                id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
+            )
+            SELECT id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
+            FROM seed_artists
+        """)
+        await connection.execute("DROP TABLE seed_artists")
+        await connection.execute("ALTER TABLE seed_artists_migrated RENAME TO seed_artists")
+        await connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_seed_artists_deezer_id ON seed_artists(deezer_id) WHERE deezer_id IS NOT NULL"
+        )
+        await connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_seed_artists_status_priority ON seed_artists(status, priority_score DESC)"
+        )
+        await connection.execute("PRAGMA foreign_keys = ON")
+        migrated_any = True
+
     if migrated_any:
         await connection.commit()
+    await connection.execute("PRAGMA foreign_keys = ON")
 
 
 class SQLiteClient:

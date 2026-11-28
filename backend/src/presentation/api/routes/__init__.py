@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import HTTPException, Request
+
+from domain.interfaces.repositories import (
+    CatalogWriteBusyError,
+    DirtyCleanupRecoveryError,
+)
 
 
 def get_container(request: Request) -> Any:
@@ -23,4 +30,21 @@ def get_job_manager(request: Request) -> Any:
     return manager
 
 
-__all__ = ["get_container", "get_job_manager"]
+@asynccontextmanager
+async def acquire_catalog_write_lock(
+    container: Any,
+    operation: str,
+) -> AsyncIterator[None]:
+    """Acquire ``container.catalog_write_lock`` if wired, mapping conflicts to HTTP 409."""
+    lock = getattr(container, "catalog_write_lock", None)
+    if lock is None:
+        yield
+        return
+    try:
+        async with lock.acquire(operation):
+            yield
+    except (CatalogWriteBusyError, DirtyCleanupRecoveryError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+__all__ = ["acquire_catalog_write_lock", "get_container", "get_job_manager"]

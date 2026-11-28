@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -37,11 +38,15 @@ from data.ml.librosa_analyzer import (
 )
 from data.ml.set_segmenter import SetSegmenter
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
 from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
 from data.repositories.planned_set_repository import SQLitePlannedSetRepository
 from data.repositories.seed_repository import SQLiteSeedRepository
 from data.repositories.set_repository import HybridSetRepository
+from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
 from data.repositories.track_repository import HybridTrackRepository
+from data.repositories.write_lock import CrossProcessCatalogWriteLock
+from data.colab_pilot.bundle import ColabExportLedgerStore
 from domain.use_cases import (
     AnalyzeDJSet,
     BuildSeedList,
@@ -356,6 +361,8 @@ class Container:
         settings: Settings,
         *,
         read_only: bool = False,
+        acquire_write_lock: bool = False,
+        lock_operation: str = "maintenance",
     ) -> AsyncIterator[HybridTrackRepository]:
         """Open only SQLite + ``track_vectors`` LanceDB for maintenance/dry-run.
 
@@ -390,7 +397,15 @@ class Container:
         await vectors.connect()
         try:
             await sqlite.connect()
-            yield HybridTrackRepository(sqlite, vectors)
+            repo = HybridTrackRepository(sqlite, vectors)
+            if acquire_write_lock and not read_only:
+                lock = CrossProcessCatalogWriteLock(
+                    sqlite, settings.storage_dir / "catalog.write.lock"
+                )
+                async with lock.acquire(lock_operation):
+                    yield repo
+            else:
+                yield repo
         finally:
             await sqlite.close()
             await vectors.close()
@@ -457,6 +472,15 @@ class Container:
         self.liked_artist_repository = liked_artist_repository
         self.planned_set_repository = planned_set_repository
         self.seed_repository = seed_repository
+        staged_review_repository = SQLiteStagedReviewRepository(sqlite)
+        self.staged_review_repository = staged_review_repository
+        self.colab_work_tracker = ColabExportLedgerStore(
+            sqlite, settings.storage_dir / ".colab_pilot_manifests.json"
+        )
+        self.catalog_write_lock = CrossProcessCatalogWriteLock(
+            sqlite, settings.storage_dir / "catalog.write.lock"
+        )
+        self.cleanup_run_repository = SQLiteCleanupRunRepository(sqlite)
         self.track_repository = track_repository
         self.http_client = http_client
         self.itunes_provider = itunes_provider
@@ -478,12 +502,15 @@ class Container:
             catalog_provider=itunes_provider,
             track_repository=track_repository,
             seed_repository=seed_repository,
+            staged_review_repository=staged_review_repository,
         )
         self.fetch_catalog_metadata = FetchCatalogMetadata(
             seed_repository=seed_repository,
             catalog_provider=itunes_provider,
             track_repository=track_repository,
             blacklist_repository=blacklist_repository,
+            staged_review_repository=staged_review_repository,
+            collaborator_extractor=parse_collaborators,
         )
         self.index_catalog = IndexCatalog(
             track_repository=track_repository,
@@ -503,12 +530,17 @@ class Container:
             seed_discovery=deezer_crawler,
             index_catalog=self.index_catalog,
             blacklist_repository=blacklist_repository,
+            staged_review_repository=staged_review_repository,
         )
         self.manage_catalog = ManageCatalog(
             track_repository=track_repository,
             seed_repository=seed_repository,
             blacklist_repository=blacklist_repository,
             liked_artist_repository=liked_artist_repository,
+            cleanup_run_repository=self.cleanup_run_repository,
+            colab_work_tracker=self.colab_work_tracker,
+            write_lock=self.catalog_write_lock,
+            run_id_factory=lambda: f"cleanup_{uuid.uuid4().hex[:16]}",
         )
         self.dig_similar_tracks = DigSimilarTracks(
             track_repository=track_repository,
@@ -759,6 +791,11 @@ class Container:
         max_failures: int = 3,
         manifest_ledger_path: Path | None = None,
         blacklist_repository: Any = None,
+        min_year: int | None = None,
+        allowed_genres: Any = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        colab_tracker: Any = None,
     ) -> object:
         """Package eligible pending tracks from a repository into one Colab upload zip."""
         from data.colab_pilot.bundle import export_upload_bundle_from_repo
@@ -770,6 +807,11 @@ class Container:
             max_failures=max_failures,
             manifest_ledger_path=manifest_ledger_path,
             blacklist_repository=blacklist_repository,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
+            colab_tracker=colab_tracker,
         )
 
     @staticmethod
@@ -786,6 +828,7 @@ class Container:
         progress: Any = None,
         telemetry_interval_seconds: float = 1.0,
         disk_monitor: Any = None,
+        colab_tracker: Any = None,
     ) -> object:
         """Validate and import a Colab results zip (or single JSON) automatically."""
         from data.colab_pilot.bundle import import_results_bundle_to_repo
@@ -802,6 +845,7 @@ class Container:
             progress=progress,
             telemetry_interval_seconds=telemetry_interval_seconds,
             disk_monitor=disk_monitor,
+            colab_tracker=colab_tracker,
         )
 
     @staticmethod

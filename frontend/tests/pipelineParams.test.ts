@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   JOBS,
+  buildArtistFetchJobParams,
   buildJobParams,
   defaultValuesForSpec,
 } from "../src/views/pipelineParams.ts";
@@ -49,4 +50,19 @@ test("non-turbo index emits default field values as before", () => {
   assert.equal(params.track_batch_size, 16);
   assert.equal(params.download_concurrency, 16);
   assert.equal(params.batch_size, "auto");
+});
+
+test("Artists Hub fetchArtistJobParams defaults electronic_only to true and preserves commas", () => {
+  const params = buildArtistFetchJobParams({
+    artist: "Earth, Wind & Fire",
+    minYear: 2018,
+  });
+  assert.equal(params.electronic_only, true);
+  assert.deepEqual(params.artists, ["Earth, Wind & Fire"]);
+  assert.equal(params.min_year, 2018);
+
+  const fetchArtistSpec = JOBS.find((j) => j.kind === "fetch-artist")!;
+  const fetchMetadataSpec = JOBS.find((j) => j.kind === "fetch-metadata")!;
+  assert.equal(defaultValuesForSpec(fetchArtistSpec).electronic_only, true);
+  assert.equal(defaultValuesForSpec(fetchMetadataSpec).electronic_only, true);
 });

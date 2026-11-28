@@ -1423,22 +1423,44 @@ async def run_worker(
     return result_payload
 
 
+def _read_upload_export_id(upload_path: Path) -> str | None:
+    """Read ``export_id`` from ``batches_index.json`` inside an upload zip, if present."""
+    try:
+        raw_bytes = upload_path.read_bytes()
+    except Exception:
+        return None
+    if raw_bytes[:4] != b"PK\x03\x04":
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
+            if "batches_index.json" not in zf.namelist():
+                return None
+            idx_obj = json.loads(zf.read("batches_index.json").decode("utf-8"))
+            exp_id = idx_obj.get("export_id")
+            return str(exp_id).strip() if isinstance(exp_id, str) and exp_id.strip() else None
+    except Exception:
+        return None
+
+
 def _write_results_bundle_zip(
     zip_path: Path,
     batch_results: Sequence[tuple[str, dict[str, Any]]],
     *,
     upload_bundle_bytes: int,
     summary_runtime: dict[str, Any],
+    export_id: str | None = None,
 ) -> None:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = zip_path.with_suffix(".zip.tmp")
-    index_payload = {
+    index_payload: dict[str, Any] = {
         "bundle_version": "digdeeper.colab_results_bundle.v1",
         "upload_bundle_bytes": upload_bundle_bytes,
         "batches_completed": len(batch_results),
         "results_files": [f"{name}_results.json" for name, _ in batch_results],
         "runtime_summary": summary_runtime,
     }
+    if export_id:
+        index_payload["export_id"] = export_id
     with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("results_index.json", json.dumps(index_payload, indent=2).encode("utf-8"))
         for name, payload in batch_results:
@@ -1506,6 +1528,7 @@ async def run_bundle(
     )
 
     batches, upload_bytes = load_upload_bundle(upload_path)
+    export_id = _read_upload_export_id(upload_path)
     total_tracks = sum(len(items) for _, items, _ in batches)
     effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
 
@@ -1619,6 +1642,8 @@ async def run_bundle(
                 clock=clk,
                 progress_callback=_on_batch_progress,
             )
+            if export_id:
+                payload["export_id"] = export_id
             batch_results.append((b_name, payload))
             counts = payload["runtime"]["counts"]
             cumulative_ok += int(counts["succeeded"])
@@ -1646,6 +1671,7 @@ async def run_bundle(
                 batch_results,
                 upload_bundle_bytes=upload_bytes,
                 summary_runtime=summary_rt,
+                export_id=export_id,
             )
             now = clk()
             if (
@@ -1695,6 +1721,7 @@ async def run_bundle(
         batch_results,
         upload_bundle_bytes=upload_bytes,
         summary_runtime=final_summary,
+        export_id=export_id,
     )
     return final_summary
 

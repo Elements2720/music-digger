@@ -12,6 +12,7 @@ import base64
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -307,6 +308,56 @@ class ITrackRepository(ABC):
         """
         return ({}, 0)
 
+    async def get_artist_taste_scores_with_counts(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+    ) -> tuple[dict[str, tuple[float, int]], int]:
+        """Return ({artist_name: (taste_match_percent, scored_track_count)}, seed_count)."""
+        scores, total = await self.get_artist_taste_scores(
+            mode=mode, liked_artist_keys=liked_artist_keys
+        )
+        return ({k: (v, 1) for k, v in scores.items()}, total)
+
+    async def get_artists_with_planned_set_tracks(self) -> frozenset[str]:
+        """Return normalized artist keys that have any track in ``planned_set_tracks``."""
+        return frozenset()
+
+    async def get_planned_set_track_ids(self) -> frozenset[str]:
+        """Return all track IDs referenced in ``planned_set_tracks``."""
+        return frozenset()
+
+    async def count_tracks_by_normalized_keys(
+        self, norm_keys: Sequence[str]
+    ) -> dict[str, int]:
+        """Return remaining track count per normalized artist key."""
+        return {}
+
+    async def count_tracks_by_artists(
+        self, artists: Sequence[str]
+    ) -> dict[str, int]:
+        """Return exact track count per display artist name."""
+        return {}
+
+    async def list_cleanup_track_refs_page(
+        self,
+        artists: Sequence[str],
+        *,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> Sequence[CleanupTrackRef]:
+        """Stream lightweight track refs for cleanup preview without full Track hydration."""
+        return ()
+
+    async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
+        """Delete vectors from LanceDB only (used by resumable cleanup)."""
+        return 0
+
+    def invalidate_all_caches(self) -> None:
+        """Clear all repository in-memory caches."""
+        return None
+
     async def get_artist_taste_scores_for_artists(
         self,
         artist_names: Sequence[str],
@@ -504,7 +555,14 @@ class ISeedRepository(ABC):
 
     @abstractmethod
     async def list_by_status(
-        self, status: SeedStatus, limit: int = 100
+        self,
+        status: SeedStatus,
+        limit: int = 100,
+        *,
+        category: str | None = None,
+        exclude_malformed: bool = False,
+        trusted_only: bool = False,
+        excluded_sources: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         """Return seeds with the given status, highest priority first."""
 
@@ -568,6 +626,10 @@ class ISeedRepository(ABC):
         exclude_sources: Sequence[str] = (),
     ) -> int:
         """Purge seeds matching criteria, returning the count of deleted seeds."""
+        return 0
+
+    async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
+        """Purge only malformed bracketed seed names."""
         return 0
 
     async def get_dashboard_counts(self) -> dict[str, int]:
@@ -675,3 +737,329 @@ class IPlannedSetRepository(ABC):
     @abstractmethod
     async def delete(self, set_id: int) -> bool:
         """Delete a planned set by its ID."""
+
+
+@dataclass(frozen=True, slots=True)
+class StagedReviewTrack:
+    """Metadata-only track held for review without preview audio download."""
+
+    track: Track
+    reason: str
+    seed_name: str | None = None
+    created_at: str | None = None
+
+
+class IStagedReviewRepository(ABC):
+    """Metadata-only staging queue for untrusted broad Dance/Electronic or unknown hits."""
+
+    @abstractmethod
+    async def stage_tracks(
+        self,
+        items: Sequence[tuple[Track, str, str | None]],
+    ) -> int:
+        """Insert or ignore staged review items ``(track, reason, seed_name)``."""
+
+    @abstractmethod
+    async def list_staged(
+        self,
+        *,
+        reason: str | None = None,
+        artist_query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[Sequence[StagedReviewTrack], int]:
+        """Return paged staged review items and total count."""
+
+    @abstractmethod
+    async def count(self) -> int:
+        """Return total staged review tracks awaiting decision."""
+
+    @abstractmethod
+    async def approve_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        blacklist_repo: IBlacklistRepository | None = None,
+        track_repo: ITrackRepository | None = None,
+        seed_repo: ISeedRepository | None = None,
+        promote_seed: bool = True,
+    ) -> dict[str, int]:
+        """Idempotently move staged tracks to ``tracks`` after fresh blacklist check."""
+
+    @abstractmethod
+    async def dismiss_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        blacklist_artist: bool = False,
+        blacklist_repo: IBlacklistRepository | None = None,
+        track_repo: ITrackRepository | None = None,
+        liked_repo: ILikedArtistRepository | None = None,
+        reason: str | None = None,
+    ) -> dict[str, int]:
+        """Idempotently dismiss staged tracks, optionally blacklisting safe artist keys."""
+
+
+class ColabProtectionUnavailableError(RuntimeError):
+    """Raised when Colab export protection state cannot be safely verified."""
+
+
+class AmbiguousExportAttributionError(ValueError):
+    """Raised when an untagged Colab result matches multiple exports."""
+
+    def __init__(self, matching_export_ids: Sequence[str], message: str | None = None) -> None:
+        self.matching_export_ids = tuple(matching_export_ids)
+        super().__init__(
+            message
+            or (
+                "Results match multiple Colab exports; attach the original "
+                "digdeeper_colab_upload.zip to attribute safely."
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ColabExportSummary:
+    """Durable lifecycle summary of one Colab export bundle."""
+
+    export_id: str
+    status: Literal["active", "partial", "completed", "discarded", "legacy_unattributed"]
+    total_selected: int
+    resolved_tracks: int
+    pending_tracks: int
+    error_tracks: int
+    created_at: str
+    updated_at: str
+
+
+class IColabWorkTracker(ABC):
+    """Tracks outstanding Colab exports so cleanup/deletes never remove active work."""
+
+    @abstractmethod
+    async def list_outstanding_track_ids(self) -> frozenset[str]:
+        """Return all track IDs belonging to unresolved Colab exports (fail-closed)."""
+
+    @abstractmethod
+    async def list_exports(self) -> Sequence[ColabExportSummary]:
+        """List tracked Colab exports newest first."""
+
+    @abstractmethod
+    async def discard_export(self, export_id: str) -> bool:
+        """Explicitly abandon an export and release its non-overlapping tracks."""
+
+
+class CatalogWriteBusyError(RuntimeError):
+    """Raised when another process or operation holds the catalog write lock."""
+
+
+class DirtyCleanupRecoveryError(RuntimeError):
+    """Raised when an unrecovered cleanup run blocks conflicting writes."""
+
+    def __init__(self, run_id: str, message: str | None = None) -> None:
+        self.run_id = run_id
+        super().__init__(
+            message
+            or (
+                f"Cleanup run {run_id!r} was interrupted and requires recovery "
+                "via retry before starting other catalog writes."
+            )
+        )
+
+
+class ICatalogWriteLock(ABC):
+    """Cross-process exclusive catalog write lock with outer-boundary re-entrancy."""
+
+    @abstractmethod
+    def acquire(self, operation: str) -> AbstractAsyncContextManager[None]:
+        """Acquire exclusive catalog write access for ``operation``."""
+
+
+class CleanupDriftError(RuntimeError):
+    """Raised when catalog state drifted between cleanup preview and execution."""
+
+
+class CleanupStateError(RuntimeError):
+    """Raised when cleanup run state or digest does not allow execution/retry."""
+
+
+class CleanupProtectedError(RuntimeError):
+    """Raised when a single delete targets an outstanding Colab track."""
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupTrackRef:
+    """Lightweight reference streamed into ``cleanup_run_tracks`` without Track hydration."""
+
+    track_id: str
+    artist: str
+    is_embedded: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupRunTrackEntry:
+    """Persisted track row inside a cleanup run."""
+
+    seq: int
+    track_id: str
+    artist: str
+    is_embedded: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupRunRecord:
+    """Durable state machine record for previewed/running/failed/completed cleanup runs."""
+
+    run_id: str
+    preview_digest: str
+    criteria_json: str
+    status: Literal["previewed", "running", "failed", "completed"]
+    phase: Literal[
+        "previewed",
+        "deleting_vectors",
+        "deleting_tracks",
+        "updating_seeds",
+        "completed",
+    ]
+    blacklist_artists: bool
+    reason: str | None
+    total_tracks: int
+    total_artists: int
+    vector_cursor: int = 0
+    track_cursor: int = 0
+    seed_cursor: int = 0
+    tracks_deleted_count: int = 0
+    artists_deleted_count: int = 0
+    artists_blacklisted_count: int = 0
+    blocks_withheld_count: int = 0
+    seeds_removed_count: int = 0
+    error_message: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class ICleanupRunRepository(ABC):
+    """Persistence for exact-track cleanup previews and resumable cursor execution."""
+
+    @abstractmethod
+    async def create_preview_run(
+        self,
+        record: CleanupRunRecord,
+        track_ref_chunks: Sequence[Sequence[CleanupTrackRef]],
+    ) -> CleanupRunRecord:
+        """Persist a preview run and its exact track refs chunked in SQLite."""
+
+    async def begin_preview_run(self, record: CleanupRunRecord) -> CleanupRunRecord:
+        """Create a preview run header before streaming track ref chunks."""
+        return await self.create_preview_run(record, ())
+
+    async def append_preview_track_chunk(
+        self,
+        run_id: str,
+        start_seq: int,
+        chunk: Sequence[CleanupTrackRef],
+    ) -> int:
+        """Append a chunk of track refs to an existing preview run."""
+        raise NotImplementedError
+
+    async def finalize_preview_run(
+        self,
+        run_id: str,
+        *,
+        preview_digest: str,
+        total_tracks: int,
+        total_artists: int,
+    ) -> CleanupRunRecord:
+        """Finalize digest and totals on a streamed preview run."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_run(self, run_id: str) -> CleanupRunRecord | None:
+        """Return a cleanup run by id."""
+
+    @abstractmethod
+    async def get_latest_run(self) -> CleanupRunRecord | None:
+        """Return the most recent cleanup run."""
+
+    @abstractmethod
+    async def list_preview_tracks(
+        self,
+        run_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[Sequence[CleanupRunTrackEntry], int]:
+        """Return paged exact tracks for a preview/run."""
+
+    @abstractmethod
+    async def list_preview_artists(self, run_id: str) -> Sequence[str]:
+        """Return distinct artist names queued in ``run_id`` in deterministic order."""
+
+    @abstractmethod
+    async def claim_run_for_execution(
+        self,
+        run_id: str,
+        *,
+        allow_resume: bool = False,
+    ) -> CleanupRunRecord:
+        """Atomically transition a run to ``status='running'`` or raise ``CleanupStateError``."""
+
+    @abstractmethod
+    async def fetch_track_chunk(
+        self,
+        run_id: str,
+        *,
+        start_seq: int,
+        limit: int = 500,
+    ) -> Sequence[CleanupRunTrackEntry]:
+        """Return next chunk of queued tracks starting at ``seq >= start_seq``."""
+
+    @abstractmethod
+    async def advance_vector_cursor(self, run_id: str, *, new_cursor: int) -> None:
+        """Persist vector deletion progress without changing ``phase``."""
+
+    @abstractmethod
+    async def set_phase(
+        self,
+        run_id: str,
+        *,
+        phase: Literal[
+            "previewed",
+            "deleting_vectors",
+            "deleting_tracks",
+            "updating_seeds",
+            "completed",
+        ],
+    ) -> None:
+        """Advance cleanup execution phase cleanly."""
+
+    @abstractmethod
+    async def delete_sqlite_chunk_and_advance_cursor(
+        self,
+        run_id: str,
+        *,
+        track_ids: Sequence[str],
+        new_cursor: int,
+        tracks_deleted_delta: int,
+    ) -> int:
+        """Delete SQLite track rows and advance ``track_cursor`` in one transaction."""
+
+    @abstractmethod
+    async def advance_seed_cursor(
+        self,
+        run_id: str,
+        *,
+        new_cursor: int,
+        artists_deleted_delta: int,
+        artists_blacklisted_delta: int,
+        blocks_withheld_delta: int,
+        seeds_removed_delta: int = 0,
+    ) -> None:
+        """Advance ``seed_cursor`` and summary counts atomically."""
+
+    @abstractmethod
+    async def mark_completed(self, run_id: str) -> None:
+        """Mark run ``status='completed', phase='completed'``."""
+
+    @abstractmethod
+    async def mark_failed(self, run_id: str, *, error_message: str) -> None:
+        """Mark run ``status='failed'`` while preserving its current ``phase``."""

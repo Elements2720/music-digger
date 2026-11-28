@@ -24,7 +24,9 @@ from domain.entities.analytics import (
 from domain.entities.dj_set import TrackMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import Track
+from domain.genres import genre_matches_token_or_family
 from domain.interfaces.repositories import (
+    CleanupTrackRef,
     IBlacklistRepository,
     ITrackRepository,
     TrackFeatureRepairResult,
@@ -88,6 +90,9 @@ class HybridTrackRepository(ITrackRepository):
         self._taste_scores_cache: dict[
             tuple[str, int], tuple[dict[str, float], int]
         ] = {}
+        self._taste_scores_with_counts_cache: dict[
+            tuple[str, int], tuple[dict[str, tuple[float, int]], int]
+        ] = {}
         self._taste_scores_timestamp: dict[tuple[str, int], float] = {}
         self._taste_vector_cache: dict[
             tuple[str, int, float, float, str], tuple[tuple[float, ...] | None, int]
@@ -100,10 +105,12 @@ class HybridTrackRepository(ITrackRepository):
         self._genres_cache: tuple[GenreStat, ...] | None = None
         self._genres_timestamp: float = 0.0
         self._cache_epoch: int = 0
+        self._seen_catalog_revision: int = -1
 
     def _invalidate_taste_cache(self) -> None:
         self._cache_epoch += 1
         self._taste_scores_cache.clear()
+        self._taste_scores_with_counts_cache.clear()
         self._taste_scores_timestamp.clear()
         self._taste_vector_cache.clear()
         self._taste_vector_timestamp.clear()
@@ -111,6 +118,44 @@ class HybridTrackRepository(ITrackRepository):
         self._analytics_timestamp = 0.0
         self._genres_cache = None
         self._genres_timestamp = 0.0
+
+    def invalidate_all_caches(self) -> None:
+        self._invalidate_taste_cache()
+        self._seen_catalog_revision = -1
+
+    async def _sync_catalog_revision(self) -> None:
+        try:
+            row = await self._sqlite.fetchone(
+                "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+            )
+            rev = int(row["revision"]) if row is not None else 0
+        except Exception:
+            return
+        if rev != self._seen_catalog_revision:
+            self._invalidate_taste_cache()
+            refresh_fn = getattr(self._vectors, "refresh", None)
+            if callable(refresh_fn):
+                await refresh_fn()
+            self._seen_catalog_revision = rev
+
+    async def _bump_catalog_revision(self) -> None:
+        try:
+            await self._sync_catalog_revision()
+            await self._sqlite.execute(
+                """
+                INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+                ON CONFLICT(scope) DO UPDATE SET
+                    revision = revision + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                """
+            )
+            row = await self._sqlite.fetchone(
+                "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+            )
+            if row is not None:
+                self._seen_catalog_revision = int(row["revision"])
+        except Exception:
+            pass
 
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         return await self._vectors.ensure_index_up_to_date(wait=wait)
@@ -376,6 +421,7 @@ class HybridTrackRepository(ITrackRepository):
             await self._commit_vectors_atomically(vector_entries)
 
         self._invalidate_taste_cache()
+        await self._bump_catalog_revision()
         return len(committed_ids)
 
     async def get_by_id(self, track_id: str) -> Track | None:
@@ -387,6 +433,7 @@ class HybridTrackRepository(ITrackRepository):
             return None
         track = row_to_track(row)
         if row["is_embedded"]:
+            await self._sync_catalog_revision()
             vector = await self._vectors.get_vector(track_id)
             if vector is not None:
                 track = track.with_embedding(EmbeddingVector(values=vector))
@@ -425,6 +472,7 @@ class HybridTrackRepository(ITrackRepository):
         embedding: EmbeddingVector,
         search_filter: SearchFilter,
     ) -> Sequence[TrackMatch]:
+        await self._sync_catalog_revision()
         heard_ids = (
             await self.get_heard_ids() if search_filter.exclude_heard else frozenset()
         )
@@ -818,6 +866,7 @@ class HybridTrackRepository(ITrackRepository):
             """
         )
         self._invalidate_taste_cache()
+        await self._bump_catalog_revision()
         return cleared
 
     @staticmethod
@@ -1034,6 +1083,7 @@ class HybridTrackRepository(ITrackRepository):
 
         if apply and repaired > 0:
             self._invalidate_taste_cache()
+            await self._bump_catalog_revision()
 
         return TrackFeatureRepairResult(
             dry_run=not apply,
@@ -1064,6 +1114,7 @@ class HybridTrackRepository(ITrackRepository):
             total_deleted += cursor.rowcount or 0
         await self._vectors.delete_ids(track_ids)
         self._invalidate_taste_cache()
+        await self._bump_catalog_revision()
         return total_deleted
 
     async def delete_by_artist(self, artist_name: str) -> tuple[int, tuple[str, ...]]:
@@ -1112,7 +1163,7 @@ class HybridTrackRepository(ITrackRepository):
     async def get_artists_with_local_tracks(self) -> frozenset[str]:
         """Return normalized artist keys for artists who have local tracks."""
         rows = await self._sqlite.fetchall(
-            "SELECT DISTINCT artist FROM tracks WHERE source = 'local' OR local_path IS NOT NULL"
+            "SELECT DISTINCT artist FROM tracks WHERE source = 'local' OR (local_path IS NOT NULL AND TRIM(local_path) != '')"
         )
         return frozenset(normalize_artist_key(str(r["artist"])) for r in rows)
 
@@ -1217,6 +1268,7 @@ class HybridTrackRepository(ITrackRepository):
             normalize_artist_key(clean_seed_artist) if clean_seed_artist else "",
         )
         epoch = self._cache_epoch
+        await self._sync_catalog_revision()
         now = time.monotonic()
         if (
             cache_key in self._taste_vector_cache
@@ -1452,29 +1504,31 @@ class HybridTrackRepository(ITrackRepository):
                 break
         return tuple(results)
 
-    async def get_artist_taste_scores(
+    async def get_artist_taste_scores_with_counts(
         self,
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
-    ) -> tuple[dict[str, float], int]:
-        """Compute mean taste match percentage per artist against taste profile."""
+    ) -> tuple[dict[str, tuple[float, int]], int]:
+        """Compute mean taste match percentage AND scored-track count per artist."""
+        await self._sync_catalog_revision()
         cache_key = (mode, hash(liked_artist_keys))
         epoch = self._cache_epoch
         now = time.monotonic()
         if (
-            cache_key in self._taste_scores_cache
+            cache_key in self._taste_scores_with_counts_cache
             and (now - self._taste_scores_timestamp.get(cache_key, 0.0)) < 300.0
         ):
-            return self._taste_scores_cache[cache_key]
+            return self._taste_scores_with_counts_cache[cache_key]
 
         taste_vec, seed_count = await self._get_or_compute_taste_vector(
             mode=mode, liked_artist_keys=liked_artist_keys
         )
         if taste_vec is None or seed_count == 0:
-            result = ({}, 0)
+            result: tuple[dict[str, tuple[float, int]], int] = ({}, 0)
             if epoch == self._cache_epoch:
-                self._taste_scores_cache[cache_key] = result
+                self._taste_scores_cache[cache_key] = ({}, 0)
+                self._taste_scores_with_counts_cache[cache_key] = result
                 self._taste_scores_timestamp[cache_key] = time.monotonic()
             return result
 
@@ -1482,12 +1536,11 @@ class HybridTrackRepository(ITrackRepository):
         if not track_scores:
             result = ({}, seed_count)
             if epoch == self._cache_epoch:
-                self._taste_scores_cache[cache_key] = result
+                self._taste_scores_cache[cache_key] = ({}, seed_count)
+                self._taste_scores_with_counts_cache[cache_key] = result
                 self._taste_scores_timestamp[cache_key] = time.monotonic()
             return result
 
-        # Score ALL embedded tracks (including remote-only artists) independently
-        # of which tracks were chosen as taste seeds.
         embedded_rows = await self._sqlite.fetchall(
             "SELECT id, artist FROM tracks WHERE is_embedded = 1"
         )
@@ -1500,15 +1553,186 @@ class HybridTrackRepository(ITrackRepository):
                 )
 
         artist_taste_scores: dict[str, float] = {}
+        artist_taste_with_counts: dict[str, tuple[float, int]] = {}
         for artist, scores in artist_scores_accum.items():
             if scores:
-                artist_taste_scores[artist] = round(sum(scores) / len(scores), 1)
+                mean_pct = round(sum(scores) / len(scores), 1)
+                artist_taste_scores[artist] = mean_pct
+                artist_taste_with_counts[artist] = (mean_pct, len(scores))
 
-        result = (artist_taste_scores, seed_count)
+        result = (artist_taste_with_counts, seed_count)
         if epoch == self._cache_epoch:
-            self._taste_scores_cache[cache_key] = result
+            self._taste_scores_cache[cache_key] = (artist_taste_scores, seed_count)
+            self._taste_scores_with_counts_cache[cache_key] = result
             self._taste_scores_timestamp[cache_key] = time.monotonic()
         return result
+
+    async def get_artist_taste_scores(
+        self,
+        *,
+        mode: Literal["local", "liked", "both"] = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+    ) -> tuple[dict[str, float], int]:
+        """Compute mean taste match percentage per artist against taste profile."""
+        await self._sync_catalog_revision()
+        cache_key = (mode, hash(liked_artist_keys))
+        now = time.monotonic()
+        if (
+            cache_key in self._taste_scores_cache
+            and (now - self._taste_scores_timestamp.get(cache_key, 0.0)) < 300.0
+        ):
+            return self._taste_scores_cache[cache_key]
+
+        with_counts, seed_count = await self.get_artist_taste_scores_with_counts(
+            mode=mode, liked_artist_keys=liked_artist_keys
+        )
+        return ({artist: pair[0] for artist, pair in with_counts.items()}, seed_count)
+
+    async def get_artists_with_planned_set_tracks(self) -> frozenset[str]:
+        rows = await self._sqlite.fetchall(
+            """
+            SELECT DISTINCT t.artist
+            FROM planned_set_tracks pst
+            JOIN tracks t ON t.id = pst.track_id
+            """
+        )
+        return frozenset(normalize_artist_key(str(r["artist"])) for r in rows)
+
+    async def get_planned_set_track_ids(self) -> frozenset[str]:
+        rows = await self._sqlite.fetchall(
+            "SELECT DISTINCT track_id FROM planned_set_tracks"
+        )
+        return frozenset(str(r["track_id"]) for r in rows)
+
+    async def count_tracks_by_normalized_keys(
+        self, norm_keys: Sequence[str]
+    ) -> dict[str, int]:
+        wanted = set(norm_keys)
+        counts: dict[str, int] = {k: 0 for k in wanted}
+        if not wanted:
+            return counts
+        rows = await self._sqlite.fetchall(
+            "SELECT artist, COUNT(*) AS cnt FROM tracks GROUP BY artist"
+        )
+        for row in rows:
+            nk = normalize_artist_key(str(row["artist"]))
+            if nk in counts:
+                counts[nk] += int(row["cnt"] or 0)
+        return counts
+
+    async def count_tracks_by_artists(self, artists: Sequence[str]) -> dict[str, int]:
+        unique_artists = list(dict.fromkeys(a for a in artists if a))
+        counts: dict[str, int] = {a: 0 for a in unique_artists}
+        if not unique_artists:
+            return counts
+        for start in range(0, len(unique_artists), 800):
+            chunk = unique_artists[start : start + 800]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT artist, COUNT(*) AS cnt FROM tracks WHERE artist IN ({placeholders}) GROUP BY artist",
+                tuple(chunk),
+            )
+            for row in rows:
+                counts[str(row["artist"])] = int(row["cnt"] or 0)
+        return counts
+
+    async def list_cleanup_track_refs_page(
+        self,
+        artists: Sequence[str],
+        *,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> Sequence[CleanupTrackRef]:
+        if limit <= 0 or not artists:
+            return ()
+        sorted_artists = sorted(dict.fromkeys(a for a in artists if a))
+        if len(sorted_artists) <= 800:
+            placeholders = ", ".join("?" for _ in sorted_artists)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT id, artist, is_embedded
+                FROM tracks
+                WHERE artist IN ({placeholders})
+                ORDER BY artist ASC, id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (*sorted_artists, limit, offset),
+            )
+            return tuple(
+                CleanupTrackRef(
+                    track_id=str(r["id"]),
+                    artist=str(r["artist"]),
+                    is_embedded=bool(r["is_embedded"]),
+                )
+                for r in rows
+            )
+        # For >800 artists, stream chunk-by-chunk in sorted artist order
+        collected: list[CleanupTrackRef] = []
+        skipped = 0
+        for start in range(0, len(sorted_artists), 800):
+            chunk = sorted_artists[start : start + 800]
+            placeholders = ", ".join("?" for _ in chunk)
+            count_row = await self._sqlite.fetchone(
+                f"SELECT COUNT(*) AS cnt FROM tracks WHERE artist IN ({placeholders})",
+                tuple(chunk),
+            )
+            chunk_total = int(count_row["cnt"]) if count_row is not None else 0
+            if skipped + chunk_total <= offset:
+                skipped += chunk_total
+                continue
+            local_offset = max(0, offset - skipped)
+            needed = limit - len(collected)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT id, artist, is_embedded
+                FROM tracks
+                WHERE artist IN ({placeholders})
+                ORDER BY artist ASC, id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (*chunk, needed, local_offset),
+            )
+            for r in rows:
+                collected.append(
+                    CleanupTrackRef(
+                        track_id=str(r["id"]),
+                        artist=str(r["artist"]),
+                        is_embedded=bool(r["is_embedded"]),
+                    )
+                )
+            skipped += chunk_total
+            if len(collected) >= limit:
+                break
+        return tuple(collected)
+
+    async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
+        if not track_ids:
+            return 0
+        await self._vectors.delete_ids(track_ids)
+        return len(track_ids)
+
+    async def get_cleanup_track_refs_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, CleanupTrackRef]:
+        ids = list(dict.fromkeys(track_ids))
+        if not ids:
+            return {}
+        out: dict[str, CleanupTrackRef] = {}
+        for start in range(0, len(ids), 800):
+            chunk = ids[start : start + 800]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id, artist, is_embedded FROM tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for r in rows:
+                tid = str(r["id"])
+                out[tid] = CleanupTrackRef(
+                    track_id=tid,
+                    artist=str(r["artist"]),
+                    is_embedded=bool(r["is_embedded"]),
+                )
+        return out
 
     async def get_artist_taste_scores_for_artists(
         self,
@@ -1519,6 +1743,7 @@ class HybridTrackRepository(ITrackRepository):
         track_batch_size: int = 500,
     ) -> dict[str, float]:
         """Compute taste scores for ``artist_names`` in bounded track batches."""
+        await self._sync_catalog_revision()
         names = list(dict.fromkeys(a for a in artist_names if a))
         if not names:
             return {}
@@ -1616,6 +1841,82 @@ class HybridTrackRepository(ITrackRepository):
         return clauses, params
 
     @staticmethod
+    def _artist_having_clauses(
+        *,
+        source: str | None = None,
+        min_year: int | None = None,
+        max_year: int | None = None,
+        include_unknown_year: bool = False,
+    ) -> tuple[list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source and source.strip():
+            clauses.append("MAX(CASE WHEN source = ? THEN 1 ELSE 0 END) = 1")
+            params.append(source.strip())
+        if min_year is not None and max_year is not None:
+            if include_unknown_year:
+                clauses.append(
+                    "(COUNT(release_year) = 0 OR MAX(CASE WHEN release_year BETWEEN ? AND ? THEN 1 ELSE 0 END) = 1)"
+                )
+            else:
+                clauses.append(
+                    "(COUNT(release_year) > 0 AND SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) = 0 AND MAX(CASE WHEN release_year BETWEEN ? AND ? THEN 1 ELSE 0 END) = 1)"
+                )
+            params.extend([min_year, max_year])
+        elif min_year is not None:
+            if include_unknown_year:
+                clauses.append(
+                    "(COUNT(release_year) = 0 OR MAX(CASE WHEN release_year >= ? THEN 1 ELSE 0 END) = 1)"
+                )
+            else:
+                clauses.append(
+                    "(COUNT(release_year) > 0 AND SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) = 0 AND MAX(CASE WHEN release_year >= ? THEN 1 ELSE 0 END) = 1)"
+                )
+            params.append(min_year)
+        elif max_year is not None:
+            if include_unknown_year:
+                clauses.append(
+                    "(COUNT(release_year) = 0 OR MAX(CASE WHEN release_year <= ? THEN 1 ELSE 0 END) = 1)"
+                )
+            else:
+                clauses.append(
+                    "(COUNT(release_year) > 0 AND SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) = 0 AND MAX(CASE WHEN release_year <= ? THEN 1 ELSE 0 END) = 1)"
+                )
+            params.append(max_year)
+        return clauses, params
+
+    @staticmethod
+    def _genres_match_artist(
+        artist_genres: Sequence[str],
+        wanted_genres: Sequence[str],
+        genre_mode: Literal["any", "only", "none"],
+        *,
+        unknown_genre_count: int = 0,
+    ) -> bool:
+        if not wanted_genres:
+            return True
+        if not artist_genres:
+            return False
+        if genre_mode == "only":
+            if unknown_genre_count > 0:
+                return False
+            return all(
+                genre_matches_token_or_family(ag, wanted_genres)
+                for ag in artist_genres
+            )
+        if genre_mode == "none":
+            if unknown_genre_count > 0:
+                return False
+            return not any(
+                genre_matches_token_or_family(ag, wanted_genres)
+                for ag in artist_genres
+            )
+        return any(
+            genre_matches_token_or_family(ag, wanted_genres)
+            for ag in artist_genres
+        )
+
+    @staticmethod
     def _split_sample_pair(encoded: Any) -> tuple[str | None, str | None]:
         if not encoded:
             return (None, None)
@@ -1632,6 +1933,7 @@ class HybridTrackRepository(ITrackRepository):
         taste_scores: Mapping[str, float | None],
         liked_artist_keys: frozenset[str],
         artwork_url: str | None,
+        scored_counts: Mapping[str, int] | None = None,
     ) -> ArtistSummary:
         artist_name = str(row["artist"])
         norm_key = normalize_artist_key(artist_name)
@@ -1640,6 +1942,7 @@ class HybridTrackRepository(ITrackRepository):
         sample_id, sample_title = HybridTrackRepository._split_sample_pair(
             row["sample_pair"]
         )
+        raw_preview = row["sample_preview_url"] if "sample_preview_url" in row.keys() else None
         return ArtistSummary(
             artist=artist_name,
             track_count=int(row["track_count"] or 0),
@@ -1648,9 +1951,17 @@ class HybridTrackRepository(ITrackRepository):
             sources=tuple(s for s in sources_raw.split(",") if s),
             sample_track_id=sample_id,
             sample_track_title=sample_title,
+            sample_preview_url=str(raw_preview) if raw_preview else None,
             year_min=int(row["year_min"]) if row["year_min"] is not None else None,
             year_max=int(row["year_max"]) if row["year_max"] is not None else None,
             taste_match_percent=taste_scores.get(artist_name),
+            scored_track_count=(scored_counts or {}).get(artist_name, 0),
+            unknown_year_count=int(row["unknown_year_count"] or 0)
+            if "unknown_year_count" in row.keys()
+            else 0,
+            unknown_genre_count=int(row["unknown_genre_count"] or 0)
+            if "unknown_genre_count" in row.keys()
+            else 0,
             artwork_url=artwork_url,
             is_liked=norm_key in liked_artist_keys,
         )
@@ -1694,8 +2005,12 @@ class HybridTrackRepository(ITrackRepository):
         *,
         query: str | None = None,
         genre: str | None = None,
+        genres: Sequence[str] = (),
+        genre_mode: Literal["any", "only", "none"] = "any",
         source: str | None = None,
         min_year: int | None = None,
+        max_year: int | None = None,
+        include_unknown_year: bool = False,
         sort: str = "tracks_desc",
         limit: int = 50,
         offset: int = 0,
@@ -1706,6 +2021,7 @@ class HybridTrackRepository(ITrackRepository):
         include_artwork: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         """List artists summary with counts and genres, returning (artists, total_count)."""
+        await self._sync_catalog_revision()
         sort_aliases = {
             "tracks": "tracks_desc",
             "tracks_desc": "tracks_desc",
@@ -1722,27 +2038,35 @@ class HybridTrackRepository(ITrackRepository):
         if limit <= 0 or (liked_only and not liked_artist_keys):
             return ((), 0)
 
-        clauses, params = self._artist_filter_clauses(
-            query=query, genre=genre, source=source, min_year=min_year
+        wanted_genres = tuple(
+            dict.fromkeys(
+                g.strip()
+                for g in ([genre] if genre and genre.strip() else []) + list(genres)
+                if g and g.strip()
+            )
         )
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-
-        total_artists = 0
-        if not liked_only:
-            count_sql = f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where}"
-            count_row = await self._sqlite.fetchone(count_sql, tuple(params))
-            total_artists = int(count_row["total"]) if count_row is not None else 0
-            if total_artists == 0:
-                return ((), 0)
+        where_clauses, where_params = self._artist_filter_clauses(query=query)
+        having_clauses, having_params = self._artist_having_clauses(
+            source=source,
+            min_year=min_year,
+            max_year=max_year,
+            include_unknown_year=include_unknown_year,
+        )
+        where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        having = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
+        all_params = [*where_params, *having_params]
 
         if is_taste_sort or include_taste:
-            taste_scores, _ = await self.get_artist_taste_scores(
+            taste_with_counts, _ = await self.get_artist_taste_scores_with_counts(
                 mode=taste_mode, liked_artist_keys=liked_artist_keys
             )
+            taste_scores = {a: pair[0] for a, pair in taste_with_counts.items()}
+            scored_counts = {a: pair[1] for a, pair in taste_with_counts.items()}
         else:
             taste_scores = self._get_warm_artist_taste_scores(
                 mode=taste_mode, liked_artist_keys=liked_artist_keys
             )
+            scored_counts = {}
 
         if canonical_sort == "artist_asc":
             order_by = "artist COLLATE NOCASE ASC"
@@ -1755,31 +2079,44 @@ class HybridTrackRepository(ITrackRepository):
                 "track_count DESC, embedded_count DESC, artist COLLATE NOCASE ASC"
             )
 
-        if is_taste_sort or liked_only:
+        needs_python_filter = bool(
+            is_taste_sort or liked_only or wanted_genres or having_clauses
+        )
+        if needs_python_filter:
             lightweight_sql = f"""
             SELECT
                 artist,
                 COUNT(*) AS track_count,
-                SUM(is_embedded) AS embedded_count
+                SUM(is_embedded) AS embedded_count,
+                GROUP_CONCAT(DISTINCT genre) AS genres_concat,
+                SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count
             FROM tracks
             {where}
             GROUP BY artist
+            {having}
             ORDER BY {order_by}
             """
-            raw_rows = await self._sqlite.fetchall(lightweight_sql, tuple(params))
-            filtered_rows = (
-                [
-                    r
-                    for r in raw_rows
-                    if normalize_artist_key(str(r["artist"])) in liked_artist_keys
-                ]
-                if liked_only
-                else list(raw_rows)
-            )
-            if liked_only:
-                total_artists = len(filtered_rows)
+            raw_rows = await self._sqlite.fetchall(lightweight_sql, tuple(all_params))
+            filtered_rows: list[Any] = []
+            for r in raw_rows:
+                artist_name = str(r["artist"])
+                if liked_only and normalize_artist_key(artist_name) not in liked_artist_keys:
+                    continue
+                if wanted_genres:
+                    raw_genres = r["genres_concat"] or ""
+                    artist_genres = tuple(g.strip() for g in raw_genres.split(",") if g.strip())
+                    if not self._genres_match_artist(
+                        artist_genres,
+                        wanted_genres,
+                        genre_mode,
+                        unknown_genre_count=int(r["unknown_genre_count"] or 0),
+                    ):
+                        continue
+                filtered_rows.append(r)
+
+            total_artists = len(filtered_rows)
             if not filtered_rows:
-                return ((), total_artists)
+                return ((), 0)
 
             if canonical_sort == "taste_desc":
                 filtered_rows.sort(
@@ -1811,15 +2148,19 @@ class HybridTrackRepository(ITrackRepository):
                 return ((), total_artists)
             hydrated, _ = await self.list_artists_summary_by_names(
                 sliced_names,
-                genre=genre,
-                source=source,
-                min_year=min_year,
                 taste_scores=taste_scores,
+                scored_counts=scored_counts,
                 liked_artist_keys=liked_artist_keys,
                 include_artwork=include_artwork,
                 include_total=False,
             )
             return (hydrated, total_artists)
+
+        count_sql = f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where}"
+        count_row = await self._sqlite.fetchone(count_sql, tuple(where_params))
+        total_artists = int(count_row["total"]) if count_row is not None else 0
+        if total_artists == 0:
+            return ((), 0)
 
         summary_sql = f"""
         SELECT
@@ -1828,16 +2169,19 @@ class HybridTrackRepository(ITrackRepository):
             SUM(is_embedded) AS embedded_count,
             MIN(release_year) AS year_min,
             MAX(release_year) AS year_max,
+            SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) AS unknown_year_count,
+            SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count,
             GROUP_CONCAT(DISTINCT genre) AS genres_concat,
             GROUP_CONCAT(DISTINCT source) AS sources_concat,
-            MIN(id || char(31) || COALESCE(title, '')) AS sample_pair
+            MIN(id || char(31) || COALESCE(title, '')) AS sample_pair,
+            MAX(CASE WHEN preview_url IS NOT NULL AND TRIM(preview_url) != '' THEN preview_url END) AS sample_preview_url
         FROM tracks
         {where}
         GROUP BY artist
         ORDER BY {order_by}
         LIMIT ? OFFSET ?
         """
-        fetch_params = [*params, limit, offset]
+        fetch_params = [*where_params, limit, offset]
         rows = await self._sqlite.fetchall(summary_sql, tuple(fetch_params))
         page_artists = [str(r["artist"]) for r in rows]
         artworks = (
@@ -1851,6 +2195,7 @@ class HybridTrackRepository(ITrackRepository):
                 taste_scores=taste_scores,
                 liked_artist_keys=liked_artist_keys,
                 artwork_url=artworks.get(str(row["artist"])),
+                scored_counts=scored_counts,
             )
             for row in rows
         )
@@ -1864,6 +2209,7 @@ class HybridTrackRepository(ITrackRepository):
         source: str | None = None,
         min_year: int | None = None,
         taste_scores: Mapping[str, float | None] | None = None,
+        scored_counts: Mapping[str, int] | None = None,
         liked_artist_keys: frozenset[str] = frozenset(),
         include_artwork: bool = False,
         include_total: bool = True,
@@ -1898,16 +2244,17 @@ class HybridTrackRepository(ITrackRepository):
                 SUM(is_embedded) AS embedded_count,
                 MIN(release_year) AS year_min,
                 MAX(release_year) AS year_max,
+                SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) AS unknown_year_count,
+                SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count,
                 GROUP_CONCAT(DISTINCT genre) AS genres_concat,
                 GROUP_CONCAT(DISTINCT source) AS sources_concat,
-                MIN(id || char(31) || COALESCE(title, '')) AS sample_pair
+                MIN(id || char(31) || COALESCE(title, '')) AS sample_pair,
+                MAX(CASE WHEN preview_url IS NOT NULL AND TRIM(preview_url) != '' THEN preview_url END) AS sample_preview_url
             FROM tracks
             WHERE artist IN ({placeholders})
+            GROUP BY artist
             """
-            if clauses:
-                sql += f" AND {' AND '.join(clauses)} "
-            sql += " GROUP BY artist"
-            rows = await self._sqlite.fetchall(sql, (*chunk, *params))
+            rows = await self._sqlite.fetchall(sql, tuple(chunk))
             for row in rows:
                 rows_by_artist[str(row["artist"])] = row
 
@@ -1923,6 +2270,7 @@ class HybridTrackRepository(ITrackRepository):
                 taste_scores=scores,
                 liked_artist_keys=liked_artist_keys,
                 artwork_url=artworks.get(name),
+                scored_counts=scored_counts,
             )
             for name in present_names
         )
@@ -1931,6 +2279,7 @@ class HybridTrackRepository(ITrackRepository):
     async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
         if limit <= 0:
             return ()
+        await self._sync_catalog_revision()
         epoch = self._cache_epoch
         now = time.monotonic()
         if (
@@ -1963,6 +2312,7 @@ class HybridTrackRepository(ITrackRepository):
         return genres[:limit]
 
     async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
+        await self._sync_catalog_revision()
         if (
             self._analytics_cache is not None
             and (time.monotonic() - self._analytics_timestamp) < 300.0

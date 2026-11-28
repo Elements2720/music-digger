@@ -8,11 +8,12 @@ from dataclasses import dataclass
 
 from .._validation import normalize_artist_key, normalize_track_key
 from ..entities.track import SeedArtist, Track
-from ..genres import track_matches_genre_guard, track_matches_year
+from ..genres import classify_fetched_track
 from ..interfaces.catalog import ICatalogProvider, ISeedDiscovery
 from ..interfaces.repositories import (
     IBlacklistRepository,
     ISeedRepository,
+    IStagedReviewRepository,
     ITrackRepository,
 )
 from .index_catalog import IndexCatalog
@@ -54,6 +55,7 @@ class FetchArtistTracks:
         seed_discovery: ISeedDiscovery | None = None,
         index_catalog: IndexCatalog | None = None,
         blacklist_repository: IBlacklistRepository | None = None,
+        staged_review_repository: IStagedReviewRepository | None = None,
     ) -> None:
         self._catalog_provider = catalog_provider
         self._track_repository = track_repository
@@ -61,6 +63,7 @@ class FetchArtistTracks:
         self._seed_discovery = seed_discovery
         self._index_catalog = index_catalog
         self._blacklist_repository = blacklist_repository
+        self._staged_review_repository = staged_review_repository
 
     async def execute(
         self,
@@ -71,8 +74,11 @@ class FetchArtistTracks:
         discover_related: bool = False,
         related_limit: int = 10,
         min_year: int | None = None,
-        electronic_only: bool = False,
+        electronic_only: bool = True,
         allowed_genres: Sequence[str] | None = None,
+        strict_artist_match: bool = True,
+        trusted_artist: bool = True,
+        strict_review_broad_electronic: bool = True,
         progress: Callable[[FetchArtistProgress], None] | None = None,
     ) -> FetchArtistResult:
         artist_clean = artist_name.strip()
@@ -108,6 +114,7 @@ class FetchArtistTracks:
         )
 
         filtered_tracks: list[Track] = []
+        review_items: list[tuple[Track, str, str | None]] = []
         blocked_tracks: frozenset[str] = frozenset()
         if self._blacklist_repository is not None:
             blocked_tracks = await self._blacklist_repository.get_blocked_track_keys()
@@ -119,15 +126,25 @@ class FetchArtistTracks:
             ):
                 LOGGER.info("Skipping blacklisted track: %s - %s", t.artist, t.title)
                 continue
-            if not track_matches_year(t.release_year, min_year=min_year):
-                continue
-            if not track_matches_genre_guard(
+            disposition, reason = classify_fetched_track(
+                t.artist,
+                t.title,
                 t.genre,
-                allowed_genres=allowed_genres or (),
+                t.release_year,
+                query_artist=artist_clean if strict_artist_match else None,
+                trusted_artist=trusted_artist,
+                min_year=min_year,
                 electronic_only=electronic_only,
-            ):
-                continue
-            filtered_tracks.append(t)
+                allowed_genres=allowed_genres or (),
+                strict_review_broad_electronic=strict_review_broad_electronic,
+            )
+            if disposition == "accept":
+                filtered_tracks.append(t)
+            elif disposition == "review":
+                review_items.append((t, reason, artist_clean))
+
+        if review_items and self._staged_review_repository is not None:
+            await self._staged_review_repository.stage_tracks(review_items)
 
         # 3. Save tracks to repository
         tracks_saved = 0
@@ -140,20 +157,24 @@ class FetchArtistTracks:
             )
             tracks_saved = await self._track_repository.upsert_many(filtered_tracks)
 
-        # 4. Mark or record seed as fetched
+        # 4. Mark or record seed ONLY when accepted tracks were saved; never pollute seeds on rejected fetches
         if self._seed_repository is not None:
             existing = await self._seed_repository.get_by_name(artist_clean)
-            if existing is None:
-                new_seed = SeedArtist(
-                    name=artist_clean,
-                    priority_score=1.0,
-                    category="electronic",
-                    status="fetched",
-                    source="user",
-                )
-                await self._seed_repository.upsert_many([new_seed])
-            else:
-                await self._seed_repository.update_status(artist_clean, "fetched")
+            if tracks_saved > 0:
+                if existing is None:
+                    new_seed = SeedArtist(
+                        name=artist_clean,
+                        priority_score=1.0,
+                        category="electronic",
+                        status="fetched",
+                        source="user",
+                    )
+                    await self._seed_repository.upsert_many([new_seed])
+                else:
+                    await self._seed_repository.update_status(artist_clean, "fetched")
+            elif existing is not None:
+                target_status = "review_only" if review_items else "filtered_empty"
+                await self._seed_repository.update_status(artist_clean, target_status)
 
         # 5. Auto-index if requested
         tracks_indexed = 0
@@ -177,9 +198,14 @@ class FetchArtistTracks:
             )
             tracks_indexed = idx_res.processed
 
-        # 6. Discover related if requested
+        # 6. Discover related if requested (only when at least one track was accepted)
         related_seeds_count = 0
-        if discover_related and self._seed_discovery is not None and related_limit > 0:
+        if (
+            discover_related
+            and len(filtered_tracks) > 0
+            and self._seed_discovery is not None
+            and related_limit > 0
+        ):
             notify(
                 "discovering",
                 0,

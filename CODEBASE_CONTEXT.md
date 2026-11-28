@@ -68,8 +68,8 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 ### Repositories & Mappers (`repositories/`, `mappers/`)
 - **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)):
   - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`).
-  - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`) and 5-min TTL caches guarded by `_cache_epoch`.
-- Additional SQLite repositories: `seed_repository.py`, `set_repository.py`, `blacklist_repository.py`, `liked_artist_repository.py`, `planned_set_repository.py` (`SQLitePlannedSetRepository`).
+  - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`), whole-artist `HAVING` / family-aware genre filters (`list_artists_summary`), and 5-min TTL caches guarded by `_cache_epoch` + SQLite `cache_revisions` (`'catalog'`, `'blacklist'`).
+- Additional SQLite repositories: `seed_repository.py`, `set_repository.py`, `blacklist_repository.py`, `liked_artist_repository.py`, `planned_set_repository.py` (`SQLitePlannedSetRepository`), `staged_review_repository.py` (`SQLiteStagedReviewRepository`), `cleanup_run_repository.py` (`SQLiteCleanupRunRepository`), `write_lock.py` (`CrossProcessCatalogWriteLock`).
 - Mappers: `blacklist_mapper.py`, `seed_mapper.py`, `set_mapper.py`, `track_mapper.py`.
 
 ### Remote Providers, Downloader & LLM (`datasources/remote/`, `llm/`)
@@ -87,7 +87,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
   - `ClapAudioEmbedder` (`laion/clap-htsat-unfused` 512-dim, `torch.inference_mode()` + FP16 CUDA autocast, lazy-loaded, Auto window batching `(24..256)` + OOM cap latching + 1-window CPU fallback).
   - `SetSegmenter` & `HardwareProbe`.
 - **Colab Pilot (`backend/src/data/colab_pilot/` & `notebooks/digdeeper_colab_index_pilot.ipynb`)**:
-  - `bundle.py`, `storage_guard.py`, `worker.py` (pinned revision `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a`, `digdeeper.colab_index_result.v1`), `manifest.py`, `results_format.py`, `exporter.py`, `importer.py`, `search_verify.py`, `benchmark.py`, `disk_io.py` (`DiskWriteMonitor`), `notebook_builder.py`.
+  - `bundle.py` (includes SQLite-authoritative `ColabExportLedgerStore` with `export_id` attribution & pre-upgrade ledger migration), `storage_guard.py`, `worker.py` (pinned revision `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a`, `digdeeper.colab_index_result.v1` + `export_id`), `manifest.py`, `results_format.py`, `exporter.py`, `importer.py`, `search_verify.py`, `benchmark.py`, `disk_io.py` (`DiskWriteMonitor`), `notebook_builder.py`.
 
 ---
 
@@ -105,10 +105,10 @@ Served via `uv run dig serve`. [app.py](file:///g:/AI/Projects/muisc-digger/back
 | Jobs & SSE | `POST /api/jobs`, `GET /api/jobs/current`, `POST /api/jobs/cancel`, `GET /api/jobs/stream` |
 | Catalog, Search & Analytics | `GET /api/stats`, `GET /api/tracks/search`, `GET /api/catalog/filter`, `GET /api/tracks/recent`, `GET /api/catalog/genre-presets` (alias `/api/genre-presets`), `GET /api/dig/{track_id}`, `POST /api/vibe-search`, `PATCH /api/tracks/{track_id}/heard`, `POST /api/reset-embeddings`, `GET /api/catalog/analytics`, `GET /api/catalog/genres`, `GET /api/catalog/dashboard/summary`, `GET /api/catalog/dashboard`, `GET /api/catalog/taste-ranking` (`approx=false\|true`) |
 | Audio & Download | `GET /api/catalog/tracks/{track_id}/audio` (alias `/api/tracks/{track_id}/audio`, `206` Range), `POST /api/catalog/tracks/{track_id}/download` (alias `/api/tracks/{track_id}/download`) |
-| Artists, Cleanup, Blacklist, Seeds & Likes | `GET /api/catalog/artists`, `POST /api/catalog/artists/taste-badges`, `GET /api/catalog/artists/{artist_name}/tracks`, `DELETE /api/catalog/tracks/{track_id}`, `POST /api/catalog/artists/bulk-delete`, `POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`, `DELETE /api/catalog/artists/{artist_name}`, `GET\|POST /api/catalog/blacklist`, `DELETE /api/catalog/blacklist/{entry_id}`, `GET /api/catalog/seeds`, `DELETE /api/catalog/seeds/{name:path}`, `POST /api/catalog/seeds/purge`, `GET /api/catalog/liked-artists`, `POST\|DELETE /api/catalog/liked-artists/{artist_name:path}`, `GET /api/catalog/liked-artists/similar` |
+| Artists, Cleanup, Staging, Blacklist, Seeds & Likes | `GET /api/catalog/artists`, `POST /api/catalog/artists/taste-badges`, `GET /api/catalog/artists/{artist_name}/tracks`, `DELETE /api/catalog/tracks/{track_id}`, `POST /api/catalog/artists/bulk-delete` (requires `preview_id`+`preview_digest`), `POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`, `GET /api/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks`, `GET /api/catalog/artists/bulk-cleanup/runs/latest`, `POST /api/catalog/artists/bulk-cleanup/runs/{run_id}/retry`, `GET /api/catalog/staging`, `POST /api/catalog/staging/{approve,dismiss}`, `DELETE /api/catalog/artists/{artist_name}`, `GET\|POST /api/catalog/blacklist`, `DELETE /api/catalog/blacklist/{entry_id}`, `GET /api/catalog/seeds`, `DELETE /api/catalog/seeds/{name:path}`, `POST /api/catalog/seeds/purge`, `POST /api/catalog/seeds/purge-malformed`, `GET /api/catalog/liked-artists`, `POST\|DELETE /api/catalog/liked-artists/{artist_name:path}`, `GET /api/catalog/liked-artists/similar` |
 | DJ Sets | `GET /api/sets`, `GET /api/sets/{set_id}` (`view=tracklist\|tracks\|sets`) |
 | Set Helper / Builder | `POST /api/set-helper/{suggest-next,bridge,auto-sequence,evaluate}`, `GET\|POST /api/set-helper/sets`, `GET\|PUT\|DELETE /api/set-helper/sets/{set_id}`, `GET /api/set-helper/sets/{set_id}/export.m3u8` |
-| Colab Pilot | `GET /api/pilot/status`, `POST /api/pilot/export`, `POST /api/pilot/import` (`202`, async `import-colab` job) |
+| Colab Pilot | `GET /api/pilot/status`, `POST /api/pilot/export`, `POST /api/pilot/import` (`202`, async `import-colab` job), `GET /api/pilot/exports`, `POST /api/pilot/exports/{export_id}/discard` |
 
 ---
 
@@ -120,8 +120,8 @@ Run from `backend/` via `uv run dig <command>`:
 - **Seeding & Ingestion**: `seed-crawl` (`--use-local-seeds`, `--use-liked-seeds`, `--electronic-limit`, `--general-limit`), `seed-llm`, `seed-itunes` (`--min-year`, `--electronic-only`), `fetch-metadata`, `fetch-artist` (`--index-now`), `import-local`
 - **Indexing & Maintenance**: `index` (`--track-batch-size`, `--batch-size`, `--workers`, `--download-concurrency`, `--turbo`, `--retry-failed`, `--reindex`), `repair-features` (`--apply`, `--batch-size`, `--storage-dir`), `reset-embeddings`
 - **Search, Sets & Downloads**: `dig` (`--limit`, `--bpm-tolerance`, `--harmonic`), `list-tracks`, `analyze-set` (`--shazam-probes 1..5`), `show-set`, `list-sets`, `mark-heard`, `download`
-- **Curation**: `delete-track`, `delete-artist`, `blacklist-list`, `blacklist-remove`, `like-artist`, `unlike-artist`, `liked-artists`, `seeds-list`, `seeds-purge`
-- **Colab Pilot (`dig pilot`)**: `export`, `export-batches`, `export-failed`, `clone-snapshot`, `verify-search`, `import`, `record-timings`, `compare` (`storage_guard.py` blocks mutation of live `storage/`)
+- **Curation**: `delete-track`, `delete-artist`, `cleanup-preview`, `cleanup-confirm <preview_id> <preview_digest>`, `cleanup-retry <run_id>`, `blacklist-list`, `blacklist-remove`, `like-artist`, `unlike-artist`, `liked-artists`, `seeds-list`, `seeds-purge`
+- **Colab Pilot (`dig pilot`)**: `export`, `export-batches`, `export-failed`, `clone-snapshot`, `verify-search`, `import`, `discard`, `record-timings`, `compare` (`storage_guard.py` blocks mutation of live `storage/`)
 
 ---
 
@@ -132,11 +132,11 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 - **Routes (`src/App.tsx`)**:
   - `/` (`Dashboard.tsx`), `/dig` (`Dig.tsx`), `/builder` (`Builder.tsx`), `/mix` (`Mix.tsx`), `/library` (`Library.tsx`), `/pipeline` (`Pipeline.tsx`), `/settings` (`Settings.tsx`)
 - **Shell & Components (`src/components/`)**:
-  - `Shell.tsx`, `MobileChrome.tsx`, `PlayerDock.tsx`, `SetCrateDrawer.tsx`, `DigSeedPanel.tsx`, `SeedCard.tsx`, `ErrorBoundary.tsx`, `ui.tsx`; keyboard shortcuts `Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`
+  - `Shell.tsx`, `MobileChrome.tsx`, `PlayerDock.tsx`, `SetCrateDrawer.tsx`, `DigSeedPanel.tsx`, `SeedCard.tsx`, `ArtistCleanupPanel.tsx`, `ErrorBoundary.tsx`, `ui.tsx`; keyboard shortcuts `Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`
 - **Zustand Stores (`src/stores/`)**:
-  - `playerStore.ts`, `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts`
+  - `playerStore.ts`, `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`)
 - **Utilities & Helpers**:
-  - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts`, `src/views/{pipelineParams,pilotImportState}.ts`
+  - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts`, `src/views/{artistPagination,pipelineParams,pilotImportState}.ts`
 
 ---
 

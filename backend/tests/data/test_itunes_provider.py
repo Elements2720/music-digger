@@ -142,7 +142,7 @@ async def test_search_dedups_by_track_id_and_normalized_key(
     assert [track.external_id for track in tracks] == ["1", "3"]
 
 
-async def test_search_snowballs_collaborators_into_pending_seeds(
+async def test_search_lookup_and_crawl_are_side_effect_free_on_seed_repo(
     fake_clock: FakeClock,
     seed_repository: InMemorySeedRepository,
 ) -> None:
@@ -162,20 +162,13 @@ async def test_search_snowballs_collaborators_into_pending_seeds(
     )
     try:
         await provider.search_tracks("Solomun")
+        await provider.list_artist_tracks("Solomun")
+        await provider.lookup_track("1")
+        await provider.crawl_keyword("Drumcode", expand_compilations=False)
     finally:
         await provider.aclose()
 
-    discovered = {seed.name for seed in seed_repository.discovery_calls}
-    assert "Miss Monique" in discovered
-    assert "Tale Of Us" in discovered
-    assert "Solomun" not in discovered
-    assert all(seed.status == "pending" for seed in seed_repository.discovery_calls)
-    assert all(
-        seed.source == "itunes-snowball" for seed in seed_repository.discovery_calls
-    )
-    categories = {seed.name: seed.category for seed in seed_repository.discovery_calls}
-    assert categories["Dua Lipa"] == "general"
-    assert categories["Miss Monique"] == "electronic"
+    assert seed_repository.discovery_calls == []
 
 
 async def test_metadata_requests_are_serialized_to_18_per_minute(

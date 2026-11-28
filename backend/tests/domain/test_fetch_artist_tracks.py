@@ -354,3 +354,34 @@ def test_fetch_artist_invalid_args() -> None:
 
     with pytest.raises(ValueError, match="positive"):
         asyncio.run(use_case.execute("Valid", tracks_limit=0))
+
+
+@pytest.mark.asyncio
+async def test_fetch_artist_defaults_electronic_only_and_preserves_comma_group() -> None:
+    tracks = [
+        Track(
+            id="g1",
+            title="September",
+            artist="Earth, Wind & Fire",
+            genre="Electronic",
+            release_year=2020,
+            preview_url="https://example.com/1.m4a",
+            source="itunes",
+        ),
+        Track(
+            id="g2",
+            title="Pop Crossover",
+            artist="Earth, Wind & Fire",
+            genre="Pop",
+            release_year=2020,
+            preview_url="https://example.com/2.m4a",
+            source="itunes",
+        ),
+    ]
+    provider = FakeCatalogProvider({"Earth, Wind & Fire": tracks})
+    track_repo = FakeTrackRepository()
+    use_case = FetchArtistTracks(catalog_provider=provider, track_repository=track_repo)
+
+    res = await use_case.execute("Earth, Wind & Fire", auto_index=False)
+    assert res.tracks_saved == 1
+    assert list(track_repo.tracks.keys()) == ["g1"]

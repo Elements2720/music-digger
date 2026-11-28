@@ -40,7 +40,11 @@ Designed for indexing real unembedded catalog tracks from the live catalog safel
    - Launches an `import-colab` job inside `JobManager` (`GET /api/jobs/stream` SSE).
    - Broadcasts live telemetry: current `stage`, `tracks_per_minute`, `disk_write_mib_per_s` (`DiskWriteMonitor`), `eta_seconds`, `duplicates_skipped`, `skipped_time_limit`, and `skipped_locally`.
    - **Non-destructive feature merge**: Preserves existing non-empty local SQLite `bpm` and `camelot_key`.
-   - **Digest Recovery Guard**: If the uploaded result ZIP references an `unknown_manifest_digest` not found in `.colab_pilot_manifests.json`, import aborts **before writing to storage** and `pilotImportState.ts` prompts the user to attach the matching upload ZIP alongside the results ZIP to verify/recover the manifest safely.
+   - **Digest & Export Attribution Guard (`ColabExportLedgerStore`)**:
+     - Exports, batches, and track outcomes are persisted in SQLite (`colab_exports`, `colab_export_batches`, `colab_export_tracks`) with `.colab_pilot_manifests.json` as an atomic mirror.
+     - Pre-upgrade v1/v2 JSON ledgers migrate on connect (`cache_revisions` scope `'colab_ledger_migrated'`) as `legacy_unattributed` so pre-upgrade exports remain protected before results arrive.
+     - `worker.py` embeds `export_id` in `results_index.json` and batch payloads; if an untagged/legacy result matches multiple active/partial exports, import raises `AmbiguousExportAttributionError` until the original `digdeeper_colab_upload.zip` is attached.
+     - If an uploaded result ZIP references an `unknown_manifest_digest`, import aborts **before writing to storage** and `pilotImportState.ts` prompts the user to attach the matching upload ZIP.
 
 ### B. CLI Disposable-Catalog & Parity Verification (`dig pilot ...`)
 

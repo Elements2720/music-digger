@@ -15,10 +15,12 @@ from .._validation import (
 from ..value_objects.audio_features import BPM, CamelotKey, EmbeddingVector, TimeRange
 
 SeedCategory = Literal["electronic", "general"]
-SeedStatus = Literal["pending", "fetched", "failed"]
+SeedStatus = Literal["pending", "fetched", "failed", "filtered_empty", "review_only"]
 
 SEED_CATEGORIES: Final[frozenset[str]] = frozenset({"electronic", "general"})
-SEED_STATUSES: Final[frozenset[str]] = frozenset({"pending", "fetched", "failed"})
+SEED_STATUSES: Final[frozenset[str]] = frozenset(
+    {"pending", "fetched", "failed", "filtered_empty", "review_only"}
+)
 
 _MIN_RELEASE_YEAR = 1900
 _MAX_RELEASE_YEAR = 2100

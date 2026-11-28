@@ -17,7 +17,16 @@ from domain.entities.track import (
     Track,
 )
 from domain.interfaces.repositories import (
+    CleanupDriftError,
+    CleanupProtectedError,
+    CleanupRunRecord,
+    CleanupRunTrackEntry,
+    CleanupStateError,
+    CleanupTrackRef,
+    ColabExportSummary,
     IBlacklistRepository,
+    ICleanupRunRepository,
+    IColabWorkTracker,
     ILikedArtistRepository,
     ISeedRepository,
     ITrackRepository,
@@ -25,6 +34,7 @@ from domain.interfaces.repositories import (
 from domain.use_cases.manage_catalog import (
     BulkCleanupCriteria,
     ManageCatalog,
+    compute_preview_digest,
 )
 from domain.value_objects.audio_features import EmbeddingVector
 
@@ -240,6 +250,243 @@ class FakeTrackRepository(ITrackRepository):
     ) -> tuple[dict[str, float], int]:
         scores: dict[str, float] = getattr(self, "artist_taste_map", {})
         return (dict(scores), len(liked_artist_keys))
+
+    async def get_artist_taste_scores_with_counts(
+        self,
+        *,
+        mode: str = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+    ) -> tuple[dict[str, tuple[float, int]], int]:
+        scores: dict[str, float] = getattr(self, "artist_taste_map", {})
+        counts: dict[str, int] = getattr(self, "artist_taste_counts", {})
+        out: dict[str, tuple[float, int]] = {}
+        for artist, pct in scores.items():
+            cnt = counts.get(artist)
+            if cnt is None:
+                cnt = sum(
+                    1
+                    for t in self.tracks.values()
+                    if t.artist == artist and t.embedding is not None
+                )
+                cnt = max(cnt, 1)
+            out[artist] = (float(pct), int(cnt))
+        return (out, len(liked_artist_keys))
+
+    async def get_artists_with_planned_set_tracks(self) -> frozenset[str]:
+        from domain._validation import normalize_artist_key
+
+        ps_ids: frozenset[str] = getattr(self, "planned_set_track_ids", frozenset())
+        return frozenset(
+            normalize_artist_key(t.artist)
+            for tid, t in self.tracks.items()
+            if tid in ps_ids
+        )
+
+    async def get_planned_set_track_ids(self) -> frozenset[str]:
+        return getattr(self, "planned_set_track_ids", frozenset())
+
+    async def count_tracks_by_normalized_keys(
+        self, norm_keys: Sequence[str]
+    ) -> dict[str, int]:
+        from domain._validation import normalize_artist_key
+
+        wanted = set(norm_keys)
+        counts: dict[str, int] = {k: 0 for k in wanted}
+        for t in self.tracks.values():
+            nk = normalize_artist_key(t.artist)
+            if nk in counts:
+                counts[nk] += 1
+        return counts
+
+    async def count_tracks_by_artists(self, artists: Sequence[str]) -> dict[str, int]:
+        wanted = set(artists)
+        counts: dict[str, int] = {a: 0 for a in wanted}
+        for t in self.tracks.values():
+            if t.artist in counts:
+                counts[t.artist] += 1
+        return counts
+
+    async def list_cleanup_track_refs_page(
+        self,
+        artists: Sequence[str],
+        *,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> Sequence[CleanupTrackRef]:
+        wanted = set(artists)
+        refs = sorted(
+            (
+                CleanupTrackRef(
+                    track_id=t.id,
+                    artist=t.artist,
+                    is_embedded=t.embedding is not None,
+                )
+                for t in self.tracks.values()
+                if t.artist in wanted
+            ),
+            key=lambda r: (r.artist, r.track_id),
+        )
+        return tuple(refs[offset : offset + limit])
+
+    async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
+        return len(track_ids)
+
+    def invalidate_all_caches(self) -> None:
+        return None
+
+
+class FakeCleanupRunRepository(ICleanupRunRepository):
+    def __init__(self, track_repo: FakeTrackRepository | None = None) -> None:
+        self._track_repo = track_repo
+        self.runs: dict[str, CleanupRunRecord] = {}
+        self.tracks: dict[str, list[CleanupRunTrackEntry]] = {}
+        self.order: list[str] = []
+
+    async def create_preview_run(
+        self,
+        record: CleanupRunRecord,
+        track_ref_chunks: Sequence[Sequence[CleanupTrackRef]],
+    ) -> CleanupRunRecord:
+        self.runs[record.run_id] = record
+        entries: list[CleanupRunTrackEntry] = []
+        seq = 0
+        for chunk in track_ref_chunks:
+            for ref in chunk:
+                entries.append(
+                    CleanupRunTrackEntry(
+                        seq=seq,
+                        track_id=ref.track_id,
+                        artist=ref.artist,
+                        is_embedded=ref.is_embedded,
+                    )
+                )
+                seq += 1
+        self.tracks[record.run_id] = entries
+        self.order.append(record.run_id)
+        return record
+
+    async def get_run(self, run_id: str) -> CleanupRunRecord | None:
+        return self.runs.get(run_id)
+
+    async def get_latest_run(self) -> CleanupRunRecord | None:
+        if not self.order:
+            return None
+        return self.runs.get(self.order[-1])
+
+    async def list_preview_tracks(
+        self, run_id: str, *, limit: int = 100, offset: int = 0
+    ) -> tuple[Sequence[CleanupRunTrackEntry], int]:
+        rows = self.tracks.get(run_id, [])
+        return tuple(rows[offset : offset + limit]), len(rows)
+
+    async def list_preview_artists(self, run_id: str) -> Sequence[str]:
+        seen: list[str] = []
+        seen_set: set[str] = set()
+        for entry in self.tracks.get(run_id, []):
+            if entry.artist not in seen_set:
+                seen_set.add(entry.artist)
+                seen.append(entry.artist)
+        return tuple(seen)
+
+    async def claim_run_for_execution(
+        self, run_id: str, *, allow_resume: bool = False
+    ) -> CleanupRunRecord:
+        rec = self.runs.get(run_id)
+        if rec is None:
+            raise CleanupStateError(f"Unknown run {run_id}")
+        if not allow_resume and rec.status != "previewed":
+            raise CleanupStateError(f"Run {run_id} is {rec.status}, expected previewed")
+        if allow_resume and rec.status not in ("failed", "running"):
+            raise CleanupStateError(f"Run {run_id} cannot be retried from {rec.status}")
+        updated = replace(
+            rec,
+            status="running",
+            phase="deleting_vectors" if rec.phase == "previewed" else rec.phase,
+            error_message=None,
+        )
+        self.runs[run_id] = updated
+        return updated
+
+    async def fetch_track_chunk(
+        self, run_id: str, *, start_seq: int, limit: int = 500
+    ) -> Sequence[CleanupRunTrackEntry]:
+        rows = [e for e in self.tracks.get(run_id, []) if e.seq >= start_seq]
+        return tuple(rows[:limit])
+
+    async def advance_vector_cursor(self, run_id: str, *, new_cursor: int) -> None:
+        self.runs[run_id] = replace(self.runs[run_id], vector_cursor=new_cursor)
+
+    async def set_phase(self, run_id: str, *, phase: str) -> None:
+        self.runs[run_id] = replace(self.runs[run_id], phase=phase)  # type: ignore[arg-type]
+
+    async def delete_sqlite_chunk_and_advance_cursor(
+        self,
+        run_id: str,
+        *,
+        track_ids: Sequence[str],
+        new_cursor: int,
+        tracks_deleted_delta: int,
+    ) -> int:
+        deleted = 0
+        if self._track_repo is not None:
+            for tid in track_ids:
+                if tid in self._track_repo.tracks:
+                    del self._track_repo.tracks[tid]
+                    self._track_repo.deleted_ids.append(tid)
+                    deleted += 1
+        else:
+            deleted = tracks_deleted_delta
+        rec = self.runs[run_id]
+        self.runs[run_id] = replace(
+            rec,
+            track_cursor=new_cursor,
+            tracks_deleted_count=rec.tracks_deleted_count + deleted,
+        )
+        return deleted
+
+    async def advance_seed_cursor(
+        self,
+        run_id: str,
+        *,
+        new_cursor: int,
+        artists_deleted_delta: int,
+        artists_blacklisted_delta: int,
+        blocks_withheld_delta: int,
+        seeds_removed_delta: int = 0,
+    ) -> None:
+        rec = self.runs[run_id]
+        self.runs[run_id] = replace(
+            rec,
+            seed_cursor=new_cursor,
+            artists_deleted_count=rec.artists_deleted_count + artists_deleted_delta,
+            artists_blacklisted_count=rec.artists_blacklisted_count + artists_blacklisted_delta,
+            blocks_withheld_count=rec.blocks_withheld_count + blocks_withheld_delta,
+            seeds_removed_count=rec.seeds_removed_count + seeds_removed_delta,
+        )
+
+    async def mark_completed(self, run_id: str) -> None:
+        self.runs[run_id] = replace(
+            self.runs[run_id], status="completed", phase="completed"
+        )
+
+    async def mark_failed(self, run_id: str, *, error_message: str) -> None:
+        self.runs[run_id] = replace(
+            self.runs[run_id], status="failed", error_message=error_message
+        )
+
+
+class FakeColabWorkTracker(IColabWorkTracker):
+    def __init__(self, track_ids: Sequence[str] = ()) -> None:
+        self._track_ids = frozenset(track_ids)
+
+    async def list_outstanding_track_ids(self) -> frozenset[str]:
+        return self._track_ids
+
+    async def list_exports(self) -> Sequence[ColabExportSummary]:
+        return ()
+
+    async def discard_export(self, export_id: str) -> bool:
+        return False
 
 
 class FakeSeedRepository(ISeedRepository):
@@ -563,16 +810,24 @@ async def test_bulk_delete_artists_basic() -> None:
         ]
     )
     blacklist_repo = FakeBlacklistRepository()
+    run_repo = FakeCleanupRunRepository(track_repo)
     manage = ManageCatalog(
         track_repository=track_repo,
         seed_repository=seed_repo,
         blacklist_repository=blacklist_repo,
+        cleanup_run_repository=run_repo,
     )
 
-    result = await manage.bulk_delete_artists(
+    preview = await manage.prepare_selection_preview(
         ["Artist Alpha", "Artist Beta"],
         blacklist=True,
         reason="Test purge",
+    )
+    assert preview.preview_id is not None
+    assert preview.preview_digest is not None
+    result = await manage.execute_cleanup_run(
+        preview.preview_id,
+        expected_preview_digest=preview.preview_digest,
     )
 
     assert result.artists_requested == 2
@@ -607,22 +862,30 @@ async def test_bulk_delete_artists_protect_liked_and_local() -> None:
     blacklist_repo = FakeBlacklistRepository()
     liked_repo = FakeLikedArtistRepository(["Liked Guy"])
 
+    run_repo = FakeCleanupRunRepository(track_repo)
     manage = ManageCatalog(
         track_repository=track_repo,
         seed_repository=seed_repo,
         blacklist_repository=blacklist_repo,
         liked_artist_repository=liked_repo,
+        cleanup_run_repository=run_repo,
     )
 
-    result = await manage.bulk_delete_artists(
+    preview = await manage.prepare_selection_preview(
         ["Liked Guy", "Local Hero", "Delete Me"],
         blacklist=True,
         protect_liked=True,
         protect_local=True,
     )
+    assert preview.skipped_count == 2
+    assert preview.preview_id is not None
+    assert preview.preview_digest is not None
+    result = await manage.execute_cleanup_run(
+        preview.preview_id,
+        expected_preview_digest=preview.preview_digest,
+    )
 
-    assert result.artists_requested == 3
-    assert result.skipped_protected == 2
+    assert result.artists_requested == 1
     assert result.artists_deleted == 1
     assert result.tracks_deleted == 1
     assert result.blacklisted_count == 1
@@ -638,10 +901,10 @@ async def test_bulk_delete_artists_protect_liked_and_local() -> None:
 
 def test_bulk_cleanup_criteria_validation() -> None:
     # Empty criteria rejected
-    with pytest.raises(ValueError, match="At least one criteria"):
+    with pytest.raises(ValueError, match="At least one effective narrowing rule"):
         BulkCleanupCriteria()
 
-    with pytest.raises(ValueError, match="At least one criteria"):
+    with pytest.raises(ValueError, match="At least one effective narrowing rule"):
         BulkCleanupCriteria(genre="   ", max_taste_percent=None)
 
     # Out of range taste rejected
@@ -667,10 +930,11 @@ def test_bulk_cleanup_criteria_validation() -> None:
 
 @pytest.mark.asyncio
 async def test_bulk_cleanup_preview_and_execute() -> None:
-    t1 = Track(id="t1", title="Trk1", artist="Ambient Guy", genre="Ambient")
-    t2 = Track(id="t2", title="Trk2", artist="Pop Star", genre="Pop")
-    t3 = Track(id="t3", title="Trk3", artist="Techno Master", genre="Techno")
-    t4 = Track(id="t4", title="Trk4", artist="Ambient Good", genre="Ambient")
+    emb = EmbeddingVector(tuple([0.1] * 512))
+    t1 = Track(id="t1", title="Trk1", artist="Ambient Guy", genre="Ambient", embedding=emb)
+    t2 = Track(id="t2", title="Trk2", artist="Pop Star", genre="Pop", embedding=emb)
+    t3 = Track(id="t3", title="Trk3", artist="Techno Master", genre="Techno", embedding=emb)
+    t4 = Track(id="t4", title="Trk4", artist="Ambient Good", genre="Ambient", embedding=emb)
 
     track_repo = FakeTrackRepository([t1, t2, t3, t4])
     track_repo.artist_taste_map = {  # type: ignore
@@ -681,19 +945,21 @@ async def test_bulk_cleanup_preview_and_execute() -> None:
     }
     seed_repo = FakeSeedRepository()
     blacklist_repo = FakeBlacklistRepository()
+    run_repo = FakeCleanupRunRepository(track_repo)
     manage = ManageCatalog(
         track_repository=track_repo,
         seed_repository=seed_repo,
         blacklist_repository=blacklist_repo,
+        cleanup_run_repository=run_repo,
     )
 
     # 1. Preview by genre Ambient -> matches Ambient Guy and Ambient Good
-    p_genre = await manage.preview_bulk_cleanup(BulkCleanupCriteria(genre="Ambient"))
+    p_genre = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Ambient"))
     assert p_genre.artist_count == 2
     assert {a.artist for a in p_genre.sample_artists} == {"Ambient Guy", "Ambient Good"}
 
     # 2. Preview by taste < 50% -> matches Ambient Guy (40%) and Pop Star (30%)
-    p_taste = await manage.preview_bulk_cleanup(
+    p_taste = await manage.prepare_cleanup_preview(
         BulkCleanupCriteria(max_taste_percent=50.0)
     )
     assert p_taste.artist_count == 2
@@ -701,13 +967,19 @@ async def test_bulk_cleanup_preview_and_execute() -> None:
 
     # 3. Preview by BOTH genre Ambient AND taste < 50% -> matches ONLY Ambient Guy
     criteria = BulkCleanupCriteria(genre="Ambient", max_taste_percent=50.0)
-    p_both = await manage.preview_bulk_cleanup(criteria)
+    p_both = await manage.prepare_cleanup_preview(criteria)
     assert p_both.artist_count == 1
     assert p_both.track_count == 1
     assert p_both.sample_artists[0].artist == "Ambient Guy"
+    assert p_both.preview_id is not None
+    assert p_both.preview_digest is not None
 
-    # 4. Execute cleanup with the exact same criteria
-    res = await manage.execute_bulk_cleanup(criteria, blacklist=True)
+    # 4. Execute cleanup with the exact preview_id and preview_digest
+    res = await manage.execute_cleanup_run(
+        p_both.preview_id,
+        expected_preview_digest=p_both.preview_digest,
+        blacklist_override=True,
+    )
     assert res.artists_deleted == p_both.artist_count
     assert res.tracks_deleted == p_both.track_count
     assert res.blacklisted_count == 1
@@ -727,10 +999,11 @@ async def test_bulk_cleanup_reports_skipped_unscored_artists() -> None:
     "0 ARTISTS" (or a bare low count) with no explanation. They must now be
     reported through ``skipped_count`` and never matched.
     """
-    t1 = Track(id="t1", title="Trk1", artist="Scored Low", genre="Techno")
-    t2 = Track(id="t2", title="Trk2", artist="Unscored A", genre="Techno")
-    t3 = Track(id="t3", title="Trk3", artist="Unscored B", genre="Techno")
-    t4 = Track(id="t4", title="Trk4", artist="Scored High", genre="Techno")
+    emb = EmbeddingVector(tuple([0.1] * 512))
+    t1 = Track(id="t1", title="Trk1", artist="Scored Low", genre="Techno", embedding=emb)
+    t2 = Track(id="t2", title="Trk2", artist="Unscored A", genre="Techno", embedding=emb)
+    t3 = Track(id="t3", title="Trk3", artist="Unscored B", genre="Techno", embedding=emb)
+    t4 = Track(id="t4", title="Trk4", artist="Scored High", genre="Techno", embedding=emb)
 
     track_repo = FakeTrackRepository([t1, t2, t3, t4])
     track_repo.artist_taste_map = {  # type: ignore
@@ -765,3 +1038,192 @@ async def test_bulk_cleanup_reports_skipped_unscored_artists() -> None:
     )
     assert empty_preview.artist_count == 0
     assert empty_preview.skipped_count == 4
+
+
+@pytest.mark.asyncio
+async def test_truth_table_cutoff_40_min_evidence_3_include_unindexed() -> None:
+    emb = EmbeddingVector(tuple([0.1] * 512))
+    tracks = [
+        # 1. 0 indexed -> deleted under include_unindexed=True
+        Track(id="u0", title="U0", artist="Zero Indexed", genre="Techno"),
+        # 2. 1 indexed, 1 scored at 90% -> spared (insufficient evidence, NOT unindexed)
+        Track(id="s1", title="S1", artist="One Scored 90", genre="Techno", embedding=emb),
+        # 3. 2 indexed, 2 scored at 20% -> spared (insufficient evidence < 3)
+        Track(id="s2a", title="S2a", artist="Two Scored 20", genre="Techno", embedding=emb),
+        Track(id="s2b", title="S2b", artist="Two Scored 20", genre="Techno", embedding=emb),
+        # 4. 3 indexed, 3 scored at 30% -> DELETED (<= 40% and >= 3 scored)
+        Track(id="s3a", title="S3a", artist="Three Scored 30", genre="Techno", embedding=emb),
+        Track(id="s3b", title="S3b", artist="Three Scored 30", genre="Techno", embedding=emb),
+        Track(id="s3c", title="S3c", artist="Three Scored 30", genre="Techno", embedding=emb),
+        # 5. 3 indexed, 3 scored at 50% -> spared (> 40%)
+        Track(id="s5a", title="S5a", artist="Three Scored 50", genre="Techno", embedding=emb),
+        Track(id="s5b", title="S5b", artist="Three Scored 50", genre="Techno", embedding=emb),
+        Track(id="s5c", title="S5c", artist="Three Scored 50", genre="Techno", embedding=emb),
+        # 6. 1 indexed, 0 scored -> spared
+        Track(id="i1", title="I1", artist="One Indexed Unscored", genre="Techno", embedding=emb),
+        # 7. 2 indexed, 0 scored -> spared
+        Track(id="i2a", title="I2a", artist="Two Indexed Unscored", genre="Techno", embedding=emb),
+        Track(id="i2b", title="I2b", artist="Two Indexed Unscored", genre="Techno", embedding=emb),
+    ]
+    repo = FakeTrackRepository(tracks)
+    repo.artist_taste_map = {  # type: ignore[attr-defined]
+        "One Scored 90": 90.0,
+        "Two Scored 20": 20.0,
+        "Three Scored 30": 30.0,
+        "Three Scored 50": 50.0,
+    }
+    repo.artist_taste_counts = {  # type: ignore[attr-defined]
+        "One Scored 90": 1,
+        "Two Scored 20": 2,
+        "Three Scored 30": 3,
+        "Three Scored 50": 3,
+    }
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+    )
+    preview = await manage.preview_bulk_cleanup(
+        BulkCleanupCriteria(
+            max_taste_percent=40.0,
+            min_taste_evidence=3,
+            include_unindexed=True,
+        )
+    )
+    assert {a.artist for a in preview.sample_artists} == {
+        "Zero Indexed",
+        "Three Scored 30",
+    }
+    assert preview.skipped_count == 5
+
+
+@pytest.mark.asyncio
+async def test_liked_only_and_digest_change() -> None:
+    t1 = Track(id="t1", title="Trk1", artist="Liked Pop", genre="Pop")
+    t2 = Track(id="t2", title="Trk2", artist="Unliked Pop", genre="Pop")
+    repo = FakeTrackRepository([t1, t2])
+    liked_repo = FakeLikedArtistRepository(["Liked Pop"])
+    run_repo = FakeCleanupRunRepository()
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        liked_artist_repository=liked_repo,
+        cleanup_run_repository=run_repo,
+    )
+
+    c1 = BulkCleanupCriteria(liked_only=True, protect_liked=False)
+    p1 = await manage.prepare_cleanup_preview(c1)
+    assert p1.artist_count == 1
+    assert p1.sample_artists[0].artist == "Liked Pop"
+
+    c2 = BulkCleanupCriteria(liked_only=True, protect_liked=False, blacklist=False)
+    p2 = await manage.prepare_cleanup_preview(c2)
+    assert p1.preview_digest != p2.preview_digest
+
+
+@pytest.mark.asyncio
+async def test_empty_criteria_rejected_after_whitespace_and_invalid_options() -> None:
+    with pytest.raises(ValueError, match="At least one effective narrowing rule"):
+        BulkCleanupCriteria(
+            genres=("  ", ""),
+            name_query="   ",
+            name_pattern="none",
+            indexed_status="all",
+            liked_only=False,
+        )
+    with pytest.raises(ValueError, match="min_taste_evidence"):
+        BulkCleanupCriteria(max_taste_percent=40.0, min_taste_evidence=0)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_drift_error_when_catalog_changes_between_preview_and_execute() -> None:
+    t1 = Track(id="t1", title="Trk1", artist="Delete Me", genre="Pop")
+    repo = FakeTrackRepository([t1])
+    run_repo = FakeCleanupRunRepository(repo)
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        cleanup_run_repository=run_repo,
+    )
+    preview = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+    assert preview.preview_id is not None and preview.preview_digest is not None
+
+    # Mutate catalog after preview
+    await repo.upsert_many([Track(id="t2", title="Trk2", artist="Delete Me", genre="Pop")])
+    with pytest.raises(CleanupDriftError):
+        await manage.execute_cleanup_run(
+            preview.preview_id, expected_preview_digest=preview.preview_digest
+        )
+
+
+@pytest.mark.asyncio
+async def test_safe_blocking_dj_alpha_vs_dj_alpha_bang() -> None:
+    t_plain = Track(id="t1", title="Keep", artist="DJ Alpha", genre="Techno")
+    t_bang = Track(id="t2", title="Drop", artist="DJ Alpha!", genre="Pop")
+    repo = FakeTrackRepository([t_plain, t_bang])
+    blacklist_repo = FakeBlacklistRepository()
+    run_repo = FakeCleanupRunRepository(repo)
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=blacklist_repo,
+        cleanup_run_repository=run_repo,
+    )
+    # Delete only "DJ Alpha!" (Pop) while "DJ Alpha" (Techno) survives.
+    # Both normalize to "dj alpha", so blacklisting must be withheld.
+    preview = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+    assert preview.preview_id is not None and preview.preview_digest is not None
+    res = await manage.execute_cleanup_run(
+        preview.preview_id, expected_preview_digest=preview.preview_digest
+    )
+    assert res.tracks_deleted == 1
+    assert res.blacklisted_count == 0
+    assert res.blocks_withheld == 1
+    assert res.withheld_artists == ("DJ Alpha!",)
+    assert await blacklist_repo.count(kind="artist") == 0
+
+
+@pytest.mark.asyncio
+async def test_single_delete_colab_guard_raises_cleanup_protected() -> None:
+    t1 = Track(id="t1", title="Protected", artist="Colab Artist")
+    repo = FakeTrackRepository([t1])
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        colab_work_tracker=FakeColabWorkTracker(["t1"]),
+    )
+    with pytest.raises(CleanupProtectedError):
+        await manage.delete_track("t1")
+    assert await repo.get_by_id("t1") is not None
+
+
+@pytest.mark.asyncio
+async def test_retry_cleanup_run_rejects_previewed_and_resumes_failed() -> None:
+    t1 = Track(id="t1", title="Trk1", artist="Drop Me", genre="Pop")
+    repo = FakeTrackRepository([t1])
+    run_repo = FakeCleanupRunRepository(repo)
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        cleanup_run_repository=run_repo,
+    )
+    preview = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+    assert preview.preview_id is not None
+
+    with pytest.raises(CleanupStateError):
+        await manage.retry_cleanup_run(preview.preview_id)
+
+    # Simulate failed run mid-flight
+    rec = await run_repo.get_run(preview.preview_id)
+    assert rec is not None
+    run_repo.runs[preview.preview_id] = replace(
+        rec, status="failed", phase="deleting_tracks", error_message="boom"
+    )
+    resumed = await manage.retry_cleanup_run(preview.preview_id)
+    assert resumed.resumed is True
+    assert resumed.tracks_deleted == 1
+    assert await repo.get_by_id("t1") is None

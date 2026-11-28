@@ -235,16 +235,18 @@ def index(
                         memory=_format_memory(container.hardware_probe),
                     )
 
-                result = await container.index_catalog.execute(
-                    # `--limit 0` means "no cap": translate to a huge number.
-                    limit=limit or 10**9,
-                    batch_size=container.settings.track_batch_size,
-                    # `--retry-failed` re-queues tracks regardless of how many
-                    # times they have failed before (transient-bug recovery).
-                    max_failures=10**9 if retry_failed else 3,
-                    reindex=reindex,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("index"):
+                    result = await container.index_catalog.execute(
+                        # `--limit 0` means "no cap": translate to a huge number.
+                        limit=limit or 10**9,
+                        batch_size=container.settings.track_batch_size,
+                        # `--retry-failed` re-queues tracks regardless of how many
+                        # times they have failed before (transient-bug recovery).
+                        max_failures=10**9 if retry_failed else 3,
+                        reindex=reindex,
+                        progress=on_progress,
+                    )
 
             table = Table(title="Index run")
             table.add_column("Metric")
@@ -327,14 +329,16 @@ def import_local(
                         description=desc,
                     )
 
-                result = await container.import_local_library.execute(
-                    folder_path,
-                    recursive=recursive,
-                    batch_size=batch_size,
-                    reindex=reindex,
-                    seed_artists=seed_artists,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("import_local"):
+                    result = await container.import_local_library.execute(
+                        folder_path,
+                        recursive=recursive,
+                        batch_size=batch_size,
+                        reindex=reindex,
+                        seed_artists=seed_artists,
+                        progress=on_progress,
+                    )
 
             table = Table(title="Local library import")
             table.add_column("Metric")
@@ -372,7 +376,16 @@ def reset_embeddings(
                 )
                 if not confirmed:
                     raise typer.Abort()
-            cleared = await container.track_repository.reset_embeddings()
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("reset_embeddings"):
+                if container.colab_work_tracker is not None:
+                    outstanding = await container.colab_work_tracker.list_outstanding_track_ids()
+                    if outstanding:
+                        console.print(
+                            "[red]Cannot reset embeddings while a Colab export is active or partial.[/]"
+                        )
+                        raise typer.Exit(1)
+                cleared = await container.track_repository.reset_embeddings()
             console.print(
                 f"[green]Cleared {cleared} embedding(s).[/] "
                 "Run `dig index` to re-embed the catalog."
@@ -418,7 +431,10 @@ def repair_features(
 
     async def run() -> None:
         async with Container.open_track_repository(
-            settings, read_only=not apply
+            settings,
+            read_only=not apply,
+            acquire_write_lock=apply,
+            lock_operation="repair_features",
         ) as track_repository:
             result = await track_repository.repair_missing_audio_features(
                 apply=apply,
@@ -796,13 +812,15 @@ def mark_heard(
     async def run() -> None:
         async with Container() as container:
             assert container.track_repository is not None
-            found = await container.track_repository.get_by_id(track_id)
-            if found is None:
-                console.print(
-                    f"[red]Error:[/] track {track_id!r} is not in the catalog"
-                )
-                raise typer.Exit(1)
-            await container.track_repository.mark_heard(track_id)
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("mark_heard"):
+                found = await container.track_repository.get_by_id(track_id)
+                if found is None:
+                    console.print(
+                        f"[red]Error:[/] track {track_id!r} is not in the catalog"
+                    )
+                    raise typer.Exit(1)
+                await container.track_repository.mark_heard(track_id)
         console.print(f"[green]Marked {found.display_name} as heard.[/]")
 
     _run(run())
@@ -1043,8 +1061,8 @@ def seed_itunes(
         help="Only keep tracks released in or after this year.",
     ),
     electronic_only: bool = typer.Option(
-        False,
-        "--electronic-only",
+        True,
+        "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
 ) -> None:
@@ -1085,15 +1103,17 @@ def seed_itunes(
                         description=f"[cyan]{term}[/] ({tracks_found} tracks)",
                     )
 
-                result = await container.crawl_itunes_seeds.execute(
-                    terms=parsed_terms,
-                    tracks_per_term=tracks_per_term,
-                    expand_compilations=expand_compilations,
-                    save_tracks=save_tracks,
-                    min_year=min_year,
-                    electronic_only=electronic_only,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("seed_itunes"):
+                    result = await container.crawl_itunes_seeds.execute(
+                        terms=parsed_terms,
+                        tracks_per_term=tracks_per_term,
+                        expand_compilations=expand_compilations,
+                        save_tracks=save_tracks,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        progress=on_progress,
+                    )
 
             table = Table(title="iTunes keyword crawl")
             table.add_column("Metric")
@@ -1133,8 +1153,8 @@ def fetch_metadata(
         help="Only keep tracks released in or after this year.",
     ),
     electronic_only: bool = typer.Option(
-        False,
-        "--electronic-only",
+        True,
+        "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
 ) -> None:
@@ -1161,14 +1181,16 @@ def fetch_metadata(
                         description=f"[cyan]{seed.name}[/]",
                     )
 
-                result = await container.fetch_catalog_metadata.execute(
-                    artists_limit=artists_limit,
-                    tracks_per_artist=tracks_per_artist,
-                    retry_failed=retry_failed,
-                    min_year=min_year,
-                    electronic_only=electronic_only,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("fetch_metadata"):
+                    result = await container.fetch_catalog_metadata.execute(
+                        artists_limit=artists_limit,
+                        tracks_per_artist=tracks_per_artist,
+                        retry_failed=retry_failed,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        progress=on_progress,
+                    )
                 progress.update(task, completed=result.artists_processed)
 
             table = Table(title="Metadata fetch")
@@ -1220,8 +1242,8 @@ def fetch_artist(
         help="Only keep tracks released in or after this year.",
     ),
     electronic_only: bool = typer.Option(
-        False,
-        "--electronic-only",
+        True,
+        "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
 ) -> None:
@@ -1248,16 +1270,18 @@ def fetch_artist(
                         description=f"[cyan]{p.stage}[/] - {p.message}",
                     )
 
-                result = await container.fetch_artist_tracks.execute(
-                    artist,
-                    tracks_limit=tracks,
-                    auto_index=auto_index,
-                    discover_related=discover_related,
-                    related_limit=related_limit,
-                    min_year=min_year,
-                    electronic_only=electronic_only,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("fetch_artist"):
+                    result = await container.fetch_artist_tracks.execute(
+                        artist,
+                        tracks_limit=tracks,
+                        auto_index=auto_index,
+                        discover_related=discover_related,
+                        related_limit=related_limit,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        progress=on_progress,
+                    )
                 progress.update(task, completed=result.tracks_saved)
 
             table = Table(title=f"Fetch Artist: {result.artist}")
@@ -1339,9 +1363,11 @@ def delete_track(
     async def run() -> None:
         async with Container() as container:
             assert container.manage_catalog is not None
-            res = await container.manage_catalog.delete_track(
-                track_id, blacklist=blacklist, reason=reason
-            )
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("delete_track"):
+                res = await container.manage_catalog.delete_track(
+                    track_id, blacklist=blacklist, reason=reason
+                )
             if not res.deleted:
                 console.print(
                     f"[yellow]Track {track_id!r} not found or already deleted.[/]"
@@ -1377,9 +1403,11 @@ def delete_artist(
     async def run() -> None:
         async with Container() as container:
             assert container.manage_catalog is not None
-            res = await container.manage_catalog.delete_artist(
-                artist_name, blacklist=blacklist, reason=reason
-            )
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("delete_artist"):
+                res = await container.manage_catalog.delete_artist(
+                    artist_name, blacklist=blacklist, reason=reason
+                )
             msg = (
                 f"[green]Deleted artist {artist_name!r}: "
                 f"{res.tracks_deleted} tracks removed, seed removed: {res.seed_removed}[/]"
@@ -1445,7 +1473,9 @@ def blacklist_remove(
     async def run() -> None:
         async with Container() as container:
             assert container.manage_catalog is not None
-            removed = await container.manage_catalog.remove_blacklist_entry(entry_id)
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("blacklist_remove"):
+                removed = await container.manage_catalog.remove_blacklist_entry(entry_id)
             if not removed:
                 console.print(f"[red]Error:[/] Blacklist entry {entry_id} not found.")
                 raise typer.Exit(1)
@@ -1471,12 +1501,14 @@ def like_artist_cmd(
                     )
                     return
             assert container.liked_artist_repository is not None
-            liked = await container.liked_artist_repository.like(clean)
-            if container.seed_repository:
-                await container.seed_repository.record_discovery(
-                    [SeedArtist(clean, 1.0, "electronic", source="liked-artist")],
-                    priority_increment=0.5,
-                )
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("like_artist"):
+                liked = await container.liked_artist_repository.like(clean)
+                if container.seed_repository:
+                    await container.seed_repository.record_discovery(
+                        [SeedArtist(clean, 1.0, "electronic", source="liked-artist")],
+                        priority_increment=0.5,
+                    )
             if hasattr(container.track_repository, "_invalidate_taste_cache"):
                 container.track_repository._invalidate_taste_cache()
             console.print(f"[green]Liked artist:[/] {liked.artist_name}")
@@ -1493,7 +1525,9 @@ def unlike_artist_cmd(
     async def run() -> None:
         async with Container() as container:
             assert container.liked_artist_repository is not None
-            deleted = await container.liked_artist_repository.unlike(name.strip())
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("unlike_artist"):
+                deleted = await container.liked_artist_repository.unlike(name.strip())
             if hasattr(container.track_repository, "_invalidate_taste_cache"):
                 container.track_repository._invalidate_taste_cache()
             if deleted:
@@ -1617,6 +1651,11 @@ def seeds_purge(
         "--category",
         help="Purge seeds matching category.",
     ),
+    malformed: bool = typer.Option(
+        False,
+        "--malformed",
+        help="Purge only malformed bracketed seed names.",
+    ),
     force: bool = typer.Option(
         False,
         "--force",
@@ -1629,14 +1668,23 @@ def seeds_purge(
         async with Container() as container:
             assert container.seed_repository is not None
             if not force:
-                prompt_msg = f"Purge seeds (status={status}, source={source}, category={category})?"
+                prompt_msg = f"Purge seeds (status={status}, source={source}, category={category}, malformed={malformed})?"
                 if not typer.confirm(prompt_msg):
                     raise typer.Abort()
-            purged = await container.seed_repository.purge_seeds(
-                status=status,
-                source=source,
-                category=category,
-            )
+            if malformed:
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("purge_seeds"):
+                    purged = await container.seed_repository.purge_malformed_seeds(
+                        status=status or "pending"
+                    )
+            else:
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("purge_seeds"):
+                    purged = await container.seed_repository.purge_seeds(
+                        status=status or "pending",
+                        source=source,
+                        category=category,
+                    )
             console.print(f"[green]Purged {purged} seed(s).[/]")
 
     _run(run())
@@ -2410,6 +2458,122 @@ def _print_compare_report(report: dict[str, Any]) -> None:
     if key_cmp["worst_discrepancies"]:
         console.print(f"[dim]Key discrepancies (sample):[/] {key_cmp['worst_discrepancies'][:5]}")
     console.print(f"[green]Full report written to:[/] {report['report_path']}")
+
+
+@app.command("cleanup-preview")
+def cleanup_preview(
+    genre: str | None = typer.Option(None, "--genre", help="Filter by genre."),
+    source: str | None = typer.Option(None, "--source", help="Filter by source."),
+    max_taste_percent: float | None = typer.Option(None, "--max-taste", help="Max taste percent."),
+    min_year: int | None = typer.Option(None, "--min-year", help="Minimum release year."),
+    max_year: int | None = typer.Option(None, "--max-year", help="Maximum release year."),
+    include_unknown_year: bool = typer.Option(False, "--include-unknown-year", help="Include artists with unknown release years."),
+    include_unindexed: bool = typer.Option(False, "--include-unindexed", help="Include zero-indexed artists when taste cutoff is set."),
+    blacklist: bool = typer.Option(True, "--blacklist/--no-blacklist", help="Blacklist deleted artists."),
+    reason: str | None = typer.Option(None, "--reason", help="Optional reason for blacklisting."),
+) -> None:
+    """Create a persisted exact-track cleanup preview and print its preview ID and digest."""
+    from domain.use_cases.manage_catalog import BulkCleanupCriteria
+
+    async def _exec() -> None:
+        async with Container() as container:
+            criteria = BulkCleanupCriteria(
+                genre=genre,
+                source=source,
+                max_taste_percent=max_taste_percent,
+                min_year=min_year,
+                max_year=max_year,
+                include_unknown_year=include_unknown_year,
+                include_unindexed=include_unindexed,
+                blacklist=blacklist,
+                reason=reason,
+            )
+            preview = await container.manage_catalog.prepare_cleanup_preview(criteria)
+            console.print(
+                f"[cyan]Preview ID:[/] {preview.preview_id}\n"
+                f"[cyan]Digest:[/]     {preview.preview_digest}\n"
+                f"[cyan]Artists:[/]    {preview.artist_count}\n"
+                f"[cyan]Tracks:[/]     {preview.track_count}"
+            )
+
+    _run(_exec())
+
+
+@app.command("cleanup-confirm")
+def cleanup_confirm(
+    preview_id: str = typer.Argument(..., help="Persisted cleanup preview ID."),
+    preview_digest: str = typer.Argument(..., help="SHA-256 preview digest."),
+    blacklist: bool | None = typer.Option(None, "--blacklist/--no-blacklist", help="Override blacklist flag."),
+) -> None:
+    """Execute a persisted preview-bound cleanup run."""
+
+    async def _exec() -> None:
+        async with Container() as container:
+            res = await container.manage_catalog.execute_cleanup_run(
+                preview_id,
+                expected_preview_digest=preview_digest,
+                blacklist_override=blacklist,
+            )
+            console.print(
+                f"[green]Completed {res.run_id}[/]: tracks_deleted={res.tracks_deleted}, "
+                f"artists_deleted={res.artists_deleted}, seeds_removed={res.seeds_removed}, "
+                f"blacklisted={res.blacklisted_count}, blocks_withheld={res.blocks_withheld}"
+            )
+
+    _run(_exec())
+
+
+@app.command("cleanup-retry")
+def cleanup_retry(
+    run_id: str = typer.Argument(..., help="Interrupted or failed cleanup run ID."),
+) -> None:
+    """Resume an interrupted or failed exact-track cleanup run."""
+
+    async def _exec() -> None:
+        async with Container() as container:
+            assert container.manage_catalog is not None
+            res = await container.manage_catalog.retry_cleanup_run(run_id)
+            console.print(
+                f"[green]Resumed {run_id}[/]: tracks_deleted={res.tracks_deleted}, "
+                f"artists_deleted={res.artists_deleted}, seeds_removed={res.seeds_removed}, "
+                f"blacklisted={res.blacklisted_count}, blocks_withheld={res.blocks_withheld}"
+            )
+
+    _run(_exec())
+
+
+@pilot_app.command("discard")
+def pilot_discard(
+    export_id: str = typer.Argument(..., help="Active/partial Colab export ID to discard."),
+    storage_dir: Path = typer.Option(
+        ...,
+        "--storage-dir",
+        help="Explicit disposable catalog directory containing app.db and lancedb/.",
+    ),
+) -> None:
+    """Explicitly discard an active/partial Colab export in disposable storage."""
+    resolved_dir, sqlite_path, lancedb_path = _pilot_guard(
+        lambda: Container.pilot_resolve_storage(storage_dir)
+    )
+    settings = replace(
+        Settings.from_env(),
+        storage_dir=resolved_dir,
+        sqlite_path=sqlite_path,
+        lancedb_path=lancedb_path,
+    )
+
+    async def _exec() -> None:
+        async with Container(settings) as container:
+            assert container.catalog_write_lock is not None
+            assert container.colab_work_tracker is not None
+            async with container.catalog_write_lock.acquire("pilot_discard"):
+                discarded = await container.colab_work_tracker.discard_export(export_id)
+            if not discarded:
+                console.print(f"[red]Colab export '{export_id}' not found.[/]")
+                raise typer.Exit(1)
+            console.print(f"[green]Discarded Colab export {export_id}.[/]")
+
+    _run(_exec())
 
 
 def _print_seed_result(result: Any) -> None:

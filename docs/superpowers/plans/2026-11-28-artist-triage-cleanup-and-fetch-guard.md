@@ -51,7 +51,7 @@
     5. `not trusted_artist` + `strict_review_broad_electronic=True` with missing `release_year` (`min_year` set), missing `genre`, OR broad-only `"Dance"`/`"Electronic"` (even when `allowed_genres=("Techno",)`!) -> **`review`**
     6. Trusted artist (with `electronic_only=True, allowed_genres=()`) or explicit `strict_review_broad_electronic=False` `"all genres"` / relaxed mode -> `accept` (or `reject` only if `allowed_genres` non-empty and unfulfilled).
 
-- [ ] **Step 1: Write failing tests in `backend/tests/domain/test_genres.py`**
+- [x] **Step 1: Write failing tests in `backend/tests/domain/test_genres.py`**
   - Verify existing `"Ambient"` / `"Downtempo Chill"` rejection under `electronic_only=True` stays intact while `allowed_genres=("Ambient",)` stays allowed.
   - Verify `genre_matches_token_or_family("Melodic Techno", ("Techno",))` is `True` and `"Dance"` is `False`.
   - Verify `is_trusted_seed_source`: `"itunes-crawl"`, `"itunes-snowball"`, `"unknown"`, and `"random-unlisted"` -> `False`; `"user"`, `"liked-artist"`, `"llm"`, `"deezer"` -> `True`.
@@ -64,13 +64,13 @@
     - Relaxed opt-out: untrusted + `"Dance"` with `strict_review_broad_electronic=False, electronic_only=True` -> `"accept"`; `"all genres"` (`electronic_only=False, allowed_genres=(), strict_review_broad_electronic=False`) accepts `"Pop"` when year passes.
     - Group identity: `"Above & Beyond"`, `"Earth, Wind & Fire"` -> `True`; `"Colton Dixon"` for `"Time"` -> `False`.
 
-- [ ] **Step 2: Run domain tests to confirm FAIL**
+- [x] **Step 2: Run domain tests to confirm FAIL**
   Run: `cd backend && uv run pytest tests/domain/test_genres.py -v`
 
-- [ ] **Step 3: Implement in `backend/src/domain/genres.py` and verify AST purity**
+- [x] **Step 3: Implement in `backend/src/domain/genres.py` and verify AST purity**
   Run: `cd backend && uv run pytest tests/domain/test_genres.py tests/domain/test_domain_purity.py -v`
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   `git commit -m "feat(domain): unify fetch precedence, trust classification, genre families, and group-safe matching"`
 
 ---
@@ -99,13 +99,13 @@
   - `SQLiteStagedReviewRepository.approve_tracks(track_ids, *, blacklist_repo, track_repo, seed_repo, promote_seed=True)`: acquires fresh blacklist keys (`blacklist_repo.get_blocked_artist_keys()` / `get_blocked_track_keys()`), skips already-removed/approved rows idempotently, skips tracks blocked by blacklist (reporting `skipped_blacklisted`), saves non-blocked tracks cleanly, deletes processed rows from `staged_review_tracks` (never downloading previews automatically).
   - `dismiss_tracks(track_ids, *, blacklist_artist=False, blacklist_repo, track_repo, liked_repo, reason=None)`: idempotent removal with normalized-key collision check (`withheld` count if surviving/liked artist shares key).
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `test_artist_parser.py`, `test_itunes_provider.py` (0 seed writes across all read methods), `test_sqlite_client.py` (pre-existing `seed_artists` table migrates cleanly to accept `'filtered_empty'` and `'review_only'`), `test_sqlite_seed_repository.py` (`itunes-crawl` & `itunes-snowball` skipped under `trusted_only=True` before `LIMIT` for `"pending"` and `"failed"`), `test_staged_review_repository.py` (stage/list, idempotent double-approve, blacklist re-check skips track blacklisted after staging).
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement parser, side-effect-free `ITunesProvider`, `seed_artists` migration & trust SQL, and `SQLiteStagedReviewRepository`**
-- [ ] **Step 4: Run tests & domain purity**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement parser, side-effect-free `ITunesProvider`, `seed_artists` migration & trust SQL, and `SQLiteStagedReviewRepository`**
+- [x] **Step 4: Run tests & domain purity**
   Run: `cd backend && uv run pytest tests/domain/test_domain_purity.py tests/domain/test_interfaces.py tests/data/test_artist_parser.py tests/data/test_itunes_provider.py tests/data/test_sqlite_seed_repository.py tests/data/test_staged_review_repository.py tests/data/test_sqlite_client.py -v`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "fix(crawler): make provider reads side-effect-free, migrate seed statuses, and add staged review repo"`
 
 ---
@@ -128,15 +128,15 @@
   - Support optional `artists: list[str] | None = None` in `JobRequest.params` (and treat CLI single `artist` arg verbatim). When `artists` list is provided, iterate `[a.strip() for a in artists if a.strip()]` WITHOUT `.split(",")`! When only string `artist` is given from a single-artist action or exact match in repository, preserve commas intact (`"Earth, Wind & Fire"` reaches `FetchArtistTracks.execute("Earth, Wind & Fire")` unsplit!).
 - **Safe Distinct `POST /api/catalog/seeds/purge-malformed`:** Deletes ONLY malformed pending/filtered seeds; never aliases `/api/catalog/seeds/purge`.
 
-- [ ] **Step 1: Write failing acceptance tests**
+- [x] **Step 1: Write failing acceptance tests**
   - `test_crawl_itunes_seeds.py` + `test_use_cases.py`: broad `"Dance"` / missing-tag hit from keyword crawl (`itunes-crawl`) is staged to `staged_review_tracks` with 0 `tracks` writes, 0 `seed_artists` writes, and 0 audio writes — and remains un-leaked across a subsequent `FetchCatalogMetadata` run (both with `trusted_seeds_only=True` and `trusted_seeds_only=False`)! Also test `filtered_empty` & `review_only` seed transitions.
   - `test_api_routes.py`: test `JobManager._run_fetch_artist` / `fetch-artist` job preserves `"Earth, Wind & Fire"` verbatim without splitting on `,`; test `POST /api/catalog/seeds/purge-malformed` (and verify missing route on simulated old server gives `404` with 0 seed deletions).
-- [ ] **Step 2: Run failing tests**
-- [ ] **Step 3: Implement use cases, comma-safe `JobManager`, distinct `/purge-malformed`, CLI & `pipelineParams.ts`**
-- [ ] **Step 4: Run backend & frontend param tests**
+- [x] **Step 2: Run failing tests**
+- [x] **Step 3: Implement use cases, comma-safe `JobManager`, distinct `/purge-malformed`, CLI & `pipelineParams.ts`**
+- [x] **Step 4: Run backend & frontend param tests**
   Run: `cd backend && uv run pytest tests/domain/ tests/presentation/ -v`
   Run: `cd frontend && npm run build && node --experimental-strip-types --test tests/pipelineParams.test.ts`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "fix(fetch): enforce unified disposition, untrusted crawl isolation, comma-safe jobs, and distinct purge-malformed"`
 
 ---
@@ -150,13 +150,13 @@
 - Modify: `backend/tests/domain/test_index_catalog.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/data/test_colab_pilot.py`, `backend/tests/presentation/test_api_routes.py`, `frontend/tests/pipelineParams.test.ts`
 - Sync docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `docs/features/streaming-index-pipeline.md` (mark Phase A shipped; keep Phase B–D explicitly pending!).
 
-- [ ] **Step 1: Write failing tests for `min_year`, `allowed_genres` (genre-family), `electronic_only`, `allow_missing_genre` on `IndexCatalog` & `export_upload_bundle_from_repo`**
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement backlog gates across domain, repo, bundle, API, CLI & Pipeline controls**
-- [ ] **Step 4: Run tests + update Phase A docs**
+- [x] **Step 1: Write failing tests for `min_year`, `allowed_genres` (genre-family), `electronic_only`, `allow_missing_genre` on `IndexCatalog` & `export_upload_bundle_from_repo`**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement backlog gates across domain, repo, bundle, API, CLI & Pipeline controls**
+- [x] **Step 4: Run tests + update Phase A docs**
   Run: `cd backend && uv run pytest -q && uv run pytest tests/domain/test_domain_purity.py -q`
   Run: `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "feat(backlog): gate IndexCatalog and Colab export by year and genre family + sync Phase A docs"`
 
 ---
@@ -190,15 +190,15 @@
   2. **Pre-upgrade JSON ledger migration *before* results arrive:** Before returning `list_outstanding_track_ids()`, exporting, or importing, check a persistent `colab_exports` migration flag (`cache_revisions` scope `'colab_ledger_migrated'`, NOT `COUNT(*) == 0`): import v2 `exports` and any v1/orphan manifest entries as `status='legacy_unattributed'` so pre-upgrade ZIP track IDs remain protected before results are uploaded. Corrupt JSON when active state is unverified raises `ColabProtectionUnavailableError`.
   3. **SQLite Authoritative Over JSON Mirror + Stale Replay Guard:** Commit SQLite first; write `.colab_pilot_manifests.json` afterward via atomic `os.replace`. On crash between SQLite commit and JSON write, reconcile mirror from SQLite. Never allow a stale partial archive to downgrade `'completed'` back to `'partial'`. Independent `tracks.is_embedded=1` NEVER releases Colab protection.
 
-- [ ] **Step 1: Write failing schema, migration & Colab attribution tests**
+- [x] **Step 1: Write failing schema, migration & Colab attribution tests**
   - Identical shared batch `E1=[B1, B2]` (20 tracks), `E2=[B1]` (first 10 tracks): `B1` partial result without `export_id`/`upload_bytes` MUST raise `AmbiguousExportAttributionError` leaving all 20 tracks (`E1` & `E2`) protected; attaching E1 ZIP attributes to E1 only (`E1` `'partial'`, `E2` `'active'`).
   - Unambiguous single-file import succeeds cleanly without `upload_bytes`.
   - Pre-upgrade v1 & v2 `.colab_pilot_manifests.json` migrated on connect *before* results arrive, protecting tracks immediately; attaching pre-upgrade ZIP resolves cleanly.
   - Crash after SQLite commit / before JSON mirror write keeps SQLite authoritative; stale partial replay after `'completed'` preserves `'completed'`; `1 ok + 1 error` retains protection; independent `is_embedded=1` preserves protection; `discard_export` releases; corrupt ledger raises `ColabProtectionUnavailableError`.
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement Phase B SQLite schema/triggers, `worker.py` `export_id` emission, and `ColabExportLedgerStore`**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -v`**
-- [ ] **Step 5: Commit**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement Phase B SQLite schema/triggers, `worker.py` `export_id` emission, and `ColabExportLedgerStore`**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -v`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(colab): add Phase B SQLite schema, unambiguous export attribution, and pre-upgrade ledger migration"`
 
 ---
@@ -218,13 +218,13 @@
 - **Single Outer-Boundary Acquisition:** Re-entrant `ContextVar` depth keyed by normalized lock path ensures `FetchArtistTracks` acquiring `"fetch_artist"` before calling `IndexCatalog` or `upserts` never deadlocks on itself.
 - **Covers every catalog mutation** across API & CLI (`IndexCatalog`, fetchers, crawls, local import, download track `local_path`, `/reset-embeddings`, `set_helper` planned sets, single deletes, like/unlike, blacklist edits, staging approve/dismiss, seed purge, Colab export/import/discard).
 
-- [ ] **Step 1: Write failing unit & cross-process lock + cache tests**
+- [x] **Step 1: Write failing unit & cross-process lock + cache tests**
   - Same-process re-entrancy (`FetchArtistTracks` -> nested `IndexCatalog` lock succeeds), busy lock conflict (`CatalogWriteBusyError`), dirty cleanup blocking normal ops (`DirtyCleanupRecoveryError`), and **cross-process `cache_revisions` invalidation** on `SQLiteBlacklistRepository`.
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement `CrossProcessCatalogWriteLock`, `cache_revisions` checking in `SQLiteBlacklistRepository`, and wire every API/CLI write path**
-- [ ] **Step 4: Run tests**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement `CrossProcessCatalogWriteLock`, `cache_revisions` checking in `SQLiteBlacklistRepository`, and wire every API/CLI write path**
+- [x] **Step 4: Run tests**
   Run: `cd backend && uv run pytest tests/data/test_catalog_write_lock.py tests/data/test_blacklist_repository.py tests/presentation/test_api_routes.py -v`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "feat(safety): add OS cross-process write lock and cross-process cache_revisions invalidation"`
 
 ---
@@ -252,14 +252,14 @@
 - **Colab Protection on Single Deletes Too:** `delete_track` and `delete_artist` check `IColabWorkTracker.list_outstanding_track_ids()` (and normalized-key protection on `delete_artist` when `blacklist=True`), failing safely if an outstanding Colab track is targeted unless discarded first.
 - **`execute_cleanup_run` & `retry_cleanup_run`:** single-claim transition, in-lock whole-artist drift check, LanceDB chunks before SQLite transactional cursor chunks, cursor-tracked seed/blacklist finalization with normalized-key withholding (`blocks_withheld`), full cache invalidation, retry rejecting `'previewed'`. Legacy unpreviewed `execute_bulk_cleanup` / `bulk_delete_artists` execution paths removed.
 
-- [ ] **Step 1: Write failing tests in `backend/tests/domain/test_manage_catalog.py`**
+- [x] **Step 1: Write failing tests in `backend/tests/domain/test_manage_catalog.py`**
   - Full taste truth table (`cutoff=40, min_evidence=3, include_unindexed=True`: `0` indexed matches, `1/90%` spared, `1/10%` spared, `2/None` empty taste profile spared, `3/40%` spared, `3/39.9%` matched).
   - `liked_only=True` propagated & hashed into `preview_digest`; `max_taste_percent=None` skips `get_artist_taste_scores`; empty criteria & `explicit_artists=()` rejected.
   - Choice-bound `preview_digest` rejecting flipped `blacklist` / stale digest; post-preview sibling drift (`CleanupDriftError`); `"DJ Alpha"` vs `"DJ Alpha!"` block withheld; single `delete_track` / `delete_artist` rejects outstanding Colab IDs; retry rejects `'previewed'`.
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement updated entities, interfaces & `ManageCatalog` engine**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/domain/ -v`**
-- [ ] **Step 5: Commit**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement updated entities, interfaces & `ManageCatalog` engine**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/domain/ -v`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(domain): enforce exact taste truth table, liked_only digest, Colab single-delete protection, and resumable engine"`
 
 ---
@@ -279,11 +279,11 @@
 - Create: `backend/tests/data/test_cleanup_run_repository.py`
 - Sync docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `docs/features/database-and-performance.md`, `docs/features/colab-pilot.md`.
 
-- [ ] **Step 1: Write failing repository tests** (whole-artist mixed `source`, partial unknown years/genres, `scored_track_count`, streaming IDs without `Track` objects, cross-instance `cache_revisions` invalidation on `HybridTrackRepository`, `Dig -> For You` invariance).
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement `HybridTrackRepository` updates, `SQLiteCleanupRunRepository`, and `Container` wiring**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/domain/ tests/data/ -v` + sync Phase B docs**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing repository tests** (whole-artist mixed `source`, partial unknown years/genres, `scored_track_count`, streaming IDs without `Track` objects, cross-instance `cache_revisions` invalidation on `HybridTrackRepository`, `Dig -> For You` invariance).
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement `HybridTrackRepository` updates, `SQLiteCleanupRunRepository`, and `Container` wiring**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/domain/ tests/data/ -v` + sync Phase B docs**
+- [x] **Step 5: Commit**
   `git commit -m "feat(data): implement whole-artist queries, streaming preview store, and cache revision coherence"`
 
 ---
@@ -315,9 +315,9 @@
    - `CrawlITunesSeeds` (`itunes-crawl`) broad `"Dance"` / unknown tag writes ONLY to `staged_review_tracks` (0 `tracks`, 0 `seed_artists`, 0 audio fetches even across follow-up `FetchCatalogMetadata`); `"Earth, Wind & Fire"` preserved through `JobManager`; idempotent staging approve skips rows blacklisted by another process.
    - **`100,000`-track disposable catalog (`~10,000` artists):** measures `tracemalloc` peak heap during streaming `prepare_cleanup_preview` and `execute_cleanup_run` -> asserts **peak allocation `< 64 MiB`** each and bounded wall-clock completion.
 
-- [ ] **Step 1: Write `backend/tests/data/test_cleanup_disposable_proof.py`**
-- [ ] **Step 2: Run `cd backend && uv run pytest tests/data/test_cleanup_disposable_proof.py -v` and verify 100% PASS (HARD GATE)**
-- [ ] **Step 3: Commit**
+- [x] **Step 1: Write `backend/tests/data/test_cleanup_disposable_proof.py`**
+- [x] **Step 2: Run `cd backend && uv run pytest tests/data/test_cleanup_disposable_proof.py -v` and verify 100% PASS (HARD GATE)**
+- [x] **Step 3: Commit**
   `git commit -m "test(proof): prove two-process locking, cache sync, Colab ambiguity/upgrade, truth table, and 100k streaming RAM"`
 
 ---
@@ -340,11 +340,11 @@
 - `GET /api/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks`, `GET /api/catalog/artists/bulk-cleanup/runs/latest`, `POST /api/catalog/artists/bulk-cleanup/runs/{run_id}/retry`, `GET/POST /api/catalog/staging/{,approve,dismiss}`, `POST /api/pilot/exports/{export_id}/discard`.
 - Include API-level tests for truth-table sparse/unscored/cutoff/`liked_only`/empty-criteria cases AND mixed-version safety (`old-UI -> new-API` raw `/bulk-delete` / unpreviewed `/bulk-cleanup` -> `422`, zero writes; `new-UI -> old-API` selection calling `/bulk-cleanup/preview` with `explicit_artists` -> `422` on old handler, zero writes; `/purge-malformed` -> `404` on old handler, zero writes).
 
-- [ ] **Step 1: Write failing API/CLI tests (including truth-table API checks & mixed-version zero-write guarantees)**
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement routes, schemas, CLI commands & test fakes**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/presentation/ -v`**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing API/CLI tests (including truth-table API checks & mixed-version zero-write guarantees)**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement routes, schemas, CLI commands & test fakes**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/presentation/ -v`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(api): enforce preview-only selection endpoint, confirm digest binding, staging & discard routes"`
 
 ---
@@ -356,11 +356,11 @@
 - Modify: `frontend/src/stores/settingsStore.ts`, `frontend/src/views/Settings.tsx`
 - Create: `frontend/tests/settingsStore.test.ts`
 
-- [ ] **Step 1: Write failing `frontend/tests/settingsStore.test.ts`**
-- [ ] **Step 2: Run `cd frontend && node --experimental-strip-types --test tests/settingsStore.test.ts` (expect FAIL)**
-- [ ] **Step 3: Implement `settingsHelpers.ts` & Settings UI selector (`artistsPerPage` default `50`)**
-- [ ] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing `frontend/tests/settingsStore.test.ts`**
+- [x] **Step 2: Run `cd frontend && node --experimental-strip-types --test tests/settingsStore.test.ts` (expect FAIL)**
+- [x] **Step 3: Implement `settingsHelpers.ts` & Settings UI selector (`artistsPerPage` default `50`)**
+- [x] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(settings): add configurable artistsPerPage (25-200) option"`
 
 ---
@@ -382,11 +382,11 @@
 5. **Single-Phase Malformed Seed Purge UI:** `PURGE MALFORMED )[` button in `SeedsBlacklist` (`Library.tsx`) calls ONLY `POST /api/catalog/seeds/purge-malformed`.
 6. **Review Queue & Fetch Safety:** Preserve active `liked_only` filter in `ArtistCleanupPanel`; show `scored / total`, match reasons vs single-title hints, `"Keep (Exclude)"` button, Colab/planned-set/withheld-block warnings, retry banner, Staging Review tab (`Approve` / `Dismiss & Block`), and structured `artists: [...]` array when calling `fetch-artist` (comma-safe `"Earth, Wind & Fire"`).
 
-- [ ] **Step 1: Write failing frontend tests (`artistPagination.test.ts` + preview-only client/selection payload assertion ensuring selection preview never hits `/bulk-delete`)**
-- [ ] **Step 2: Run Node tests to verify failure**
-- [ ] **Step 3: Implement `artistPagination.ts`, `ArtistCleanupPanel.tsx`, `ArtistsHub`, `SeedsBlacklist` purge button, and Pipeline export discard UI**
-- [ ] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing frontend tests (`artistPagination.test.ts` + preview-only client/selection payload assertion ensuring selection preview never hits `/bulk-delete`)**
+- [x] **Step 2: Run Node tests to verify failure**
+- [x] **Step 3: Implement `artistPagination.ts`, `ArtistCleanupPanel.tsx`, `ArtistsHub`, `SeedsBlacklist` purge button, and Pipeline export discard UI**
+- [x] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(ui): ship numbered pagination, race-safe play, preview-only selection cleanup, and staging review"`
 
 ---
@@ -397,16 +397,16 @@
 - Modify: `backend/tests/presentation/test_library_pagination_races.py` (numbered pagination, rapid page/filter changes, ♥ like during preview, post-delete page clamping, delayed A -> B inline `▶` audition guard, preview-only `/bulk-cleanup/preview` verification for selection cleanup, zero passive audio downloads; build required — no silent skip!)
 - Sync docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `AGENTS.md` (if commands/layout changed), `docs/features/*.md`.
 
-- [ ] **Step 1: Build production frontend bundle**
+- [x] **Step 1: Build production frontend bundle**
   Run: `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`
-- [ ] **Step 2: Run Playwright race suite & full backend suite**
+- [x] **Step 2: Run Playwright race suite & full backend suite**
   Run: `cd backend && uv run pytest tests/presentation/test_library_pagination_races.py -v`
   Run: `cd backend && uv run pytest -q && uv run pytest tests/domain/test_domain_purity.py -q`
   *(Note: pre-existing offline `ruff` dev-dependency absence in `backend/pyproject.toml` is documented in `docs/README.md` as deferred outside this feature's scope; if `ruff` is present, run `ruff check src tests` cleanly on modified files.)*
-- [ ] **Step 3: Disposable clone smoke check (`%TEMP%`, ZERO live `storage/` writes)**
+- [x] **Step 3: Disposable clone smoke check (`%TEMP%`, ZERO live `storage/` writes)**
   Clone via `clone_disposable_snapshot` (`refuse_live_storage`), benchmark `68k+` artist summary queries and `100k`-scale preview `tracemalloc < 64 MiB`, verify real Colab export/import lifecycle inside clone only, remove temp directory cleanly afterward.
-- [ ] **Step 4: Final doc sync & mark feature Shipped in `docs/README.md`**
-- [ ] **Step 5: Final commit**
+- [x] **Step 4: Final doc sync & mark feature Shipped in `docs/README.md`**
+- [x] **Step 5: Final commit**
   `git commit -m "test(browser): verify pagination/cleanup races and sync shipped feature documentation"`
 
 ---

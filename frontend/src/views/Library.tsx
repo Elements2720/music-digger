@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   CheckSquare,
   Headphones,
   Heart,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   Search,
@@ -13,6 +15,16 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { buildArtistFetchJobParams } from "./pipelineParams";
+import {
+  buildPageWindow,
+  clampPage,
+  computePageRange,
+} from "./artistPagination";
+import {
+  ArtistCleanupPanel,
+  type ArtistCleanupInitialFilters,
+} from "../components/ArtistCleanupPanel";
 import type {
   ArtistSummary,
   ArtistTracksResponse,
@@ -20,6 +32,7 @@ import type {
   HardwareResponse,
   SeedsResponse,
   SimilarArtistsResponse,
+  StagedReviewResponse,
 } from "../types/apiTypes";
 import {
   Artwork,
@@ -38,8 +51,9 @@ import { useCrateStore } from "../stores/crateStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useLikesStore } from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
+import { useSettingsStore } from "../stores/settingsStore";
 
-type SubTab = "artists" | "cleanup" | "seeds" | "hardware";
+type SubTab = "artists" | "cleanup" | "staging" | "seeds" | "hardware";
 
 // One shared desktop grid template for the Artists Hub header AND every row:
 // identical string, fixed px data columns, only artist/genres flexible —
@@ -94,14 +108,13 @@ function ArtistModal({
     setFetchState("busy");
     setFetchMessage(null);
     try {
-      await api.startJob("fetch-artist", {
-        artist: summary.artist,
-        tracks_per_artist: 50,
-        auto_index: true,
-        discover_related: false,
-        related_limit: 10,
-        min_year: summary.year_min ?? undefined,
-      });
+      await api.startJob(
+        "fetch-artist",
+        buildArtistFetchJobParams({
+          artist: summary.artist,
+          minYear: summary.year_min ?? undefined,
+        }),
+      );
       setFetchState("done");
       setFetchMessage(`Fetch started for ${summary.artist} — follow it in Pipeline.`);
     } catch (err) {
@@ -262,16 +275,28 @@ function ArtistModal({
   );
 }
 
-const ARTISTS_PAGE_SIZE = 50;
+function ArtistsHub({
+  onOpenCleanup,
+}: {
+  onOpenCleanup: (filters: ArtistCleanupInitialFilters) => void;
+}) {
+  const artistsPerPage = useSettingsStore((s) => s.artistsPerPage);
+  const playerTrack = usePlayerStore((s) => s.current);
+  const playerPlaying = usePlayerStore((s) => s.playing);
+  const playTrack = usePlayerStore((s) => s.play);
+  const togglePlay = usePlayerStore((s) => s.toggle);
 
-function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   const [q, setQ] = useState("");
   const [likedOnly, setLikedOnly] = useState(false);
   const [data, setData] = useState<ArtistSummary[] | null>(null);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const pageRef = useRef(1);
+  const [jumpInput, setJumpInput] = useState("1");
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ArtistSummary | null>(null);
+  const [selectionCleanupOpen, setSelectionCleanupOpen] = useState(false);
   const [genre, setGenre] = useState("");
   const [genres, setGenres] = useState<string[]>([]);
   const [source, setSource] = useState("");
@@ -279,6 +304,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   const [sort, setSort] = useState("tracks_desc");
   const [tasteMode, setTasteMode] = useState<"both" | "local" | "liked">("both");
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const selectedArtists = useMemo(() => [...checked], [checked]);
   const [similar, setSimilar] = useState<SimilarArtistsResponse | null>(null);
   const [similarOpen, setSimilarOpen] = useState(false);
   const [fetchOpen, setFetchOpen] = useState(false);
@@ -294,6 +320,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
     minYear,
     sort,
     tasteMode,
+    artistsPerPage,
   });
   const currentQueryKeyRef = useRef(queryKey);
   currentQueryKeyRef.current = queryKey;
@@ -306,6 +333,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   const debounceTimerRef = useRef<number | null>(null);
   const filterGenRef = useRef(0);
   const pageSeqRef = useRef(0);
+  const playRequestSeqRef = useRef(0);
 
   const abortAllBadges = useCallback(() => {
     for (const ctrl of badgeControllersRef.current) ctrl.abort();
@@ -349,23 +377,22 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   );
 
   const fetchPage = useCallback(
-    (offset: number, append: boolean) => {
+    (targetPage: number, _append = false) => {
       const reqQueryKey = queryKey;
-      if (!append) {
-        loadedQueryKeyRef.current = null;
-        setLoadedQueryKey(null);
-        filterGenRef.current += 1;
-        abortAllBadges();
-        setLoadingMore(false);
-      }
+      const safePage = Math.max(1, Math.floor(targetPage));
+      const offset = (safePage - 1) * artistsPerPage;
+      loadedQueryKeyRef.current = null;
+      setLoadedQueryKey(null);
+      filterGenRef.current += 1;
+      abortAllBadges();
+      setLoadingMore(true);
+
       pageControllerRef.current?.abort();
       const ctrl = new AbortController();
       pageControllerRef.current = ctrl;
       const seq = ++pageSeqRef.current;
       const filterGen = filterGenRef.current;
       const includeTaste = sort === "taste_desc" || sort === "taste_asc";
-
-      if (append) setLoadingMore(true);
 
       api
         .artists(
@@ -377,7 +404,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
             min_year: minYear ? Number(minYear) : undefined,
             sort,
             taste_mode: tasteMode,
-            limit: ARTISTS_PAGE_SIZE,
+            limit: artistsPerPage,
             offset,
             include_taste: includeTaste,
           },
@@ -385,20 +412,19 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
         )
         .then((res) => {
           if (seq !== pageSeqRef.current) return;
-          if (append) {
-            if (reqQueryKey !== currentQueryKeyRef.current) return;
-            setData((prev) => {
-              const existing = prev ?? [];
-              const seen = new Set(existing.map((item) => item.artist));
-              const nextRows = res.artists.filter((item) => !seen.has(item.artist));
-              return [...existing, ...nextRows];
-            });
-          } else {
-            setData(res.artists);
-            if (reqQueryKey === currentQueryKeyRef.current) {
-              loadedQueryKeyRef.current = reqQueryKey;
-              setLoadedQueryKey(reqQueryKey);
-            }
+          const clamped = clampPage(safePage, res.total, artistsPerPage);
+          if (clamped !== safePage && res.total > 0) {
+            setPage(clamped);
+            setJumpInput(String(clamped));
+            fetchPage(clamped, false);
+            return;
+          }
+          setPage(clamped);
+          setJumpInput(String(clamped));
+          setData(res.artists);
+          if (reqQueryKey === currentQueryKeyRef.current) {
+            loadedQueryKeyRef.current = reqQueryKey;
+            setLoadedQueryKey(reqQueryKey);
           }
           setTotal(res.total);
           setError(null);
@@ -410,11 +436,12 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
           if (err instanceof Error) setError(err.message);
         })
         .finally(() => {
-          if (seq === pageSeqRef.current && append) setLoadingMore(false);
+          if (seq === pageSeqRef.current) setLoadingMore(false);
         });
     },
     [
       abortAllBadges,
+      artistsPerPage,
       enrichBadges,
       q,
       likedOnly,
@@ -428,28 +455,29 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
   );
 
   const load = useCallback(() => {
-    fetchPage(0, false);
+    fetchPage(pageRef.current, false);
   }, [fetchPage]);
 
-  const loadMore = useCallback(() => {
-    if (
-      !isPageOneReady ||
-      loadedQueryKeyRef.current !== currentQueryKeyRef.current ||
-      loadingMore ||
-      !data ||
-      data.length >= total
-    ) {
-      return;
-    }
-    fetchPage(data.length, true);
-  }, [data, fetchPage, isPageOneReady, loadingMore, total]);
+  const goToPage = useCallback(
+    (nextPage: number) => {
+      const clamped = clampPage(nextPage, total, artistsPerPage);
+      pageRef.current = clamped;
+      setPage(clamped);
+      setJumpInput(String(clamped));
+      fetchPage(clamped, false);
+    },
+    [artistsPerPage, fetchPage, total],
+  );
 
   useEffect(() => {
+    pageRef.current = 1;
+    setPage(1);
+    setJumpInput("1");
     loadedQueryKeyRef.current = null;
     setLoadedQueryKey(null);
     const timer = window.setTimeout(() => {
       debounceTimerRef.current = null;
-      load();
+      fetchPage(1, false);
     }, 250);
     debounceTimerRef.current = timer;
     return () => {
@@ -461,7 +489,7 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
       setLoadingMore(false);
       abortAllBadges();
     };
-  }, [abortAllBadges, load]);
+  }, [abortAllBadges, fetchPage]);
 
   useEffect(() => {
     return () => {
@@ -495,15 +523,13 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
     setFetchBusy(true);
     setStatus(null);
     try {
-      await api.startJob("fetch-artist", {
-        artist: clean,
-        tracks_per_artist: 50,
-        auto_index: true,
-        discover_related: false,
-        related_limit: 10,
-        min_year: minYear ? Number(minYear) : undefined,
-        electronic_only: false,
-      });
+      await api.startJob(
+        "fetch-artist",
+        buildArtistFetchJobParams({
+          artist: clean,
+          minYear: minYear ? Number(minYear) : undefined,
+        }),
+      );
       setStatus(`Fetch started for “${clean}” — follow it in Pipeline.`);
       setFetchName("");
       setFetchOpen(false);
@@ -534,23 +560,23 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
     });
   };
 
-  const bulkDelete = async () => {
-    if (checked.size === 0) return;
+  const playArtistSample = async (a: ArtistSummary) => {
+    if (playerTrack?.artist === a.artist) {
+      togglePlay();
+      return;
+    }
+    const reqSeq = ++playRequestSeqRef.current;
     try {
-      const targetNames = [...checked];
-      const res = await api.bulkDeleteArtists({
-        artist_names: targetNames,
-        blacklist: true,
-        reason: "manual bulk delete",
-      });
-      setChecked(new Set());
-      setError(null);
-      load();
-      setSimilar(null);
-      setStatus(
-        `Deleted ${res.artists_deleted} artists / ${res.tracks_deleted} tracks · ${res.blacklisted_count} blacklisted`,
-      );
+      const res = await api.artistTracks(a.artist);
+      if (reqSeq !== playRequestSeqRef.current) return;
+      const playable = res.tracks.find((t) => Boolean(t.preview_url || t.local_path)) ?? res.tracks[0];
+      if (playable) {
+        playTrack(playable, res.tracks);
+      } else {
+        setStatus(`No playable preview available for "${a.artist}".`);
+      }
     } catch (err) {
+      if (reqSeq !== playRequestSeqRef.current) return;
       if (err instanceof Error) setError(err.message);
     }
   };
@@ -691,7 +717,14 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
           <button
             type="button"
             className="btn btn-ghost min-h-10 gap-1 px-2.5 py-1.5 font-mono text-[10px] sm:!min-h-0"
-            onClick={onOpenCleanup}
+            onClick={() =>
+              onOpenCleanup({
+                likedOnly,
+                genre: genre || undefined,
+                source: source || undefined,
+                minYear: minYear || undefined,
+              })
+            }
           >
             <RotateCcw size={12} /> BULK CLEANUP
           </button>
@@ -859,16 +892,13 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
                 <CheckSquare size={13} /> {allChecked ? "CLEAR" : "SELECT ALL"}
               </button>
               {checked.size > 0 ? (
-                <ConfirmActionButton
-                  onConfirm={bulkDelete}
-                  label={
-                    <>
-                      <Trash2 size={13} /> DELETE {checked.size} + BLACKLIST
-                    </>
-                  }
-                  confirmLabel={`CONFIRM DELETE ${checked.size}?`}
+                <button
+                  type="button"
                   className="btn btn-danger !min-h-0 py-1 font-mono text-[10px]"
-                />
+                  onClick={() => setSelectionCleanupOpen(true)}
+                >
+                  <Trash2 size={13} /> CLEANUP SELECTED ({checked.size})
+                </button>
               ) : null}
             </div>
             <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
@@ -995,18 +1025,28 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
                 <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1 lg:w-auto lg:flex-nowrap lg:justify-start">
                   <button
                     type="button"
+                    className="btn btn-ghost !min-h-0 p-1.5"
+                    onClick={() => void playArtistSample(a)}
+                    aria-label={
+                      playerTrack?.artist === a.artist && playerPlaying
+                        ? `Pause ${a.artist}`
+                        : `Play ${a.artist}`
+                    }
+                    title={`Audition ${a.artist}`}
+                  >
+                    {playerTrack?.artist === a.artist && playerPlaying ? (
+                      <Pause size={13} />
+                    ) : (
+                      <Play size={13} />
+                    )}
+                  </button>
+                  <button
+                    type="button"
                     className="btn btn-accent !min-h-0 px-2 py-1.5 font-mono text-[9px]"
                     onClick={() => void startFetch(a.artist)}
                     title={`Fetch more tracks for ${a.artist}`}
                   >
                     FETCH
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost !min-h-0 px-2 py-1.5 font-mono text-[9px]"
-                    onClick={() => setSelected(a)}
-                  >
-                    TRACKS
                   </button>
                   <button
                     type="button"
@@ -1044,188 +1084,110 @@ function ArtistsHub({ onOpenCleanup }: { onOpenCleanup: () => void }) {
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5">
-          <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
-            {isPageOneReady
-              ? `Showing ${fmtCount(data.length)} of ${fmtCount(total)}`
-              : "Loading filtered results…"}
-          </span>
-          {data.length < total ? (
-            <button
-              type="button"
-              className="btn btn-ghost !min-h-0 px-3 py-1.5 font-mono text-[10px]"
-              onClick={() => void loadMore()}
-              disabled={!isPageOneReady || loadingMore}
-            >
-              {loadingMore ? "LOADING MORE…" : "LOAD MORE"}
-            </button>
-          ) : null}
+          {(() => {
+            const range = computePageRange(page, total, artistsPerPage);
+            const tokens = buildPageWindow(range.page, range.totalPages);
+            return (
+              <>
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
+                  {isPageOneReady
+                    ? `Showing ${fmtCount(range.start)}–${fmtCount(range.end)} of ${fmtCount(total)}`
+                    : "Loading filtered results…"}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                    onClick={() => goToPage(1)}
+                    disabled={!isPageOneReady || loadingMore || range.page <= 1}
+                  >
+                    « First
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                    onClick={() => goToPage(range.page - 1)}
+                    disabled={!isPageOneReady || loadingMore || range.page <= 1}
+                  >
+                    ‹ Prev
+                  </button>
+                  {tokens.map((tok, i) =>
+                    tok === "ellipsis" ? (
+                      <span key={`e-${i}`} className="px-1 font-mono text-[10px] text-ink-faint">
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        key={tok}
+                        type="button"
+                        className={`btn !min-h-0 px-2 py-1 font-mono text-[10px] ${
+                          tok === range.page ? "btn-accent" : "btn-ghost"
+                        }`}
+                        onClick={() => goToPage(tok)}
+                        disabled={!isPageOneReady || loadingMore || tok === range.page}
+                      >
+                        {tok}
+                      </button>
+                    ),
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                    onClick={() => goToPage(range.page + 1)}
+                    disabled={!isPageOneReady || loadingMore || range.page >= range.totalPages}
+                  >
+                    Next ›
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                    onClick={() => goToPage(range.totalPages)}
+                    disabled={!isPageOneReady || loadingMore || range.page >= range.totalPages}
+                  >
+                    Last »
+                  </button>
+                  <form
+                    className="ml-2 flex items-center gap-1"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const n = Number(jumpInput);
+                      if (Number.isFinite(n)) goToPage(n);
+                    }}
+                  >
+                    <input
+                      type="number"
+                      min={1}
+                      max={range.totalPages}
+                      value={jumpInput}
+                      onChange={(e) => setJumpInput(e.target.value)}
+                      aria-label="Jump to page"
+                      className="input !h-7 !w-14 !px-1.5 font-mono text-[10px]"
+                    />
+                  </form>
+                </div>
+              </>
+            );
+          })()}
         </div>
         </div>
       )}
+      {selectionCleanupOpen && checked.size > 0 ? (
+        <ArtistCleanupPanel
+          explicitArtists={selectedArtists}
+          onCancelSelection={() => setSelectionCleanupOpen(false)}
+          onExecuted={() => {
+            setSelectionCleanupOpen(false);
+            setChecked(new Set());
+            load();
+          }}
+        />
+      ) : null}
       {selected ? (
         <ArtistModal
           summary={selected}
           onClose={() => setSelected(null)}
           onChanged={load}
         />
-      ) : null}
-    </div>
-  );
-}
-
-function CleanupWizard() {
-  const [maxTaste, setMaxTaste] = useState(40);
-  const [protectLiked, setProtectLiked] = useState(true);
-  const [protectLocal, setProtectLocal] = useState(true);
-  const [preview, setPreview] = useState<{
-    artist_count: number;
-    track_count: number;
-    skipped_count: number;
-    sample_artists: ArtistSummary[];
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [busyLabel, setBusyLabel] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
-
-  const runPreview = async () => {
-    setBusy(true);
-    setBusyLabel("SCANNING…");
-    setError(null);
-    try {
-      setPreview(
-        await api.bulkCleanupPreview({
-          max_taste_percent: maxTaste,
-          protect_liked: protectLiked,
-          protect_local: protectLocal,
-        }),
-      );
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-      setBusyLabel(null);
-    }
-  };
-
-  const execute = async () => {
-    if (!preview || preview.artist_count === 0) return;
-    if (!window.confirm(`Delete ${preview.artist_count} artists (${preview.track_count} tracks)?`))
-      return;
-    setBusy(true);
-    setBusyLabel("DELETING…");
-    try {
-      const res = await api.bulkCleanupExecute({
-        max_taste_percent: maxTaste,
-        protect_liked: protectLiked,
-        protect_local: protectLocal,
-        blacklist: true,
-        reason: "bulk cleanup",
-      });
-      setStatus(
-        `Deleted ${res.artists_deleted} artists / ${res.tracks_deleted} tracks · ${res.blacklisted_count} blacklisted`,
-      );
-      setPreview(null);
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-      setBusyLabel(null);
-    }
-  };
-
-  return (
-    <div className="flex flex-col gap-3">
-      <div className="panel p-4">
-        <p className="eyebrow mb-3">RULE-BASED CLEANUP — DELETE WEAK-TASTE ARTISTS</p>
-        <label className="mb-3 block font-mono text-[11px] uppercase tracking-[0.1em] text-ink-dim">
-          MAX TASTE MATCH: <span className="font-num text-heading">{maxTaste}%</span>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            value={maxTaste}
-            onChange={(e) => setMaxTaste(Number(e.target.value))}
-            className="mt-2 h-6 w-full cursor-pointer accent-accent"
-            aria-label="Maximum taste percent"
-          />
-        </label>
-        <div className="flex flex-wrap gap-4">
-          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
-            <input
-              type="checkbox"
-              checked={protectLiked}
-              onChange={(e) => setProtectLiked(e.target.checked)}
-              className="h-4 w-4 accent-accent"
-            />
-            PROTECT LIKED
-          </label>
-          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
-            <input
-              type="checkbox"
-              checked={protectLocal}
-              onChange={(e) => setProtectLocal(e.target.checked)}
-              className="h-4 w-4 accent-accent"
-            />
-            PROTECT LOCAL FILES
-          </label>
-          <button
-            type="button"
-            className="btn ml-auto"
-            onClick={() => void runPreview()}
-            disabled={busy}
-          >
-            {busy && busyLabel ? busyLabel : "PREVIEW"}
-          </button>
-        </div>
-      </div>
-
-      {error ? <ErrorState message={error} /> : null}
-      {status ? (
-        <p className="font-mono text-xs text-accent" role="status">
-          {status}
-        </p>
-      ) : null}
-
-      {preview ? (
-        <div className="panel">
-          <PanelHead
-            title={`${preview.artist_count} ARTISTS / ${preview.track_count} TRACKS SELECTED`}
-            right={
-              <button
-                type="button"
-                className="btn btn-danger !min-h-0 py-1.5"
-                onClick={() => void execute()}
-                disabled={busy || preview.artist_count === 0}
-              >
-                <Trash2 size={13} /> DELETE ALL
-              </button>
-            }
-          />
-          {preview.skipped_count > 0 ? (
-            <p className="border-b border-line px-3 py-2 font-mono text-[11px] uppercase text-ink-dim" role="status">
-              {preview.skipped_count} in-scope artists skipped (taste match above {maxTaste}% or not scored yet)
-            </p>
-          ) : null}
-          {preview.artist_count === 0 ? (
-            <p className="px-3 py-3 font-mono text-xs text-ink-dim" role="status">
-              No artists matched. Lower the taste threshold or check that your taste profile has
-              liked seeds.
-            </p>
-          ) : (
-            <ul className="divide-y divide-line">
-              {preview.sample_artists.map((a) => (
-                <li key={a.artist} className="flex items-center gap-3 px-3 py-2">
-                  <span className="min-w-0 flex-1 truncate text-sm text-heading">{a.artist}</span>
-                  <span className="font-num text-xs text-ink-dim">{a.track_count} tracks</span>
-                  <span className="font-num text-xs text-ink-faint">
-                    {fmtPercent(a.taste_match_percent)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
       ) : null}
     </div>
   );
@@ -1285,6 +1247,12 @@ function SeedsBlacklist() {
               <ConfirmActionButton
                 onConfirm={() => api.purgeSeeds({ status: "failed" }).then(load).catch((e) => setError(e instanceof Error ? e.message : "Purge failed"))}
                 label="PURGE FAILED"
+                confirmLabel="CONFIRM?"
+                className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
+              />
+              <ConfirmActionButton
+                onConfirm={() => api.purgeMalformedSeeds(false).then(load).catch((e) => setError(e instanceof Error ? e.message : "Purge failed"))}
+                label="PURGE MALFORMED )["
                 confirmLabel="CONFIRM?"
                 className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
               />
@@ -1479,11 +1447,116 @@ function HardwarePanel() {
   );
 }
 
+function StagingReview() {
+  const [data, setData] = useState<StagedReviewResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    api
+      .stagingList({ limit: 100 })
+      .then(setData)
+      .catch((err: unknown) => err instanceof Error && setError(err.message));
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const approve = async (trackId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.stagingApprove({ track_ids: [trackId], promote_seed: true });
+      setStatus(`Approved ${res.approved} track(s) into catalog.`);
+      load();
+    } catch (err) {
+      if (err instanceof Error) setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const dismiss = async (trackId: string, blacklistArtist: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.stagingDismiss({
+        track_ids: [trackId],
+        blacklist_artist: blacklistArtist,
+        reason: "staging review dismiss",
+      });
+      setStatus(
+        `Dismissed ${res.dismissed} track(s) · ${res.blacklisted} blacklisted.`,
+      );
+      load();
+    } catch (err) {
+      if (err instanceof Error) setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="panel">
+      <PanelHead title={`STAGING REVIEW QUEUE (${data?.total ?? 0})`} />
+      {error ? <ErrorState message={error} /> : null}
+      {status ? (
+        <p className="border-b border-line px-3 py-2 font-mono text-xs text-accent" role="status">
+          {status}
+        </p>
+      ) : null}
+      {!data ? (
+        <Loading />
+      ) : data.items.length === 0 ? (
+        <p className="p-4 text-sm text-ink-dim">
+          No staged untrusted tracks awaiting review.
+        </p>
+      ) : (
+        <ul className="divide-y divide-line">
+          {data.items.map((item) => (
+            <li key={item.track.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-heading">
+                  {item.track.artist} — {item.track.title}
+                </p>
+                <p className="font-mono text-[10px] uppercase text-ink-dim">
+                  {item.track.genre ?? "Unknown genre"} · {item.reason}
+                  {item.seed_name ? ` · seed: ${item.seed_name}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-accent !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                disabled={busy}
+                onClick={() => void approve(item.track.id)}
+              >
+                APPROVE
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                disabled={busy}
+                onClick={() => void dismiss(item.track.id, true)}
+              >
+                DISMISS & BLOCK
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function LibraryView() {
   const [sub, setSub] = useState<SubTab>("artists");
+  const [cleanupFilters, setCleanupFilters] = useState<ArtistCleanupInitialFilters>({});
   const TABS: { id: SubTab; label: string }[] = [
     { id: "artists", label: "ARTISTS HUB" },
     { id: "cleanup", label: "TRACKS CLEANUP" },
+    { id: "staging", label: "STAGING REVIEW" },
     { id: "seeds", label: "SEEDS & BLACKLIST" },
     { id: "hardware", label: "HARDWARE" },
   ];
@@ -1522,9 +1595,17 @@ export function LibraryView() {
         </div>
       </div>
       {sub === "artists" ? (
-        <ArtistsHub onOpenCleanup={() => setSub("cleanup")} />
+        <ArtistsHub
+          onOpenCleanup={(filters) => {
+            setCleanupFilters(filters);
+            setSub("cleanup");
+          }}
+        />
       ) : null}
-      {sub === "cleanup" ? <CleanupWizard /> : null}
+      {sub === "cleanup" ? (
+        <ArtistCleanupPanel initialFilters={cleanupFilters} />
+      ) : null}
+      {sub === "staging" ? <StagingReview /> : null}
       {sub === "seeds" ? <SeedsBlacklist /> : null}
       {sub === "hardware" ? <HardwarePanel /> : null}
     </div>

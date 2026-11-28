@@ -85,9 +85,9 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
 
             expected_house_p1 = [f"House {i:03d}" for i in range(1, 51)]
             expected_techno_p1 = [f"Techno {i:03d}" for i in range(1, 51)]
-            expected_techno_p1_p2 = [f"Techno {i:03d}" for i in range(1, 101)]
+            expected_techno_p2 = [f"Techno {i:03d}" for i in range(51, 101)]
 
-            # --- Order 1: Load More first (delayed), then switch filter to Techno ---
+            # --- Order 1: Next page first (delayed), then switch filter to Techno ---
             await page.goto(f"{base_url}/library", wait_until="domcontentloaded")
             await page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid=\"artist-list\"] button[aria-label^=\"Open \"]').length === 50",
@@ -108,7 +108,7 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
                     pass
 
             await page.route("**/api/catalog/artists**", delay_unfiltered_p2)
-            await page.get_by_role("button", name="LOAD MORE").click()
+            await page.get_by_role("button", name="Next ›").click()
             await page.locator('select[aria-label="Genre filter"]').select_option("Techno")
             await page.wait_for_function(
                 "() => { const btns = document.querySelectorAll('[data-testid=\"artist-list\"] button[aria-label^=\"Open \"]'); return btns.length === 50 && btns[0].getAttribute('aria-label') === 'Open Techno 001'; }",
@@ -118,7 +118,7 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
             assert await _artist_names(page) == expected_techno_p1
             await page.unroute("**/api/catalog/artists**")
 
-            # --- Order 2 (reverse): Select Techno first (delay page 1), attempt Load More while page 1 in flight ---
+            # --- Order 2 (reverse): Select Techno first (delay page 1), attempt Next while page 1 in flight ---
             await page.goto(f"{base_url}/library", wait_until="domcontentloaded")
             await page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid=\"artist-list\"] button[aria-label^=\"Open \"]').length === 50",
@@ -144,15 +144,14 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
             await page.route("**/api/catalog/artists**", hold_techno_p1)
             await page.locator('select[aria-label="Genre filter"]').select_option("Techno")
 
-            # Immediately while debounce/page-1 request is in flight: LOAD MORE must be disabled
-            load_more = page.get_by_role("button", name="LOAD MORE")
-            assert await load_more.is_disabled() is True
-            # Even force-invoking DOM click must be ignored
-            await load_more.evaluate("el => el.click()")
+            # Immediately while debounce/page-1 request is in flight: Next › must be disabled
+            next_btn = page.get_by_role("button", name="Next ›")
+            assert await next_btn.is_disabled() is True
+            await next_btn.evaluate("el => el.click()")
 
             await asyncio.wait_for(techno_p1_started.wait(), timeout=5.0)
-            assert await load_more.is_disabled() is True
-            await load_more.evaluate("el => el.click()")
+            assert await next_btn.is_disabled() is True
+            await next_btn.evaluate("el => el.click()")
             await page.wait_for_timeout(150)
 
             assert not any("genre=Techno" in u and "offset=50" in u for u in observed_urls)
@@ -165,16 +164,290 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
             )
             assert await _artist_names(page) == expected_techno_p1
 
-            # Now page 1 for Techno has loaded; Load More must work and append Techno 051..100
+            # Now page 1 for Techno has loaded; Next › must load Techno 051..100
             await page.unroute("**/api/catalog/artists**")
-            await page.get_by_role("button", name="LOAD MORE").click()
+            await page.get_by_role("button", name="Next ›").click()
             await page.wait_for_function(
-                "() => document.querySelectorAll('[data-testid=\"artist-list\"] button[aria-label^=\"Open \"]').length === 100",
+                "() => { const btns = document.querySelectorAll('[data-testid=\"artist-list\"] button[aria-label^=\"Open \"]'); return btns.length === 50 && btns[0].getAttribute('aria-label') === 'Open Techno 051'; }",
                 timeout=15_000,
             )
-            assert await _artist_names(page) == expected_techno_p1_p2
+            assert await _artist_names(page) == expected_techno_p2
+
+            # Verify dead TRACKS button was removed
+            assert await page.get_by_role("button", name="TRACKS", exact=True).count() == 0
 
             await browser.close()
     finally:
         server.should_exit = True
         thread.join(timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
+    tmp_path: Path,
+) -> None:
+    """Integrated browser gate against a disposable SQLite+LanceDB catalog."""
+    import socket
+    import threading
+    import time
+    import uvicorn
+    from pathlib import Path as _Path
+    from playwright.async_api import async_playwright
+
+    from data.datasources.local.lancedb_client import LanceDBClient
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
+    from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
+    from data.repositories.seed_repository import SQLiteSeedRepository
+    from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
+    from data.repositories.track_repository import HybridTrackRepository
+    from domain.entities.track import Track
+    from domain.use_cases.crawl_itunes_seeds import CrawlITunesSeeds
+    from domain.use_cases.manage_catalog import ManageCatalog
+
+    sqlite = SQLiteClient(tmp_path / "disposable.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+
+    bl_repo = SQLiteBlacklistRepository(sqlite)
+    seed_repo = SQLiteSeedRepository(sqlite, blacklist=bl_repo)
+    liked_repo = SQLiteLikedArtistRepository(sqlite)
+    staged_repo = SQLiteStagedReviewRepository(sqlite)
+    run_repo = SQLiteCleanupRunRepository(sqlite)
+    track_repo = HybridTrackRepository(sqlite, vectors, blacklist=bl_repo)
+    manage = ManageCatalog(
+        track_repository=track_repo,
+        seed_repository=seed_repo,
+        blacklist_repository=bl_repo,
+        liked_artist_repository=liked_repo,
+        cleanup_run_repository=run_repo,
+    )
+
+    class _FakeCrawl:
+        async def crawl_keyword(self, keyword: str, *, limit: int = 200, expand_compilations: bool = True):
+            return (
+                Track(
+                    id="itunes:broad1",
+                    title="Broad Dance Cut",
+                    artist="Untrusted Broad DJ",
+                    genre="Dance",
+                    release_year=2023,
+                    source="itunes",
+                    preview_url="https://example.com/broad.m4a",
+                ),
+            )
+
+    crawler = CrawlITunesSeeds(
+        catalog_provider=_FakeCrawl(),  # type: ignore[arg-type]
+        seed_repository=seed_repo,
+        track_repository=track_repo,
+        staged_review_repository=staged_repo,
+    )
+    crawl_res = await crawler.execute(terms=("Dance",), tracks_per_term=5)
+    assert crawl_res.tracks_staged == 1
+    assert await track_repo.count() == 0
+
+    await track_repo.upsert_many(
+        [
+            Track(id="itunes:keep1", title="Keep Track", artist="Keep Artist", genre="Pop", source="itunes"),
+            Track(id="itunes:drop1", title="Drop Track", artist="Drop Artist", genre="Pop", source="itunes"),
+        ]
+    )
+
+    container = make_container(tracks=[])
+    container.track_repository = track_repo
+    container.seed_repository = seed_repo
+    container.blacklist_repository = bl_repo
+    container.liked_artist_repository = liked_repo
+    container.staged_review_repository = staged_repo
+    container.cleanup_run_repository = run_repo
+    container.manage_catalog = manage
+
+    app = create_app(container=container)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    serve_task = asyncio.create_task(server.serve())
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(50):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page(viewport={"width": 1440, "height": 900})
+
+            await page.goto(f"{base_url}/library", wait_until="domcontentloaded")
+
+            await page.get_by_role("tab", name="STAGING REVIEW").click()
+            await page.get_by_text("Untrusted Broad DJ").wait_for(timeout=10_000)
+            await page.get_by_role("button", name="APPROVE").click()
+            await page.get_by_text("Approved 1 track(s) into catalog.").wait_for(timeout=10_000)
+            assert await track_repo.get_by_id("itunes:broad1") is not None
+
+            await page.get_by_role("tab", name="TRACKS CLEANUP").click()
+            await page.get_by_label("Max Taste %").fill("")
+            await page.get_by_label("Genre").fill("Pop")
+            await page.get_by_role("button", name="PREVIEW").click()
+            await page.get_by_text("2 ARTISTS / 2 TRACKS QUEUED").wait_for(timeout=10_000)
+
+            keep_row = page.locator("li", has_text="Keep Artist")
+            await keep_row.get_by_role("button", name="KEEP").click()
+            await page.get_by_text("1 ARTISTS / 1 TRACKS QUEUED").wait_for(timeout=10_000)
+
+            await page.get_by_role("button", name="CONFIRM DELETE & BLOCK").click()
+            await page.get_by_text("Deleted 1 artists / 1 tracks").wait_for(timeout=10_000)
+
+            assert await track_repo.get_by_id("itunes:keep1") is not None
+            assert await track_repo.get_by_id("itunes:broad1") is not None
+            assert await track_repo.get_by_id("itunes:drop1") is None
+
+            # 5. Cleanup filter carryover: set Hub Min year -> click BULK CLEANUP -> verify Min Year carried
+            await page.get_by_role("tab", name="ARTISTS HUB").click()
+            await page.get_by_label("Minimum release year").fill("2020")
+            await page.get_by_role("button", name="BULK CLEANUP").click()
+            assert await page.get_by_label("Min Year").input_value() == "2020"
+
+            await browser.close()
+    finally:
+        server.should_exit = True
+        await serve_task
+        await vectors.close()
+        await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
+    """Pipeline UI disambiguates shared untagged Colab results via original upload ZIP."""
+    import io
+    import json
+    import socket
+    import zipfile
+    import uvicorn
+    from playwright.async_api import async_playwright
+
+    from data.colab_pilot.bundle import ColabExportLedgerStore, export_upload_bundle_from_repo
+    from data.colab_pilot.results_format import (
+        EXPECTED_DTYPE,
+        EXPECTED_EMBEDDING_DIMENSION,
+        EXPECTED_MODEL_ID,
+        EXPECTED_MODEL_REVISION,
+        EXPECTED_PREPROCESSING,
+        RESULT_FORMAT_VERSION,
+    )
+    from data.datasources.local.lancedb_client import LanceDBClient
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from data.repositories.track_repository import HybridTrackRepository
+    from domain.entities.track import Track
+
+    sqlite = SQLiteClient(tmp_path / "pipe_rec.db")
+    vectors = LanceDBClient(tmp_path / "lancedb_pipe", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        ledger = tmp_path / ".colab_pilot_manifests.json"
+        colab = ColabExportLedgerStore(sqlite, ledger)
+
+        tracks = [
+            Track(
+                id=f"itunes:p{i:02d}",
+                title=f"Pipe {i:02d}",
+                artist="Pipe Artist",
+                genre="Techno",
+                source="itunes",
+                preview_url=f"https://audio-ssl.itunes.apple.com/p{i:02d}.m4a",
+            )
+            for i in range(4)
+        ]
+        await repo.upsert_many(tracks)
+
+        e1 = await export_upload_bundle_from_repo(
+            repo, total_limit=4, batch_size=2, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        await repo.delete_by_ids(["itunes:p02", "itunes:p03"])
+        await export_upload_bundle_from_repo(
+            repo, total_limit=2, batch_size=2, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        await repo.upsert_many(tracks[2:])
+
+        # Build untagged B1 results ZIP
+        vec = [1.0 / (512 ** 0.5)] * 512
+        b1_payload = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "manifest_sha256": e1.batch_shas[0],
+            "manifest_track_count": 2,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"counts": {"succeeded": 2, "failed": 0, "skipped": 0}},
+            "outcomes": [
+                {"track_id": "itunes:p00", "status": "ok", "bpm": 130.0, "key": "8A", "embedding": vec},
+                {"track_id": "itunes:p01", "status": "ok", "bpm": 130.0, "key": "8A", "embedding": vec},
+            ],
+        }
+        res_buf = io.BytesIO()
+        with zipfile.ZipFile(res_buf, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(b1_payload))
+
+        results_path = tmp_path / "untagged_b1_results.zip"
+        results_path.write_bytes(res_buf.getvalue())
+        upload_path = tmp_path / "e1_upload.zip"
+        upload_path.write_bytes(e1.zip_bytes)
+
+        container = make_container(tracks=[])
+        container.settings = type("S", (), {"storage_dir": tmp_path})()
+        container.track_repository = repo
+        container.blacklist_repository = bl
+        container.colab_work_tracker = colab
+
+        app = create_app(container=container)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        serve_task = asyncio.create_task(server.serve())
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(50):
+                if server.started:
+                    break
+                await asyncio.sleep(0.05)
+
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page(viewport={"width": 1440, "height": 900})
+                await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+
+                # Upload untagged shared-batch results -> triggers original-ZIP recovery prompt
+                await page.get_by_test_id("pilot-import-input").set_input_files(str(results_path))
+                await page.get_by_test_id("pilot-verify-prompt").wait_for(timeout=15_000)
+
+                # Attach original E1 upload ZIP -> resolves and imports cleanly
+                await page.get_by_test_id("pilot-verify-upload-input").set_input_files(str(upload_path))
+                await page.get_by_test_id("pilot-import-report").wait_for(timeout=15_000)
+                assert await repo.count_embedded() == 2
+                exports_by_id = {e.export_id: e for e in await colab.list_exports()}
+                assert exports_by_id[e1.export_id].status == "partial"
+                await browser.close()
+        finally:
+            server.should_exit = True
+            await serve_task
+    finally:
+        await vectors.close()
+        await sqlite.close()

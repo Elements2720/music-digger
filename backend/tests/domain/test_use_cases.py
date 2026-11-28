@@ -61,8 +61,23 @@ class FakeSeedRepository:
         self,
         status: str,
         limit: int = 100,
+        *,
+        category: str | None = None,
+        exclude_malformed: bool = False,
+        trusted_only: bool = False,
+        excluded_sources: Sequence[str] = (),
     ) -> list[SeedArtist]:
         matching = [seed for seed in self.seeds.values() if seed.status == status]
+        if category is not None:
+            matching = [s for s in matching if s.category == category]
+        if exclude_malformed:
+            matching = [s for s in matching if not any(c in s.name for c in "()[]")]
+        if trusted_only:
+            from domain.genres import is_trusted_seed_source
+
+            matching = [s for s in matching if is_trusted_seed_source(s.source)]
+        if excluded_sources:
+            matching = [s for s in matching if s.source not in excluded_sources]
         matching.sort(key=lambda seed: (-seed.priority_score, seed.name.casefold()))
         return matching[: max(0, limit)]
 
@@ -210,15 +225,29 @@ class FakeTrackRepository:
         return 0
 
 
-def _seed(name: str, priority: float, category: str = "electronic") -> SeedArtist:
-    return SeedArtist(name=name, priority_score=priority, category=category)
+def _seed(
+    name: str,
+    priority: float,
+    category: str = "electronic",
+    source: str = "llm",
+) -> SeedArtist:
+    return SeedArtist(
+        name=name, priority_score=priority, category=category, source=source
+    )
 
 
-def _track(track_id: str) -> Track:
+def _track(
+    track_id: str,
+    *,
+    artist: str = "Artist",
+    genre: str | None = "Techno",
+) -> Track:
     return Track(
         id=track_id,
         title=f"Song {track_id}",
-        artist="Artist",
+        artist=artist,
+        genre=genre,
+        release_year=2023,
         source="itunes",
         external_id=track_id,
         preview_url="https://example.test/preview.m4a",
@@ -320,6 +349,7 @@ async def test_fetch_catalog_metadata_processes_pending_by_priority() -> None:
     result = await use_case.execute(
         artists_limit=10,
         tracks_per_artist=50,
+        strict_artist_match=False,
         progress=on_progress,
     )
 
@@ -345,7 +375,9 @@ async def test_fetch_catalog_metadata_marks_failures_and_continues() -> None:
         track_repository=tracks,  # type: ignore[arg-type]
     )
 
-    result = await use_case.execute(artists_limit=5, tracks_per_artist=10)
+    result = await use_case.execute(
+        artists_limit=5, tracks_per_artist=10, strict_artist_match=False
+    )
 
     assert result.artists_processed == 1
     assert result.artists_failed == 1
@@ -365,13 +397,55 @@ async def test_fetch_catalog_metadata_retry_failed_takes_precedence() -> None:
         track_repository=tracks,  # type: ignore[arg-type]
     )
 
-    default_run = await use_case.execute(artists_limit=1)
+    default_run = await use_case.execute(artists_limit=1, strict_artist_match=False)
     assert provider.requested == ["Pending Seed"]
     assert default_run.artists_processed == 1
 
-    retry_run = await use_case.execute(artists_limit=1, retry_failed=True)
+    retry_run = await use_case.execute(
+        artists_limit=1, retry_failed=True, strict_artist_match=False
+    )
     assert retry_run.artists_processed == 1
     assert (await seeds.get_by_name("Failed Seed")).status == "fetched"
+
+
+async def test_fetch_catalog_metadata_untrusted_crawl_stages_without_leaking() -> None:
+    seeds = FakeSeedRepository()
+    await seeds.upsert_many([_seed("Crawl Artist", 0.9, source="itunes-crawl")])
+    provider = FakeProvider(
+        [_track("d1", artist="Crawl Artist", genre="Dance")]
+    )
+    tracks = FakeTrackRepository()
+
+    class FakeStagedRepo:
+        def __init__(self) -> None:
+            self.items: list[tuple[Track, str, str | None]] = []
+
+        async def stage_tracks(
+            self, items: Sequence[tuple[Track, str, str | None]]
+        ) -> int:
+            self.items.extend(items)
+            return len(items)
+
+    staged = FakeStagedRepo()
+    use_case = FetchCatalogMetadata(  # type: ignore[arg-type]
+        seed_repository=seeds,  # type: ignore[arg-type]
+        catalog_provider=provider,
+        track_repository=tracks,  # type: ignore[arg-type]
+        staged_review_repository=staged,  # type: ignore[arg-type]
+    )
+
+    # Default trusted_seeds_only=True skips itunes-crawl entirely
+    res_default = await use_case.execute(artists_limit=10)
+    assert res_default.artists_processed == 0
+    assert tracks.saved == []
+
+    # Even with trusted_seeds_only=False, broad Dance from itunes-crawl stages cleanly
+    res_untrusted = await use_case.execute(artists_limit=10, trusted_seeds_only=False)
+    assert res_untrusted.tracks_saved == 0
+    assert res_untrusted.tracks_staged == 1
+    assert tracks.saved == []
+    assert [t.id for t, _, _ in staged.items] == ["d1"]
+    assert (await seeds.get_by_name("Crawl Artist")).status == "review_only"
 
 
 async def test_fetch_catalog_metadata_validates_arguments() -> None:

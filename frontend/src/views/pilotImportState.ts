@@ -53,7 +53,9 @@ export function derivePilotRecoveryUiState(args: {
   const isDigestRecoveryError =
     isPilotJob &&
     job?.status === "error" &&
-    (errorCode === "unknown_manifest_digest" || errorCode === "mismatched_upload_archive");
+    (errorCode === "unknown_manifest_digest" ||
+      errorCode === "mismatched_upload_archive" ||
+      errorCode === "ambiguous_export_attribution");
   const showRecoveryPrompt =
     isDigestRecoveryError &&
     !pilotWriteInFlight &&

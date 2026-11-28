@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..entities.track import AudioBuffer, Track
+from ..genres import track_passes_backlog_gate
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
 from ..interfaces.repositories import ITrackRepository
 
@@ -98,6 +99,10 @@ class _CandidateSource:
         max_failures: int,
         reindex: bool,
         track_ids: Sequence[str] | None,
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] = (),
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
     ) -> None:
         self._repository = repository
         self._page_size = page_size
@@ -105,6 +110,10 @@ class _CandidateSource:
         self._max_failures = max_failures
         self._reindex = reindex
         self._track_ids = track_ids
+        self._min_year = min_year
+        self._allowed_genres = tuple(allowed_genres)
+        self._electronic_only = electronic_only
+        self._allow_missing_genre = allow_missing_genre
 
     async def iter_tracks(self) -> Sequence[Track]:
         """Compatibility helper; prefer streaming via :meth:`feed`."""
@@ -167,6 +176,20 @@ class _CandidateSource:
             for track in page:
                 if stop_check():
                     return
+                if (
+                    self._min_year is not None
+                    or self._allowed_genres
+                    or self._electronic_only
+                    or not self._allow_missing_genre
+                ) and not track_passes_backlog_gate(
+                    track.genre,
+                    track.release_year,
+                    min_year=self._min_year,
+                    allowed_genres=self._allowed_genres,
+                    electronic_only=self._electronic_only,
+                    allow_missing_genre=self._allow_missing_genre,
+                ):
+                    continue
                 await emit(track)
                 scheduled += 1
                 if self._limit > 0 and scheduled >= self._limit:
@@ -249,6 +272,10 @@ class IndexCatalog:
         max_failures: int = 3,
         reindex: bool = False,
         track_ids: Sequence[str] | None = None,
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
         progress: Callable[[IndexProgress], None] | None = None,
     ) -> IndexResult:
         """Stream pending tracks through concurrent decode, CPU extraction, and embedding.
@@ -330,6 +357,10 @@ class IndexCatalog:
             max_failures=max_failures,
             reindex=reindex,
             track_ids=track_ids,
+            min_year=min_year,
+            allowed_genres=allowed_genres or (),
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
         )
 
         async def run_feeder() -> None:

@@ -291,8 +291,40 @@ async def test_blacklist_integration_blocks_seed_track_and_fetch_metadata(
         blacklist_repository=repository,
     )
 
-    result = await fetch_use_case.execute(artists_limit=10)
+    result = await fetch_use_case.execute(artists_limit=10, trusted_seeds_only=False)
     # Adam Beyer was skipped without an API call; Ben Klock was processed
     assert "Adam Beyer" not in calls
     assert "Ben Klock" in calls
     assert result.artists_processed == 1
+
+
+async def test_blacklist_cache_invalidates_across_separate_clients(tmp_path) -> None:
+    db_path = tmp_path / "shared.db"
+    c1 = SQLiteClient(db_path)
+    c2 = SQLiteClient(db_path)
+    await c1.connect()
+    await c2.connect()
+    try:
+        repo1 = SQLiteBlacklistRepository(c1)
+        repo2 = SQLiteBlacklistRepository(c2)
+
+        # Warm repo1 cache
+        assert await repo1.is_artist_blocked("cross artist") is False
+
+        # repo2 commits a block via separate connection/instance
+        await repo2.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key="cross artist",
+                display_name="Cross Artist",
+                artist_name="Cross Artist",
+                reason="cross-process test",
+            )
+        )
+
+        # repo1 immediately sees the block via cache_revisions without manual invalidate_cache()
+        assert await repo1.is_artist_blocked("cross artist") is True
+    finally:
+        await c2.close()
+        await c1.close()

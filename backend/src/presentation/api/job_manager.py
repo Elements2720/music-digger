@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from domain.interfaces.repositories import AmbiguousExportAttributionError
 from domain.use_cases import DEFAULT_TECHNO_TERMS, IndexCatalog
 
 from .schemas import set_summary_payload
@@ -226,7 +227,12 @@ class JobManager:
             if container is None:
                 raise RuntimeError("the service container is not ready yet")
             runner = getattr(self, f"_run_{job.kind.replace('-', '_')}")
-            await runner(job, container, config)
+            write_lock = getattr(container, "catalog_write_lock", None)
+            if write_lock is not None and job.kind != "analyze-set":
+                async with write_lock.acquire(f"job:{job.kind}"):
+                    await runner(job, container, config)
+            else:
+                await runner(job, container, config)
             job.status = "done"
         except asyncio.CancelledError:
             job.status = "cancelled"
@@ -345,6 +351,10 @@ class JobManager:
                 batch_size=eff_track_batch,
                 max_failures=_UNLIMITED if config["retry_failed"] else 3,
                 reindex=config["reindex"],
+                min_year=config.get("min_year"),
+                allowed_genres=config.get("allowed_genres"),
+                electronic_only=config.get("electronic_only", False),
+                allow_missing_genre=config.get("allow_missing_genre", True),
                 progress=on_progress,
             )
             elapsed_total = round(
@@ -443,8 +453,11 @@ class JobManager:
             expand_compilations=config["expand_compilations"],
             save_tracks=config["save_tracks"],
             min_year=config.get("min_year"),
-            electronic_only=config.get("electronic_only", False),
+            electronic_only=config.get("electronic_only", True),
             allowed_genres=config.get("allowed_genres"),
+            strict_review_broad_electronic=config.get(
+                "strict_review_broad_electronic", True
+            ),
             progress=on_progress,
         )
         job.result = {
@@ -475,9 +488,14 @@ class JobManager:
             artists_limit=config["artists_limit"],
             tracks_per_artist=config["tracks_per_artist"],
             retry_failed=config["retry_failed"],
+            retry_filtered=config.get("retry_filtered", False),
             min_year=config.get("min_year"),
-            electronic_only=config.get("electronic_only", False),
+            electronic_only=config.get("electronic_only", True),
             allowed_genres=config.get("allowed_genres"),
+            trusted_seeds_only=config.get("trusted_seeds_only", True),
+            strict_review_broad_electronic=config.get(
+                "strict_review_broad_electronic", True
+            ),
             progress=on_progress,
         )
         job.result = {
@@ -491,8 +509,12 @@ class JobManager:
     async def _run_fetch_artist(
         self, job: JobState, container: Any, config: dict[str, Any]
     ) -> None:
-        raw_artists = config["artist"]
-        artists = [a.strip() for a in raw_artists.split(",") if a.strip()]
+        raw_artists_list = config.get("artists")
+        if isinstance(raw_artists_list, (list, tuple)) and raw_artists_list:
+            artists = [str(a).strip() for a in raw_artists_list if str(a).strip()]
+        else:
+            raw_artist = str(config["artist"]).strip()
+            artists = [raw_artist] if raw_artist else []
         job.total = len(artists)
         self._progress(
             job,
@@ -539,8 +561,11 @@ class JobManager:
                 discover_related=config["discover_related"],
                 related_limit=config["related_limit"],
                 min_year=config.get("min_year"),
-                electronic_only=config.get("electronic_only", False),
+                electronic_only=config.get("electronic_only", True),
                 allowed_genres=config.get("allowed_genres"),
+                strict_review_broad_electronic=config.get(
+                    "strict_review_broad_electronic", True
+                ),
                 progress=on_progress,
             )
             total_found += res.tracks_found
@@ -760,9 +785,16 @@ class JobManager:
                 manifest_ledger_path=ledger_path,
                 storage_dir=storage_dir,
                 blacklist_repository=getattr(container, "blacklist_repository", None),
+                colab_tracker=getattr(container, "colab_work_tracker", None),
                 progress=on_progress,
                 telemetry_interval_seconds=1.0,
             )
+        except AmbiguousExportAttributionError as exc:
+            job.result = {
+                "error_code": "ambiguous_export_attribution",
+                "matching_export_ids": list(exc.matching_export_ids),
+            }
+            raise
         except ValueError as exc:
             missing_digests = getattr(exc, "missing_digests", None)
             if isinstance(missing_digests, tuple):
@@ -968,6 +1000,10 @@ class JobManager:
             "turbo": _as_bool(params, "turbo", False),
             "reindex": _as_bool(params, "reindex", False),
             "retry_failed": _as_bool(params, "retry_failed", False),
+            "min_year": _as_optional_year(params, "min_year"),
+            "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
+            "electronic_only": _as_bool(params, "electronic_only", True),
+            "allow_missing_genre": _as_bool(params, "allow_missing_genre", True),
         }
 
     @staticmethod
@@ -1037,7 +1073,7 @@ class JobManager:
             "expand_compilations": _as_bool(params, "expand_compilations", True),
             "save_tracks": _as_bool(params, "save_tracks", True),
             "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", False),
+            "electronic_only": _as_bool(params, "electronic_only", True),
             "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
         }
 
@@ -1051,20 +1087,33 @@ class JobManager:
                 params, "tracks_per_artist", 200, minimum=1, maximum=200
             ),
             "retry_failed": _as_bool(params, "retry_failed", False),
+            "retry_filtered": _as_bool(params, "retry_filtered", False),
             "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", False),
+            "electronic_only": _as_bool(params, "electronic_only", True),
             "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
+            "trusted_seeds_only": _as_bool(params, "trusted_seeds_only", True),
+            "strict_review_broad_electronic": _as_bool(
+                params, "strict_review_broad_electronic", True
+            ),
         }
 
     @staticmethod
     def _validate_fetch_artist(params: dict[str, Any]) -> dict[str, Any]:
-        artist = params.get("artist") or params.get("artists")
-        if isinstance(artist, (list, tuple)):
-            artist = ", ".join(str(a).strip() for a in artist if str(a).strip())
-        if not isinstance(artist, str) or not artist.strip():
-            raise JobParamError("artist must be a non-empty string")
+        raw_list = params.get("artists")
+        if isinstance(raw_list, (list, tuple)):
+            artists = [str(a).strip() for a in raw_list if str(a).strip()]
+            if not artists:
+                raise JobParamError("artists must not be empty")
+            artist_display = artists[0] if len(artists) == 1 else ", ".join(artists)
+        else:
+            raw_single = params.get("artist")
+            if not isinstance(raw_single, str) or not raw_single.strip():
+                raise JobParamError("artist must be a non-empty string")
+            artist_display = raw_single.strip()
+            artists = [artist_display]
         return {
-            "artist": artist.strip(),
+            "artist": artist_display,
+            "artists": artists,
             "tracks_per_artist": _as_int(
                 params, "tracks_per_artist", 50, minimum=1, maximum=200
             ),
@@ -1074,8 +1123,11 @@ class JobManager:
                 params, "related_limit", 10, minimum=0, maximum=100
             ),
             "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", False),
+            "electronic_only": _as_bool(params, "electronic_only", True),
             "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
+            "strict_review_broad_electronic": _as_bool(
+                params, "strict_review_broad_electronic", True
+            ),
         }
 
     @staticmethod
