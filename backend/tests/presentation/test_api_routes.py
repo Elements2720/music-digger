@@ -1044,21 +1044,111 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
             )
             zf.writestr("batch_001_results.json", json.dumps(result_obj))
 
-        imp_res = await client.post("/api/pilot/import", content=buf.getvalue())
-        assert imp_res.status_code == 200
-        imp_body = imp_res.json()
+        async def _wait_for_job_done(c: httpx.AsyncClient, *, timeout: float = 5.0) -> dict[str, Any]:
+            import asyncio
+
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                cur = (await c.get("/api/jobs/current")).json()
+                j = cur["job"]
+                if j is not None and not cur["active"] and j["status"] != "running":
+                    return j
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for job: {cur}")
+                await asyncio.sleep(0.02)
+
+        imp_res = await client.post(
+            "/api/pilot/import",
+            headers={"X-Pilot-Filename": "digdeeper_colab_results.zip"},
+            content=buf.getvalue(),
+        )
+        assert imp_res.status_code == 202
+        imp_job_start = imp_res.json()["job"]
+        assert imp_job_start["kind"] == "import-colab"
+
+        done_job = await _wait_for_job_done(client)
+        assert done_job["status"] == "done"
+        assert done_job["stage"] == "Done"
+        imp_body = done_job["result"]
         assert imp_body["imported"] == 1
         assert imp_body["failed"] == 0
         assert imp_body["duplicates_skipped"] == 0
         assert imp_body["export_total"] == 1
         assert imp_body["export_remaining"] == 0
         assert imp_body["remaining"] == 0
+        assert imp_body["already_indexed_only"] is False
 
-        # Repeat import skips duplicate.
+        # Repeat import skips duplicate and finishes with already_indexed_only=True.
         dup_res = await client.post("/api/pilot/import", content=buf.getvalue())
-        assert dup_res.status_code == 200
-        assert dup_res.json()["imported"] == 0
-        assert dup_res.json()["duplicates_skipped"] == 1
+        assert dup_res.status_code == 202
+        dup_job = await _wait_for_job_done(client)
+        assert dup_job["status"] == "done"
+        assert dup_job["result"]["imported"] == 0
+        assert dup_job["result"]["duplicates_skipped"] == 1
+        assert dup_job["result"]["already_indexed_only"] is True
+
+        # Conflict guard: another import or index job cannot start while one is running.
+        import asyncio
+
+        slow_entered = asyncio.Event()
+        slow_release = asyncio.Event()
+        orig_upsert = container.track_repository.upsert_many
+
+        async def blocking_upsert(tracks):
+            slow_entered.set()
+            await slow_release.wait()
+            return await orig_upsert(tracks)
+
+        fresh_t = make_track(
+            "itunes:pending2",
+            embedding=None,
+            preview_url="https://audio-ssl.itunes.apple.com/pending2.m4a",
+        )
+        container2 = make_container(tracks=[fresh_t])
+        container2.settings = type("S", (), {"storage_dir": tmp_path})()
+        orig2 = container2.track_repository.upsert_many
+
+        async def slow_upsert2(tracks):
+            slow_entered.set()
+            await slow_release.wait()
+            return await orig2(tracks)
+
+        container2.track_repository.upsert_many = slow_upsert2  # type: ignore[method-assign]
+        app2 = create_app(container=container2)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app2), base_url="http://test"
+        ) as client2:
+            exp2 = await client2.post("/api/pilot/export")
+            with zipfile.ZipFile(io.BytesIO(exp2.content), "r") as zf:
+                sha2 = json.loads(zf.read("batches_index.json").decode("utf-8"))["batches"][0][
+                    "manifest_sha256"
+                ]
+            res_obj2 = {**result_obj, "manifest_sha256": sha2}
+            res_obj2["outcomes"] = [{**result_obj["outcomes"][0], "track_id": "itunes:pending2"}]
+            buf2 = io.BytesIO()
+            with zipfile.ZipFile(buf2, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("batch_001_results.json", json.dumps(res_obj2))
+            start2 = await client2.post("/api/pilot/import", content=buf2.getvalue())
+            assert start2.status_code == 202
+            await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
+
+            cur_mid = (await client2.get("/api/jobs/current")).json()
+            assert cur_mid["active"] is True
+            assert cur_mid["job"]["stage"] == "Saving tracks"
+            assert cur_mid["job"]["processed"] == 0
+            assert cur_mid["job"]["total"] == 1
+
+            conflict_import = await client2.post("/api/pilot/import", content=buf2.getvalue())
+            assert conflict_import.status_code == 409
+            conflict_index = await client2.post(
+                "/api/jobs", json={"kind": "index", "params": {"limit": 5}}
+            )
+            assert conflict_index.status_code == 409
+
+            slow_release.set()
+            done2 = await _wait_for_job_done(client2)
+            assert done2["status"] == "done"
+            assert done2["result"]["imported"] == 1
 
         # Fresh storage with NO ledger refuses unknown digest without writing until original upload ZIP is verified.
         fresh_dir = tmp_path / "fresh_storage"
@@ -1075,9 +1165,10 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
             transport=fresh_transport, base_url="http://test"
         ) as fresh_client:
             unk_res = await fresh_client.post("/api/pilot/import", content=buf.getvalue())
-            assert unk_res.status_code == 422
-            unk_detail = unk_res.json()["detail"]
-            assert unk_detail["code"] == "unknown_manifest_digest"
+            assert unk_res.status_code == 202
+            unk_job = await _wait_for_job_done(fresh_client)
+            assert unk_job["status"] == "error"
+            assert unk_job["result"]["error_code"] == "unknown_manifest_digest"
             assert await fresh_container.track_repository.count_embedded() == 0
 
             verified_res = await fresh_client.post(
@@ -1085,14 +1176,20 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
                 headers={"X-Pilot-Upload-Bytes": str(len(exp_res.content))},
                 content=exp_res.content + buf.getvalue(),
             )
-            assert verified_res.status_code == 200
-            ver_body = verified_res.json()
+            assert verified_res.status_code == 202
+            ver_job = await _wait_for_job_done(fresh_client)
+            assert ver_job["status"] == "done"
+            ver_body = ver_job["result"]
             assert ver_body["imported"] == 1
             assert ver_body["export_total"] == 1
             assert ver_body["export_remaining"] == 0
             assert ver_body["remaining"] == 0
 
-        # Malformed upload returns 422.
+        # Empty body returns synchronous 422; corrupt zip fails the job cleanly with 0 writes.
+        empty_res = await client.post("/api/pilot/import", content=b"")
+        assert empty_res.status_code == 422
         bad_res = await client.post("/api/pilot/import", content=b"not-a-zip-or-json")
-        assert bad_res.status_code == 422
+        assert bad_res.status_code == 202
+        bad_job = await _wait_for_job_done(client)
+        assert bad_job["status"] == "error"
 

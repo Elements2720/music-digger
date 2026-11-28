@@ -444,6 +444,7 @@ export interface JobSnapshot {
   total: number | null;
   result: Record<string, unknown> | null;
   error: string | null;
+  telemetry?: Record<string, unknown> | null;
 }
 
 export interface JobStartResponse {
@@ -465,14 +466,21 @@ export type JobEvent =
       type: "progress";
       job: JobSnapshot;
       speed?: number;
-      tracks_per_minute?: number;
+      tracks_per_minute?: number | null;
+      eta_seconds?: number | null;
+      disk_write_mib_per_s?: number | null;
+      disk_write_label?: string | null;
+      duplicates_skipped?: number;
+      skipped_time_limit?: number;
+      error_count?: number;
+      show_percent?: boolean;
       input_wait_seconds?: number;
       embed_call_seconds?: number;
       persist_seconds?: number;
       memory?: Record<string, number> | null;
     }
   | { type: "done"; job: JobSnapshot; result?: Record<string, unknown> | null; message?: string | null }
-  | { type: "error"; job: JobSnapshot; result?: null; message?: string | null }
+  | { type: "error"; job: JobSnapshot; result?: Record<string, unknown> | null; message?: string | null }
   | { type: "cancelled"; job: JobSnapshot; result?: null; message?: string | null };
 
 // -------------------------------------------------------------- Colab pilot
@@ -482,6 +490,10 @@ export interface PilotStatusResponse {
   embedded_tracks: number;
   eligible_pending: number;
   active_job: boolean;
+}
+
+export interface PilotImportStartResponse {
+  job: JobSnapshot;
 }
 
 export interface PilotImportResponse {
@@ -499,4 +511,5 @@ export interface PilotImportResponse {
   upload_bytes: number;
   total_transfer_bytes: number;
   transfer_mb_per_1k_imported: number | null;
+  already_indexed_only?: boolean;
 }

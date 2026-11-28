@@ -61,6 +61,7 @@ class JobState:
     total: int | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
+    telemetry: dict[str, Any] | None = None
     _final_emitted: bool = field(default=False, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
@@ -77,6 +78,7 @@ class JobState:
             "total": self.total,
             "result": self.result,
             "error": self.error,
+            "telemetry": self.telemetry,
         }
 
 
@@ -96,6 +98,7 @@ class JobManager:
         self._cancel_sent = False
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._started_monotonic = 0.0
+        self._pilot_import_payload: tuple[bytes, bytes | None, int] | None = None
 
     # ------------------------------------------------------------------ state
 
@@ -120,6 +123,51 @@ class JobManager:
         self._started_monotonic = time.monotonic()
         self._task = asyncio.create_task(self._run(job, config), name=f"dig-job:{kind}")
         LOGGER.info("job %s started with %s", kind, config)
+        return job.snapshot()
+
+    async def start_pilot_import(
+        self,
+        *,
+        results_bytes: bytes,
+        upload_bytes: bytes | None = None,
+        filename: str | None = None,
+        batch_size: int = 16,
+    ) -> dict[str, Any]:
+        """Launch a Colab results import job on the shared JobManager."""
+        if self.active:
+            raise JobConflictError("a job is already running")
+        if not results_bytes:
+            raise JobParamError("results file must not be empty")
+        if batch_size < 1:
+            raise JobParamError("batch_size must be at least 1")
+
+        config = {
+            "filename": filename or "results",
+            "has_upload_verification": upload_bytes is not None,
+        }
+        job = JobState(
+            kind="import-colab",
+            params=config,
+            stage="Checking results",
+            message="Checking results…",
+            processed=0,
+            total=None,
+            telemetry={
+                "show_percent": False,
+                "duplicates_skipped": 0,
+                "skipped_time_limit": 0,
+                "error_count": 0,
+            },
+        )
+        self._job = job
+        self._cancel_sent = False
+        self._started_monotonic = time.monotonic()
+        self._pilot_import_payload = (results_bytes, upload_bytes, batch_size)
+        self._task = asyncio.create_task(
+            self._run(job, config), name="dig-job:import-colab"
+        )
+        self._emit({"type": "state", "job": job.snapshot()})
+        LOGGER.info("job import-colab started (%s)", config["filename"])
         return job.snapshot()
 
     async def cancel(self) -> bool:
@@ -631,6 +679,110 @@ class JobManager:
             "errors": list(result.errors),
         }
 
+    async def _run_import_colab(
+        self, job: JobState, container: Any, config: dict[str, Any]
+    ) -> None:
+        from container import Container
+
+        payload = self._pilot_import_payload
+        self._pilot_import_payload = None
+        if payload is None:
+            raise RuntimeError("Missing Colab import payload")
+        results_bytes, upload_bytes, batch_size = payload
+
+        settings = getattr(container, "settings", None)
+        raw_storage = getattr(settings, "storage_dir", None)
+        storage_dir = raw_storage if isinstance(raw_storage, Path) else None
+        ledger_path = (
+            storage_dir / ".colab_pilot_manifests.json"
+            if storage_dir is not None
+            else None
+        )
+
+        def on_progress(p: Any) -> None:
+            tpm = getattr(p, "tracks_per_minute", None)
+            speed = round(float(tpm) / 60.0, 2) if tpm is not None else None
+            show_percent = p.stage != "Checking results" and p.total is not None
+            telemetry = {
+                "tracks_per_minute": tpm,
+                "eta_seconds": getattr(p, "eta_seconds", None),
+                "disk_write_mib_per_s": getattr(p, "disk_write_mib_per_s", None),
+                "disk_write_label": getattr(p, "disk_write_label", None),
+                "duplicates_skipped": int(getattr(p, "duplicates_skipped", 0)),
+                "skipped_time_limit": int(getattr(p, "skipped_time_limit", 0)),
+                "error_count": int(getattr(p, "failed", 0)),
+                "show_percent": show_percent,
+            }
+            self._progress(
+                job,
+                stage=p.stage,
+                processed=int(p.processed),
+                failed=int(getattr(p, "failed", 0)),
+                total=p.total,
+                message=str(getattr(p, "message", "")),
+                speed=speed,
+                telemetry=telemetry,
+            )
+
+        try:
+            report: Any = await Container.pilot_import_results_bundle(
+                container.track_repository,
+                raw_bytes=results_bytes,
+                upload_bytes=upload_bytes,
+                apply=True,
+                batch_size=batch_size,
+                manifest_ledger_path=ledger_path,
+                storage_dir=storage_dir,
+                progress=on_progress,
+                telemetry_interval_seconds=1.0,
+            )
+        except ValueError as exc:
+            missing_digests = getattr(exc, "missing_digests", None)
+            if isinstance(missing_digests, tuple):
+                job.result = {
+                    "error_code": "unknown_manifest_digest",
+                    "missing_digests": list(missing_digests),
+                }
+            raise
+
+        already_indexed_only = report.imported == 0 and report.duplicates_skipped > 0
+        job.result = {
+            "imported": report.imported,
+            "failed": report.failed,
+            "skipped_time_limit": report.skipped_time_limit,
+            "duplicates_skipped": report.duplicates_skipped,
+            "export_total": report.export_total,
+            "export_remaining": report.export_remaining,
+            "remaining": report.remaining,
+            "total_tracks": report.total_tracks,
+            "total_embedded": report.total_embedded,
+            "batches_processed": report.batches_processed,
+            "results_bytes": report.results_bytes,
+            "upload_bytes": report.upload_bytes,
+            "total_transfer_bytes": report.total_transfer_bytes,
+            "transfer_mb_per_1k_imported": report.transfer_mb_per_1k_imported,
+            "already_indexed_only": already_indexed_only,
+        }
+        final_total = job.total if job.total is not None else report.imported
+        job.processed = report.imported
+        job.failed = report.failed
+        job.total = final_total
+        job.stage = "Done"
+        job.message = (
+            "Everything in this bundle is already indexed — no new tracks to save."
+            if already_indexed_only
+            else f"Imported {report.imported:,} new track(s)"
+        )
+        job.telemetry = {
+            **(job.telemetry or {}),
+            "tracks_per_minute": None,
+            "eta_seconds": 0.0 if report.imported > 0 else None,
+            "duplicates_skipped": report.duplicates_skipped,
+            "skipped_time_limit": report.skipped_time_limit,
+            "error_count": report.failed,
+            "show_percent": final_total > 0,
+        }
+
     # ---------------------------------------------------------------- helpers
 
     def _progress(
@@ -652,6 +804,8 @@ class JobManager:
         if total is not None:
             job.total = total
         job.message = message
+        if telemetry is not None:
+            job.telemetry = telemetry
         payload: dict[str, Any] = {
             "type": "progress",
             "job": job.snapshot(),

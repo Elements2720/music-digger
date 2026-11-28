@@ -1,6 +1,6 @@
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Play, Square, Upload } from "lucide-react";
-import { ApiError, api } from "../api/client";
+import { api } from "../api/client";
 import { ErrorState, PanelHead } from "../components/ui";
 import { useJobsStore } from "../stores/jobsStore";
 import type { JobSnapshot, PilotImportResponse, PilotStatusResponse } from "../types/apiTypes";
@@ -13,6 +13,17 @@ import {
 function memoryLabel(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
   return `${(value / 1024).toFixed(1)} GB free`;
+}
+
+function formatEta(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const mins = Math.round(total / 60);
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
 function formatValue(value: unknown): string {
@@ -36,6 +47,9 @@ export function PipelineView() {
   const active = useJobsStore((s) => s.active);
   const speed = useJobsStore((s) => s.speed);
   const tracksPerMinute = useJobsStore((s) => s.tracksPerMinute);
+  const etaSeconds = useJobsStore((s) => s.etaSeconds);
+  const diskWriteMibPerS = useJobsStore((s) => s.diskWriteMibPerS);
+  const diskWriteLabel = useJobsStore((s) => s.diskWriteLabel);
   const inputWaitSeconds = useJobsStore((s) => s.inputWaitSeconds);
   const embedCallSeconds = useJobsStore((s) => s.embedCallSeconds);
   const persistSeconds = useJobsStore((s) => s.persistSeconds);
@@ -43,6 +57,7 @@ export function PipelineView() {
   const logLines = useJobsStore((s) => s.logLines);
   const jobError = useJobsStore((s) => s.error);
   const start = useJobsStore((s) => s.start);
+  const setJob = useJobsStore((s) => s.setJob);
   const cancel = useJobsStore((s) => s.cancel);
   const refresh = useJobsStore((s) => s.refresh);
   const [error, setError] = useState<string | null>(null);
@@ -57,10 +72,11 @@ export function PipelineView() {
   const [pilotBusy, setPilotBusy] = useState<"export" | "import" | null>(null);
   const [pilotError, setPilotError] = useState<string | null>(null);
   const [pilotExportMsg, setPilotExportMsg] = useState<string | null>(null);
-  const [pilotImportReport, setPilotImportReport] = useState<PilotImportResponse | null>(null);
+  const [pilotLastResultsFile, setPilotLastResultsFile] = useState<File | null>(null);
   const [pilotPendingResults, setPilotPendingResults] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const verifyUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFinishedPilotKeyRef = useRef<string | null>(null);
 
   const refreshPilotStatus = useCallback(async () => {
     try {
@@ -77,6 +93,34 @@ export function PipelineView() {
     refresh().catch((err: unknown) => err instanceof Error && setError(err.message));
     void refreshPilotStatus();
   }, [refresh, refreshPilotStatus]);
+
+  useEffect(() => {
+    if (!job || job.kind !== "import-colab") return;
+    const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
+    if (job.status === "done") {
+      setPilotPendingResults(null);
+      setPilotLastResultsFile(null);
+      setPilotError(null);
+      if (lastFinishedPilotKeyRef.current !== key) {
+        lastFinishedPilotKeyRef.current = key;
+        void refreshPilotStatus();
+      }
+    } else if (job.status === "error") {
+      if (job.result?.error_code === "unknown_manifest_digest" && pilotLastResultsFile) {
+        setPilotPendingResults(pilotLastResultsFile);
+      }
+      setPilotError(job.error ?? "Colab results import failed");
+    }
+  }, [job, pilotLastResultsFile, refreshPilotStatus]);
+
+  const pilotImportReport = useMemo<PilotImportResponse | null>(() => {
+    if (!job || job.kind !== "import-colab" || job.status !== "done" || !job.result) {
+      return null;
+    }
+    const r = job.result;
+    if (typeof r.imported !== "number") return null;
+    return r as unknown as PilotImportResponse;
+  }, [job]);
 
   useEffect(() => {
     setValues(defaultValuesForSpec(spec));
@@ -145,18 +189,13 @@ export function PipelineView() {
     if (!file) return;
     setPilotError(null);
     setPilotPendingResults(null);
+    setPilotLastResultsFile(file);
     setPilotBusy("import");
     try {
-      const report = await api.importColabResults(file);
-      setPilotImportReport(report);
-      await refreshPilotStatus();
+      const res = await api.importColabResults(file);
+      setJob(res.job);
     } catch (err) {
-      if (err instanceof ApiError && err.code === "unknown_manifest_digest") {
-        setPilotPendingResults(file);
-        setPilotError(err.message);
-      } else {
-        setPilotError(err instanceof Error ? err.message : "Colab results import failed");
-      }
+      setPilotError(err instanceof Error ? err.message : "Colab results import failed");
     } finally {
       setPilotBusy(null);
     }
@@ -169,10 +208,8 @@ export function PipelineView() {
     setPilotError(null);
     setPilotBusy("import");
     try {
-      const report = await api.importColabResults(pilotPendingResults, uploadFile);
-      setPilotPendingResults(null);
-      setPilotImportReport(report);
-      await refreshPilotStatus();
+      const res = await api.importColabResults(pilotPendingResults, uploadFile);
+      setJob(res.job);
     } catch (err) {
       setPilotError(err instanceof Error ? err.message : "Upload bundle verification failed");
     } finally {
@@ -522,6 +559,146 @@ export function PipelineView() {
               {pilotExportMsg}
             </p>
           ) : null}
+
+          {job?.kind === "import-colab" ? (() => {
+            const telemetry = job.telemetry ?? null;
+            const isChecking =
+              job.status === "running" &&
+              (job.stage === "Checking results" || job.total == null);
+            const isSaving = job.status === "running" && job.stage === "Saving tracks";
+            const isFinalizing = job.status === "running" && job.stage === "Finalizing";
+            const isDone = job.status === "done";
+            const totalToSave = job.total ?? 0;
+            const savedCount = job.processed;
+            const pct =
+              !isChecking && totalToSave > 0
+                ? Math.min(100, Math.round((savedCount / totalToSave) * 100))
+                : isDone && totalToSave === 0
+                  ? 100
+                  : 0;
+            const alreadyIndexed = Number(
+              telemetry?.duplicates_skipped ?? job.result?.duplicates_skipped ?? 0,
+            );
+            const remoteFailures = Number(
+              telemetry?.error_count ?? job.failed ?? job.result?.failed ?? 0,
+            );
+            const skippedTimeLimit = Number(
+              telemetry?.skipped_time_limit ?? job.result?.skipped_time_limit ?? 0,
+            );
+            const alreadyIndexedOnly = Boolean(job.result?.already_indexed_only);
+            const titleText = isChecking
+              ? "Checking results…"
+              : isDone && alreadyIndexedOnly
+                ? "Everything in this bundle is already indexed"
+                : isDone
+                  ? "Importing Colab results · Done"
+                  : isFinalizing
+                    ? "Importing Colab results · Finalizing…"
+                    : job.status === "cancelled"
+                      ? "Importing Colab results · Cancelled"
+                      : job.status === "error"
+                        ? "Importing Colab results · Stopped"
+                        : "Importing Colab results";
+
+            return (
+              <div
+                className="border border-line bg-fill/30 p-3"
+                data-testid="pilot-import-progress"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-heading" data-testid="pilot-import-stage">
+                    {titleText}
+                  </span>
+                  <span className="font-num font-semibold text-heading" data-testid="pilot-import-pct">
+                    {isChecking
+                      ? "Checking results…"
+                      : isFinalizing
+                        ? totalToSave > 0
+                          ? "100%"
+                          : "Finalizing…"
+                        : isDone
+                          ? totalToSave > 0
+                            ? "100%"
+                            : "Done"
+                          : `${pct}%`}
+                  </span>
+                </div>
+
+                {isChecking ? (
+                  <div
+                    role="progressbar"
+                    aria-label="Checking Colab results"
+                    className="mt-2 h-2 w-full overflow-hidden rounded bg-fill"
+                  >
+                    <div className="h-full w-1/3 animate-pulse rounded bg-accent/70" />
+                  </div>
+                ) : (
+                  <div
+                    role="progressbar"
+                    aria-label="Importing Colab results"
+                    aria-valuemin={0}
+                    aria-valuemax={Math.max(1, totalToSave)}
+                    aria-valuenow={Math.min(savedCount, Math.max(1, totalToSave))}
+                    className="mt-2 h-2 w-full overflow-hidden rounded bg-fill"
+                  >
+                    <div
+                      className="h-full rounded bg-accent transition-all"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                )}
+
+                {isChecking ? (
+                  <p className="mt-2 text-xs text-ink-dim">
+                    Validating manifest digest, features, and embeddings before saving…
+                  </p>
+                ) : (
+                  <div className="mt-2 flex flex-col gap-1 text-xs text-ink-dim">
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                      <span className="font-num text-heading" data-testid="pilot-import-counts">
+                        {savedCount.toLocaleString()} / {totalToSave.toLocaleString()} new tracks saved
+                      </span>
+                      <span className="font-num" data-testid="pilot-import-rate">
+                        {isSaving
+                          ? tracksPerMinute != null
+                            ? `${Math.round(tracksPerMinute).toLocaleString()} tracks/min`
+                            : "—"
+                          : job.stage}
+                      </span>
+                      <span className="font-num" data-testid="pilot-import-eta">
+                        {isSaving
+                          ? `ETA ${formatEta(etaSeconds)}`
+                          : isDone && alreadyIndexedOnly
+                            ? "No new tracks to save"
+                            : null}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                      <span className="font-num" data-testid="pilot-import-disk">
+                        {diskWriteLabel ?? "Disk writes"}:{" "}
+                        {isSaving && diskWriteMibPerS != null
+                          ? `${diskWriteMibPerS.toFixed(1)} MiB/s`
+                          : "—"}
+                      </span>
+                      <span className="font-num" data-testid="pilot-import-already-indexed">
+                        Already indexed: {alreadyIndexed.toLocaleString()}
+                      </span>
+                      {remoteFailures > 0 ? (
+                        <span className="font-num">
+                          Remote failures: {remoteFailures.toLocaleString()}
+                        </span>
+                      ) : null}
+                      {skippedTimeLimit > 0 ? (
+                        <span className="font-num">
+                          Skipped (time limit): {skippedTimeLimit.toLocaleString()}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })() : null}
 
           {pilotImportReport ? (
             <dl

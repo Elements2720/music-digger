@@ -779,6 +779,10 @@ class Container:
         apply: bool = True,
         batch_size: int = 16,
         manifest_ledger_path: Path | None = None,
+        storage_dir: Path | None = None,
+        progress: Any = None,
+        telemetry_interval_seconds: float = 1.0,
+        disk_monitor: Any = None,
     ) -> object:
         """Validate and import a Colab results zip (or single JSON) automatically."""
         from data.colab_pilot.bundle import import_results_bundle_to_repo
@@ -790,6 +794,10 @@ class Container:
             apply=apply,
             batch_size=batch_size,
             manifest_ledger_path=manifest_ledger_path,
+            storage_dir=storage_dir,
+            progress=progress,
+            telemetry_interval_seconds=telemetry_interval_seconds,
+            disk_monitor=disk_monitor,
         )
 
     @staticmethod

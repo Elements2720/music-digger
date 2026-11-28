@@ -1195,3 +1195,207 @@ async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_impo
     assert "CONFIRM_MANUAL_CHECKPOINT_DOWNLOAD = False" in manual_src
     assert "if not CONFIRM_MANUAL_CHECKPOINT_DOWNLOAD:" in manual_src
     assert "_step6_results_downloaded" in manual_src
+
+
+def test_disk_write_monitor_drive_process_fallback_and_missing(tmp_path: Path) -> None:
+    from data.colab_pilot.disk_io import DiskWriteMonitor
+
+    # Primary: Drive writes
+    drive_bytes = [100 * 1024 * 1024]
+    m_drive = DiskWriteMonitor(
+        tmp_path,
+        drive_reader=lambda _p: drive_bytes[0],
+        process_reader=lambda: 999,
+    )
+    m_drive.reset(now=10.0)
+    assert m_drive.label == "Drive writes"
+    drive_bytes[0] += 5 * 1024 * 1024
+    # Before 1s window: rate is None
+    assert m_drive.sample(now=10.5).mib_per_s is None
+    # At 2s window (+10 MiB over 2s -> ~5.0 MiB/s)
+    drive_bytes[0] += 5 * 1024 * 1024
+    s_drive = m_drive.sample(now=12.0)
+    assert s_drive.label == "Drive writes"
+    assert s_drive.mib_per_s == 5.0
+
+    # Fallback: Backend write I/O when drive reader is unavailable
+    proc_bytes = [0]
+    m_proc = DiskWriteMonitor(
+        tmp_path,
+        drive_reader=lambda _p: None,
+        process_reader=lambda: proc_bytes[0],
+    )
+    m_proc.reset(now=0.0)
+    assert m_proc.label == "Backend write I/O"
+    proc_bytes[0] = 4 * 1024 * 1024
+    s_proc = m_proc.sample(now=2.0)
+    assert s_proc.label == "Backend write I/O"
+    assert s_proc.mib_per_s == 2.0
+
+    # Unavailable: both return None -> label None, rate None
+    m_none = DiskWriteMonitor(
+        tmp_path,
+        drive_reader=lambda _p: None,
+        process_reader=lambda: None,
+    )
+    m_none.reset(now=0.0)
+    assert m_none.label is None
+    s_none = m_none.sample(now=2.0)
+    assert s_none.label is None
+    assert s_none.mib_per_s is None
+
+
+async def test_import_bundle_progress_stages_committed_counts_rate_and_already_indexed(
+    tmp_path: Path,
+) -> None:
+    import io
+    import zipfile
+
+    from data.colab_pilot.bundle import (
+        BundleImportProgress,
+        export_upload_bundle_from_repo,
+        import_results_bundle_to_repo,
+    )
+    from data.colab_pilot.disk_io import DiskWriteMonitor
+    from data.colab_pilot.manifest import read_manifest_bytes
+    from data.colab_pilot.results_format import (
+        EXPECTED_MODEL_ID,
+        EXPECTED_MODEL_REVISION,
+        EXPECTED_PREPROCESSING,
+        RESULT_FORMAT_VERSION,
+    )
+
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+
+    sqlite = SQLiteClient(snapshot_dir / "app.db")
+    vectors = LanceDBClient(snapshot_dir / "lancedb", auto_index_on_upsert=False)
+    await sqlite.connect()
+    await vectors.connect()
+    ledger = tmp_path / "ledger.json"
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        bundle = await export_upload_bundle_from_repo(
+            repo,
+            total_limit=4,
+            batch_size=4,
+            manifest_ledger_path=ledger,
+        )
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+    with zipfile.ZipFile(io.BytesIO(bundle.zip_bytes), "r") as zf:
+        idx = json.loads(zf.read("batches_index.json").decode("utf-8"))
+        sha = idx["batches"][0]["manifest_sha256"]
+        rows_m, _ = read_manifest_bytes(zf.read(idx["batches"][0]["filename"]))
+
+    unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    # 3 successes (1 per batch_size=1 write) + 1 remote failure => denominator MUST be 3, not 4.
+    outcomes = [
+        {"track_id": r.track_id, "status": "ok", "bpm": 124.0, "camelot_key": "8A", "embedding": unit_vec}
+        for r in rows_m[:-1]
+    ] + [{"track_id": rows_m[-1].track_id, "status": "error", "error": "404"}]
+    results_payload = {
+        "format_version": RESULT_FORMAT_VERSION,
+        "created_at_utc": "2026-11-28T00:00:00Z",
+        "manifest_sha256": sha,
+        "manifest_track_count": len(rows_m),
+        "model": {
+            "model_id": EXPECTED_MODEL_ID,
+            "model_revision": EXPECTED_MODEL_REVISION,
+            "embedding_dimension": 512,
+            "dtype": "float16",
+        },
+        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "runtime": {"provider": "colab", "counts": {"requested": 4, "succeeded": 3, "failed": 1, "skipped": 0}},
+        "outcomes": outcomes,
+    }
+    rz_buf = io.BytesIO()
+    with zipfile.ZipFile(rz_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("results_index.json", json.dumps({"upload_bundle_bytes": len(bundle.zip_bytes)}))
+        zf.writestr("batch_001_results.json", json.dumps(results_payload))
+    results_bytes = rz_buf.getvalue()
+
+    target_dir = tmp_path / "target"
+    shutil.copytree(snapshot_dir, target_dir)
+    sqlite_t = SQLiteClient(target_dir / "app.db")
+    vectors_t = LanceDBClient(target_dir / "lancedb", auto_index_on_upsert=False)
+    await sqlite_t.connect()
+    await vectors_t.connect()
+    try:
+        repo_t = HybridTrackRepository(sqlite_t, vectors_t)
+        now = [0.0]
+        drive_written = [0]
+        committed_calls = [0]
+        events: list[BundleImportProgress] = []
+        orig_upsert = repo_t.upsert_many
+
+        async def tracked_upsert(tracks):
+            # Progress emitted BEFORE upsert_many returns must never claim this batch yet.
+            assert all(
+                ev.processed <= committed_calls[0]
+                for ev in events
+                if ev.stage == "Saving tracks"
+            )
+            now[0] += 1.5
+            drive_written[0] += 3 * 1024 * 1024
+            res = await orig_upsert(tracks)
+            committed_calls[0] += res
+            return res
+
+        repo_t.upsert_many = tracked_upsert  # type: ignore[method-assign]
+        monitor = DiskWriteMonitor(
+            target_dir,
+            drive_reader=lambda _p: drive_written[0],
+            process_reader=lambda: None,
+        )
+        rep = await import_results_bundle_to_repo(
+            repo_t,
+            results_bytes,
+            apply=True,
+            batch_size=1,
+            manifest_ledger_path=ledger,
+            storage_dir=target_dir,
+            progress=events.append,
+            clock=lambda: now[0],
+            telemetry_interval_seconds=1.0,
+            disk_monitor=monitor,
+        )
+        assert rep.imported == 3
+        assert rep.failed == 1
+        assert [ev.stage for ev in events][0] == "Checking results"
+        assert events[0].total is None
+        saving = [ev for ev in events if ev.stage == "Saving tracks"]
+        assert saving[0].processed == 0
+        assert saving[0].total == 3
+        assert saving[0].tracks_per_minute is None
+        assert saving[0].eta_seconds is None
+        assert saving[0].disk_write_mib_per_s is None
+        assert saving[-1].processed == 3
+        assert saving[-1].total == 3
+        assert saving[-1].tracks_per_minute is not None and saving[-1].tracks_per_minute > 0
+        assert saving[-1].disk_write_label == "Drive writes"
+        assert saving[-1].disk_write_mib_per_s is not None and saving[-1].disk_write_mib_per_s > 0
+        assert events[-1].stage == "Finalizing"
+
+        # Re-import same bundle: 0 upsert_many writes, Finishes immediately saying already indexed.
+        committed_calls[0] = 0
+        dup_events: list[BundleImportProgress] = []
+        rep_dup = await import_results_bundle_to_repo(
+            repo_t,
+            results_bytes,
+            apply=True,
+            batch_size=1,
+            manifest_ledger_path=ledger,
+            storage_dir=target_dir,
+            progress=dup_events.append,
+        )
+        assert committed_calls[0] == 0
+        assert rep_dup.imported == 0
+        assert rep_dup.duplicates_skipped == 3
+        assert any("already indexed" in ev.message.lower() for ev in dup_events)
+    finally:
+        await vectors_t.close()
+        await sqlite_t.close()
+

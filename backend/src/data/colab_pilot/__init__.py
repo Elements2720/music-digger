@@ -9,6 +9,7 @@ from .benchmark import (
 from .bundle import (
     RESULTS_BUNDLE_VERSION,
     UPLOAD_BUNDLE_VERSION,
+    BundleImportProgress,
     BundleImportReport,
     UnknownManifestDigestError,
     UploadBundleBatch,
@@ -16,6 +17,7 @@ from .bundle import (
     export_upload_bundle_from_repo,
     import_results_bundle_to_repo,
 )
+from .disk_io import DiskWriteMonitor, DiskWriteSample
 from .exporter import (
     BatchExportReport,
     BatchManifestEntry,
@@ -68,8 +70,11 @@ __all__ = [
     "UPLOAD_BUNDLE_VERSION",
     "BatchExportReport",
     "BatchManifestEntry",
+    "BundleImportProgress",
     "BundleImportReport",
     "CatalogSearchReport",
+    "DiskWriteMonitor",
+    "DiskWriteSample",
     "ExportReport",
     "ImportReport",
     "ManifestRow",

@@ -31,7 +31,7 @@ import type {
   JobEvent,
   JobStartResponse,
   LikedArtistsResponse,
-  PilotImportResponse,
+  PilotImportStartResponse,
   PilotStatusResponse,
   PlannedSet,
   RecentTracksResponse,
@@ -633,12 +633,13 @@ export const api = {
   async importColabResults(
     file: File,
     originalUploadFile?: File,
-  ): Promise<PilotImportResponse> {
+  ): Promise<PilotImportStartResponse> {
     let res: Response;
     const headers: Record<string, string> = {
       "Content-Type": originalUploadFile
         ? "application/octet-stream"
         : file.type || "application/octet-stream",
+      "X-Pilot-Filename": encodeURIComponent(file.name),
     };
     let body: BodyInit = file;
     if (originalUploadFile) {
@@ -677,6 +678,6 @@ export const api = {
       }
       throw new ApiError(detail, res.status, { code, missingDigests });
     }
-    return (await res.json()) as PilotImportResponse;
+    return (await res.json()) as PilotImportStartResponse;
   },
 };

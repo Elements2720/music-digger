@@ -9,17 +9,48 @@ interface JobsState {
   error: string | null;
   speed: number | null;
   tracksPerMinute: number | null;
+  etaSeconds: number | null;
+  diskWriteMibPerS: number | null;
+  diskWriteLabel: string | null;
   inputWaitSeconds: number | null;
   embedCallSeconds: number | null;
   persistSeconds: number | null;
   memory: Record<string, number | null> | null;
   refresh: () => Promise<void>;
+  setJob: (job: JobSnapshot | null) => void;
   start: (kind: string, params: Record<string, unknown>) => Promise<void>;
   cancel: () => Promise<void>;
   connect: () => () => void;
 }
 
-let connected = false;
+let closeStream: (() => void) | null = null;
+let fallbackPollTimer: number | null = null;
+let lastSseAt = 0;
+
+function readOptionalNumber(obj: Record<string, unknown> | null | undefined, key: string): number | null {
+  if (!obj) return null;
+  const val = obj[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function readOptionalString(obj: Record<string, unknown> | null | undefined, key: string): string | null {
+  if (!obj) return null;
+  const val = obj[key];
+  return typeof val === "string" && val.length > 0 ? val : null;
+}
+
+function telemetrySliceFromSnapshot(job: JobSnapshot | null) {
+  const t = job?.telemetry ?? null;
+  return {
+    tracksPerMinute: readOptionalNumber(t, "tracks_per_minute"),
+    etaSeconds: readOptionalNumber(t, "eta_seconds"),
+    diskWriteMibPerS: readOptionalNumber(t, "disk_write_mib_per_s"),
+    diskWriteLabel: readOptionalString(t, "disk_write_label"),
+    inputWaitSeconds: readOptionalNumber(t, "input_wait_seconds"),
+    embedCallSeconds: readOptionalNumber(t, "embed_call_seconds"),
+    persistSeconds: readOptionalNumber(t, "persist_seconds"),
+  };
+}
 
 function formatJobLog(event: JobEvent): string | null {
   const stamp = new Date().toLocaleTimeString("en-GB", { hour12: false });
@@ -54,87 +85,91 @@ function appendLog(lines: string[], entry: string | null): string[] {
   return [...lines.slice(-199), entry];
 }
 
-export const useJobsStore = create<JobsState>()((set, get) => ({
-  job: null,
-  active: false,
-  logLines: [],
-  error: null,
-  speed: null,
-  tracksPerMinute: null,
-  inputWaitSeconds: null,
-  embedCallSeconds: null,
-  persistSeconds: null,
-  memory: null,
-
-  refresh: async () => {
-    try {
-      const res = await api.currentJob();
-      set({ job: res.job, active: res.active, error: res.job?.error ?? null });
-    } catch {
-      /* backend offline — dashboard shows the offline dot already */
+export const useJobsStore = create<JobsState>()((set, get) => {
+  const stopFallbackPoll = () => {
+    if (fallbackPollTimer !== null) {
+      window.clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
     }
-  },
+  };
 
-  start: async (kind, params) => {
-    set({
-      logLines: [],
-      error: null,
-      speed: null,
-      tracksPerMinute: null,
-      inputWaitSeconds: null,
-      embedCallSeconds: null,
-      persistSeconds: null,
-      memory: null,
-    });
-    const res = await api.startJob(kind, params);
-    set({ job: res.job, active: res.job.status === "running" });
-  },
+  const ensureFallbackPoll = () => {
+    if (typeof window === "undefined" || fallbackPollTimer !== null) return;
+    fallbackPollTimer = window.setInterval(() => {
+      const state = get();
+      if (!state.active) {
+        stopFallbackPoll();
+        return;
+      }
+      if (Date.now() - lastSseAt >= 1200) {
+        void state.refresh();
+      }
+    }, 1000);
+  };
 
-  cancel: async () => {
-    await api.cancelJob();
-    await get().refresh();
-  },
-
-  connect: () => {
-    if (connected) return () => undefined;
-    connected = true;
-    return api.streamJobs(
+  const openStream = () => {
+    if (closeStream !== null) return;
+    closeStream = api.streamJobs(
       (event: JobEvent) => {
+        lastSseAt = Date.now();
         const nextLog = appendLog(get().logLines, formatJobLog(event));
         if (event.type === "progress") {
+          const snap = telemetrySliceFromSnapshot(event.job);
           set({
             job: event.job,
             active: event.job?.status === "running",
             speed: event.speed ?? null,
-            tracksPerMinute: event.tracks_per_minute ?? null,
-            inputWaitSeconds: event.input_wait_seconds ?? null,
-            embedCallSeconds: event.embed_call_seconds ?? null,
-            persistSeconds: event.persist_seconds ?? null,
+            tracksPerMinute: event.tracks_per_minute ?? snap.tracksPerMinute,
+            etaSeconds: event.eta_seconds ?? snap.etaSeconds,
+            diskWriteMibPerS: event.disk_write_mib_per_s ?? snap.diskWriteMibPerS,
+            diskWriteLabel: event.disk_write_label ?? snap.diskWriteLabel,
+            inputWaitSeconds: event.input_wait_seconds ?? snap.inputWaitSeconds,
+            embedCallSeconds: event.embed_call_seconds ?? snap.embedCallSeconds,
+            persistSeconds: event.persist_seconds ?? snap.persistSeconds,
             memory: event.memory ?? get().memory,
             error: null,
             logLines: nextLog,
           });
+          if (event.job?.status === "running") ensureFallbackPoll();
         } else if (event.type === "state") {
+          const isRunning = event.job?.status === "running";
           set({
             job: event.job,
-            active: event.job?.status === "running",
+            active: isRunning,
+            ...telemetrySliceFromSnapshot(event.job),
             error: event.job?.error ?? null,
             logLines: nextLog,
           });
+          if (isRunning) ensureFallbackPoll();
+          else stopFallbackPoll();
         } else if (event.type === "done" || event.type === "cancelled") {
+          stopFallbackPoll();
+          if (closeStream) {
+            closeStream();
+            closeStream = null;
+          }
           set({
             job: event.job,
             active: false,
             speed: null,
             tracksPerMinute: null,
+            etaSeconds: event.type === "done" ? 0 : null,
+            diskWriteMibPerS: null,
             logLines: nextLog,
           });
         } else if (event.type === "error") {
+          stopFallbackPoll();
+          if (closeStream) {
+            closeStream();
+            closeStream = null;
+          }
           set({
             job: event.job,
             active: false,
             speed: null,
             tracksPerMinute: null,
+            etaSeconds: null,
+            diskWriteMibPerS: null,
             error: event.message ?? event.job?.error ?? "Job failed",
             logLines: nextLog,
           });
@@ -142,9 +177,98 @@ export const useJobsStore = create<JobsState>()((set, get) => ({
       },
       () => {
         if (get().active) {
-          set({ error: "Live job stream paused — reconnecting…" });
+          ensureFallbackPoll();
         }
       },
     );
-  },
-}));
+  };
+
+  return {
+    job: null,
+    active: false,
+    logLines: [],
+    error: null,
+    speed: null,
+    tracksPerMinute: null,
+    etaSeconds: null,
+    diskWriteMibPerS: null,
+    diskWriteLabel: null,
+    inputWaitSeconds: null,
+    embedCallSeconds: null,
+    persistSeconds: null,
+    memory: null,
+
+    refresh: async () => {
+      try {
+        const res = await api.currentJob();
+        const isRunning = res.active;
+        set({
+          job: res.job,
+          active: isRunning,
+          ...telemetrySliceFromSnapshot(res.job),
+          error: res.job?.error ?? null,
+        });
+        if (isRunning) {
+          openStream();
+          ensureFallbackPoll();
+        } else {
+          stopFallbackPoll();
+        }
+      } catch {
+        /* backend offline — dashboard shows the offline dot already */
+      }
+    },
+
+    setJob: (job) => {
+      const isRunning = job?.status === "running";
+      set({
+        job,
+        active: isRunning,
+        ...telemetrySliceFromSnapshot(job),
+        error: job?.error ?? null,
+      });
+      if (isRunning) {
+        if (closeStream) {
+          closeStream();
+          closeStream = null;
+        }
+        openStream();
+        ensureFallbackPoll();
+      }
+    },
+
+    start: async (kind, params) => {
+      set({
+        logLines: [],
+        error: null,
+        speed: null,
+        tracksPerMinute: null,
+        etaSeconds: null,
+        diskWriteMibPerS: null,
+        diskWriteLabel: null,
+        inputWaitSeconds: null,
+        embedCallSeconds: null,
+        persistSeconds: null,
+        memory: null,
+      });
+      const res = await api.startJob(kind, params);
+      get().setJob(res.job);
+    },
+
+    cancel: async () => {
+      await api.cancelJob();
+      await get().refresh();
+    },
+
+    connect: () => {
+      openStream();
+      return () => {
+        stopFallbackPoll();
+        if (closeStream) {
+          closeStream();
+          closeStream = null;
+        }
+      };
+    },
+  };
+});

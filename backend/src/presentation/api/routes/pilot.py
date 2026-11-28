@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from container import Container
 
+from ..job_manager import JobConflictError, JobParamError
 from . import get_container, get_job_manager
 
 router = APIRouter(prefix="/api/pilot", tags=["pilot"])
@@ -72,13 +74,12 @@ async def pilot_export_bundle(
     )
 
 
-@router.post("/import")
+@router.post("/import", status_code=202)
 async def pilot_import_bundle(
     request: Request,
-    container: Any = Depends(get_container),
     job_manager: Any = Depends(get_job_manager),
-) -> dict[str, Any]:
-    """Automatically validate and import a downloaded Colab results zip or JSON."""
+) -> JSONResponse:
+    """Validate and import a downloaded Colab results zip or JSON asynchronously."""
     if job_manager.active:
         raise HTTPException(
             status_code=409,
@@ -108,43 +109,21 @@ async def pilot_import_bundle(
         upload_bytes = raw_bytes[:upload_len]
         results_bytes = raw_bytes[upload_len:]
 
+    raw_filename = request.headers.get("x-pilot-filename")
+    filename = Path(unquote(raw_filename)).name if raw_filename else "results"
+
     try:
-        report: Any = await Container.pilot_import_results_bundle(
-            container.track_repository,
-            raw_bytes=results_bytes,
+        job = await job_manager.start_pilot_import(
+            results_bytes=results_bytes,
             upload_bytes=upload_bytes,
-            apply=True,
-            manifest_ledger_path=_manifest_ledger_path(container),
+            filename=filename,
         )
-    except ValueError as exc:
-        missing_digests = getattr(exc, "missing_digests", None)
-        if isinstance(missing_digests, tuple):
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "unknown_manifest_digest",
-                    "message": str(exc),
-                    "missing_digests": list(missing_digests),
-                },
-            ) from exc
+    except JobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except JobParamError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    return {
-        "imported": report.imported,
-        "failed": report.failed,
-        "skipped_time_limit": report.skipped_time_limit,
-        "duplicates_skipped": report.duplicates_skipped,
-        "export_total": report.export_total,
-        "export_remaining": report.export_remaining,
-        "remaining": report.remaining,
-        "total_tracks": report.total_tracks,
-        "total_embedded": report.total_embedded,
-        "batches_processed": report.batches_processed,
-        "results_bytes": report.results_bytes,
-        "upload_bytes": report.upload_bytes,
-        "total_transfer_bytes": report.total_transfer_bytes,
-        "transfer_mb_per_1k_imported": report.transfer_mb_per_1k_imported,
-    }
+    return JSONResponse(status_code=202, content={"job": job})
 
 
 __all__ = ["router"]

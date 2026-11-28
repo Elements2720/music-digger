@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
+import time
 import zipfile
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,7 @@ from typing import Any
 from domain.entities.track import Track
 from domain.interfaces.repositories import ITrackRepository
 
+from .disk_io import DiskWriteMonitor
 from .manifest import is_public_https_preview_url, read_manifest_bytes
 from .results_format import ValidatedOutcome, ValidatedResults, validate_results_payload
 
@@ -74,6 +78,23 @@ class _ExportGroupInfo:
     total_selected: int
     batch_shas: tuple[str, ...]
     upload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class BundleImportProgress:
+    """Live progress snapshot emitted while validating and importing a results bundle."""
+
+    stage: str
+    processed: int
+    total: int | None
+    failed: int
+    duplicates_skipped: int
+    skipped_time_limit: int
+    message: str = ""
+    tracks_per_minute: float | None = None
+    eta_seconds: float | None = None
+    disk_write_mib_per_s: float | None = None
+    disk_write_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,20 +498,25 @@ async def _get_embedded_ids_chunked(
     return embedded
 
 
-async def import_results_bundle_to_repo(
-    track_repository: ITrackRepository,
-    raw_bytes: bytes,
-    *,
-    apply: bool = True,
-    batch_size: int = 16,
-    manifest_ledger_path: Path | None = None,
-    upload_bytes: bytes | None = None,
-) -> BundleImportReport:
-    """Validate and automatically import a Colab results zip (or single JSON) into ``track_repository``."""
-    if batch_size < 1:
-        raise ValueError("batch_size must be at least 1")
+@dataclass(frozen=True, slots=True)
+class _PreparedBundleData:
+    validated_batches: tuple[ValidatedResults, ...]
+    upload_bytes_from_index: int
+    runtime_summary: dict[str, Any]
+    all_exported_ids: tuple[str, ...]
+    verified_upload_manifests: dict[str, _LedgerManifestEntry] | None
+    verified_export: _ExportGroupInfo | None
+    export_group: _ExportGroupInfo | None
 
-    payloads, upload_bytes_from_index, runtime_summary = _extract_result_payloads(raw_bytes)
+
+def _prepare_and_validate_bundle_sync(
+    raw_bytes: bytes,
+    upload_bytes: bytes | None,
+    manifest_ledger_path: Path | None,
+) -> _PreparedBundleData:
+    payloads, upload_bytes_from_index, runtime_summary = _extract_result_payloads(
+        raw_bytes
+    )
     ledger_manifests, ledger_exports = _load_manifest_ledger(manifest_ledger_path)
 
     verified_export: _ExportGroupInfo | None = None
@@ -499,7 +525,9 @@ async def import_results_bundle_to_repo(
         verified_upload_manifests, verified_export = _parse_upload_manifests(upload_bytes)
 
     manifest_source = (
-        verified_upload_manifests if verified_upload_manifests is not None else ledger_manifests
+        verified_upload_manifests
+        if verified_upload_manifests is not None
+        else ledger_manifests
     )
 
     missing_digests: list[str] = []
@@ -565,6 +593,68 @@ async def import_results_bundle_to_repo(
                     seen_exported.add(tid)
                     all_exported_ids.append(tid)
 
+    return _PreparedBundleData(
+        validated_batches=tuple(validated_batches),
+        upload_bytes_from_index=upload_bytes_from_index,
+        runtime_summary=runtime_summary,
+        all_exported_ids=tuple(all_exported_ids),
+        verified_upload_manifests=verified_upload_manifests,
+        verified_export=verified_export,
+        export_group=export_group,
+    )
+
+
+async def import_results_bundle_to_repo(
+    track_repository: ITrackRepository,
+    raw_bytes: bytes,
+    *,
+    apply: bool = True,
+    batch_size: int = 16,
+    manifest_ledger_path: Path | None = None,
+    upload_bytes: bytes | None = None,
+    storage_dir: Path | None = None,
+    progress: Callable[[BundleImportProgress], None] | None = None,
+    clock: Callable[[], float] | None = None,
+    telemetry_interval_seconds: float = 1.0,
+    disk_monitor: DiskWriteMonitor | None = None,
+) -> BundleImportReport:
+    """Validate and automatically import a Colab results zip (or single JSON) into ``track_repository``."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+
+    clk = clock or time.monotonic
+
+    def _emit(snapshot: BundleImportProgress) -> None:
+        if progress is not None:
+            progress(snapshot)
+
+    _emit(
+        BundleImportProgress(
+            stage="Checking results",
+            processed=0,
+            total=None,
+            failed=0,
+            duplicates_skipped=0,
+            skipped_time_limit=0,
+            message="Checking results…",
+        )
+    )
+
+    prepared = await asyncio.to_thread(
+        _prepare_and_validate_bundle_sync,
+        raw_bytes,
+        upload_bytes,
+        manifest_ledger_path,
+    )
+
+    validated_batches = prepared.validated_batches
+    upload_bytes_from_index = prepared.upload_bytes_from_index
+    runtime_summary = prepared.runtime_summary
+    all_exported_ids = prepared.all_exported_ids
+    verified_upload_manifests = prepared.verified_upload_manifests
+    verified_export = prepared.verified_export
+    export_group = prepared.export_group
+
     # Deduplicate outcomes across all batches while validating every track exists locally.
     ok_by_id: dict[str, ValidatedOutcome] = {}
     error_ids: set[str] = set()
@@ -588,6 +678,7 @@ async def import_results_bundle_to_repo(
     for start in range(0, len(all_ids_ordered), 500):
         chunk_ids = all_ids_ordered[start : start + 500]
         local_tracks.extend(await track_repository.get_many(chunk_ids))
+        await asyncio.sleep(0)
     by_id = {track.id: track for track in local_tracks}
     missing_in_db = [tid for tid in all_ids_ordered if tid not in by_id]
     if missing_in_db:
@@ -628,13 +719,99 @@ async def import_results_bundle_to_repo(
         time_skipped_ids - set(ok_by_id) - error_ids - already_embedded_ids
     )
 
+    new_to_save = len(to_upsert)
+    monitor = disk_monitor or DiskWriteMonitor(storage_dir)
+    disk_label = monitor.label
+
     imported = 0
-    if apply and to_upsert:
-        for start in range(0, len(to_upsert), batch_size):
+    if apply and new_to_save > 0:
+        save_t0 = clk()
+        monitor.reset(now=save_t0)
+        save_samples: deque[tuple[float, int]] = deque([(save_t0, 0)])
+        last_emit_at = save_t0
+
+        _emit(
+            BundleImportProgress(
+                stage="Saving tracks",
+                processed=0,
+                total=new_to_save,
+                failed=unresolved_errors,
+                duplicates_skipped=duplicates_skipped,
+                skipped_time_limit=unresolved_skipped,
+                message=f"Saving {new_to_save:,} new tracks...",
+                tracks_per_minute=None,
+                eta_seconds=None,
+                disk_write_mib_per_s=None,
+                disk_write_label=disk_label,
+            )
+        )
+
+        for start in range(0, new_to_save, batch_size):
             chunk = to_upsert[start : start + batch_size]
-            imported += await track_repository.upsert_many(chunk)
-        if imported > 0:
-            await track_repository.ensure_vector_index(wait=False)
+            written = await track_repository.upsert_many(chunk)
+            # Advance only after the batch commit returns successfully.
+            imported += written
+
+            now = clk()
+            save_samples.append((now, imported))
+            while len(save_samples) > 2 and (now - save_samples[0][0]) > 30.0:
+                save_samples.popleft()
+
+            tpm: float | None = None
+            eta_s: float | None = None
+            if len(save_samples) >= 2:
+                t_old, n_old = save_samples[0]
+                dt = now - t_old
+                dsaved = imported - n_old
+                if dt >= 1.0 and dsaved > 0:
+                    rate_tps = dsaved / dt
+                    tpm = round(rate_tps * 60.0, 1)
+                    remaining_to_save = max(0, new_to_save - imported)
+                    eta_s = round(remaining_to_save / rate_tps, 1)
+
+            disk_sample = monitor.sample(now=now)
+            disk_label = disk_sample.label
+
+            is_final_batch = (start + batch_size) >= new_to_save
+            if is_final_batch or (now - last_emit_at) >= telemetry_interval_seconds:
+                last_emit_at = now
+                _emit(
+                    BundleImportProgress(
+                        stage="Saving tracks",
+                        processed=imported,
+                        total=new_to_save,
+                        failed=unresolved_errors,
+                        duplicates_skipped=duplicates_skipped,
+                        skipped_time_limit=unresolved_skipped,
+                        message=f"Saved {imported:,} / {new_to_save:,} new tracks",
+                        tracks_per_minute=tpm,
+                        eta_seconds=eta_s,
+                        disk_write_mib_per_s=disk_sample.mib_per_s,
+                        disk_write_label=disk_label,
+                    )
+                )
+            await asyncio.sleep(0)
+
+    finalizing_msg = (
+        "Everything in this bundle is already indexed — no new tracks to save."
+        if new_to_save == 0 and duplicates_skipped > 0
+        else "Finalizing index and catalog ledger..."
+    )
+    _emit(
+        BundleImportProgress(
+            stage="Finalizing",
+            processed=imported,
+            total=new_to_save,
+            failed=unresolved_errors,
+            duplicates_skipped=duplicates_skipped,
+            skipped_time_limit=unresolved_skipped,
+            message=finalizing_msg,
+            disk_write_label=disk_label,
+        )
+    )
+
+    if imported > 0:
+        await track_repository.ensure_vector_index(wait=False)
 
     if (
         apply
@@ -697,6 +874,7 @@ async def import_results_bundle_to_repo(
 __all__ = [
     "RESULTS_BUNDLE_VERSION",
     "UPLOAD_BUNDLE_VERSION",
+    "BundleImportProgress",
     "BundleImportReport",
     "UnknownManifestDigestError",
     "UploadBundleBatch",
