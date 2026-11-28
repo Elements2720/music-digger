@@ -261,18 +261,33 @@ class BulkCleanupCriteria:
         )
 
 
+def _streaming_digest_init(criteria: BulkCleanupCriteria) -> Any:
+    h = hashlib.sha256()
+    h.update(
+        json.dumps(
+            criteria.to_canonical_dict(), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    )
+    h.update(b"\n")
+    return h
+
+
+def _streaming_digest_update(h: Any, ref: CleanupTrackRef) -> None:
+    h.update(ref.track_id.encode("utf-8"))
+    h.update(b"\x1f")
+    h.update(ref.artist.encode("utf-8"))
+    h.update(b"\n")
+
+
 def compute_preview_digest(
     criteria: BulkCleanupCriteria,
     track_refs: Sequence[CleanupTrackRef],
 ) -> str:
     """Compute pure stdlib SHA-256 digest binding criteria, choices, and exact track rows."""
-    sorted_rows = sorted((r.track_id, r.artist) for r in track_refs)
-    payload = {
-        "criteria": criteria.to_canonical_dict(),
-        "tracks": sorted_rows,
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    h = _streaming_digest_init(criteria)
+    for ref in sorted(track_refs, key=lambda r: (r.artist, r.track_id)):
+        _streaming_digest_update(h, ref)
+    return h.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,10 +546,14 @@ class ManageCatalog:
             ):
                 return False
         if criteria.min_year is not None or criteria.max_year is not None:
-            if artist.year_min is None or artist.year_max is None:
-                if not criteria.include_unknown_year:
-                    return False
-            else:
+            has_unknown_year = (
+                artist.year_min is None
+                or artist.year_max is None
+                or artist.unknown_year_count > 0
+            )
+            if has_unknown_year and not criteria.include_unknown_year:
+                return False
+            if artist.year_min is not None and artist.year_max is not None:
                 if criteria.min_year is not None and artist.year_min < criteria.min_year:
                     return False
                 if criteria.max_year is not None and artist.year_max > criteria.max_year:
@@ -549,13 +568,13 @@ class ManageCatalog:
                 ):
                     return False
             elif criteria.genre_mode == "only":
-                if not all(
+                if artist.unknown_genre_count > 0 or not all(
                     genre_matches_token_or_family(g, criteria.genres)
                     for g in artist.genres
                 ):
                     return False
             elif criteria.genre_mode == "none":
-                if any(
+                if artist.unknown_genre_count > 0 or any(
                     genre_matches_token_or_family(g, criteria.genres)
                     for g in artist.genres
                 ):
@@ -563,7 +582,10 @@ class ManageCatalog:
         return True
 
     async def _resolve_cleanup_matches(
-        self, criteria: BulkCleanupCriteria
+        self,
+        criteria: BulkCleanupCriteria,
+        *,
+        artist_subset: Sequence[str] | None = None,
     ) -> tuple[list[ArtistSummary], int, dict[str, int]]:
         """Return ``(matched_artists, total_in_scope, protection_counts)``."""
         liked_keys: frozenset[str] = frozenset()
@@ -590,9 +612,14 @@ class ManageCatalog:
                 )
             )
 
-        if criteria.explicit_artists:
+        target_names = (
+            tuple(artist_subset)
+            if artist_subset is not None
+            else criteria.explicit_artists
+        )
+        if target_names:
             summaries, in_scope = await self._track_repository.list_artists_summary_by_names(
-                criteria.explicit_artists,
+                target_names,
                 genre=None,
                 source=criteria.source,
                 taste_scores={k: v[0] for k, v in scores_with_counts.items()}
@@ -748,56 +775,109 @@ class ManageCatalog:
     ) -> BulkCleanupPreview:
         """Stream exact track refs into ``cleanup_runs`` and bind SHA-256 ``preview_digest``."""
         matched, in_scope, counts = await self._resolve_cleanup_matches(criteria)
-        matched_artists = [a.artist for a in matched]
+        sample_artists = tuple(matched[:sample_limit])
+        matched_artists = sorted(dict.fromkeys(a.artist for a in matched))
+        total_artists = len(matched_artists)
+        del matched
 
-        all_refs: list[CleanupTrackRef] = []
-        if matched_artists:
+        h = _streaming_digest_init(criteria)
+        total_tracks = 0
+        run_id: str | None = None
+        repo = self._cleanup_run_repository
+        supports_streaming = (
+            repo is not None
+            and getattr(type(repo), "append_preview_track_chunk", None)
+            is not ICleanupRunRepository.append_preview_track_chunk
+        )
+
+        if repo is not None:
+            if self._run_id_factory is not None:
+                run_id = self._run_id_factory()
+            else:
+                while True:
+                    self._preview_seq += 1
+                    candidate_id = hashlib.sha256(
+                        f"{criteria.to_canonical_dict()}:{self._preview_seq}".encode("utf-8")
+                    ).hexdigest()[:32]
+                    if await repo.get_run(candidate_id) is None:
+                        run_id = candidate_id
+                        break
+            if supports_streaming:
+                record = CleanupRunRecord(
+                    run_id=run_id,
+                    preview_digest="pending",
+                    criteria_json=json.dumps(
+                        criteria.to_canonical_dict(), sort_keys=True, separators=(",", ":")
+                    ),
+                    status="previewed",
+                    phase="previewed",
+                    blacklist_artists=criteria.blacklist,
+                    reason=criteria.reason,
+                    total_tracks=0,
+                    total_artists=total_artists,
+                )
+                await repo.begin_preview_run(record)
+
+        seq = 0
+        buffered_refs: list[CleanupTrackRef] = []
+        for start in range(0, len(matched_artists), 800):
+            artist_batch = matched_artists[start : start + 800]
             offset = 0
             while True:
                 page = await self._track_repository.list_cleanup_track_refs_page(
-                    matched_artists, limit=2000, offset=offset
+                    artist_batch, limit=2000, offset=offset
                 )
                 if not page:
                     break
-                all_refs.extend(page)
+                for ref in page:
+                    _streaming_digest_update(h, ref)
+                total_tracks += len(page)
+                if repo is not None and run_id is not None:
+                    if supports_streaming:
+                        for i in range(0, len(page), _CHUNK_SIZE):
+                            seq = await repo.append_preview_track_chunk(
+                                run_id, seq, page[i : i + _CHUNK_SIZE]
+                            )
+                    else:
+                        buffered_refs.extend(page)
                 if len(page) < 2000:
                     break
                 offset += len(page)
 
-        digest = compute_preview_digest(criteria, all_refs)
-        run_id: str | None = None
-        if self._cleanup_run_repository is not None:
-            if self._run_id_factory is not None:
-                run_id = self._run_id_factory()
+        digest = h.hexdigest()
+        if repo is not None and run_id is not None:
+            if supports_streaming:
+                await repo.finalize_preview_run(
+                    run_id,
+                    preview_digest=digest,
+                    total_tracks=total_tracks,
+                    total_artists=total_artists,
+                )
             else:
-                self._preview_seq += 1
-                run_id = hashlib.sha256(
-                    f"{digest}:{self._preview_seq}".encode("utf-8")
-                ).hexdigest()[:32]
-            record = CleanupRunRecord(
-                run_id=run_id,
-                preview_digest=digest,
-                criteria_json=json.dumps(
-                    criteria.to_canonical_dict(), sort_keys=True, separators=(",", ":")
-                ),
-                status="previewed",
-                phase="previewed",
-                blacklist_artists=criteria.blacklist,
-                reason=criteria.reason,
-                total_tracks=len(all_refs),
-                total_artists=len(matched_artists),
-            )
-            chunks = [
-                all_refs[i : i + _CHUNK_SIZE]
-                for i in range(0, len(all_refs), _CHUNK_SIZE)
-            ]
-            await self._cleanup_run_repository.create_preview_run(record, chunks)
+                record = CleanupRunRecord(
+                    run_id=run_id,
+                    preview_digest=digest,
+                    criteria_json=json.dumps(
+                        criteria.to_canonical_dict(), sort_keys=True, separators=(",", ":")
+                    ),
+                    status="previewed",
+                    phase="previewed",
+                    blacklist_artists=criteria.blacklist,
+                    reason=criteria.reason,
+                    total_tracks=total_tracks,
+                    total_artists=total_artists,
+                )
+                chunks = [
+                    buffered_refs[i : i + _CHUNK_SIZE]
+                    for i in range(0, len(buffered_refs), _CHUNK_SIZE)
+                ]
+                await repo.create_preview_run(record, chunks)
 
         return BulkCleanupPreview(
-            artist_count=len(matched_artists),
-            track_count=len(all_refs),
-            sample_artists=tuple(matched[:sample_limit]),
-            skipped_count=max(in_scope - len(matched_artists), 0),
+            artist_count=total_artists,
+            track_count=total_tracks,
+            sample_artists=sample_artists,
+            skipped_count=max(in_scope - total_artists, 0),
             preview_id=run_id,
             preview_digest=digest,
             blacklist=criteria.blacklist,
@@ -892,6 +972,15 @@ class ManageCatalog:
                 preview_id
             )
             if queued_artists:
+                self._track_repository.invalidate_all_caches()
+                matched_now, _, _ = await self._resolve_cleanup_matches(
+                    criteria, artist_subset=queued_artists
+                )
+                if {a.artist for a in matched_now} != set(queued_artists):
+                    raise CleanupDriftError(
+                        "Catalog metadata, taste, or protections changed for previewed artist(s) after preview; re-run preview."
+                    )
+
                 live_counts = await self._track_repository.count_tracks_by_artists(
                     queued_artists
                 )
@@ -1002,7 +1091,7 @@ class ManageCatalog:
                     artists_requested=run.total_artists,
                     artists_deleted=run.artists_deleted_count,
                     tracks_deleted=run.tracks_deleted_count,
-                    seeds_removed=run.artists_deleted_count,
+                    seeds_removed=run.seeds_removed_count,
                     blacklisted_count=run.artists_blacklisted_count,
                     blocks_withheld=run.blocks_withheld_count,
                     run_id=run.run_id,
@@ -1111,10 +1200,12 @@ class ManageCatalog:
                         if not criteria.protect_liked and self._liked_artist_repository is not None:
                             await self._liked_artist_repository.unlike(artist_name)
 
+                    seeds_removed_delta = 0
                     if safe_to_prune:
-                        seeds_removed_total += await self._seed_repository.delete_by_names(
+                        seeds_removed_delta = await self._seed_repository.delete_by_names(
                             safe_to_prune
                         )
+                        seeds_removed_total += seeds_removed_delta
 
                     seed_cursor += len(artist_chunk)
                     await repo.advance_seed_cursor(
@@ -1123,6 +1214,7 @@ class ManageCatalog:
                         artists_deleted_delta=len(artist_chunk),
                         artists_blacklisted_delta=blacklisted_delta,
                         blocks_withheld_delta=withheld_delta,
+                        seeds_removed_delta=seeds_removed_delta,
                     )
 
             await repo.mark_completed(run.run_id)
@@ -1135,7 +1227,7 @@ class ManageCatalog:
                 artists_requested=final.total_artists,
                 artists_deleted=final.artists_deleted_count,
                 tracks_deleted=final.tracks_deleted_count,
-                seeds_removed=seeds_removed_total,
+                seeds_removed=final.seeds_removed_count,
                 blacklisted_count=final.artists_blacklisted_count,
                 blocks_withheld=final.blocks_withheld_count,
                 withheld_artists=tuple(withheld_artists),

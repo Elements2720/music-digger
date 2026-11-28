@@ -382,3 +382,93 @@ async def test_repro_rejected_fetch_must_not_create_fetched_seed(tmp_path: Path)
     finally:
         await vectors.close()
         await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_partially_known_metadata_and_durable_seeds_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from container import Container, Settings
+
+    sqlite = SQLiteClient(tmp_path / "meta.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
+        runs = SQLiteCleanupRunRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        manage = ManageCatalog(
+            track_repository=repo,
+            seed_repository=seeds,
+            blacklist_repository=bl,
+            cleanup_run_repository=runs,
+        )
+
+        # Dated + undated pair with include_unknown_year=False must be rejected in BOTH filter and explicit modes
+        await repo.upsert_many(
+            [
+                Track(id="y1", title="Dated", artist="Mixed Year DJ", genre="Pop", release_year=2001, source="itunes"),
+                Track(id="y2", title="Undated", artist="Mixed Year DJ", genre="Pop", release_year=None, source="itunes"),
+                Track(id="g1", title="Pop Cut", artist="Mixed Genre DJ", genre="Pop", release_year=2001, source="itunes"),
+                Track(id="g2", title="Null Genre", artist="Mixed Genre DJ", genre=None, release_year=2001, source="itunes"),
+                Track(id="ok1", title="Pure Pop", artist="Pure Pop DJ", genre="Pop", release_year=2001, source="itunes"),
+            ]
+        )
+
+        # Filter mode: Mixed Year DJ excluded when include_unknown_year=False
+        p_year_filter = await manage.prepare_cleanup_preview(
+            BulkCleanupCriteria(max_year=2010, include_unknown_year=False)
+        )
+        assert {a.artist for a in p_year_filter.sample_artists} == {"Mixed Genre DJ", "Pure Pop DJ"}
+
+        # Explicit mode: Mixed Year DJ ALSO excluded when include_unknown_year=False
+        p_year_explicit = await manage.prepare_cleanup_preview(
+            BulkCleanupCriteria(
+                explicit_artists=("Mixed Year DJ", "Pure Pop DJ"),
+                max_year=2010,
+                include_unknown_year=False,
+            )
+        )
+        assert {a.artist for a in p_year_explicit.sample_artists} == {"Pure Pop DJ"}
+
+        # Genre mode "only" Pop: Mixed Genre DJ (Pop + NULL) must be excluded in both filter & explicit modes
+        p_genre_filter = await manage.prepare_cleanup_preview(
+            BulkCleanupCriteria(genre="Pop", genre_mode="only")
+        )
+        assert {a.artist for a in p_genre_filter.sample_artists} == {"Mixed Year DJ", "Pure Pop DJ"}
+
+        p_genre_explicit = await manage.prepare_cleanup_preview(
+            BulkCleanupCriteria(
+                explicit_artists=("Mixed Genre DJ", "Pure Pop DJ"),
+                genre="Pop",
+                genre_mode="only",
+            )
+        )
+        assert {a.artist for a in p_genre_explicit.sample_artists} == {"Pure Pop DJ"}
+
+        # Durable seeds_removed count: 0 seeds -> 0 on completion and 0 on replay
+        exec_res = await manage.execute_cleanup_run(
+            p_genre_explicit.preview_id,  # type: ignore[arg-type]
+            expected_preview_digest=p_genre_explicit.preview_digest,
+        )
+        assert exec_res.seeds_removed == 0
+        replay_res = await manage.retry_cleanup_run(p_genre_explicit.preview_id)  # type: ignore[arg-type]
+        assert replay_res.seeds_removed == 0
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+    # Cross-restart preview identity on real Container
+    storage = tmp_path / "container_storage"
+    monkeypatch.setenv("STORAGE_DIR", str(storage))
+    async with Container(Settings.from_env(tmp_path)) as c1:
+        await c1.track_repository.upsert_many(
+            [Track(id="c1", title="T", artist="Restart DJ", genre="Pop", release_year=2001, source="itunes")]
+        )
+        p1 = await c1.manage_catalog.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+    async with Container(Settings.from_env(tmp_path)) as c2:
+        p2 = await c2.manage_catalog.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+    assert p1.preview_id is not None and p2.preview_id is not None
+    assert p1.preview_id != p2.preview_id

@@ -692,10 +692,10 @@ async def test_proof_untrusted_crawl_staging_comma_artist_and_100k_streaming_mem
         # 2. 100,000-track disposable catalog selecting & deleting ALL 100,000 tracks (< 64 MiB peak)
         rows = [
             (
-                f"t_{i}",
+                f"itunes:{1000000000 + i}",
                 f"Title {i}",
-                f"Artist {i // 10}",
-                f"artist {i // 10}|title {i}",
+                f"فرقة الموسيقى الإلكترونية مع ضيف خاص {i // 10:05d}",
+                f"artist_{i // 10:05d}|title_{i}",
                 "Pop",
                 "itunes",
                 0,

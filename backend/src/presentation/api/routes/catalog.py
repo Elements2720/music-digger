@@ -711,6 +711,10 @@ async def bulk_delete_artists_endpoint(
     ``POST /api/catalog/artists/bulk-cleanup/preview``. Never deletes or
     previews directly from raw ``artist_names``.
     """
+    raise HTTPException(
+        status_code=503,
+        detail="Mass deletion is temporarily gated until all corrective checks pass.",
+    )
     if not req.preview_id or not req.preview_id.strip() or not req.preview_digest or not req.preview_digest.strip():
         raise HTTPException(
             status_code=422,
@@ -796,6 +800,10 @@ async def execute_bulk_cleanup_endpoint(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Execute bulk deletion strictly for a persisted preview run and digest."""
+    raise HTTPException(
+        status_code=503,
+        detail="Mass deletion is temporarily gated until all corrective checks pass.",
+    )
     try:
         res = await container.manage_catalog.execute_cleanup_run(
             req.preview_id,

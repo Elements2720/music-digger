@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -529,6 +530,7 @@ class Container:
             cleanup_run_repository=self.cleanup_run_repository,
             colab_work_tracker=self.colab_work_tracker,
             write_lock=self.catalog_write_lock,
+            run_id_factory=lambda: f"cleanup_{uuid.uuid4().hex[:16]}",
         )
         self.dig_similar_tracks = DigSimilarTracks(
             track_repository=track_repository,

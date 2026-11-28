@@ -1884,17 +1884,23 @@ class HybridTrackRepository(ITrackRepository):
         artist_genres: Sequence[str],
         wanted_genres: Sequence[str],
         genre_mode: Literal["any", "only", "none"],
+        *,
+        unknown_genre_count: int = 0,
     ) -> bool:
         if not wanted_genres:
             return True
         if not artist_genres:
             return False
         if genre_mode == "only":
+            if unknown_genre_count > 0:
+                return False
             return all(
                 genre_matches_token_or_family(ag, wanted_genres)
                 for ag in artist_genres
             )
         if genre_mode == "none":
+            if unknown_genre_count > 0:
+                return False
             return not any(
                 genre_matches_token_or_family(ag, wanted_genres)
                 for ag in artist_genres
@@ -1944,6 +1950,12 @@ class HybridTrackRepository(ITrackRepository):
             year_max=int(row["year_max"]) if row["year_max"] is not None else None,
             taste_match_percent=taste_scores.get(artist_name),
             scored_track_count=(scored_counts or {}).get(artist_name, 0),
+            unknown_year_count=int(row["unknown_year_count"] or 0)
+            if "unknown_year_count" in row.keys()
+            else 0,
+            unknown_genre_count=int(row["unknown_genre_count"] or 0)
+            if "unknown_genre_count" in row.keys()
+            else 0,
             artwork_url=artwork_url,
             is_liked=norm_key in liked_artist_keys,
         )
@@ -2070,7 +2082,8 @@ class HybridTrackRepository(ITrackRepository):
                 artist,
                 COUNT(*) AS track_count,
                 SUM(is_embedded) AS embedded_count,
-                GROUP_CONCAT(DISTINCT genre) AS genres_concat
+                GROUP_CONCAT(DISTINCT genre) AS genres_concat,
+                SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count
             FROM tracks
             {where}
             GROUP BY artist
@@ -2087,7 +2100,10 @@ class HybridTrackRepository(ITrackRepository):
                     raw_genres = r["genres_concat"] or ""
                     artist_genres = tuple(g.strip() for g in raw_genres.split(",") if g.strip())
                     if not self._genres_match_artist(
-                        artist_genres, wanted_genres, genre_mode
+                        artist_genres,
+                        wanted_genres,
+                        genre_mode,
+                        unknown_genre_count=int(r["unknown_genre_count"] or 0),
                     ):
                         continue
                 filtered_rows.append(r)
@@ -2147,6 +2163,8 @@ class HybridTrackRepository(ITrackRepository):
             SUM(is_embedded) AS embedded_count,
             MIN(release_year) AS year_min,
             MAX(release_year) AS year_max,
+            SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) AS unknown_year_count,
+            SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count,
             GROUP_CONCAT(DISTINCT genre) AS genres_concat,
             GROUP_CONCAT(DISTINCT source) AS sources_concat,
             MIN(id || char(31) || COALESCE(title, '')) AS sample_pair,
@@ -2220,6 +2238,8 @@ class HybridTrackRepository(ITrackRepository):
                 SUM(is_embedded) AS embedded_count,
                 MIN(release_year) AS year_min,
                 MAX(release_year) AS year_max,
+                SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) AS unknown_year_count,
+                SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count,
                 GROUP_CONCAT(DISTINCT genre) AS genres_concat,
                 GROUP_CONCAT(DISTINCT source) AS sources_concat,
                 MIN(id || char(31) || COALESCE(title, '')) AS sample_pair,

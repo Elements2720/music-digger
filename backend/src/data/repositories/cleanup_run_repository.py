@@ -34,6 +34,9 @@ def _row_to_run(row: Any) -> CleanupRunRecord:
         artists_deleted_count=int(row["artists_deleted_count"]),
         artists_blacklisted_count=int(row["artists_blacklisted_count"]),
         blocks_withheld_count=int(row["blocks_withheld_count"]),
+        seeds_removed_count=int(row["seeds_removed_count"])
+        if "seeds_removed_count" in row.keys()
+        else 0,
         error_message=str(row["error_message"])
         if row["error_message"] is not None
         else None,
@@ -102,6 +105,85 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
         created = await self.get_run(record.run_id)
         assert created is not None
         return created
+
+    async def begin_preview_run(self, record: CleanupRunRecord) -> CleanupRunRecord:
+        async with self._sqlite.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO cleanup_runs (
+                    run_id, preview_digest, criteria_json, status, phase,
+                    blacklist_artists, reason, total_tracks, total_artists
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.preview_digest,
+                    record.criteria_json,
+                    record.status,
+                    record.phase,
+                    1 if record.blacklist_artists else 0,
+                    record.reason,
+                    record.total_tracks,
+                    record.total_artists,
+                ),
+            )
+        created = await self.get_run(record.run_id)
+        assert created is not None
+        return created
+
+    async def append_preview_track_chunk(
+        self,
+        run_id: str,
+        start_seq: int,
+        chunk: Sequence[CleanupTrackRef],
+    ) -> int:
+        if not chunk:
+            return start_seq
+        rows = [
+            (
+                run_id,
+                start_seq + offset,
+                ref.track_id,
+                ref.artist,
+                1 if ref.is_embedded else 0,
+            )
+            for offset, ref in enumerate(chunk)
+        ]
+        async with self._sqlite.transaction() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO cleanup_run_tracks (
+                    run_id, seq, track_id, artist, is_embedded
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return start_seq + len(chunk)
+
+    async def finalize_preview_run(
+        self,
+        run_id: str,
+        *,
+        preview_digest: str,
+        total_tracks: int,
+        total_artists: int,
+    ) -> CleanupRunRecord:
+        await self._sqlite.execute(
+            """
+            UPDATE cleanup_runs
+            SET preview_digest = ?,
+                total_tracks = ?,
+                total_artists = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE run_id = ?
+            """,
+            (preview_digest, total_tracks, total_artists, run_id),
+        )
+        updated = await self.get_run(run_id)
+        assert updated is not None
+        return updated
 
     async def get_run(self, run_id: str) -> CleanupRunRecord | None:
         row = await self._sqlite.fetchone(
@@ -307,6 +389,7 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
         artists_deleted_delta: int,
         artists_blacklisted_delta: int,
         blocks_withheld_delta: int,
+        seeds_removed_delta: int = 0,
     ) -> None:
         await self._sqlite.execute(
             """
@@ -315,6 +398,7 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
                 artists_deleted_count = artists_deleted_count + ?,
                 artists_blacklisted_count = artists_blacklisted_count + ?,
                 blocks_withheld_count = blocks_withheld_count + ?,
+                seeds_removed_count = seeds_removed_count + ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE run_id = ?
             """,
@@ -323,6 +407,7 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
                 artists_deleted_delta,
                 artists_blacklisted_delta,
                 blocks_withheld_delta,
+                seeds_removed_delta,
                 run_id,
             ),
         )

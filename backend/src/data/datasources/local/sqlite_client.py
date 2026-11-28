@@ -263,6 +263,7 @@ CREATE TABLE IF NOT EXISTS cleanup_runs (
     artists_deleted_count INTEGER NOT NULL DEFAULT 0,
     artists_blacklisted_count INTEGER NOT NULL DEFAULT 0,
     blocks_withheld_count INTEGER NOT NULL DEFAULT 0,
+    seeds_removed_count INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -376,6 +377,10 @@ _SET_PASSAGE_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("embedding", "BLOB"),
 )
 
+_CLEANUP_RUN_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("seeds_removed_count", "INTEGER NOT NULL DEFAULT 0"),
+)
+
 
 async def _migrate(connection: aiosqlite.Connection) -> None:
     """Apply additive migrations for databases created by earlier phases."""
@@ -383,6 +388,7 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         "tracks": _TRACK_COLUMN_MIGRATIONS,
         "dj_sets": _DJ_SET_COLUMN_MIGRATIONS,
         "set_passages": _SET_PASSAGE_COLUMN_MIGRATIONS,
+        "cleanup_runs": _CLEANUP_RUN_COLUMN_MIGRATIONS,
     }
     migrated_any = False
     for table, columns in migrations.items():

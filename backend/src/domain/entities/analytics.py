@@ -103,6 +103,8 @@ class ArtistSummary:
     is_liked: bool = False
     sample_preview_url: str | None = None
     scored_track_count: int = 0
+    unknown_year_count: int = 0
+    unknown_genre_count: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))

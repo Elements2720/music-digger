@@ -452,6 +452,7 @@ class FakeCleanupRunRepository(ICleanupRunRepository):
         artists_deleted_delta: int,
         artists_blacklisted_delta: int,
         blocks_withheld_delta: int,
+        seeds_removed_delta: int = 0,
     ) -> None:
         rec = self.runs[run_id]
         self.runs[run_id] = replace(
@@ -460,6 +461,7 @@ class FakeCleanupRunRepository(ICleanupRunRepository):
             artists_deleted_count=rec.artists_deleted_count + artists_deleted_delta,
             artists_blacklisted_count=rec.artists_blacklisted_count + artists_blacklisted_delta,
             blocks_withheld_count=rec.blocks_withheld_count + blocks_withheld_delta,
+            seeds_removed_count=rec.seeds_removed_count + seeds_removed_delta,
         )
 
     async def mark_completed(self, run_id: str) -> None:

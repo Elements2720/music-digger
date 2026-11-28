@@ -931,6 +931,7 @@ class CleanupRunRecord:
     artists_deleted_count: int = 0
     artists_blacklisted_count: int = 0
     blocks_withheld_count: int = 0
+    seeds_removed_count: int = 0
     error_message: str | None = None
     created_at: str = ""
     updated_at: str = ""
@@ -946,6 +947,30 @@ class ICleanupRunRepository(ABC):
         track_ref_chunks: Sequence[Sequence[CleanupTrackRef]],
     ) -> CleanupRunRecord:
         """Persist a preview run and its exact track refs chunked in SQLite."""
+
+    async def begin_preview_run(self, record: CleanupRunRecord) -> CleanupRunRecord:
+        """Create a preview run header before streaming track ref chunks."""
+        return await self.create_preview_run(record, ())
+
+    async def append_preview_track_chunk(
+        self,
+        run_id: str,
+        start_seq: int,
+        chunk: Sequence[CleanupTrackRef],
+    ) -> int:
+        """Append a chunk of track refs to an existing preview run."""
+        raise NotImplementedError
+
+    async def finalize_preview_run(
+        self,
+        run_id: str,
+        *,
+        preview_digest: str,
+        total_tracks: int,
+        total_artists: int,
+    ) -> CleanupRunRecord:
+        """Finalize digest and totals on a streamed preview run."""
+        raise NotImplementedError
 
     @abstractmethod
     async def get_run(self, run_id: str) -> CleanupRunRecord | None:
@@ -1027,6 +1052,7 @@ class ICleanupRunRepository(ABC):
         artists_deleted_delta: int,
         artists_blacklisted_delta: int,
         blocks_withheld_delta: int,
+        seeds_removed_delta: int = 0,
     ) -> None:
         """Advance ``seed_cursor`` and summary counts atomically."""
 
