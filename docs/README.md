@@ -28,7 +28,7 @@ Read in this order to pick up work cleanly without grepping blindly:
 
 ## Feature & Spec Status Matrix
 
-**Artist triage:** [Independent feature-branch review](superpowers/reviews/2026-11-28-artist-triage-branch-audit.md) found protected-row deletion at `403a3bd`. Hold the merge; the feature is not live on `master`.
+**Artist triage:** [Corrective review of `a456f9c`](superpowers/reviews/2026-11-28-artist-triage-corrective-review.md) reproduced deletion of a kept artist and a newly ineligible track. Hold the merge; the feature is not live on `master`.
 
 | Initiative / Spec | Status | Code Reality Summary |
 |---|---|---|
@@ -39,17 +39,17 @@ Read in this order to pick up work cleanly without grepping blindly:
 | Opt-in Google Colab Indexing Pilot | **Implemented** | `data/colab_pilot/`, `dig pilot *` CLI (`storage_guard`-protected), Pipeline UI one-click export/import (`import-colab` SSE + `DiskWriteMonitor` + upload-ZIP digest recovery). |
 | Octave Editorial React Frontend | **Implemented** | `frontend/src/` React 19 + Vite + TS + Tailwind + Zustand SPA served from `frontend/dist` by FastAPI (`dig serve`). |
 | DJ Set Helper & AMDL Downloader | **Implemented** | `DJSetHelper`, `/api/set-helper/*`, `Builder.tsx`, `SetCrateDrawer`, `DownloadTracks`, Playwright `AmdlHttpTrackDownloader`, `/api/catalog/tracks/{id}/audio` Range streaming. |
-| Artist Triage, Exact Cleanup & Fetch Guard ([spec](superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md)) | **Feature branch reviewed / merge blocked** | All four [plan](superpowers/plans/2026-11-28-artist-triage-cleanup-and-fetch-guard.md) checkpoints exist. The branch's tests pass; additional disposable [regressions](superpowers/reviews/2026-11-28-artist-triage-branch-audit.md) fail the deletion and Colab protection gates. |
+| Artist Triage, Exact Cleanup & Fetch Guard ([spec](superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md)) | **Corrections re-reviewed / merge blocked** | All four [plan](superpowers/plans/2026-11-28-artist-triage-cleanup-and-fetch-guard.md) checkpoints and three corrective commits exist. Branch suites pass; five [independent release probes](superpowers/reviews/probes/artist_triage_release.py) fail at `a456f9c`. |
 
 ## Known Repo Hygiene & Incomplete Work Tracker
 
 Agents MUST inspect this list (alongside `git status -s` and baseline checks) under Gate 2 of [AGENTS.md](file:///g:/AI/Projects/muisc-digger/AGENTS.md) before agreeing to new feature work:
 
-- **Artist-triage merge blocker:** Work from the [branch audit and repair cases](superpowers/reviews/2026-11-28-artist-triage-branch-audit.md) on `feat/artist-triage-cleanup-fetch-guard`. Re-review the corrective commits before merging or using cleanup on live data.
+- **Artist-triage merge blocker:** Use the [corrective review and release checks](superpowers/reviews/2026-11-28-artist-triage-corrective-review.md) on `feat/artist-triage-cleanup-fetch-guard`. Re-review before merging or using cleanup on live data.
 - **Missing `ruff` Dev Dependency & Existing Lint Errors**: [pyproject.toml](file:///g:/AI/Projects/muisc-digger/backend/pyproject.toml) configures `[tool.ruff.lint.flake8-bugbear]`, yet `ruff` is omitted from `[dependency-groups] dev` and unavailable via `uv run ruff`. Under Gate 3 (`AGENTS.md`), adding `ruff` / changing dependencies and editing Python sources (`container.py` + tests) require a Spec + Plan: `uvx ruff check --isolated backend/src backend/tests` currently fails with **16 `F821` undefined `Any` errors** (`backend/src/container.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/presentation/test_api_routes.py`), and `uvx ruff check --config backend/pyproject.toml backend/src backend/tests` reports **156 errors** across active rules.
 - **Unarchived Live-DB/Hardware Benchmark Steps & Remote/Stash Residuals**: Implemented code tasks in Phase 1 ([phase1 plan](file:///g:/AI/Projects/muisc-digger/docs/superpowers/plans/2026-11-27-phase1-db-ui-performance.md) Tasks 1–7) and Phase 2 ([phase2 plan](file:///g:/AI/Projects/muisc-digger/docs/superpowers/plans/2026-11-27-phase2-streaming-index-pipeline.md) Tasks 1–5, Task 6 Steps 1/2/4) are checked off; only manual live-`storage/` / hardware benchmark runs remain unchecked (Phase 1 Task 8 and Phase 2 Task 6 Step 3 — `%TEMP%\digdeeper_bench\` snapshots exist from `2026-11-27`, without archived repo metrics). Local branch `ML-REFACTOR` was removed; `origin/ML-REFACTOR` and `stash@{0}` (`On ML-REFACTOR: local-wip-before-ml-refactor`) remain untouched.
 
-- **Colab recovery verification:** Retain the [closed-export replay case](superpowers/reviews/2026-11-28-artist-triage-approval-check.md#amended-documents-phase-a-recommendation); Pipeline's original-ZIP chooser did not open on an ambiguous import at `403a3bd`.
+- **Colab recovery verification:** The original-ZIP chooser and normal one-file imports passed at `a456f9c`; explicit ownership conflicts and partially retained pre-upgrade exports still fail the [corrective review](superpowers/reviews/2026-11-28-artist-triage-corrective-review.md).
 
 ## Mandatory Workflow & Documentation Maintenance Protocol
 
