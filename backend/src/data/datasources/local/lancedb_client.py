@@ -124,6 +124,22 @@ class LanceDBClient:
             return list(list_tables())
         return list(self._db.table_names())
 
+    async def refresh(self) -> None:
+        """Refresh the table handle so commits from other processes are visible."""
+        if self._db is None:
+            return
+        if self._table is not None:
+            checkout_latest = getattr(self._table, "checkout_latest", None)
+            if callable(checkout_latest):
+                try:
+                    await asyncio.to_thread(checkout_latest)
+                    return
+                except Exception:
+                    pass
+        table_names = await asyncio.to_thread(self._list_tables)
+        if self._table_name in table_names:
+            self._table = await asyncio.to_thread(self._db.open_table, self._table_name)
+
     async def close(self) -> None:
         """Wait for any active index maintenance task, then release references."""
         task = self._maintenance_task

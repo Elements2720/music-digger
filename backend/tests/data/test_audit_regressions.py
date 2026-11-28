@@ -618,3 +618,131 @@ async def test_colab_identity_v1_lifecycle_mirror_and_discovery_on_rejection(
     finally:
         await vectors.close()
         await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_vector_reader_refreshes_and_pilot_import_respects_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from container import Container, Settings
+    from data.colab_pilot.importer import import_results_to_catalog
+    from data.colab_pilot.manifest import ManifestRow, write_manifest
+    from data.colab_pilot.results_format import EXPECTED_PREPROCESSING
+    from domain.entities.track import EmbeddingVector
+    from domain.interfaces.repositories import CatalogWriteBusyError
+
+    storage = tmp_path / "vec_refresh"
+    monkeypatch.setenv("STORAGE_DIR", str(storage))
+    settings = Settings.from_env(tmp_path)
+    vec_a = [1.0] + [0.0] * 511
+    vec_b = [0.0, 1.0] + [0.0] * 510
+
+    async with Container(settings) as reader_c:
+        await reader_c.track_repository.upsert_many(
+            [
+                Track(
+                    id="seed_local",
+                    title="Seed",
+                    artist="Local DJ",
+                    genre="Techno",
+                    source="local",
+                    local_path="/music/seed.mp3",
+                    embedding=EmbeddingVector(values=vec_a),
+                ),
+                Track(
+                    id="trk_x",
+                    title="X",
+                    artist="Artist X",
+                    genre="Techno",
+                    source="itunes",
+                    embedding=EmbeddingVector(values=vec_a),
+                ),
+            ]
+        )
+        scores_before, _ = await reader_c.track_repository.get_artist_taste_scores_with_counts(
+            mode="local"
+        )
+        assert scores_before["Artist X"][0] > 99.0
+        assert "Artist Y" not in scores_before
+
+        async with Container(settings) as writer_c:
+            await writer_c.track_repository.upsert_many(
+                [
+                    Track(
+                        id="trk_x",
+                        title="X",
+                        artist="Artist X",
+                        genre="Techno",
+                        source="itunes",
+                        embedding=EmbeddingVector(values=vec_b),
+                    ),
+                    Track(
+                        id="trk_y",
+                        title="Y",
+                        artist="Artist Y",
+                        genre="Techno",
+                        source="itunes",
+                        embedding=EmbeddingVector(values=vec_b),
+                    ),
+                ]
+            )
+
+        scores_after, _ = await reader_c.track_repository.get_artist_taste_scores_with_counts(
+            mode="local"
+        )
+        assert scores_after["Artist X"][0] < 1.0
+        assert "Artist Y" in scores_after and scores_after["Artist Y"][0] < 1.0
+
+        await reader_c.track_repository.upsert_many(
+            [
+                Track(
+                    id="trk_q",
+                    title="Queued",
+                    artist="Queued DJ",
+                    genre="Techno",
+                    source="itunes",
+                    preview_url="https://example.com/q.m4a",
+                )
+            ]
+        )
+        man_path = tmp_path / "m.jsonl"
+        res_path = tmp_path / "r.json"
+        sha = write_manifest(
+            [ManifestRow(track_id="trk_q", preview_url="https://example.com/q.m4a")],
+            man_path,
+        )
+        res_path.write_text(
+            json.dumps(
+                {
+                    "format_version": "digdeeper.colab_index_result.v1",
+                    "manifest_sha256": sha,
+                    "manifest_track_count": 1,
+                    "model": {
+                        "model_id": "laion/clap-htsat-unfused",
+                        "model_revision": "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
+                        "embedding_dimension": 512,
+                        "dtype": "float16",
+                        "sample_rate": 48000,
+                    },
+                    "preprocessing": dict(EXPECTED_PREPROCESSING),
+                    "runtime": {},
+                    "outcomes": [
+                        {
+                            "track_id": "trk_q",
+                            "status": "ok",
+                            "embedding": vec_a,
+                            "dtype": "float16",
+                            "bpm": 128.0,
+                            "camelot_key": "8A",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert reader_c.catalog_write_lock is not None
+        async with reader_c.catalog_write_lock.acquire("external_holder"):
+            with pytest.raises(CatalogWriteBusyError):
+                await import_results_to_catalog(
+                    man_path, res_path, storage, apply=True
+                )

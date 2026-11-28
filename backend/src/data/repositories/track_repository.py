@@ -133,6 +133,9 @@ class HybridTrackRepository(ITrackRepository):
             return
         if rev != self._seen_catalog_revision:
             self._invalidate_taste_cache()
+            refresh_fn = getattr(self._vectors, "refresh", None)
+            if callable(refresh_fn):
+                await refresh_fn()
             self._seen_catalog_revision = rev
 
     async def _bump_catalog_revision(self) -> None:
@@ -429,6 +432,7 @@ class HybridTrackRepository(ITrackRepository):
             return None
         track = row_to_track(row)
         if row["is_embedded"]:
+            await self._sync_catalog_revision()
             vector = await self._vectors.get_vector(track_id)
             if vector is not None:
                 track = track.with_embedding(EmbeddingVector(values=vector))
@@ -467,6 +471,7 @@ class HybridTrackRepository(ITrackRepository):
         embedding: EmbeddingVector,
         search_filter: SearchFilter,
     ) -> Sequence[TrackMatch]:
+        await self._sync_catalog_revision()
         heard_ids = (
             await self.get_heard_ids() if search_filter.exclude_heard else frozenset()
         )

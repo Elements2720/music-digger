@@ -248,10 +248,11 @@ async def set_heard(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Two-way heard toggle (un-hearing is allowed)."""
-    track = await container.track_repository.get_by_id(track_id)
-    if track is None:
-        raise HTTPException(status_code=404, detail=f"track {track_id!r} not found")
-    await container.track_repository.set_heard(track_id, payload.heard)
+    async with acquire_catalog_write_lock(container, "set_heard"):
+        track = await container.track_repository.get_by_id(track_id)
+        if track is None:
+            raise HTTPException(status_code=404, detail=f"track {track_id!r} not found")
+        await container.track_repository.set_heard(track_id, payload.heard)
     return {"id": track_id, "is_heard": payload.heard}
 
 
@@ -1061,7 +1062,8 @@ async def delete_seed(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Delete a seed by artist name."""
-    deleted = await container.seed_repository.delete_by_name(name)
+    async with acquire_catalog_write_lock(container, "delete_seed"):
+        deleted = await container.seed_repository.delete_by_name(name)
     return {"name": name, "deleted": deleted}
 
 

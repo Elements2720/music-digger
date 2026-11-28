@@ -177,12 +177,19 @@ async def import_results_to_catalog(
                 projected_transfer_mb_per_1k_ok=projected_mb_per_1k,
             )
 
-        newly_committed = 0
-        for start in range(0, len(to_upsert), batch_size):
-            chunk = to_upsert[start : start + batch_size]
-            newly_committed += await repo.upsert_many(chunk)
+        from data.repositories.write_lock import CrossProcessCatalogWriteLock
 
-        if newly_committed > 0:
+        write_lock = CrossProcessCatalogWriteLock(
+            sqlite, resolved_dir / "catalog.write.lock"
+        )
+        newly_committed = 0
+        async with write_lock.acquire("pilot_import"):
+            for start in range(0, len(to_upsert), batch_size):
+                chunk = to_upsert[start : start + batch_size]
+                newly_committed += await repo.upsert_many(chunk)
+
+            if newly_committed > 0:
+                await repo.ensure_index_up_to_date(wait=True)
             await repo.ensure_vector_index(wait=False)
 
         embedded_after = await repo.count_embedded()
