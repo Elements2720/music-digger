@@ -288,10 +288,10 @@ class ColabExportLedgerStore(IColabWorkTracker):
         migrated_row = await self._sqlite.fetchone(
             "SELECT revision FROM cache_revisions WHERE scope = 'colab_ledger_migrated'"
         )
-        # Validate JSON strictly BEFORE trusting protection state whenever ledger exists
-        manifests, exports = _load_manifest_ledger(self._ledger_path, strict=True)
         if migrated_row is not None:
             return
+        # Validate JSON strictly BEFORE trusting protection state whenever ledger exists
+        manifests, exports = _load_manifest_ledger(self._ledger_path, strict=True)
 
         async with self._sqlite.transaction() as conn:
             assigned_shas: set[str] = set()
@@ -441,6 +441,15 @@ class ColabExportLedgerStore(IColabWorkTracker):
     ) -> tuple[str | None, dict[str, list[str]], _ExportGroupInfo | None]:
         """Resolve which export owns ``batch_shas``, failing closed on shared-batch ambiguity."""
         await self.ensure_legacy_migrated()
+        if (
+            explicit_export_id
+            and verified_export is not None
+            and explicit_export_id != verified_export.export_id
+        ):
+            raise ValueError(
+                f"Contradictory export_id: results reference {explicit_export_id!r}, "
+                f"but attached upload ZIP is {verified_export.export_id!r}."
+            )
         if verified_export is not None:
             return verified_export.export_id, {}, verified_export
 
@@ -468,16 +477,17 @@ class ColabExportLedgerStore(IColabWorkTracker):
             return None, {}, None
 
         placeholders = ", ".join("?" for _ in unique_shas)
-        # Check ALL known exports (active, partial, completed, discarded, legacy)
-        # so an old untagged result shared by a closed export and an active export
-        # NEVER releases the active export by mistake.
+        # Intersect evidence across ALL known exports (active, partial, completed, discarded, legacy):
+        # an export is only a candidate if it contains EVERY batch SHA in the uploaded results.
         rows = await self._sqlite.fetchall(
             f"""
-            SELECT DISTINCT export_id
+            SELECT export_id
             FROM colab_export_batches
             WHERE manifest_sha256 IN ({placeholders})
+            GROUP BY export_id
+            HAVING COUNT(DISTINCT manifest_sha256) = ?
             """,
-            tuple(unique_shas),
+            (*unique_shas, len(unique_shas)),
         )
         candidate_ids = [str(r["export_id"]) for r in rows]
         if len(candidate_ids) > 1:
@@ -617,6 +627,29 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 """,
                 (new_status, new_status, export_id),
             )
+            # Reconcile any synthetic legacy_manifest_<sha> holds when original upload ZIP resolves them
+            if new_status == "completed" and verified_upload_manifests:
+                for sha in verified_upload_manifests:
+                    legacy_id = f"legacy_manifest_{sha}"
+                    if legacy_id != export_id:
+                        await conn.execute(
+                            """
+                            UPDATE colab_export_tracks
+                            SET outcome = 'ok'
+                            WHERE export_id = ? AND outcome IN ('pending', 'skipped_time_limit')
+                            """,
+                            (legacy_id,),
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE colab_exports
+                            SET status = 'completed',
+                                resolved_at = CURRENT_TIMESTAMP,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE export_id = ? AND status = 'legacy_unattributed'
+                            """,
+                            (legacy_id,),
+                        )
             await conn.execute(
                 """
                 INSERT INTO cache_revisions (scope, revision) VALUES ('colab_exports', 1)
@@ -626,6 +659,23 @@ class ColabExportLedgerStore(IColabWorkTracker):
 
     async def list_outstanding_track_ids(self) -> frozenset[str]:
         await self.ensure_legacy_migrated()
+        incomplete = await self._sqlite.fetchone(
+            """
+            SELECT e.export_id
+            FROM colab_exports e
+            LEFT JOIN colab_export_tracks t ON t.export_id = e.export_id
+            WHERE e.status IN ('active', 'partial', 'legacy_unattributed')
+              AND e.total_selected > 0
+            GROUP BY e.export_id
+            HAVING COUNT(t.track_id) = 0
+            LIMIT 1
+            """
+        )
+        if incomplete is not None:
+            raise ColabProtectionUnavailableError(
+                f"Colab export {incomplete['export_id']!r} has incomplete track membership; "
+                "attach the original upload ZIP or discard it before deleting."
+            )
         rows = await self._sqlite.fetchall(
             """
             SELECT DISTINCT t.track_id
@@ -831,7 +881,10 @@ async def export_upload_bundle_from_repo(
             for b in batches
         ]
         export_id = hashlib.sha256(
-            json.dumps(batches_meta, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                {"nonce": time.time_ns(), "batches": batches_meta},
+                separators=(",", ":"),
+            ).encode("utf-8")
         ).hexdigest()
         index_payload = {
             "bundle_version": UPLOAD_BUNDLE_VERSION,

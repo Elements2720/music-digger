@@ -1923,9 +1923,19 @@ async def test_colab_durable_lifecycle_ambiguity_pre_upgrade_and_discard(
 
         corrupt_ledger = tmp_path / "corrupt_ledger.json"
         corrupt_ledger.write_text("{not valid json", encoding="utf-8")
-        corrupt_tracker = ColabExportLedgerStore(sqlite, corrupt_ledger)
-        with pytest.raises(ColabProtectionUnavailableError):
-            await corrupt_tracker.list_outstanding_track_ids()
+        # Post-migration corrupt JSON mirror does NOT block reading the SQLite ledger
+        post_mig_tracker = ColabExportLedgerStore(sqlite, corrupt_ledger)
+        assert await post_mig_tracker.list_outstanding_track_ids() == frozenset()
+
+        # Pre-migration corrupt JSON ledger fails closed with ColabProtectionUnavailableError
+        unmigrated_db = SQLiteClient(tmp_path / "corrupt_pre_mig.db")
+        await unmigrated_db.connect()
+        try:
+            corrupt_tracker = ColabExportLedgerStore(unmigrated_db, corrupt_ledger)
+            with pytest.raises(ColabProtectionUnavailableError):
+                await corrupt_tracker.list_outstanding_track_ids()
+        finally:
+            await unmigrated_db.close()
 
         # 5. Regenerated notebook matches worker.py cleanly
         nb = json.loads(DEFAULT_NOTEBOOK_PATH.read_text(encoding="utf-8"))

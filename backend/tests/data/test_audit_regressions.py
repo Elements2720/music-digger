@@ -313,6 +313,31 @@ async def test_repro_colab_case_variant_delete_and_full_export_disambiguation(
         )
         assert e3.export_id != e2.export_id
         assert "itunes:v00" in await colab.list_outstanding_track_ids()
+
+        # Incomplete legacy membership (total_selected=25, 0 track rows) fails closed
+        legacy_inc_db = SQLiteClient(tmp_path / "legacy_incomplete.db")
+        await legacy_inc_db.connect()
+        try:
+            inc_ledger = tmp_path / ".inc_ledger.json"
+            inc_ledger.write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "manifests": {},
+                        "exports": {"leg_25": {"total_selected": 25, "batch_shas": ["sha_missing"]}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            inc_store = ColabExportLedgerStore(legacy_inc_db, inc_ledger)
+            with pytest.raises(ColabProtectionUnavailableError):
+                await inc_store.list_outstanding_track_ids()
+        finally:
+            await legacy_inc_db.close()
+
+        # Upgraded seed_artists DB keeps PRAGMA foreign_keys = 1 on writer connection
+        fk_row = await sqlite.fetchone("PRAGMA foreign_keys")
+        assert fk_row is not None and int(fk_row[0]) == 1
     finally:
         await vectors.close()
         await sqlite.close()
