@@ -244,6 +244,33 @@ def _save_manifest_ledger(
     )
 
 
+async def _load_blacklist_keys(
+    track_repository: ITrackRepository,
+    blacklist_repository: IBlacklistRepository | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    repo = blacklist_repository or getattr(track_repository, "_blacklist", None)
+    if repo is None:
+        return frozenset(), frozenset()
+    return (
+        await repo.get_blocked_artist_keys(),
+        await repo.get_blocked_track_keys(),
+    )
+
+
+def _is_track_blocked(
+    track: Track,
+    blocked_artists: frozenset[str],
+    blocked_tracks: frozenset[str],
+) -> bool:
+    return (
+        bool(blocked_artists)
+        and normalize_artist_key(track.artist) in blocked_artists
+    ) or (
+        bool(blocked_tracks)
+        and normalize_track_key(track.artist, track.title) in blocked_tracks
+    )
+
+
 async def export_upload_bundle_from_repo(
     track_repository: ITrackRepository,
     *,
@@ -251,6 +278,7 @@ async def export_upload_bundle_from_repo(
     batch_size: int = 1_000,
     max_failures: int = 3,
     manifest_ledger_path: Path | None = None,
+    blacklist_repository: IBlacklistRepository | None = None,
 ) -> UploadBundleResult:
     """Package up to ``total_limit`` pending public-HTTPS tracks into one upload zip.
 
@@ -262,6 +290,10 @@ async def export_upload_bundle_from_repo(
         raise ValueError("batch_size must be at least 1")
     if max_failures < 0:
         raise ValueError("max_failures must not be negative")
+
+    blocked_artists, blocked_tracks = await _load_blacklist_keys(
+        track_repository, blacklist_repository
+    )
 
     selected: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
@@ -280,6 +312,8 @@ async def export_upload_bundle_from_repo(
             if track.id in seen_ids:
                 continue
             if track.source == "local" or (track.local_path and track.local_path.strip()):
+                continue
+            if _is_track_blocked(track, blocked_artists, blocked_tracks):
                 continue
             url = (track.preview_url or "").strip()
             if not is_public_https_preview_url(url):
@@ -728,12 +762,9 @@ async def import_results_bundle_to_repo(
         track_repository, all_ids_ordered
     )
 
-    blacklist_repo = blacklist_repository or getattr(track_repository, "_blacklist", None)
-    blocked_artists: frozenset[str] = frozenset()
-    blocked_tracks: frozenset[str] = frozenset()
-    if blacklist_repo is not None:
-        blocked_artists = await blacklist_repo.get_blocked_artist_keys()
-        blocked_tracks = await blacklist_repo.get_blocked_track_keys()
+    blocked_artists, blocked_tracks = await _load_blacklist_keys(
+        track_repository, blacklist_repository
+    )
 
     to_upsert: list[Track] = []
     duplicates_skipped = 0
@@ -743,14 +774,7 @@ async def import_results_bundle_to_repo(
             duplicates_skipped += 1
             continue
         local_track = by_id[tid]
-        if (
-            blocked_artists
-            and normalize_artist_key(local_track.artist) in blocked_artists
-        ) or (
-            blocked_tracks
-            and normalize_track_key(local_track.artist, local_track.title)
-            in blocked_tracks
-        ):
+        if _is_track_blocked(local_track, blocked_artists, blocked_tracks):
             skipped_locally += 1
             continue
         assert outcome.embedding is not None
@@ -932,12 +956,18 @@ async def import_results_bundle_to_repo(
     if unresolved_skipped > 0:
         final_suffixes.append(f"{unresolved_skipped:,} skipped (time limit)")
 
-    if imported == 0 and duplicates_skipped > 0:
+    if imported == 0 and skipped_locally > 0:
+        zero_parts = ["0 new tracks saved"]
+        if duplicates_skipped > 0:
+            zero_parts.append(f"{duplicates_skipped:,} already indexed")
+        zero_parts.append(f"{skipped_locally:,} skipped locally")
+        if unresolved_errors > 0:
+            zero_parts.append(f"{unresolved_errors:,} failed")
+        if unresolved_skipped > 0:
+            zero_parts.append(f"{unresolved_skipped:,} skipped (time limit)")
+        finalizing_msg = " · ".join(zero_parts)
+    elif imported == 0 and duplicates_skipped > 0:
         finalizing_msg = "All successful tracks were already indexed" + (
-            f" · {' · '.join(final_suffixes)}" if final_suffixes else ""
-        )
-    elif imported == 0 and skipped_locally > 0:
-        finalizing_msg = "0 / 0 saved" + (
             f" · {' · '.join(final_suffixes)}" if final_suffixes else ""
         )
     else:

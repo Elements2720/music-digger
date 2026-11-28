@@ -1347,6 +1347,29 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
         assert done_b["result"]["skipped_locally"] == 1
         assert done_b["message"] == "33 / 33 saved · 1 skipped locally"
 
+        # Repeat import with 33 duplicates + 1 locally blocked success reports exact counts without "All successful tracks".
+        rep_b2 = await client_b.post("/api/pilot/import", content=res_b)
+        assert rep_b2.status_code == 202
+        done_b2 = await _wait_for_job_done(client_b)
+        assert done_b2["result"]["imported"] == 0
+        assert done_b2["result"]["duplicates_skipped"] == 33
+        assert done_b2["result"]["skipped_locally"] == 1
+        assert done_b2["result"]["already_indexed_only"] is False
+        assert done_b2["message"] == "0 new tracks saved · 33 already indexed · 1 skipped locally"
+
+        # Exporting while only the blocked artist's track remains reports no eligible tracks and leaves retries intact.
+        exp_empty = await client_b.post("/api/pilot/export")
+        assert exp_empty.status_code == 422
+        assert "No eligible pending" in exp_empty.json()["detail"]
+
+        # Unblocking makes that track eligible again.
+        blocked_entries = await c_blk.blacklist_repository.list_all()
+        assert blocked_entries and blocked_entries[0].id is not None
+        await c_blk.blacklist_repository.remove(blocked_entries[0].id)
+        exp_unblocked = await client_b.post("/api/pilot/export")
+        assert exp_unblocked.status_code == 200
+        assert exp_unblocked.headers["x-pilot-selected-count"] == "1"
+
         # 33 already embedded + 1 remote failure (simulate 3 tracks: 2 dup + 1 fail)
         tracks3 = [
             make_track(f"itunes:d{i}", embedding=None, preview_url=f"https://audio-ssl.itunes.apple.com/d{i}.m4a")

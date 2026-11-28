@@ -1603,7 +1603,44 @@ async def test_import_stalled_batch_sampling_blocked_artist_and_mismatched_uploa
         assert rep_b2.imported == 0
         assert rep_b2.duplicates_skipped == 33
         assert rep_b2.skipped_locally == 1
-        assert any("already indexed" in m.lower() and "1 skipped locally" in m.lower() for m in dup_msgs)
+        assert "0 new tracks saved · 33 already indexed · 1 skipped locally" in dup_msgs
+
+        # Exporting while only blocked artist/track remains must find 0 eligible tracks without consuming retries.
+        with pytest.raises(ValueError, match="No eligible pending"):
+            await export_upload_bundle_from_repo(
+                repo_b, total_limit=34, batch_size=34, blacklist_repository=bl_repo
+            )
+        row_blocked = await sqlite_b.fetchone(
+            "SELECT index_failures FROM tracks WHERE id = ?", (tracks[0].id,)
+        )
+        assert row_blocked is not None and int(row_blocked["index_failures"]) == 0
+
+        # Track-level blacklist rule also excludes eligible pending tracks on export.
+        from domain._validation import normalize_track_key
+
+        await bl_repo.remove((await bl_repo.list_all())[0].id or 0)
+        t_block = await bl_repo.add(
+            BlacklistEntry(
+                id=None,
+                kind="track",
+                normalized_key=normalize_track_key(tracks[0].artist, tracks[0].title),
+                display_name=f"{tracks[0].artist} - {tracks[0].title}",
+                artist_name=tracks[0].artist,
+                track_title=tracks[0].title,
+            )
+        )
+        with pytest.raises(ValueError, match="No eligible pending"):
+            await export_upload_bundle_from_repo(
+                repo_b, total_limit=34, batch_size=34, blacklist_repository=bl_repo
+            )
+
+        # Removing the blacklist entry makes the track eligible again.
+        assert t_block.id is not None
+        await bl_repo.remove(t_block.id)
+        reexported = await export_upload_bundle_from_repo(
+            repo_b, total_limit=34, batch_size=34, blacklist_repository=bl_repo
+        )
+        assert reexported.total_selected == 1
     finally:
         await vectors_b.close()
         await sqlite_b.close()

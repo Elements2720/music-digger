@@ -58,6 +58,7 @@ async def pilot_export_bundle(
             total_limit=total_limit,
             batch_size=batch_size,
             manifest_ledger_path=_manifest_ledger_path(container),
+            blacklist_repository=getattr(container, "blacklist_repository", None),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

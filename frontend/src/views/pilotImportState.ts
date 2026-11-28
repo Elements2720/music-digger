@@ -87,7 +87,9 @@ export function derivePilotProgressDisplay(job: JobSnapshot): PilotProgressDispl
   const savedCount = job.processed;
   const pct =
     !isChecking && totalToSave > 0
-      ? Math.min(100, Math.round((savedCount / totalToSave) * 100))
+      ? savedCount >= totalToSave
+        ? 100
+        : Math.min(99, Math.floor((savedCount / totalToSave) * 100))
       : (isDone || isFinalizing) && totalToSave === 0
         ? 100
         : 0;
@@ -110,9 +112,11 @@ export function derivePilotProgressDisplay(job: JobSnapshot): PilotProgressDispl
   const skippedLocally = Number(
     telemetry?.skipped_locally ?? job.result?.skipped_locally ?? 0,
   );
+  const zeroSavedWithLocalSkip = isDone && savedCount === 0 && skippedLocally > 0;
   const alreadyIndexedOnly =
-    Boolean(job.result?.already_indexed_only) ||
-    (isDone && savedCount === 0 && alreadyIndexed > 0);
+    !zeroSavedWithLocalSkip &&
+    (Boolean(job.result?.already_indexed_only) ||
+      (isDone && savedCount === 0 && alreadyIndexed > 0));
 
   const statusSuffixes: string[] = [];
   if (remoteFailures > 0) {
@@ -127,19 +131,35 @@ export function derivePilotProgressDisplay(job: JobSnapshot): PilotProgressDispl
   const statusSuffixText =
     statusSuffixes.length > 0 ? ` · ${statusSuffixes.join(" · ")}` : "";
 
+  const zeroSavedParts = ["0 new tracks saved"];
+  if (alreadyIndexed > 0) {
+    zeroSavedParts.push(`${alreadyIndexed.toLocaleString()} already indexed`);
+  }
+  if (skippedLocally > 0) {
+    zeroSavedParts.push(`${skippedLocally.toLocaleString()} skipped locally`);
+  }
+  if (remoteFailures > 0) {
+    zeroSavedParts.push(`${remoteFailures.toLocaleString()} failed`);
+  }
+  if (skippedTimeLimit > 0) {
+    zeroSavedParts.push(`${skippedTimeLimit.toLocaleString()} skipped (time limit)`);
+  }
+
   const titleText = isChecking
     ? "Checking results…"
-    : isDone && alreadyIndexedOnly
-      ? `All successful tracks were already indexed${statusSuffixText}`
-      : isDone
-        ? "Importing Colab results · Done"
-        : isFinalizing
-          ? "Importing Colab results · Finalizing…"
-          : job.status === "cancelled"
-            ? "Importing Colab results · Cancelled"
-            : job.status === "error"
-              ? "Importing Colab results · Stopped"
-              : "Importing Colab results";
+    : zeroSavedWithLocalSkip
+      ? zeroSavedParts.join(" · ")
+      : isDone && alreadyIndexedOnly
+        ? `All successful tracks were already indexed${statusSuffixText}`
+        : isDone
+          ? "Importing Colab results · Done"
+          : isFinalizing
+            ? "Importing Colab results · Finalizing…"
+            : job.status === "cancelled"
+              ? "Importing Colab results · Cancelled"
+              : job.status === "error"
+                ? "Importing Colab results · Stopped"
+                : "Importing Colab results";
 
   const pctText = isChecking
     ? "Checking results…"

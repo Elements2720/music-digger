@@ -139,4 +139,51 @@ test("percentage, saved count, and final messages agree for local skip and alrea
   );
   assert.equal(checking.isChecking, true);
   assert.equal(checking.pctText, "Checking results…");
+
+  const nearComplete = derivePilotProgressDisplay(
+    makeJob({
+      status: "running",
+      stage: "Saving tracks",
+      processed: 13984,
+      total: 14000,
+    }),
+  );
+  assert.equal(nearComplete.pct, 99);
+  assert.equal(nearComplete.pctText, "99%");
+  assert.equal(nearComplete.ariaNow, 13984);
+  assert.equal(nearComplete.ariaMax, 14000);
+  assert.equal(nearComplete.countsText, "13,984 / 14,000 saved");
+
+  const exactComplete = derivePilotProgressDisplay(
+    makeJob({
+      status: "done",
+      stage: "Done",
+      processed: 14000,
+      total: 14000,
+      result: { imported: 14000, duplicates_skipped: 0, skipped_locally: 0, failed: 0 },
+    }),
+  );
+  assert.equal(exactComplete.pct, 100);
+  assert.equal(exactComplete.pctText, "100%");
+
+  const repeatWithBlocked = derivePilotProgressDisplay(
+    makeJob({
+      status: "done",
+      stage: "Done",
+      processed: 0,
+      total: 0,
+      telemetry: { duplicates_skipped: 33, skipped_locally: 1, error_count: 0 },
+      result: {
+        imported: 0,
+        duplicates_skipped: 33,
+        skipped_locally: 1,
+        failed: 0,
+        already_indexed_only: false,
+      },
+    }),
+  );
+  assert.equal(
+    repeatWithBlocked.titleText,
+    "0 new tracks saved · 33 already indexed · 1 skipped locally",
+  );
 });

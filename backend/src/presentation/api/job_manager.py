@@ -775,8 +775,12 @@ class JobManager:
                 }
             raise
 
-        already_indexed_only = report.imported == 0 and report.duplicates_skipped > 0
         skipped_locally = int(getattr(report, "skipped_locally", 0))
+        already_indexed_only = (
+            report.imported == 0
+            and report.duplicates_skipped > 0
+            and skipped_locally == 0
+        )
         job.result = {
             "imported": report.imported,
             "failed": report.failed,
@@ -807,7 +811,17 @@ class JobManager:
             suffixes.append(f"{skipped_locally:,} skipped locally")
         if report.skipped_time_limit > 0:
             suffixes.append(f"{report.skipped_time_limit:,} skipped (time limit)")
-        if already_indexed_only:
+        if report.imported == 0 and skipped_locally > 0:
+            zero_parts = ["0 new tracks saved"]
+            if report.duplicates_skipped > 0:
+                zero_parts.append(f"{report.duplicates_skipped:,} already indexed")
+            zero_parts.append(f"{skipped_locally:,} skipped locally")
+            if report.failed > 0:
+                zero_parts.append(f"{report.failed:,} failed")
+            if report.skipped_time_limit > 0:
+                zero_parts.append(f"{report.skipped_time_limit:,} skipped (time limit)")
+            job.message = " · ".join(zero_parts)
+        elif already_indexed_only:
             job.message = "All successful tracks were already indexed" + (
                 f" · {' · '.join(suffixes)}" if suffixes else ""
             )

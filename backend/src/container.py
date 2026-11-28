@@ -758,6 +758,7 @@ class Container:
         batch_size: int = 1_000,
         max_failures: int = 3,
         manifest_ledger_path: Path | None = None,
+        blacklist_repository: Any = None,
     ) -> object:
         """Package eligible pending tracks from a repository into one Colab upload zip."""
         from data.colab_pilot.bundle import export_upload_bundle_from_repo
@@ -768,6 +769,7 @@ class Container:
             batch_size=batch_size,
             max_failures=max_failures,
             manifest_ledger_path=manifest_ledger_path,
+            blacklist_repository=blacklist_repository,
         )
 
     @staticmethod
