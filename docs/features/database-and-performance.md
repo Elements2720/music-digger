@@ -76,6 +76,9 @@ To eliminate monolithic first-paint hangs when navigating to `/` or `/library`:
   - Fetches artist taste badges asynchronously in the background via `POST /api/catalog/artists/taste-badges`, decoupling initial artist row render from vector taste lookups.
   - Mutation race protection (`tests/presentation/test_library_pagination_races.py`) prevents stale page responses from overwriting newer filters/deletes.
 
-## 6. Container Wiring Fix
+## 6. Container Wiring & Cross-Process Safety (Phase B)
 
-`Container` instantiates `IndexCatalog` before `FetchArtistTracks` so `dig fetch-artist ... --index-now` and API artist fetches receive a live `IndexCatalog` use case rather than `None`.
+- `Container` instantiates `IndexCatalog` before `FetchArtistTracks` so `dig fetch-artist ... --index-now` and API artist fetches receive a live `IndexCatalog` use case rather than `None`.
+- `CrossProcessCatalogWriteLock` (`data/repositories/write_lock.py`) coordinates exclusive writes across processes via an OS file lock (`<storage_dir>/catalog.write.lock`, `msvcrt.locking`/`fcntl.flock`) with per-instance re-entrancy (`ContextVar`) and dirty `cleanup_runs` recovery checks.
+- `cache_revisions` (`'catalog'`, `'blacklist'`) + SQLite triggers invalidate warm RAM caches in `HybridTrackRepository` and `SQLiteBlacklistRepository` across processes whenever another process commits changes.
+- `SQLiteCleanupRunRepository` (`cleanup_runs`, `cleanup_run_tracks`) persists chunked exact-track previews and cursor-resumable deletion state (`deleting_vectors` -> `deleting_tracks` -> `updating_seeds` -> `completed`).

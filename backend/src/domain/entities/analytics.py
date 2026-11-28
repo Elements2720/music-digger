@@ -101,6 +101,8 @@ class ArtistSummary:
     taste_match_percent: float | None = None
     artwork_url: str | None = None
     is_liked: bool = False
+    sample_preview_url: str | None = None
+    scored_track_count: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))
@@ -137,6 +139,15 @@ class ArtistSummary:
         if not isinstance(self.is_liked, bool):
             raise TypeError("is_liked must be a bool")
         object.__setattr__(self, "is_liked", self.is_liked)
+        object.__setattr__(
+            self,
+            "sample_preview_url",
+            optional_str(self.sample_preview_url, "sample_preview_url"),
+        )
+        scored_cnt = require_int(self.scored_track_count, "scored_track_count")
+        if scored_cnt < 0:
+            raise ValueError("scored_track_count must be non-negative")
+        object.__setattr__(self, "scored_track_count", scored_cnt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +191,15 @@ class SimilarArtistMatch:
         if not isinstance(self.is_liked, bool):
             raise TypeError("is_liked must be a bool")
         object.__setattr__(self, "is_liked", self.is_liked)
+        object.__setattr__(
+            self,
+            "sample_preview_url",
+            optional_str(self.sample_preview_url, "sample_preview_url"),
+        )
+        scored_cnt = require_int(self.scored_track_count, "scored_track_count")
+        if scored_cnt < 0:
+            raise ValueError("scored_track_count must be non-negative")
+        object.__setattr__(self, "scored_track_count", scored_cnt)
 
 
 @dataclass(frozen=True, slots=True)

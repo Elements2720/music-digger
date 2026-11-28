@@ -190,15 +190,15 @@
   2. **Pre-upgrade JSON ledger migration *before* results arrive:** Before returning `list_outstanding_track_ids()`, exporting, or importing, check a persistent `colab_exports` migration flag (`cache_revisions` scope `'colab_ledger_migrated'`, NOT `COUNT(*) == 0`): import v2 `exports` and any v1/orphan manifest entries as `status='legacy_unattributed'` so pre-upgrade ZIP track IDs remain protected before results are uploaded. Corrupt JSON when active state is unverified raises `ColabProtectionUnavailableError`.
   3. **SQLite Authoritative Over JSON Mirror + Stale Replay Guard:** Commit SQLite first; write `.colab_pilot_manifests.json` afterward via atomic `os.replace`. On crash between SQLite commit and JSON write, reconcile mirror from SQLite. Never allow a stale partial archive to downgrade `'completed'` back to `'partial'`. Independent `tracks.is_embedded=1` NEVER releases Colab protection.
 
-- [ ] **Step 1: Write failing schema, migration & Colab attribution tests**
+- [x] **Step 1: Write failing schema, migration & Colab attribution tests**
   - Identical shared batch `E1=[B1, B2]` (20 tracks), `E2=[B1]` (first 10 tracks): `B1` partial result without `export_id`/`upload_bytes` MUST raise `AmbiguousExportAttributionError` leaving all 20 tracks (`E1` & `E2`) protected; attaching E1 ZIP attributes to E1 only (`E1` `'partial'`, `E2` `'active'`).
   - Unambiguous single-file import succeeds cleanly without `upload_bytes`.
   - Pre-upgrade v1 & v2 `.colab_pilot_manifests.json` migrated on connect *before* results arrive, protecting tracks immediately; attaching pre-upgrade ZIP resolves cleanly.
   - Crash after SQLite commit / before JSON mirror write keeps SQLite authoritative; stale partial replay after `'completed'` preserves `'completed'`; `1 ok + 1 error` retains protection; independent `is_embedded=1` preserves protection; `discard_export` releases; corrupt ledger raises `ColabProtectionUnavailableError`.
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement Phase B SQLite schema/triggers, `worker.py` `export_id` emission, and `ColabExportLedgerStore`**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -v`**
-- [ ] **Step 5: Commit**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement Phase B SQLite schema/triggers, `worker.py` `export_id` emission, and `ColabExportLedgerStore`**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -v`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(colab): add Phase B SQLite schema, unambiguous export attribution, and pre-upgrade ledger migration"`
 
 ---
@@ -218,13 +218,13 @@
 - **Single Outer-Boundary Acquisition:** Re-entrant `ContextVar` depth keyed by normalized lock path ensures `FetchArtistTracks` acquiring `"fetch_artist"` before calling `IndexCatalog` or `upserts` never deadlocks on itself.
 - **Covers every catalog mutation** across API & CLI (`IndexCatalog`, fetchers, crawls, local import, download track `local_path`, `/reset-embeddings`, `set_helper` planned sets, single deletes, like/unlike, blacklist edits, staging approve/dismiss, seed purge, Colab export/import/discard).
 
-- [ ] **Step 1: Write failing unit & cross-process lock + cache tests**
+- [x] **Step 1: Write failing unit & cross-process lock + cache tests**
   - Same-process re-entrancy (`FetchArtistTracks` -> nested `IndexCatalog` lock succeeds), busy lock conflict (`CatalogWriteBusyError`), dirty cleanup blocking normal ops (`DirtyCleanupRecoveryError`), and **cross-process `cache_revisions` invalidation** on `SQLiteBlacklistRepository`.
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement `CrossProcessCatalogWriteLock`, `cache_revisions` checking in `SQLiteBlacklistRepository`, and wire every API/CLI write path**
-- [ ] **Step 4: Run tests**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement `CrossProcessCatalogWriteLock`, `cache_revisions` checking in `SQLiteBlacklistRepository`, and wire every API/CLI write path**
+- [x] **Step 4: Run tests**
   Run: `cd backend && uv run pytest tests/data/test_catalog_write_lock.py tests/data/test_blacklist_repository.py tests/presentation/test_api_routes.py -v`
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   `git commit -m "feat(safety): add OS cross-process write lock and cross-process cache_revisions invalidation"`
 
 ---
@@ -252,14 +252,14 @@
 - **Colab Protection on Single Deletes Too:** `delete_track` and `delete_artist` check `IColabWorkTracker.list_outstanding_track_ids()` (and normalized-key protection on `delete_artist` when `blacklist=True`), failing safely if an outstanding Colab track is targeted unless discarded first.
 - **`execute_cleanup_run` & `retry_cleanup_run`:** single-claim transition, in-lock whole-artist drift check, LanceDB chunks before SQLite transactional cursor chunks, cursor-tracked seed/blacklist finalization with normalized-key withholding (`blocks_withheld`), full cache invalidation, retry rejecting `'previewed'`. Legacy unpreviewed `execute_bulk_cleanup` / `bulk_delete_artists` execution paths removed.
 
-- [ ] **Step 1: Write failing tests in `backend/tests/domain/test_manage_catalog.py`**
+- [x] **Step 1: Write failing tests in `backend/tests/domain/test_manage_catalog.py`**
   - Full taste truth table (`cutoff=40, min_evidence=3, include_unindexed=True`: `0` indexed matches, `1/90%` spared, `1/10%` spared, `2/None` empty taste profile spared, `3/40%` spared, `3/39.9%` matched).
   - `liked_only=True` propagated & hashed into `preview_digest`; `max_taste_percent=None` skips `get_artist_taste_scores`; empty criteria & `explicit_artists=()` rejected.
   - Choice-bound `preview_digest` rejecting flipped `blacklist` / stale digest; post-preview sibling drift (`CleanupDriftError`); `"DJ Alpha"` vs `"DJ Alpha!"` block withheld; single `delete_track` / `delete_artist` rejects outstanding Colab IDs; retry rejects `'previewed'`.
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement updated entities, interfaces & `ManageCatalog` engine**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/domain/ -v`**
-- [ ] **Step 5: Commit**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement updated entities, interfaces & `ManageCatalog` engine**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/domain/ -v`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(domain): enforce exact taste truth table, liked_only digest, Colab single-delete protection, and resumable engine"`
 
 ---
@@ -279,11 +279,11 @@
 - Create: `backend/tests/data/test_cleanup_run_repository.py`
 - Sync docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `docs/features/database-and-performance.md`, `docs/features/colab-pilot.md`.
 
-- [ ] **Step 1: Write failing repository tests** (whole-artist mixed `source`, partial unknown years/genres, `scored_track_count`, streaming IDs without `Track` objects, cross-instance `cache_revisions` invalidation on `HybridTrackRepository`, `Dig -> For You` invariance).
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement `HybridTrackRepository` updates, `SQLiteCleanupRunRepository`, and `Container` wiring**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/domain/ tests/data/ -v` + sync Phase B docs**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing repository tests** (whole-artist mixed `source`, partial unknown years/genres, `scored_track_count`, streaming IDs without `Track` objects, cross-instance `cache_revisions` invalidation on `HybridTrackRepository`, `Dig -> For You` invariance).
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement `HybridTrackRepository` updates, `SQLiteCleanupRunRepository`, and `Container` wiring**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/domain/ tests/data/ -v` + sync Phase B docs**
+- [x] **Step 5: Commit**
   `git commit -m "feat(data): implement whole-artist queries, streaming preview store, and cache revision coherence"`
 
 ---

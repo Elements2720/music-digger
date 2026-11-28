@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from container import Container
 
 from ..job_manager import JobConflictError, JobParamError
-from . import get_container, get_job_manager
+from . import acquire_catalog_write_lock, get_container, get_job_manager
 
 router = APIRouter(prefix="/api/pilot", tags=["pilot"])
 
@@ -54,25 +54,33 @@ async def pilot_export_bundle(
     electronic_only: bool = Query(False),
     allow_missing_genre: bool = Query(True),
     container: Any = Depends(get_container),
+    job_manager: Any = Depends(get_job_manager),
 ) -> Response:
     """Export one zip bundle of validated JSONL manifests for Colab."""
+    if job_manager.active:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot export Colab bundle while a background job is running",
+        )
     genres_list = (
         tuple(g.strip() for g in allowed_genres.split(",") if g.strip())
         if allowed_genres
         else ()
     )
     try:
-        result: Any = await Container.pilot_export_upload_bundle(
-            container.track_repository,
-            total_limit=total_limit,
-            batch_size=batch_size,
-            manifest_ledger_path=_manifest_ledger_path(container),
-            blacklist_repository=getattr(container, "blacklist_repository", None),
-            min_year=min_year,
-            allowed_genres=genres_list or None,
-            electronic_only=electronic_only,
-            allow_missing_genre=allow_missing_genre,
-        )
+        async with acquire_catalog_write_lock(container, "pilot_export"):
+            result: Any = await Container.pilot_export_upload_bundle(
+                container.track_repository,
+                total_limit=total_limit,
+                batch_size=batch_size,
+                manifest_ledger_path=_manifest_ledger_path(container),
+                blacklist_repository=getattr(container, "blacklist_repository", None),
+                min_year=min_year,
+                allowed_genres=genres_list or None,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+                colab_tracker=getattr(container, "colab_work_tracker", None),
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

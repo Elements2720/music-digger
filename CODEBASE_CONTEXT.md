@@ -68,8 +68,8 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 ### Repositories & Mappers (`repositories/`, `mappers/`)
 - **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)):
   - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`).
-  - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`) and 5-min TTL caches guarded by `_cache_epoch`.
-- Additional SQLite repositories: `seed_repository.py`, `set_repository.py`, `blacklist_repository.py`, `liked_artist_repository.py`, `planned_set_repository.py` (`SQLitePlannedSetRepository`).
+  - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`), whole-artist `HAVING` / family-aware genre filters (`list_artists_summary`), and 5-min TTL caches guarded by `_cache_epoch` + SQLite `cache_revisions` (`'catalog'`, `'blacklist'`).
+- Additional SQLite repositories: `seed_repository.py`, `set_repository.py`, `blacklist_repository.py`, `liked_artist_repository.py`, `planned_set_repository.py` (`SQLitePlannedSetRepository`), `staged_review_repository.py` (`SQLiteStagedReviewRepository`), `cleanup_run_repository.py` (`SQLiteCleanupRunRepository`), `write_lock.py` (`CrossProcessCatalogWriteLock`).
 - Mappers: `blacklist_mapper.py`, `seed_mapper.py`, `set_mapper.py`, `track_mapper.py`.
 
 ### Remote Providers, Downloader & LLM (`datasources/remote/`, `llm/`)
@@ -87,7 +87,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
   - `ClapAudioEmbedder` (`laion/clap-htsat-unfused` 512-dim, `torch.inference_mode()` + FP16 CUDA autocast, lazy-loaded, Auto window batching `(24..256)` + OOM cap latching + 1-window CPU fallback).
   - `SetSegmenter` & `HardwareProbe`.
 - **Colab Pilot (`backend/src/data/colab_pilot/` & `notebooks/digdeeper_colab_index_pilot.ipynb`)**:
-  - `bundle.py`, `storage_guard.py`, `worker.py` (pinned revision `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a`, `digdeeper.colab_index_result.v1`), `manifest.py`, `results_format.py`, `exporter.py`, `importer.py`, `search_verify.py`, `benchmark.py`, `disk_io.py` (`DiskWriteMonitor`), `notebook_builder.py`.
+  - `bundle.py` (includes SQLite-authoritative `ColabExportLedgerStore` with `export_id` attribution & pre-upgrade ledger migration), `storage_guard.py`, `worker.py` (pinned revision `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a`, `digdeeper.colab_index_result.v1` + `export_id`), `manifest.py`, `results_format.py`, `exporter.py`, `importer.py`, `search_verify.py`, `benchmark.py`, `disk_io.py` (`DiskWriteMonitor`), `notebook_builder.py`.
 
 ---
 

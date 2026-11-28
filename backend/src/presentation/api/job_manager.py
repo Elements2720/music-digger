@@ -226,7 +226,12 @@ class JobManager:
             if container is None:
                 raise RuntimeError("the service container is not ready yet")
             runner = getattr(self, f"_run_{job.kind.replace('-', '_')}")
-            await runner(job, container, config)
+            write_lock = getattr(container, "catalog_write_lock", None)
+            if write_lock is not None and job.kind != "analyze-set":
+                async with write_lock.acquire(f"job:{job.kind}"):
+                    await runner(job, container, config)
+            else:
+                await runner(job, container, config)
             job.status = "done"
         except asyncio.CancelledError:
             job.status = "cancelled"
@@ -779,6 +784,7 @@ class JobManager:
                 manifest_ledger_path=ledger_path,
                 storage_dir=storage_dir,
                 blacklist_repository=getattr(container, "blacklist_repository", None),
+                colab_tracker=getattr(container, "colab_work_tracker", None),
                 progress=on_progress,
                 telemetry_interval_seconds=1.0,
             )

@@ -25,7 +25,7 @@ from ..schemas import (
     planned_set_payload,
     transition_evaluation_payload,
 )
-from . import get_container
+from . import acquire_catalog_write_lock, get_container
 
 router = APIRouter(prefix="/api/set-helper", tags=["set-helper"])
 
@@ -164,7 +164,8 @@ async def create_planned_set(
         name=payload.name.strip() or "Untitled Set",
         track_ids=tuple(payload.track_ids),
     )
-    saved = await repo.save(pset)
+    async with acquire_catalog_write_lock(container, "planned_set_save"):
+        saved = await repo.save(pset)
     return planned_set_payload(saved)
 
 
@@ -219,14 +220,15 @@ async def update_planned_set(
         else existing.track_ids
     )
 
-    updated = await repo.save(
-        PlannedSet(
-            id=set_id,
-            name=new_name,
-            track_ids=new_tracks,
-            created_at=existing.created_at,
+    async with acquire_catalog_write_lock(container, "planned_set_update"):
+        updated = await repo.save(
+            PlannedSet(
+                id=set_id,
+                name=new_name,
+                track_ids=new_tracks,
+                created_at=existing.created_at,
+            )
         )
-    )
     return planned_set_payload(updated)
 
 
@@ -240,7 +242,8 @@ async def delete_planned_set(
     if not repo:
         raise HTTPException(status_code=503, detail="PlannedSetRepository unavailable")
 
-    deleted = await repo.delete(set_id)
+    async with acquire_catalog_write_lock(container, "planned_set_delete"):
+        deleted = await repo.delete(set_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Planned set {set_id} not found")
     return {"deleted": True, "id": set_id}

@@ -37,12 +37,15 @@ from data.ml.librosa_analyzer import (
 )
 from data.ml.set_segmenter import SetSegmenter
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
 from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
 from data.repositories.planned_set_repository import SQLitePlannedSetRepository
 from data.repositories.seed_repository import SQLiteSeedRepository
 from data.repositories.set_repository import HybridSetRepository
 from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
 from data.repositories.track_repository import HybridTrackRepository
+from data.repositories.write_lock import CrossProcessCatalogWriteLock
+from data.colab_pilot.bundle import ColabExportLedgerStore
 from domain.use_cases import (
     AnalyzeDJSet,
     BuildSeedList,
@@ -460,6 +463,13 @@ class Container:
         self.seed_repository = seed_repository
         staged_review_repository = SQLiteStagedReviewRepository(sqlite)
         self.staged_review_repository = staged_review_repository
+        self.colab_work_tracker = ColabExportLedgerStore(
+            sqlite, settings.storage_dir / ".colab_pilot_manifests.json"
+        )
+        self.catalog_write_lock = CrossProcessCatalogWriteLock(
+            sqlite, settings.storage_dir / "catalog.write.lock"
+        )
+        self.cleanup_run_repository = SQLiteCleanupRunRepository(sqlite)
         self.track_repository = track_repository
         self.http_client = http_client
         self.itunes_provider = itunes_provider
@@ -516,6 +526,9 @@ class Container:
             seed_repository=seed_repository,
             blacklist_repository=blacklist_repository,
             liked_artist_repository=liked_artist_repository,
+            cleanup_run_repository=self.cleanup_run_repository,
+            colab_work_tracker=self.colab_work_tracker,
+            write_lock=self.catalog_write_lock,
         )
         self.dig_similar_tracks = DigSimilarTracks(
             track_repository=track_repository,
@@ -770,6 +783,7 @@ class Container:
         allowed_genres: Any = None,
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
+        colab_tracker: Any = None,
     ) -> object:
         """Package eligible pending tracks from a repository into one Colab upload zip."""
         from data.colab_pilot.bundle import export_upload_bundle_from_repo
@@ -785,6 +799,7 @@ class Container:
             allowed_genres=allowed_genres,
             electronic_only=electronic_only,
             allow_missing_genre=allow_missing_genre,
+            colab_tracker=colab_tracker,
         )
 
     @staticmethod
@@ -801,6 +816,7 @@ class Container:
         progress: Any = None,
         telemetry_interval_seconds: float = 1.0,
         disk_monitor: Any = None,
+        colab_tracker: Any = None,
     ) -> object:
         """Validate and import a Colab results zip (or single JSON) automatically."""
         from data.colab_pilot.bundle import import_results_bundle_to_repo
@@ -817,6 +833,7 @@ class Container:
             progress=progress,
             telemetry_interval_seconds=telemetry_interval_seconds,
             disk_monitor=disk_monitor,
+            colab_tracker=colab_tracker,
         )
 
     @staticmethod

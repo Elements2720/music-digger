@@ -1718,3 +1718,219 @@ async def test_colab_export_backlog_gates_filter_year_and_genre_family(tmp_path)
         await vectors_c.close()
         await sqlite_c.close()
 
+
+async def test_colab_durable_lifecycle_ambiguity_pre_upgrade_and_discard(
+    tmp_path,
+) -> None:
+    import io
+    import json
+    import zipfile
+
+    from data.colab_pilot.bundle import (
+        ColabExportLedgerStore,
+        export_upload_bundle_from_repo,
+        import_results_bundle_to_repo,
+    )
+    from data.colab_pilot.notebook_builder import (
+        DEFAULT_NOTEBOOK_PATH,
+        extract_bundled_worker_source,
+    )
+    from data.colab_pilot.worker import DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION, load_upload_bundle
+    from domain.interfaces.repositories import (
+        AmbiguousExportAttributionError,
+        ColabProtectionUnavailableError,
+    )
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    db_path = tmp_path / "app.db"
+    lance_path = tmp_path / "lancedb"
+    ledger_path = tmp_path / ".colab_pilot_manifests.json"
+    sqlite = SQLiteClient(db_path)
+    vectors = LanceDBClient(lance_path, auto_index_on_upsert=False)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        tracker = ColabExportLedgerStore(sqlite, ledger_path)
+
+        # 20 tracks -> E1=[B1(10), B2(10)], E2=[B1(10)] (identical first batch!)
+        tracks = [
+            Track(
+                id=f"c{i:02d}",
+                title=f"Track {i}",
+                artist=f"Artist {i}",
+                genre="Melodic Techno",
+                release_year=2023,
+                preview_url=f"https://example.com/{i}.m4a",
+                source="itunes",
+            )
+            for i in range(1, 21)
+        ]
+        await repo.upsert_many(tracks)
+
+        e1 = await export_upload_bundle_from_repo(
+            repo,
+            total_limit=20,
+            batch_size=10,
+            manifest_ledger_path=ledger_path,
+            colab_tracker=tracker,
+        )
+        e2 = await export_upload_bundle_from_repo(
+            repo,
+            total_limit=10,
+            batch_size=10,
+            manifest_ledger_path=ledger_path,
+            colab_tracker=tracker,
+        )
+        assert e1.batch_shas[0] == e2.batch_shas[0]
+
+        from data.colab_pilot.results_format import (
+            EXPECTED_DTYPE,
+            EXPECTED_EMBEDDING_DIMENSION,
+            EXPECTED_MODEL_ID,
+            EXPECTED_MODEL_REVISION,
+            EXPECTED_PREPROCESSING,
+            RESULT_FORMAT_VERSION,
+        )
+
+        # Build an untagged (legacy style, no export_id) result ZIP for B1 (9 ok + 1 error)
+        b1_sha = e1.batch_shas[0]
+        unit_val = 1.0 / (512 ** 0.5)
+        fake_vec = [unit_val] * 512
+        b1_outcomes = [
+            {
+                "track_id": f"c{i:02d}",
+                "status": "ok" if i <= 9 else "error",
+                "bpm": 130.0 if i <= 9 else None,
+                "key": "8A" if i <= 9 else None,
+                "embedding": fake_vec if i <= 9 else None,
+                "error": None if i <= 9 else "remote_timeout",
+            }
+            for i in range(1, 11)
+        ]
+        b1_payload = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "manifest_sha256": b1_sha,
+            "manifest_track_count": 10,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"counts": {"succeeded": 9, "failed": 1, "skipped": 0}},
+            "outcomes": b1_outcomes,
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(b1_payload))
+        untagged_b1_zip = buf.getvalue()
+
+        # 1. Ambiguous untagged B1 must fail WITHOUT releasing E2 or E1!
+        with pytest.raises(AmbiguousExportAttributionError):
+            await import_results_bundle_to_repo(
+                repo,
+                untagged_b1_zip,
+                manifest_ledger_path=ledger_path,
+                colab_tracker=tracker,
+            )
+        outstanding = await tracker.list_outstanding_track_ids()
+        assert len(outstanding) == 20
+
+        # 2. Supplying E1 original ZIP attributes strictly to E1 (still partial due to B2 + 1 error)
+        await import_results_bundle_to_repo(
+            repo,
+            untagged_b1_zip,
+            upload_bytes=e1.zip_bytes,
+            manifest_ledger_path=ledger_path,
+            colab_tracker=tracker,
+        )
+        exports_by_id = {x.export_id: x for x in await tracker.list_exports()}
+        assert exports_by_id[e1.export_id].status == "partial"
+        assert exports_by_id[e2.export_id].status == "active"
+
+        # Independent local embedding on c10 does NOT clear E1 protection
+        await repo.upsert_many(
+            [
+                Track(
+                    id="c10",
+                    title="Track 10",
+                    artist="Artist 10",
+                    genre="Melodic Techno",
+                    release_year=2023,
+                    preview_url="https://example.com/10.m4a",
+                    source="itunes",
+                    embedding=EmbeddingVector(tuple(fake_vec)),
+                )
+            ]
+        )
+        assert "c10" in await tracker.list_outstanding_track_ids()
+
+        # Discard E1 explicitly -> releases B2-only tracks, while c01..c10 stay protected by active E2!
+        await tracker.discard_export(e1.export_id)
+        outstanding_after_e1_discard = await tracker.list_outstanding_track_ids()
+        assert "c15" not in outstanding_after_e1_discard
+        assert "c01" in outstanding_after_e1_discard
+
+        # 3. Closed (discarded) E1 vs Active E2 sharing B1: untagged B1 STILL refuses to release E2!
+        with pytest.raises(AmbiguousExportAttributionError):
+            await import_results_bundle_to_repo(
+                repo,
+                untagged_b1_zip,
+                manifest_ledger_path=ledger_path,
+                colab_tracker=tracker,
+            )
+        assert "c01" in await tracker.list_outstanding_track_ids()
+
+        # Supplying E2 upload ZIP with all-ok outcomes completes E2 cleanly
+        all_ok_b1 = {
+            **b1_payload,
+            "outcomes": [{**o, "status": "ok", "error": None, "bpm": 130.0, "key": "8A", "embedding": fake_vec} for o in b1_outcomes],
+        }
+        buf2 = io.BytesIO()
+        with zipfile.ZipFile(buf2, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(all_ok_b1))
+        await import_results_bundle_to_repo(
+            repo,
+            buf2.getvalue(),
+            upload_bytes=e2.zip_bytes,
+            manifest_ledger_path=ledger_path,
+            colab_tracker=tracker,
+        )
+        assert await tracker.list_outstanding_track_ids() == frozenset()
+
+        # Stale partial replay after completed MUST NOT downgrade 'completed' back to 'partial'
+        await import_results_bundle_to_repo(
+            repo,
+            untagged_b1_zip,
+            upload_bytes=e2.zip_bytes,
+            manifest_ledger_path=ledger_path,
+            colab_tracker=tracker,
+        )
+        assert {x.export_id: x.status for x in await tracker.list_exports()}[e2.export_id] == "completed"
+
+        # 4. Pre-upgrade JSON ledger protects tracks BEFORE results arrive (on pre-upgrade DB); corrupt JSON fails closed
+        legacy_db = SQLiteClient(tmp_path / "legacy_upgrade.db")
+        await legacy_db.connect()
+        try:
+            legacy_ledger = tmp_path / "legacy_ledger.json"
+            legacy_ledger.write_text(json.dumps({"legacy_sha_1": ["c18", "c19"]}), encoding="utf-8")
+            legacy_tracker = ColabExportLedgerStore(legacy_db, legacy_ledger)
+            assert {"c18", "c19"}.issubset(await legacy_tracker.list_outstanding_track_ids())
+        finally:
+            await legacy_db.close()
+
+        corrupt_ledger = tmp_path / "corrupt_ledger.json"
+        corrupt_ledger.write_text("{not valid json", encoding="utf-8")
+        corrupt_tracker = ColabExportLedgerStore(sqlite, corrupt_ledger)
+        with pytest.raises(ColabProtectionUnavailableError):
+            await corrupt_tracker.list_outstanding_track_ids()
+
+        # 5. Regenerated notebook matches worker.py cleanly
+        nb = json.loads(DEFAULT_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+        assert "export_id" in extract_bundled_worker_source(nb)
+    finally:
+        await vectors.close()
+        await sqlite.close()
+

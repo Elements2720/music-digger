@@ -1263,12 +1263,13 @@ async def test_taste_sort_preserves_order_applies_min_year_and_populates_sample(
     assert names.index("Top Taste") < names.index("Many Tracks")
 
     top = summaries[names.index("Top Taste")]
-    assert top.track_count == 2
+    assert top.track_count == 3
     assert top.artwork_url == "https://art.test/top.jpg"
     # Sample track ID and title MUST come from the same row (never MIN(id) paired with MIN(title)).
     assert (top.sample_track_id, top.sample_track_title) in {
         ("itunes:f_a", "Zebra Title"),
         ("itunes:f_b", "Alpha Title"),
+        ("itunes:f_old", "Old Track"),
     }
 
 
@@ -2435,6 +2436,104 @@ async def test_repair_apply_preserves_concurrent_reindex_values_and_reports_actu
     )
     assert t4 is not None
     assert (t4["is_embedded"], t4["bpm"], t4["camelot_key"]) == (1, 125.0, "6A")
+
+
+@pytest.mark.asyncio
+async def test_list_artists_summary_whole_artist_having_and_helpers(
+    repository: HybridTrackRepository,
+) -> None:
+    t1 = Track(
+        id="t1",
+        title="Club Cut",
+        artist="Hybrid Artist",
+        genre="Techno",
+        source="itunes",
+        release_year=2021,
+        preview_url="https://example.com/t1.m4a",
+        embedding=_embedding(0.2),
+    )
+    t2 = Track(
+        id="t2",
+        title="Local Cut",
+        artist="Hybrid Artist",
+        genre="Melodic Techno",
+        source="local",
+        local_path="C:/music/t2.mp3",
+        release_year=2022,
+        embedding=_embedding(0.21),
+    )
+    t3 = Track(
+        id="t3",
+        title="Yearless",
+        artist="Unknown Year Artist",
+        genre="Pop",
+        source="itunes",
+        release_year=None,
+    )
+    await repository.upsert_many([t1, t2, t3])
+
+    # Source HAVING: selecting source='local' returns Hybrid Artist with FULL track_count=2
+    summaries, total = await repository.list_artists_summary(source="local")
+    assert total == 1
+    assert len(summaries) == 1
+    assert summaries[0].artist == "Hybrid Artist"
+    assert summaries[0].track_count == 2
+    assert summaries[0].sample_preview_url == "https://example.com/t1.m4a"
+
+    # Family-aware genre_mode='only' for Techno includes Techno + Melodic Techno
+    only_techno, _ = await repository.list_artists_summary(
+        genres=("Techno",), genre_mode="only"
+    )
+    assert [s.artist for s in only_techno] == ["Hybrid Artist"]
+
+    # Conservative unknown year: max_year=2020 with include_unknown_year=False excludes Yearless
+    no_unk, _ = await repository.list_artists_summary(
+        max_year=2020, include_unknown_year=False
+    )
+    assert no_unk == ()
+    with_unk, _ = await repository.list_artists_summary(
+        max_year=2020, include_unknown_year=True
+    )
+    assert [s.artist for s in with_unk] == ["Unknown Year Artist"]
+
+    refs = await repository.list_cleanup_track_refs_page(["Hybrid Artist"], limit=10, offset=0)
+    assert [r.track_id for r in refs] == ["t1", "t2"]
+    counts = await repository.count_tracks_by_normalized_keys(["hybrid artist", "missing"])
+    assert counts == {"hybrid artist": 2, "missing": 0}
+
+
+@pytest.mark.asyncio
+async def test_cross_instance_catalog_cache_revisions_sync(tmp_path) -> None:
+    sqlite_a = SQLiteClient(tmp_path / "shared.db")
+    sqlite_b = SQLiteClient(tmp_path / "shared.db")
+    vectors_a = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    vectors_b = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite_a.connect()
+    await sqlite_b.connect()
+    await vectors_a.connect()
+    await vectors_b.connect()
+    try:
+        repo_a = HybridTrackRepository(sqlite_a, vectors_a)
+        repo_b = HybridTrackRepository(sqlite_b, vectors_b)
+
+        await repo_a.upsert_many(
+            [Track(id="t1", title="One", artist="Alpha", genre="Techno")]
+        )
+        genres_1 = await repo_b.get_top_genres()
+        assert [g.genre for g in genres_1] == ["Techno"]
+
+        # Repo A writes a new track -> bumps cache_revisions('catalog')
+        await repo_a.upsert_many(
+            [Track(id="t2", title="Two", artist="Beta", genre="House")]
+        )
+        # Repo B must see House without manual invalidation
+        genres_2 = await repo_b.get_top_genres()
+        assert {g.genre for g in genres_2} == {"Techno", "House"}
+    finally:
+        await vectors_a.close()
+        await vectors_b.close()
+        await sqlite_a.close()
+        await sqlite_b.close()
 
 
 

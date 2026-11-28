@@ -1413,10 +1413,10 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
     val_release = threading.Event()
     orig_prepare = bundle_mod._prepare_and_validate_bundle_sync
 
-    def blocked_prepare(raw_b, up_b, ledger_p):
+    def blocked_prepare(raw_b, up_b, ledger_p, **kwargs):
         val_entered.set()
         val_release.wait(timeout=5.0)
-        return orig_prepare(raw_b, up_b, ledger_p)
+        return orig_prepare(raw_b, up_b, ledger_p, **kwargs)
 
     monkeypatch.setattr(bundle_mod, "_prepare_and_validate_bundle_sync", blocked_prepare)
     async with httpx.AsyncClient(

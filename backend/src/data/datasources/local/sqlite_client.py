@@ -209,6 +209,130 @@ CREATE INDEX IF NOT EXISTS idx_staged_review_reason
 CREATE INDEX IF NOT EXISTS idx_staged_review_artist
     ON staged_review_tracks(artist);
 
+CREATE TABLE IF NOT EXISTS colab_exports (
+    export_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+        CHECK (status IN ('active', 'partial', 'completed', 'discarded', 'legacy_unattributed')),
+    total_selected INTEGER NOT NULL,
+    upload_bytes INTEGER NOT NULL DEFAULT 0,
+    batch_shas_json TEXT NOT NULL,
+    source_format TEXT NOT NULL DEFAULT 'v2_zip',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS colab_export_batches (
+    export_id TEXT NOT NULL REFERENCES colab_exports(export_id) ON DELETE CASCADE,
+    batch_index INTEGER NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    track_count INTEGER NOT NULL,
+    PRIMARY KEY (export_id, manifest_sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_colab_export_batches_sha
+    ON colab_export_batches(manifest_sha256);
+
+CREATE TABLE IF NOT EXISTS colab_export_tracks (
+    export_id TEXT NOT NULL REFERENCES colab_exports(export_id) ON DELETE CASCADE,
+    manifest_sha256 TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (export_id, track_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_colab_export_tracks_track_id
+    ON colab_export_tracks(track_id);
+
+CREATE TABLE IF NOT EXISTS cleanup_runs (
+    run_id TEXT PRIMARY KEY,
+    preview_digest TEXT NOT NULL,
+    criteria_json TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('previewed', 'running', 'failed', 'completed')),
+    phase TEXT NOT NULL
+        CHECK (phase IN ('previewed', 'deleting_vectors', 'deleting_tracks', 'updating_seeds', 'completed')),
+    blacklist_artists INTEGER NOT NULL DEFAULT 1,
+    reason TEXT,
+    total_tracks INTEGER NOT NULL,
+    total_artists INTEGER NOT NULL,
+    vector_cursor INTEGER NOT NULL DEFAULT 0,
+    track_cursor INTEGER NOT NULL DEFAULT 0,
+    seed_cursor INTEGER NOT NULL DEFAULT 0,
+    tracks_deleted_count INTEGER NOT NULL DEFAULT 0,
+    artists_deleted_count INTEGER NOT NULL DEFAULT 0,
+    artists_blacklisted_count INTEGER NOT NULL DEFAULT 0,
+    blocks_withheld_count INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cleanup_run_tracks (
+    run_id TEXT NOT NULL REFERENCES cleanup_runs(run_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    track_id TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    is_embedded INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cleanup_run_tracks_run_artist
+    ON cleanup_run_tracks(run_id, artist);
+
+CREATE TABLE IF NOT EXISTS catalog_write_locks (
+    lock_name TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    heartbeat_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cache_revisions (
+    scope TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_blacklist_rev_ins AFTER INSERT ON blacklist
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('blacklist', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_blacklist_rev_upd AFTER UPDATE ON blacklist
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('blacklist', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_blacklist_rev_del AFTER DELETE ON blacklist
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('blacklist', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_ins AFTER INSERT ON liked_artists
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_del AFTER DELETE ON liked_artists
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_planned_sets_rev_ins AFTER INSERT ON planned_set_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('planned_sets', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_planned_sets_rev_del AFTER DELETE ON planned_set_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('planned_sets', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
 """
 
 

@@ -38,16 +38,40 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
         self._lock = asyncio.Lock()
         self._blocked_artists: set[str] | None = None
         self._blocked_tracks: set[str] | None = None
+        self._cached_revision: int | None = None
 
-    def _invalidate_cache(self) -> None:
+    def invalidate_cache(self) -> None:
         self._blocked_artists = None
         self._blocked_tracks = None
+        self._cached_revision = None
+
+    def _invalidate_cache(self) -> None:
+        self.invalidate_cache()
+
+    async def _current_db_revision(self) -> int:
+        try:
+            row = await self._sqlite.fetchone(
+                "SELECT revision FROM cache_revisions WHERE scope = 'blacklist'"
+            )
+            return int(row["revision"]) if row is not None else 0
+        except Exception:
+            return 0
 
     async def _load_cache_if_needed(self) -> None:
-        if self._blocked_artists is not None and self._blocked_tracks is not None:
+        db_rev = await self._current_db_revision()
+        if (
+            self._blocked_artists is not None
+            and self._blocked_tracks is not None
+            and self._cached_revision == db_rev
+        ):
             return
         async with self._lock:
-            if self._blocked_artists is not None and self._blocked_tracks is not None:
+            db_rev = await self._current_db_revision()
+            if (
+                self._blocked_artists is not None
+                and self._blocked_tracks is not None
+                and self._cached_revision == db_rev
+            ):
                 return
             rows = await self._sqlite.fetchall(
                 "SELECT kind, normalized_key FROM blacklist"
@@ -61,6 +85,7 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
                     tracks.add(r["normalized_key"])
             self._blocked_artists = artists
             self._blocked_tracks = tracks
+            self._cached_revision = db_rev
 
     async def add(self, entry: BlacklistEntry) -> BlacklistEntry:
         """Insert or update a blacklist entry and return the persisted entry."""

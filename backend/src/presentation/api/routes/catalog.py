@@ -43,7 +43,7 @@ from ..schemas import (
     similar_artist_payload,
     track_payload,
 )
-from . import get_container
+from . import acquire_catalog_write_lock, get_container
 
 router = APIRouter(prefix="/api", tags=["catalog"])
 LOGGER = logging.getLogger(__name__)
@@ -256,7 +256,8 @@ async def reset_embeddings(
         raise HTTPException(
             status_code=400, detail='send {"confirm": true} to drop embeddings'
         )
-    cleared = await container.track_repository.reset_embeddings()
+    async with acquire_catalog_write_lock(container, "reset_embeddings"):
+        cleared = await container.track_repository.reset_embeddings()
     return {"cleared": cleared}
 
 
@@ -307,7 +308,10 @@ async def download_track(
 ) -> dict[str, Any]:
     """Download single track audio and persist local_path."""
     try:
-        await container.download_tracks.download_one(track_id, force=force)
+        async with acquire_catalog_write_lock(container, "download_track"):
+            await container.download_tracks.download_one(track_id, force=force)
+    except HTTPException:
+        raise
     except ValueError as exc:
         LOGGER.warning("Track not found for download: %s", track_id)
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -610,9 +614,10 @@ async def delete_track(
 
     Never deletes user audio files on disk (only DB rows).
     """
-    result = await container.manage_catalog.delete_track(
-        track_id, blacklist=blacklist, reason=reason
-    )
+    async with acquire_catalog_write_lock(container, "delete_track"):
+        result = await container.manage_catalog.delete_track(
+            track_id, blacklist=blacklist, reason=reason
+        )
     return {
         "success": result.deleted,
         "track_id": track_id,
@@ -754,18 +759,19 @@ async def add_blacklist(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Add an artist or track to the blacklist."""
-    if payload.kind == "track":
-        if not payload.track_title:
-            raise HTTPException(
-                status_code=400, detail="track_title is required when kind='track'"
+    async with acquire_catalog_write_lock(container, "blacklist_add"):
+        if payload.kind == "track":
+            if not payload.track_title:
+                raise HTTPException(
+                    status_code=400, detail="track_title is required when kind='track'"
+                )
+            entry = await container.manage_catalog.add_blacklist_track(
+                payload.name, payload.track_title, reason=payload.reason
             )
-        entry = await container.manage_catalog.add_blacklist_track(
-            payload.name, payload.track_title, reason=payload.reason
-        )
-    else:
-        entry = await container.manage_catalog.add_blacklist_artist(
-            payload.name, reason=payload.reason
-        )
+        else:
+            entry = await container.manage_catalog.add_blacklist_artist(
+                payload.name, reason=payload.reason
+            )
     return blacklist_entry_payload(entry)
 
 
@@ -775,7 +781,8 @@ async def remove_blacklist(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Remove an entry from the blacklist by ID."""
-    removed = await container.manage_catalog.remove_blacklist_entry(entry_id)
+    async with acquire_catalog_write_lock(container, "blacklist_remove"):
+        removed = await container.manage_catalog.remove_blacklist_entry(entry_id)
     if not removed:
         raise HTTPException(
             status_code=404, detail=f"Blacklist entry {entry_id} not found"
@@ -826,12 +833,13 @@ async def purge_seeds(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Purge seeds matching criteria (e.g. failed or pending from a source)."""
-    purged = await container.seed_repository.purge_seeds(
-        status=payload.status,
-        source=payload.source,
-        category=payload.category,
-        exclude_sources=payload.exclude_sources,
-    )
+    async with acquire_catalog_write_lock(container, "seeds_purge"):
+        purged = await container.seed_repository.purge_seeds(
+            status=payload.status,
+            source=payload.source,
+            category=payload.category,
+            exclude_sources=payload.exclude_sources,
+        )
     return {"purged": purged}
 
 
@@ -841,7 +849,8 @@ async def purge_malformed_seeds(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Purge only malformed bracketed seed names (never aliases /purge)."""
-    purged = await container.seed_repository.purge_malformed_seeds(status=status)
+    async with acquire_catalog_write_lock(container, "seeds_purge_malformed"):
+        purged = await container.seed_repository.purge_malformed_seeds(status=status)
     return {"purged": purged}
 
 
