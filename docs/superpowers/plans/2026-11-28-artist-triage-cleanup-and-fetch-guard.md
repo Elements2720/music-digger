@@ -315,9 +315,9 @@
    - `CrawlITunesSeeds` (`itunes-crawl`) broad `"Dance"` / unknown tag writes ONLY to `staged_review_tracks` (0 `tracks`, 0 `seed_artists`, 0 audio fetches even across follow-up `FetchCatalogMetadata`); `"Earth, Wind & Fire"` preserved through `JobManager`; idempotent staging approve skips rows blacklisted by another process.
    - **`100,000`-track disposable catalog (`~10,000` artists):** measures `tracemalloc` peak heap during streaming `prepare_cleanup_preview` and `execute_cleanup_run` -> asserts **peak allocation `< 64 MiB`** each and bounded wall-clock completion.
 
-- [ ] **Step 1: Write `backend/tests/data/test_cleanup_disposable_proof.py`**
-- [ ] **Step 2: Run `cd backend && uv run pytest tests/data/test_cleanup_disposable_proof.py -v` and verify 100% PASS (HARD GATE)**
-- [ ] **Step 3: Commit**
+- [x] **Step 1: Write `backend/tests/data/test_cleanup_disposable_proof.py`**
+- [x] **Step 2: Run `cd backend && uv run pytest tests/data/test_cleanup_disposable_proof.py -v` and verify 100% PASS (HARD GATE)**
+- [x] **Step 3: Commit**
   `git commit -m "test(proof): prove two-process locking, cache sync, Colab ambiguity/upgrade, truth table, and 100k streaming RAM"`
 
 ---
