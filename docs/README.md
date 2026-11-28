@@ -28,6 +28,8 @@ Read in this order to pick up work cleanly without grepping blindly:
 
 ## Feature & Spec Status Matrix
 
+**Artist triage:** [Latest reviewer disposition](superpowers/reviews/2026-11-28-artist-triage-approval-check.md#amended-documents-phase-a-recommendation) recommends Phase A with the Library fetch check, pending the user's approval. The feature is not live.
+
 | Initiative / Spec | Status | Code Reality Summary |
 |---|---|---|
 | Clean Architecture + Pure Domain AST Enforcement | **Implemented** | `backend/src/domain/` uses stdlib only; verified by `tests/domain/test_domain_purity.py`. |
@@ -46,6 +48,8 @@ Agents MUST inspect this list (alongside `git status -s` and baseline checks) un
 - **Artist-triage approval pending**: See the [current audit](superpowers/reviews/2026-11-28-artist-triage-approval-check.md) before implementation. Amend taste/selection semantics, fetch precedence and trust, ambiguous/legacy Colab membership, cross-process exclusion/cache visibility, and the selection-preview URL for mixed client/server versions. Keep the feature pending until the disposable proofs pass.
 - **Missing `ruff` Dev Dependency & Existing Lint Errors**: [pyproject.toml](file:///g:/AI/Projects/muisc-digger/backend/pyproject.toml) configures `[tool.ruff.lint.flake8-bugbear]`, yet `ruff` is omitted from `[dependency-groups] dev` and unavailable via `uv run ruff`. Under Gate 3 (`AGENTS.md`), adding `ruff` / changing dependencies and editing Python sources (`container.py` + tests) require a Spec + Plan: `uvx ruff check --isolated backend/src backend/tests` currently fails with **16 `F821` undefined `Any` errors** (`backend/src/container.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/presentation/test_api_routes.py`), and `uvx ruff check --config backend/pyproject.toml backend/src backend/tests` reports **156 errors** across active rules.
 - **Unarchived Live-DB/Hardware Benchmark Steps & Remote/Stash Residuals**: Implemented code tasks in Phase 1 ([phase1 plan](file:///g:/AI/Projects/muisc-digger/docs/superpowers/plans/2026-11-27-phase1-db-ui-performance.md) Tasks 1–7) and Phase 2 ([phase2 plan](file:///g:/AI/Projects/muisc-digger/docs/superpowers/plans/2026-11-27-phase2-streaming-index-pipeline.md) Tasks 1–5, Task 6 Steps 1/2/4) are checked off; only manual live-`storage/` / hardware benchmark runs remain unchecked (Phase 1 Task 8 and Phase 2 Task 6 Step 3 — `%TEMP%\digdeeper_bench\` snapshots exist from `2026-11-27`, without archived repo metrics). Local branch `ML-REFACTOR` was removed; `origin/ML-REFACTOR` and `stash@{0}` (`On ML-REFACTOR: local-wip-before-ml-refactor`) remain untouched.
+
+- **Phase B verification item:** Before accepting Colab lifecycle changes, test replay of an untagged legacy batch shared by a closed export and an active one, including original-ZIP recovery from Pipeline; see the [approval check](superpowers/reviews/2026-11-28-artist-triage-approval-check.md#amended-documents-phase-a-recommendation).
 
 ## Mandatory Workflow & Documentation Maintenance Protocol
 
