@@ -429,7 +429,8 @@ export type JobKind =
   | "seed-itunes"
   | "import-local"
   | "fetch-artist"
-  | "download-tracks";
+  | "download-tracks"
+  | "import-colab";
 
 export interface JobSnapshot {
   kind: string;
@@ -500,6 +501,7 @@ export interface PilotImportResponse {
   imported: number;
   failed: number;
   skipped_time_limit: number;
+  skipped_locally?: number;
   duplicates_skipped: number;
   export_total: number | null;
   export_remaining: number | null;

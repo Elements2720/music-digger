@@ -1193,3 +1193,235 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         bad_job = await _wait_for_job_done(client)
         assert bad_job["status"] == "error"
 
+
+async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import io
+    import json
+    import math
+    import threading
+    import zipfile
+
+    from data.colab_pilot import bundle as bundle_mod
+    from data.colab_pilot.results_format import (
+        EXPECTED_MODEL_ID,
+        EXPECTED_MODEL_REVISION,
+        EXPECTED_PREPROCESSING,
+        RESULT_FORMAT_VERSION,
+    )
+    from domain.entities.track import BlacklistEntry
+
+    unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+
+    def _build_results_zip(sha: str, track_ids: list[str], *, fail_last: bool = False) -> bytes:
+        outcomes = []
+        for idx, tid in enumerate(track_ids):
+            if fail_last and idx == len(track_ids) - 1:
+                outcomes.append({"track_id": tid, "status": "error", "error": "404"})
+            else:
+                outcomes.append(
+                    {
+                        "track_id": tid,
+                        "status": "ok",
+                        "bpm": 128.0,
+                        "camelot_key": "8A",
+                        "embedding": unit_vec,
+                    }
+                )
+        payload = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "created_at_utc": "2026-11-28T00:00:00Z",
+            "manifest_sha256": sha,
+            "manifest_track_count": len(track_ids),
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": 512,
+                "dtype": "float16",
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"provider": "colab", "counts": {"requested": len(track_ids)}},
+            "outcomes": outcomes,
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results_index.json", json.dumps({"upload_bundle_bytes": 100}))
+            zf.writestr("batch_001_results.json", json.dumps(payload))
+        return buf.getvalue()
+
+    async def _wait_for_job_done(c: httpx.AsyncClient, *, timeout: float = 5.0) -> dict[str, Any]:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            cur = (await c.get("/api/jobs/current")).json()
+            j = cur["job"]
+            if j is not None and not cur["active"] and j["status"] != "running":
+                return j
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError(f"Timed out waiting for job: {cur}")
+            await asyncio.sleep(0.02)
+
+    # 1. Fast batch 1 commit + stalled batch 2 -> /api/jobs/current immediately reflects 16/34.
+    tracks34 = [
+        make_track(
+            f"itunes:t{i}",
+            artist="Blocked Artist" if i == 0 else f"Artist {i}",
+            embedding=None,
+            preview_url=f"https://audio-ssl.itunes.apple.com/t{i}.m4a",
+        )
+        for i in range(34)
+    ]
+    c_stall = make_container(tracks=tracks34)
+    c_stall.settings = type("S", (), {"storage_dir": tmp_path / "s1"})()
+    c_stall.settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    orig_upsert = c_stall.track_repository.upsert_many
+    batch_call = [0]
+    batch2_entered = asyncio.Event()
+    batch2_release = asyncio.Event()
+
+    async def fast_then_stall(tracks):
+        batch_call[0] += 1
+        if batch_call[0] == 1:
+            return await orig_upsert(tracks)
+        if batch_call[0] == 2:
+            batch2_entered.set()
+            await batch2_release.wait()
+            raise RuntimeError("paused batch failed")
+        return await orig_upsert(tracks)
+
+    c_stall.track_repository.upsert_many = fast_then_stall  # type: ignore[method-assign]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(container=c_stall)),
+        base_url="http://test",
+    ) as client_s:
+        exp_s = await client_s.post("/api/pilot/export")
+        with zipfile.ZipFile(io.BytesIO(exp_s.content), "r") as zf:
+            sha_s = json.loads(zf.read("batches_index.json").decode("utf-8"))["batches"][0]["manifest_sha256"]
+        res_s = _build_results_zip(sha_s, [f"itunes:t{i}" for i in range(34)])
+        start_s = await client_s.post("/api/pilot/import", content=res_s)
+        assert start_s.status_code == 202
+        await asyncio.wait_for(batch2_entered.wait(), timeout=2.0)
+
+        mid = (await client_s.get("/api/jobs/current")).json()
+        assert mid["active"] is True
+        assert mid["job"]["processed"] == 16
+        assert mid["job"]["total"] == 34
+
+        batch2_release.set()
+        err_job = await _wait_for_job_done(client_s)
+        assert err_job["status"] == "error"
+        assert err_job["processed"] == 16
+        assert err_job["total"] == 34
+
+    # 2. Blocked artist + already-indexed-with-failure messaging via routes.
+    c_blk = make_container(tracks=tracks34)
+    c_blk.settings = type("S", (), {"storage_dir": tmp_path / "s2"})()
+    c_blk.settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(container=c_blk)),
+        base_url="http://test",
+    ) as client_b:
+        exp_b = await client_b.post("/api/pilot/export")
+        with zipfile.ZipFile(io.BytesIO(exp_b.content), "r") as zf:
+            sha_b = json.loads(zf.read("batches_index.json").decode("utf-8"))["batches"][0]["manifest_sha256"]
+        from domain._validation import normalize_artist_key
+
+        await c_blk.blacklist_repository.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key=normalize_artist_key("Blocked Artist"),
+                display_name="Blocked Artist",
+                artist_name="Blocked Artist",
+            )
+        )
+        res_b = _build_results_zip(sha_b, [f"itunes:t{i}" for i in range(34)])
+        start_b = await client_b.post("/api/pilot/import", content=res_b)
+        assert start_b.status_code == 202
+        done_b = await _wait_for_job_done(client_b)
+        assert done_b["status"] == "done"
+        assert done_b["processed"] == 33
+        assert done_b["total"] == 33
+        assert done_b["result"]["imported"] == 33
+        assert done_b["result"]["skipped_locally"] == 1
+        assert done_b["message"] == "33 / 33 saved · 1 skipped locally"
+
+        # 33 already embedded + 1 remote failure (simulate 3 tracks: 2 dup + 1 fail)
+        tracks3 = [
+            make_track(f"itunes:d{i}", embedding=None, preview_url=f"https://audio-ssl.itunes.apple.com/d{i}.m4a")
+            for i in range(3)
+        ]
+        c_dup = make_container(tracks=tracks3)
+        c_dup.settings = type("S", (), {"storage_dir": tmp_path / "s3"})()
+        c_dup.settings.storage_dir.mkdir(parents=True, exist_ok=True)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(container=c_dup)),
+            base_url="http://test",
+        ) as client_d:
+            exp_d = await client_d.post("/api/pilot/export")
+            with zipfile.ZipFile(io.BytesIO(exp_d.content), "r") as zf:
+                sha_d = json.loads(zf.read("batches_index.json").decode("utf-8"))["batches"][0]["manifest_sha256"]
+            res_d = _build_results_zip(sha_d, [f"itunes:d{i}" for i in range(3)], fail_last=True)
+            assert (await client_d.post("/api/pilot/import", content=res_d)).status_code == 202
+            first_d = await _wait_for_job_done(client_d)
+            assert first_d["result"]["imported"] == 2
+            assert first_d["result"]["failed"] == 1
+
+            upserts = [0]
+            orig_d = c_dup.track_repository.upsert_many
+
+            async def count_d(items):
+                upserts[0] += 1
+                return await orig_d(items)
+
+            c_dup.track_repository.upsert_many = count_d  # type: ignore[method-assign]
+            assert (await client_d.post("/api/pilot/import", content=res_d)).status_code == 202
+            second_d = await _wait_for_job_done(client_d)
+            assert upserts[0] == 0
+            assert second_d["result"]["already_indexed_only"] is True
+            assert second_d["message"] == "All successful tracks were already indexed · 1 failed"
+
+    # 3. Cancelling during to_thread validation keeps job slot occupied (HTTP 409) until worker exits.
+    c_val = make_container(tracks=tracks34[:1])
+    c_val.settings = type("S", (), {"storage_dir": tmp_path / "s4"})()
+    c_val.settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    val_entered = threading.Event()
+    val_release = threading.Event()
+    orig_prepare = bundle_mod._prepare_and_validate_bundle_sync
+
+    def blocked_prepare(raw_b, up_b, ledger_p):
+        val_entered.set()
+        val_release.wait(timeout=5.0)
+        return orig_prepare(raw_b, up_b, ledger_p)
+
+    monkeypatch.setattr(bundle_mod, "_prepare_and_validate_bundle_sync", blocked_prepare)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(container=c_val)),
+        base_url="http://test",
+    ) as client_v:
+        start_v = await client_v.post("/api/pilot/import", content=b"placeholder")
+        assert start_v.status_code == 202
+        while not val_entered.is_set():
+            await asyncio.sleep(0.01)
+
+        cancel_task = asyncio.create_task(client_v.post("/api/jobs/cancel"))
+        await asyncio.sleep(0.05)
+
+        cur_v = (await client_v.get("/api/jobs/current")).json()
+        assert cur_v["active"] is True
+        conflict_imp = await client_v.post("/api/pilot/import", content=b"placeholder")
+        assert conflict_imp.status_code == 409
+        conflict_idx = await client_v.post("/api/jobs", json={"kind": "index", "params": {"limit": 1}})
+        assert conflict_idx.status_code == 409
+
+        val_release.set()
+        cancel_res = await cancel_task
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["cancelled"] is True
+        after_v = (await client_v.get("/api/jobs/current")).json()
+        assert after_v["active"] is False
+        assert after_v["job"]["status"] == "cancelled"
+        assert await c_val.track_repository.count_embedded() == 0
+
+

@@ -9,6 +9,11 @@ import {
   buildJobParams,
   defaultValuesForSpec,
 } from "./pipelineParams";
+import {
+  type PilotAttemptRecord,
+  derivePilotProgressDisplay,
+  derivePilotRecoveryUiState,
+} from "./pilotImportState";
 
 function memoryLabel(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -72,11 +77,26 @@ export function PipelineView() {
   const [pilotBusy, setPilotBusy] = useState<"export" | "import" | null>(null);
   const [pilotError, setPilotError] = useState<string | null>(null);
   const [pilotExportMsg, setPilotExportMsg] = useState<string | null>(null);
-  const [pilotLastResultsFile, setPilotLastResultsFile] = useState<File | null>(null);
-  const [pilotPendingResults, setPilotPendingResults] = useState<File | null>(null);
+  const [pilotAttempt, setPilotAttempt] = useState<PilotAttemptRecord | null>(null);
+  const [dismissedRecoveryKey, setDismissedRecoveryKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const reselectResultsInputRef = useRef<HTMLInputElement | null>(null);
   const verifyUploadInputRef = useRef<HTMLInputElement | null>(null);
   const lastFinishedPilotKeyRef = useRef<string | null>(null);
+
+  const {
+    pilotWriteInFlight,
+    pilotRecoveryKey,
+    isDigestRecoveryError,
+    showRecoveryPrompt,
+    matchedResultsFile,
+  } = derivePilotRecoveryUiState({
+    job,
+    active,
+    pilotBusy,
+    pilotAttempt,
+    dismissedRecoveryKey,
+  });
 
   const refreshPilotStatus = useCallback(async () => {
     try {
@@ -98,20 +118,21 @@ export function PipelineView() {
     if (!job || job.kind !== "import-colab") return;
     const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
     if (job.status === "done") {
-      setPilotPendingResults(null);
-      setPilotLastResultsFile(null);
-      setPilotError(null);
       if (lastFinishedPilotKeyRef.current !== key) {
         lastFinishedPilotKeyRef.current = key;
+        setDismissedRecoveryKey(null);
+        setPilotError(null);
+        setPilotAttempt((prev) =>
+          prev && (prev.startedAt === null || prev.startedAt === job.started_at)
+            ? null
+            : prev,
+        );
         void refreshPilotStatus();
       }
     } else if (job.status === "error") {
-      if (job.result?.error_code === "unknown_manifest_digest" && pilotLastResultsFile) {
-        setPilotPendingResults(pilotLastResultsFile);
-      }
       setPilotError(job.error ?? "Colab results import failed");
     }
-  }, [job, pilotLastResultsFile, refreshPilotStatus]);
+  }, [job, refreshPilotStatus]);
 
   const pilotImportReport = useMemo<PilotImportResponse | null>(() => {
     if (!job || job.kind !== "import-colab" || job.status !== "done" || !job.result) {
@@ -188,11 +209,12 @@ export function PipelineView() {
     event.target.value = "";
     if (!file) return;
     setPilotError(null);
-    setPilotPendingResults(null);
-    setPilotLastResultsFile(file);
+    setDismissedRecoveryKey(null);
+    setPilotAttempt({ startedAt: null, file });
     setPilotBusy("import");
     try {
       const res = await api.importColabResults(file);
+      setPilotAttempt({ startedAt: res.job.started_at ?? null, file });
       setJob(res.job);
     } catch (err) {
       setPilotError(err instanceof Error ? err.message : "Colab results import failed");
@@ -201,14 +223,25 @@ export function PipelineView() {
     }
   };
 
+  const handlePilotResultsReselected = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setPilotError(null);
+    setPilotAttempt({ startedAt: job?.started_at ?? null, file });
+  };
+
   const handlePilotUploadVerifyPicked = async (event: ChangeEvent<HTMLInputElement>) => {
     const uploadFile = event.target.files?.[0];
     event.target.value = "";
-    if (!uploadFile || !pilotPendingResults) return;
+    const resultsFile = matchedResultsFile;
+    if (!uploadFile || !resultsFile) return;
     setPilotError(null);
     setPilotBusy("import");
     try {
-      const res = await api.importColabResults(pilotPendingResults, uploadFile);
+      const res = await api.importColabResults(resultsFile, uploadFile);
+      setDismissedRecoveryKey(null);
+      setPilotAttempt({ startedAt: res.job.started_at ?? null, file: resultsFile });
       setJob(res.job);
     } catch (err) {
       setPilotError(err instanceof Error ? err.message : "Upload bundle verification failed");
@@ -507,6 +540,14 @@ export function PipelineView() {
               {pilotBusy === "import" ? "IMPORTING…" : "IMPORT COLAB RESULTS"}
             </button>
             <input
+              ref={reselectResultsInputRef}
+              type="file"
+              accept=".zip,.json,application/zip,application/json"
+              className="hidden"
+              onChange={handlePilotResultsReselected}
+              data-testid="pilot-reselect-results-input"
+            />
+            <input
               ref={verifyUploadInputRef}
               type="file"
               accept=".zip,.jsonl,application/zip"
@@ -516,42 +557,72 @@ export function PipelineView() {
             />
           </div>
 
-          {pilotError ? (
+          {pilotError && !(showRecoveryPrompt && isDigestRecoveryError) ? (
             <p className="text-xs text-red-400" data-testid="pilot-error">
               {pilotError}
             </p>
           ) : null}
-          {pilotPendingResults ? (
+          {showRecoveryPrompt ? (
             <div
-              className="flex flex-wrap items-center gap-2 border border-line bg-fill/40 p-3 text-xs"
+              className="flex flex-col gap-2 border border-line bg-fill/40 p-3 text-xs"
               data-testid="pilot-verify-prompt"
             >
-              <span className="text-ink-dim">
-                Pending file: <strong className="text-heading">{pilotPendingResults.name}</strong> (no
-                tracks written). Select the original upload ZIP to verify its manifest digest before
-                importing:
-              </span>
-              <button
-                type="button"
-                className="btn btn-primary !min-h-0 py-1.5 font-mono text-[10px]"
-                onClick={() => verifyUploadInputRef.current?.click()}
-                disabled={pilotBusy !== null || active}
-                data-testid="pilot-verify-upload-btn"
-              >
-                <Upload size={12} /> SELECT ORIGINAL UPLOAD ZIP & VERIFY
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost !min-h-0 py-1.5 font-mono text-[10px]"
-                onClick={() => {
-                  setPilotPendingResults(null);
-                  setPilotError(null);
-                }}
-                disabled={pilotBusy !== null}
-                data-testid="pilot-verify-cancel-btn"
-              >
-                STOP WITHOUT WRITING
-              </button>
+              {pilotError ? (
+                <p className="text-xs text-red-400" data-testid="pilot-error">
+                  {pilotError}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                {matchedResultsFile ? (
+                  <span className="text-ink-dim">
+                    Pending file: <strong className="text-heading">{matchedResultsFile.name}</strong> (no
+                    tracks written). Select the original upload ZIP to verify its manifest digest
+                    before importing:
+                  </span>
+                ) : (
+                  <span className="text-ink-dim">
+                    Verification required for{" "}
+                    <strong className="text-heading">
+                      {String(job?.params?.filename ?? "results bundle")}
+                    </strong>{" "}
+                    (no tracks written). Reselect the results file and select the original upload
+                    ZIP to retry:
+                  </span>
+                )}
+                {!matchedResultsFile ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost !min-h-0 py-1.5 font-mono text-[10px]"
+                    onClick={() => reselectResultsInputRef.current?.click()}
+                    disabled={pilotWriteInFlight}
+                    data-testid="pilot-reselect-results-btn"
+                  >
+                    <Upload size={12} /> RESELECT RESULTS FILE
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-primary !min-h-0 py-1.5 font-mono text-[10px]"
+                  onClick={() => verifyUploadInputRef.current?.click()}
+                  disabled={pilotWriteInFlight || !matchedResultsFile}
+                  data-testid="pilot-verify-upload-btn"
+                >
+                  <Upload size={12} /> SELECT ORIGINAL UPLOAD ZIP & VERIFY
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 py-1.5 font-mono text-[10px]"
+                  onClick={() => {
+                    setDismissedRecoveryKey(pilotRecoveryKey);
+                    setPilotAttempt(null);
+                    setPilotError(null);
+                  }}
+                  disabled={pilotWriteInFlight}
+                  data-testid="pilot-verify-cancel-btn"
+                >
+                  STOP WITHOUT WRITING
+                </button>
+              </div>
             </div>
           ) : null}
           {pilotExportMsg ? (
@@ -561,44 +632,7 @@ export function PipelineView() {
           ) : null}
 
           {job?.kind === "import-colab" ? (() => {
-            const telemetry = job.telemetry ?? null;
-            const isChecking =
-              job.status === "running" &&
-              (job.stage === "Checking results" || job.total == null);
-            const isSaving = job.status === "running" && job.stage === "Saving tracks";
-            const isFinalizing = job.status === "running" && job.stage === "Finalizing";
-            const isDone = job.status === "done";
-            const totalToSave = job.total ?? 0;
-            const savedCount = job.processed;
-            const pct =
-              !isChecking && totalToSave > 0
-                ? Math.min(100, Math.round((savedCount / totalToSave) * 100))
-                : isDone && totalToSave === 0
-                  ? 100
-                  : 0;
-            const alreadyIndexed = Number(
-              telemetry?.duplicates_skipped ?? job.result?.duplicates_skipped ?? 0,
-            );
-            const remoteFailures = Number(
-              telemetry?.error_count ?? job.failed ?? job.result?.failed ?? 0,
-            );
-            const skippedTimeLimit = Number(
-              telemetry?.skipped_time_limit ?? job.result?.skipped_time_limit ?? 0,
-            );
-            const alreadyIndexedOnly = Boolean(job.result?.already_indexed_only);
-            const titleText = isChecking
-              ? "Checking results…"
-              : isDone && alreadyIndexedOnly
-                ? "Everything in this bundle is already indexed"
-                : isDone
-                  ? "Importing Colab results · Done"
-                  : isFinalizing
-                    ? "Importing Colab results · Finalizing…"
-                    : job.status === "cancelled"
-                      ? "Importing Colab results · Cancelled"
-                      : job.status === "error"
-                        ? "Importing Colab results · Stopped"
-                        : "Importing Colab results";
+            const d = derivePilotProgressDisplay(job);
 
             return (
               <div
@@ -607,24 +641,14 @@ export function PipelineView() {
               >
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-heading" data-testid="pilot-import-stage">
-                    {titleText}
+                    {d.titleText}
                   </span>
                   <span className="font-num font-semibold text-heading" data-testid="pilot-import-pct">
-                    {isChecking
-                      ? "Checking results…"
-                      : isFinalizing
-                        ? totalToSave > 0
-                          ? "100%"
-                          : "Finalizing…"
-                        : isDone
-                          ? totalToSave > 0
-                            ? "100%"
-                            : "Done"
-                          : `${pct}%`}
+                    {d.pctText}
                   </span>
                 </div>
 
-                {isChecking ? (
+                {d.isChecking ? (
                   <div
                     role="progressbar"
                     aria-label="Checking Colab results"
@@ -637,18 +661,18 @@ export function PipelineView() {
                     role="progressbar"
                     aria-label="Importing Colab results"
                     aria-valuemin={0}
-                    aria-valuemax={Math.max(1, totalToSave)}
-                    aria-valuenow={Math.min(savedCount, Math.max(1, totalToSave))}
+                    aria-valuemax={d.ariaMax}
+                    aria-valuenow={d.ariaNow}
                     className="mt-2 h-2 w-full overflow-hidden rounded bg-fill"
                   >
                     <div
                       className="h-full rounded bg-accent transition-all"
-                      style={{ width: `${pct}%` }}
+                      style={{ width: `${d.pct}%` }}
                     />
                   </div>
                 )}
 
-                {isChecking ? (
+                {d.isChecking ? (
                   <p className="mt-2 text-xs text-ink-dim">
                     Validating manifest digest, features, and embeddings before saving…
                   </p>
@@ -656,19 +680,19 @@ export function PipelineView() {
                   <div className="mt-2 flex flex-col gap-1 text-xs text-ink-dim">
                     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                       <span className="font-num text-heading" data-testid="pilot-import-counts">
-                        {savedCount.toLocaleString()} / {totalToSave.toLocaleString()} new tracks saved
+                        {d.countsText}
                       </span>
                       <span className="font-num" data-testid="pilot-import-rate">
-                        {isSaving
+                        {d.isSaving
                           ? tracksPerMinute != null
                             ? `${Math.round(tracksPerMinute).toLocaleString()} tracks/min`
                             : "—"
                           : job.stage}
                       </span>
                       <span className="font-num" data-testid="pilot-import-eta">
-                        {isSaving
+                        {d.isSaving
                           ? `ETA ${formatEta(etaSeconds)}`
-                          : isDone && alreadyIndexedOnly
+                          : d.isDone && d.alreadyIndexedOnly
                             ? "No new tracks to save"
                             : null}
                       </span>
@@ -676,21 +700,26 @@ export function PipelineView() {
                     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                       <span className="font-num" data-testid="pilot-import-disk">
                         {diskWriteLabel ?? "Disk writes"}:{" "}
-                        {isSaving && diskWriteMibPerS != null
+                        {d.isSaving && diskWriteMibPerS != null
                           ? `${diskWriteMibPerS.toFixed(1)} MiB/s`
                           : "—"}
                       </span>
                       <span className="font-num" data-testid="pilot-import-already-indexed">
-                        Already indexed: {alreadyIndexed.toLocaleString()}
+                        Already indexed: {d.alreadyIndexed.toLocaleString()}
                       </span>
-                      {remoteFailures > 0 ? (
-                        <span className="font-num">
-                          Remote failures: {remoteFailures.toLocaleString()}
+                      {d.skippedLocally > 0 ? (
+                        <span className="font-num" data-testid="pilot-import-skipped-locally">
+                          Skipped locally: {d.skippedLocally.toLocaleString()}
                         </span>
                       ) : null}
-                      {skippedTimeLimit > 0 ? (
-                        <span className="font-num">
-                          Skipped (time limit): {skippedTimeLimit.toLocaleString()}
+                      {d.remoteFailures > 0 ? (
+                        <span className="font-num" data-testid="pilot-import-remote-failures">
+                          Remote failures: {d.remoteFailures.toLocaleString()}
+                        </span>
+                      ) : null}
+                      {d.skippedTimeLimit > 0 ? (
+                        <span className="font-num" data-testid="pilot-import-skipped-time">
+                          Skipped (time limit): {d.skippedTimeLimit.toLocaleString()}
                         </span>
                       ) : null}
                     </div>
@@ -702,7 +731,7 @@ export function PipelineView() {
 
           {pilotImportReport ? (
             <dl
-              className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-line pt-3 sm:grid-cols-4 lg:grid-cols-7"
+              className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-line pt-3 sm:grid-cols-4 lg:grid-cols-8"
               data-testid="pilot-import-report"
             >
               <div>
@@ -721,6 +750,12 @@ export function PipelineView() {
                 <dt className="eyebrow !text-[8px]">SKIPPED (TIME LIMIT)</dt>
                 <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
                   {pilotImportReport.skipped_time_limit.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">SKIPPED LOCALLY</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {(pilotImportReport.skipped_locally ?? 0).toLocaleString()}
                 </dd>
               </div>
               <div>

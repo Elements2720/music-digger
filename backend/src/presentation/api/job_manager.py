@@ -156,6 +156,7 @@ class JobManager:
                 "show_percent": False,
                 "duplicates_skipped": 0,
                 "skipped_time_limit": 0,
+                "skipped_locally": 0,
                 "error_count": 0,
             },
         )
@@ -699,7 +700,11 @@ class JobManager:
             else None
         )
 
+        last_sse_emit = 0.0
+        prev_stage = job.stage
+
         def on_progress(p: Any) -> None:
+            nonlocal last_sse_emit, prev_stage
             tpm = getattr(p, "tracks_per_minute", None)
             speed = round(float(tpm) / 60.0, 2) if tpm is not None else None
             show_percent = p.stage != "Checking results" and p.total is not None
@@ -710,19 +715,40 @@ class JobManager:
                 "disk_write_label": getattr(p, "disk_write_label", None),
                 "duplicates_skipped": int(getattr(p, "duplicates_skipped", 0)),
                 "skipped_time_limit": int(getattr(p, "skipped_time_limit", 0)),
+                "skipped_locally": int(getattr(p, "skipped_locally", 0)),
                 "error_count": int(getattr(p, "failed", 0)),
                 "show_percent": show_percent,
             }
-            self._progress(
-                job,
-                stage=p.stage,
-                processed=int(p.processed),
-                failed=int(getattr(p, "failed", 0)),
-                total=p.total,
-                message=str(getattr(p, "message", "")),
-                speed=speed,
-                telemetry=telemetry,
-            )
+            # Always update the authoritative job state immediately after every commit.
+            job.stage = p.stage
+            job.processed = int(p.processed)
+            job.failed = int(getattr(p, "failed", 0))
+            if p.total is not None:
+                job.total = p.total
+            job.message = str(getattr(p, "message", ""))
+            job.telemetry = telemetry
+
+            now = time.monotonic()
+            stage_changed = p.stage != prev_stage
+            is_sampled = bool(getattr(p, "telemetry_sampled", False))
+            is_complete = p.total is not None and int(p.processed) >= int(p.total)
+            prev_stage = p.stage
+            if (
+                not stage_changed
+                and not is_sampled
+                and not is_complete
+                and (now - last_sse_emit) < 1.0
+            ):
+                return
+            last_sse_emit = now
+            payload: dict[str, Any] = {
+                "type": "progress",
+                "job": job.snapshot(),
+                "speed": speed,
+                "memory": None,
+                **telemetry,
+            }
+            self._emit(payload)
 
         try:
             report: Any = await Container.pilot_import_results_bundle(
@@ -733,23 +759,29 @@ class JobManager:
                 batch_size=batch_size,
                 manifest_ledger_path=ledger_path,
                 storage_dir=storage_dir,
+                blacklist_repository=getattr(container, "blacklist_repository", None),
                 progress=on_progress,
                 telemetry_interval_seconds=1.0,
             )
         except ValueError as exc:
             missing_digests = getattr(exc, "missing_digests", None)
             if isinstance(missing_digests, tuple):
+                error_code = str(
+                    getattr(exc, "error_code", None) or "unknown_manifest_digest"
+                )
                 job.result = {
-                    "error_code": "unknown_manifest_digest",
+                    "error_code": error_code,
                     "missing_digests": list(missing_digests),
                 }
             raise
 
         already_indexed_only = report.imported == 0 and report.duplicates_skipped > 0
+        skipped_locally = int(getattr(report, "skipped_locally", 0))
         job.result = {
             "imported": report.imported,
             "failed": report.failed,
             "skipped_time_limit": report.skipped_time_limit,
+            "skipped_locally": skipped_locally,
             "duplicates_skipped": report.duplicates_skipped,
             "export_total": report.export_total,
             "export_remaining": report.export_remaining,
@@ -768,17 +800,31 @@ class JobManager:
         job.failed = report.failed
         job.total = final_total
         job.stage = "Done"
-        job.message = (
-            "Everything in this bundle is already indexed — no new tracks to save."
-            if already_indexed_only
-            else f"Imported {report.imported:,} new track(s)"
-        )
+        suffixes: list[str] = []
+        if report.failed > 0:
+            suffixes.append(f"{report.failed:,} failed")
+        if skipped_locally > 0:
+            suffixes.append(f"{skipped_locally:,} skipped locally")
+        if report.skipped_time_limit > 0:
+            suffixes.append(f"{report.skipped_time_limit:,} skipped (time limit)")
+        if already_indexed_only:
+            job.message = "All successful tracks were already indexed" + (
+                f" · {' · '.join(suffixes)}" if suffixes else ""
+            )
+        else:
+            saved_base = f"{report.imported:,} / {final_total:,} saved"
+            job.message = (
+                f"{saved_base} · {skipped_locally:,} skipped locally"
+                if skipped_locally > 0
+                else saved_base
+            )
         job.telemetry = {
             **(job.telemetry or {}),
             "tracks_per_minute": None,
             "eta_seconds": 0.0 if report.imported > 0 else None,
             "duplicates_skipped": report.duplicates_skipped,
             "skipped_time_limit": report.skipped_time_limit,
+            "skipped_locally": skipped_locally,
             "error_count": report.failed,
             "show_percent": final_total > 0,
         }

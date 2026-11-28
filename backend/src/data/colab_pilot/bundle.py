@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import threading
 import time
 import zipfile
 from collections import deque
@@ -14,8 +15,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from domain._validation import normalize_artist_key, normalize_track_key
 from domain.entities.track import Track
-from domain.interfaces.repositories import ITrackRepository
+from domain.interfaces.repositories import IBlacklistRepository, ITrackRepository
 
 from .disk_io import DiskWriteMonitor
 from .manifest import is_public_https_preview_url, read_manifest_bytes
@@ -31,6 +33,8 @@ _MAX_LEDGER_MANIFESTS = 500
 class UnknownManifestDigestError(ValueError):
     """Raised when results reference manifest digest(s) absent from export history."""
 
+    error_code = "unknown_manifest_digest"
+
     def __init__(self, missing_digests: Sequence[str], message: str | None = None) -> None:
         self.missing_digests = tuple(missing_digests)
         sample = ", ".join(d[:12] for d in self.missing_digests[:3])
@@ -41,6 +45,22 @@ class UnknownManifestDigestError(ValueError):
                 "Select the original upload ZIP (digdeeper_colab_upload.zip) to verify "
                 "these results before importing, or cancel without writing."
             )
+        )
+
+
+class MismatchedUploadArchiveError(UnknownManifestDigestError):
+    """Raised when the user-supplied upload ZIP does not match the results digests."""
+
+    error_code = "mismatched_upload_archive"
+
+    def __init__(self, missing_digests: Sequence[str]) -> None:
+        sample = ", ".join(d[:12] for d in tuple(missing_digests)[:3])
+        super().__init__(
+            missing_digests,
+            message=(
+                f"The selected original upload file does not match these results "
+                f"(unrecognized manifest digest(s): {sample})."
+            ),
         )
 
 
@@ -91,10 +111,12 @@ class BundleImportProgress:
     duplicates_skipped: int
     skipped_time_limit: int
     message: str = ""
+    skipped_locally: int = 0
     tracks_per_minute: float | None = None
     eta_seconds: float | None = None
     disk_write_mib_per_s: float | None = None
     disk_write_label: str | None = None
+    telemetry_sampled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +137,7 @@ class BundleImportReport:
     transfer_mb_per_1k_imported: float | None
     export_total: int | None = None
     export_remaining: int | None = None
+    skipped_locally: int = 0
 
 
 def _encode_manifest_jsonl(rows: Sequence[tuple[str, str]]) -> tuple[bytes, str]:
@@ -545,11 +568,7 @@ def _prepare_and_validate_bundle_sync(
 
     if missing_digests:
         if upload_bytes is not None:
-            sample = ", ".join(d[:12] for d in missing_digests[:3])
-            raise ValueError(
-                f"The selected original upload file does not match these results "
-                f"(unrecognized manifest digest(s): {sample})."
-            )
+            raise MismatchedUploadArchiveError(missing_digests)
         raise UnknownManifestDigestError(missing_digests)
 
     validated_batches: list[ValidatedResults] = []
@@ -613,6 +632,7 @@ async def import_results_bundle_to_repo(
     manifest_ledger_path: Path | None = None,
     upload_bytes: bytes | None = None,
     storage_dir: Path | None = None,
+    blacklist_repository: IBlacklistRepository | None = None,
     progress: Callable[[BundleImportProgress], None] | None = None,
     clock: Callable[[], float] | None = None,
     telemetry_interval_seconds: float = 1.0,
@@ -636,16 +656,33 @@ async def import_results_bundle_to_repo(
             failed=0,
             duplicates_skipped=0,
             skipped_time_limit=0,
+            skipped_locally=0,
             message="Checking results…",
         )
     )
 
-    prepared = await asyncio.to_thread(
+    loop = asyncio.get_running_loop()
+    validation_future = loop.run_in_executor(
+        None,
         _prepare_and_validate_bundle_sync,
         raw_bytes,
         upload_bytes,
         manifest_ledger_path,
     )
+    cancelled_during_validation = False
+    while not validation_future.done():
+        try:
+            await asyncio.shield(validation_future)
+        except asyncio.CancelledError:
+            cancelled_during_validation = True
+        except Exception:
+            if not cancelled_during_validation:
+                raise
+    if cancelled_during_validation:
+        if not validation_future.cancelled():
+            validation_future.exception()
+        raise asyncio.CancelledError()
+    prepared = validation_future.result()
 
     validated_batches = prepared.validated_batches
     upload_bytes_from_index = prepared.upload_bytes_from_index
@@ -691,14 +728,32 @@ async def import_results_bundle_to_repo(
         track_repository, all_ids_ordered
     )
 
+    blacklist_repo = blacklist_repository or getattr(track_repository, "_blacklist", None)
+    blocked_artists: frozenset[str] = frozenset()
+    blocked_tracks: frozenset[str] = frozenset()
+    if blacklist_repo is not None:
+        blocked_artists = await blacklist_repo.get_blocked_artist_keys()
+        blocked_tracks = await blacklist_repo.get_blocked_track_keys()
+
     to_upsert: list[Track] = []
     duplicates_skipped = 0
+    skipped_locally = 0
     for tid, outcome in ok_by_id.items():
         if tid in already_embedded_ids:
             duplicates_skipped += 1
             continue
-        assert outcome.embedding is not None
         local_track = by_id[tid]
+        if (
+            blocked_artists
+            and normalize_artist_key(local_track.artist) in blocked_artists
+        ) or (
+            blocked_tracks
+            and normalize_track_key(local_track.artist, local_track.title)
+            in blocked_tracks
+        ):
+            skipped_locally += 1
+            continue
+        assert outcome.embedding is not None
         resolved_bpm = local_track.bpm if local_track.bpm is not None else outcome.bpm
         resolved_key = local_track.key if local_track.key is not None else outcome.key
         to_upsert.append(
@@ -720,6 +775,7 @@ async def import_results_bundle_to_repo(
     )
 
     new_to_save = len(to_upsert)
+    effective_total = new_to_save
     monitor = disk_monitor or DiskWriteMonitor(storage_dir)
     disk_label = monitor.label
 
@@ -728,31 +784,13 @@ async def import_results_bundle_to_repo(
         save_t0 = clk()
         monitor.reset(now=save_t0)
         save_samples: deque[tuple[float, int]] = deque([(save_t0, 0)])
-        last_emit_at = save_t0
+        last_telemetry_at = save_t0
+        last_tpm: float | None = None
+        last_eta_s: float | None = None
+        last_disk_mib: float | None = None
 
-        _emit(
-            BundleImportProgress(
-                stage="Saving tracks",
-                processed=0,
-                total=new_to_save,
-                failed=unresolved_errors,
-                duplicates_skipped=duplicates_skipped,
-                skipped_time_limit=unresolved_skipped,
-                message=f"Saving {new_to_save:,} new tracks...",
-                tracks_per_minute=None,
-                eta_seconds=None,
-                disk_write_mib_per_s=None,
-                disk_write_label=disk_label,
-            )
-        )
-
-        for start in range(0, new_to_save, batch_size):
-            chunk = to_upsert[start : start + batch_size]
-            written = await track_repository.upsert_many(chunk)
-            # Advance only after the batch commit returns successfully.
-            imported += written
-
-            now = clk()
+        def _compute_telemetry(now: float) -> tuple[float | None, float | None, float | None]:
+            nonlocal last_tpm, last_eta_s, last_disk_mib, disk_label
             save_samples.append((now, imported))
             while len(save_samples) > 2 and (now - save_samples[0][0]) > 30.0:
                 save_samples.popleft()
@@ -763,50 +801,159 @@ async def import_results_bundle_to_repo(
                 t_old, n_old = save_samples[0]
                 dt = now - t_old
                 dsaved = imported - n_old
-                if dt >= 1.0 and dsaved > 0:
-                    rate_tps = dsaved / dt
-                    tpm = round(rate_tps * 60.0, 1)
-                    remaining_to_save = max(0, new_to_save - imported)
-                    eta_s = round(remaining_to_save / rate_tps, 1)
+                if dt >= 1.0:
+                    if dsaved > 0:
+                        rate_tps = dsaved / dt
+                        tpm = round(rate_tps * 60.0, 1)
+                        remaining_to_save = max(0, effective_total - imported)
+                        eta_s = round(remaining_to_save / rate_tps, 1)
+                    elif imported > 0:
+                        tpm = 0.0
+                        eta_s = None
 
             disk_sample = monitor.sample(now=now)
             disk_label = disk_sample.label
+            last_tpm = tpm
+            last_eta_s = eta_s
+            last_disk_mib = disk_sample.mib_per_s
+            return tpm, eta_s, disk_sample.mib_per_s
 
-            is_final_batch = (start + batch_size) >= new_to_save
-            if is_final_batch or (now - last_emit_at) >= telemetry_interval_seconds:
-                last_emit_at = now
+        def _save_message() -> str:
+            base = f"Saved {imported:,} / {effective_total:,}"
+            if skipped_locally > 0:
+                return f"{base} · {skipped_locally:,} skipped locally"
+            return base
+
+        _emit(
+            BundleImportProgress(
+                stage="Saving tracks",
+                processed=0,
+                total=effective_total,
+                failed=unresolved_errors,
+                duplicates_skipped=duplicates_skipped,
+                skipped_time_limit=unresolved_skipped,
+                skipped_locally=skipped_locally,
+                message=f"Saving {effective_total:,} new tracks...",
+                tracks_per_minute=None,
+                eta_seconds=None,
+                disk_write_mib_per_s=None,
+                disk_write_label=disk_label,
+                telemetry_sampled=True,
+            )
+        )
+
+        stop_sampler = False
+
+        async def _telemetry_sampler() -> None:
+            nonlocal last_telemetry_at
+            interval = max(0.05, float(telemetry_interval_seconds))
+            while not stop_sampler:
+                await asyncio.sleep(interval)
+                if stop_sampler:
+                    break
+                now = clk()
+                if (now - last_telemetry_at) < max(0.05, interval * 0.9):
+                    continue
+                last_telemetry_at = now
+                tpm, eta_s, disk_mib = _compute_telemetry(now)
                 _emit(
                     BundleImportProgress(
                         stage="Saving tracks",
                         processed=imported,
-                        total=new_to_save,
+                        total=effective_total,
                         failed=unresolved_errors,
                         duplicates_skipped=duplicates_skipped,
                         skipped_time_limit=unresolved_skipped,
-                        message=f"Saved {imported:,} / {new_to_save:,} new tracks",
+                        skipped_locally=skipped_locally,
+                        message=_save_message(),
                         tracks_per_minute=tpm,
                         eta_seconds=eta_s,
-                        disk_write_mib_per_s=disk_sample.mib_per_s,
+                        disk_write_mib_per_s=disk_mib,
                         disk_write_label=disk_label,
+                        telemetry_sampled=True,
                     )
                 )
-            await asyncio.sleep(0)
 
-    finalizing_msg = (
-        "Everything in this bundle is already indexed — no new tracks to save."
-        if new_to_save == 0 and duplicates_skipped > 0
-        else "Finalizing index and catalog ledger..."
-    )
+        sampler_task = asyncio.create_task(_telemetry_sampler())
+        try:
+            for start in range(0, new_to_save, batch_size):
+                chunk = to_upsert[start : start + batch_size]
+                written = await track_repository.upsert_many(chunk)
+                # Advance only after the batch commit returns successfully.
+                imported += written
+                if written < len(chunk):
+                    shortfall = len(chunk) - written
+                    skipped_locally += shortfall
+                    effective_total = max(imported, effective_total - shortfall)
+
+                now = clk()
+                is_final_batch = (start + batch_size) >= new_to_save
+                sampled_now = (
+                    is_final_batch
+                    or (now - last_telemetry_at) >= telemetry_interval_seconds
+                )
+                if sampled_now:
+                    last_telemetry_at = now
+                    tpm, eta_s, disk_mib = _compute_telemetry(now)
+                else:
+                    tpm = last_tpm
+                    eta_s = last_eta_s
+                    disk_mib = last_disk_mib
+
+                # Always report every committed batch immediately so job state stays exact.
+                _emit(
+                    BundleImportProgress(
+                        stage="Saving tracks",
+                        processed=imported,
+                        total=effective_total,
+                        failed=unresolved_errors,
+                        duplicates_skipped=duplicates_skipped,
+                        skipped_time_limit=unresolved_skipped,
+                        skipped_locally=skipped_locally,
+                        message=_save_message(),
+                        tracks_per_minute=tpm,
+                        eta_seconds=eta_s,
+                        disk_write_mib_per_s=disk_mib,
+                        disk_write_label=disk_label,
+                        telemetry_sampled=sampled_now,
+                    )
+                )
+                await asyncio.sleep(0)
+        finally:
+            stop_sampler = True
+            sampler_task.cancel()
+            await asyncio.gather(sampler_task, return_exceptions=True)
+
+    final_suffixes: list[str] = []
+    if unresolved_errors > 0:
+        final_suffixes.append(f"{unresolved_errors:,} failed")
+    if skipped_locally > 0:
+        final_suffixes.append(f"{skipped_locally:,} skipped locally")
+    if unresolved_skipped > 0:
+        final_suffixes.append(f"{unresolved_skipped:,} skipped (time limit)")
+
+    if imported == 0 and duplicates_skipped > 0:
+        finalizing_msg = "All successful tracks were already indexed" + (
+            f" · {' · '.join(final_suffixes)}" if final_suffixes else ""
+        )
+    elif imported == 0 and skipped_locally > 0:
+        finalizing_msg = "0 / 0 saved" + (
+            f" · {' · '.join(final_suffixes)}" if final_suffixes else ""
+        )
+    else:
+        finalizing_msg = "Finalizing index and catalog ledger..."
     _emit(
         BundleImportProgress(
             stage="Finalizing",
             processed=imported,
-            total=new_to_save,
+            total=effective_total,
             failed=unresolved_errors,
             duplicates_skipped=duplicates_skipped,
             skipped_time_limit=unresolved_skipped,
+            skipped_locally=skipped_locally,
             message=finalizing_msg,
             disk_write_label=disk_label,
+            telemetry_sampled=True,
         )
     )
 
@@ -868,6 +1015,7 @@ async def import_results_bundle_to_repo(
         transfer_mb_per_1k_imported=transfer_mb_per_1k,
         export_total=export_total,
         export_remaining=export_remaining,
+        skipped_locally=skipped_locally,
     )
 
 
@@ -876,6 +1024,7 @@ __all__ = [
     "UPLOAD_BUNDLE_VERSION",
     "BundleImportProgress",
     "BundleImportReport",
+    "MismatchedUploadArchiveError",
     "UnknownManifestDigestError",
     "UploadBundleBatch",
     "UploadBundleResult",

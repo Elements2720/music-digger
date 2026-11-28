@@ -1395,7 +1395,238 @@ async def test_import_bundle_progress_stages_committed_counts_rate_and_already_i
         assert rep_dup.imported == 0
         assert rep_dup.duplicates_skipped == 3
         assert any("already indexed" in ev.message.lower() for ev in dup_events)
+        assert any("1 failed" in ev.message.lower() for ev in dup_events)
     finally:
         await vectors_t.close()
         await sqlite_t.close()
+
+
+async def test_import_stalled_batch_sampling_blocked_artist_and_mismatched_upload(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import io
+    import json
+    import math
+    import shutil
+    import zipfile
+
+    from data.colab_pilot import MismatchedUploadArchiveError
+    from data.colab_pilot.bundle import (
+        BundleImportProgress,
+        export_upload_bundle_from_repo,
+        import_results_bundle_to_repo,
+    )
+    from data.colab_pilot.manifest import read_manifest_bytes
+    from data.colab_pilot.results_format import (
+        EXPECTED_MODEL_ID,
+        EXPECTED_MODEL_REVISION,
+        EXPECTED_PREPROCESSING,
+        RESULT_FORMAT_VERSION,
+    )
+    from data.datasources.local import LanceDBClient, SQLiteClient
+    from data.repositories import HybridTrackRepository, SQLiteBlacklistRepository
+    from domain.entities.track import BlacklistEntry, Track
+
+    snap = tmp_path / "snap34"
+    snap.mkdir(parents=True, exist_ok=True)
+    sqlite = SQLiteClient(snap / "app.db")
+    vectors = LanceDBClient(snap / "lancedb", auto_index_on_upsert=False)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        tracks = [
+            Track(
+                id=f"itunes:{200 + i}",
+                title=f"Track {i}",
+                artist="Blocked Artist" if i == 0 else f"Artist {i}",
+                source="itunes",
+                external_id=str(200 + i),
+                preview_url=f"https://audio-ssl.itunes.apple.com/{200 + i}.m4a",
+            )
+            for i in range(34)
+        ]
+        await repo.upsert_many(tracks)
+        ledger = tmp_path / "ledger.json"
+        bundle = await export_upload_bundle_from_repo(
+            repo, total_limit=34, batch_size=34, manifest_ledger_path=ledger
+        )
+        other_bundle = await export_upload_bundle_from_repo(
+            repo, total_limit=10, batch_size=10, manifest_ledger_path=tmp_path / "other.json"
+        )
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+    with zipfile.ZipFile(io.BytesIO(bundle.zip_bytes), "r") as zf:
+        idx = json.loads(zf.read("batches_index.json").decode("utf-8"))
+        sha = idx["batches"][0]["manifest_sha256"]
+        rows_m, _ = read_manifest_bytes(zf.read(idx["batches"][0]["filename"]))
+
+    unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    results_payload = {
+        "format_version": RESULT_FORMAT_VERSION,
+        "created_at_utc": "2026-11-28T00:00:00Z",
+        "manifest_sha256": sha,
+        "manifest_track_count": len(rows_m),
+        "model": {
+            "model_id": EXPECTED_MODEL_ID,
+            "model_revision": EXPECTED_MODEL_REVISION,
+            "embedding_dimension": 512,
+            "dtype": "float16",
+        },
+        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "runtime": {"provider": "colab", "counts": {"requested": 34, "succeeded": 34, "failed": 0, "skipped": 0}},
+        "outcomes": [
+            {"track_id": r.track_id, "status": "ok", "bpm": 128.0, "camelot_key": "8A", "embedding": unit_vec}
+            for r in rows_m
+        ],
+    }
+    rz_buf = io.BytesIO()
+    with zipfile.ZipFile(rz_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("results_index.json", json.dumps({"upload_bundle_bytes": len(bundle.zip_bytes)}))
+        zf.writestr("batch_001_results.json", json.dumps(results_payload))
+    results_bytes = rz_buf.getvalue()
+
+    # 1. Fast first batch (<1s) + stalled batch 2: count commits immediately, sampler fires while stalled.
+    stall_dir = tmp_path / "stall_target"
+    shutil.copytree(snap, stall_dir)
+    sqlite_s = SQLiteClient(stall_dir / "app.db")
+    vectors_s = LanceDBClient(stall_dir / "lancedb", auto_index_on_upsert=False)
+    await sqlite_s.connect()
+    await vectors_s.connect()
+    try:
+        repo_s = HybridTrackRepository(sqlite_s, vectors_s)
+        orig_upsert = repo_s.upsert_many
+        calls = [0]
+        batch2_entered = asyncio.Event()
+        batch2_release = asyncio.Event()
+        events_s: list[BundleImportProgress] = []
+
+        async def controlled_upsert(chunk):
+            calls[0] += 1
+            if calls[0] == 1:
+                return await orig_upsert(chunk)
+            if calls[0] == 2:
+                batch2_entered.set()
+                await batch2_release.wait()
+                raise RuntimeError("stalled batch failed")
+            return await orig_upsert(chunk)
+
+        repo_s.upsert_many = controlled_upsert  # type: ignore[method-assign]
+        task = asyncio.create_task(
+            import_results_bundle_to_repo(
+                repo_s,
+                results_bytes,
+                apply=True,
+                batch_size=16,
+                manifest_ledger_path=ledger,
+                storage_dir=stall_dir,
+                progress=events_s.append,
+                telemetry_interval_seconds=0.08,
+            )
+        )
+        await asyncio.wait_for(batch2_entered.wait(), timeout=2.0)
+        # Immediately after batch 1 commits (<1s), processed count must already be 16.
+        assert any(ev.stage == "Saving tracks" and ev.processed == 16 and ev.total == 34 for ev in events_s)
+        count_before_wait = len(events_s)
+        await asyncio.sleep(0.25)
+        # Independent periodic sampler must emit additional events even while batch 2 is stalled.
+        assert len(events_s) > count_before_wait
+        assert events_s[-1].processed == 16
+        assert events_s[-1].total == 34
+
+        batch2_release.set()
+        with pytest.raises(RuntimeError, match="stalled batch failed"):
+            await task
+        # Failure after commit preserves committed 16 in SQLite without inflating/erasing.
+        assert await repo_s.count_embedded() == 16
+    finally:
+        await vectors_s.close()
+        await sqlite_s.close()
+
+    # 2. Locally blocked artist: 33 / 33 saved, 1 skipped locally, re-import performs 0 upserts.
+    blk_dir = tmp_path / "blocked_target"
+    shutil.copytree(snap, blk_dir)
+    sqlite_b = SQLiteClient(blk_dir / "app.db")
+    vectors_b = LanceDBClient(blk_dir / "lancedb", auto_index_on_upsert=False)
+    await sqlite_b.connect()
+    await vectors_b.connect()
+    try:
+        from domain._validation import normalize_artist_key
+
+        bl_repo = SQLiteBlacklistRepository(sqlite_b)
+        await bl_repo.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key=normalize_artist_key("Blocked Artist"),
+                display_name="Blocked Artist",
+                artist_name="Blocked Artist",
+            )
+        )
+        repo_b = HybridTrackRepository(sqlite_b, vectors_b, blacklist=bl_repo)
+        rep_b = await import_results_bundle_to_repo(
+            repo_b,
+            results_bytes,
+            apply=True,
+            batch_size=16,
+            manifest_ledger_path=ledger,
+            storage_dir=blk_dir,
+            blacklist_repository=bl_repo,
+        )
+        assert rep_b.imported == 33
+        assert rep_b.skipped_locally == 1
+        assert await repo_b.count_embedded() == 33
+
+        # Re-importing must perform zero track upserts.
+        upsert_calls = [0]
+
+        async def counting_upsert(chunk):
+            upsert_calls[0] += 1
+            return await HybridTrackRepository.upsert_many(repo_b, chunk)
+
+        repo_b.upsert_many = counting_upsert  # type: ignore[method-assign]
+        dup_msgs: list[str] = []
+        rep_b2 = await import_results_bundle_to_repo(
+            repo_b,
+            results_bytes,
+            apply=True,
+            batch_size=16,
+            manifest_ledger_path=ledger,
+            storage_dir=blk_dir,
+            blacklist_repository=bl_repo,
+            progress=lambda p: dup_msgs.append(p.message),
+        )
+        assert upsert_calls[0] == 0
+        assert rep_b2.imported == 0
+        assert rep_b2.duplicates_skipped == 33
+        assert rep_b2.skipped_locally == 1
+        assert any("already indexed" in m.lower() and "1 skipped locally" in m.lower() for m in dup_msgs)
+    finally:
+        await vectors_b.close()
+        await sqlite_b.close()
+
+    # 3. Mismatched upload archive raises MismatchedUploadArchiveError with 0 writes.
+    mis_dir = tmp_path / "mismatch_target"
+    shutil.copytree(snap, mis_dir)
+    sqlite_m = SQLiteClient(mis_dir / "app.db")
+    vectors_m = LanceDBClient(mis_dir / "lancedb", auto_index_on_upsert=False)
+    await sqlite_m.connect()
+    await vectors_m.connect()
+    try:
+        repo_m = HybridTrackRepository(sqlite_m, vectors_m)
+        with pytest.raises(MismatchedUploadArchiveError):
+            await import_results_bundle_to_repo(
+                repo_m,
+                results_bytes,
+                upload_bytes=other_bundle.zip_bytes,
+                apply=True,
+                manifest_ledger_path=tmp_path / "unused_ledger.json",
+            )
+        assert await repo_m.count_embedded() == 0
+    finally:
+        await vectors_m.close()
+        await sqlite_m.close()
 
