@@ -157,20 +157,24 @@ class FetchArtistTracks:
             )
             tracks_saved = await self._track_repository.upsert_many(filtered_tracks)
 
-        # 4. Mark or record seed as fetched
+        # 4. Mark or record seed ONLY when accepted tracks were saved; never pollute seeds on rejected fetches
         if self._seed_repository is not None:
             existing = await self._seed_repository.get_by_name(artist_clean)
-            if existing is None:
-                new_seed = SeedArtist(
-                    name=artist_clean,
-                    priority_score=1.0,
-                    category="electronic",
-                    status="fetched",
-                    source="user",
-                )
-                await self._seed_repository.upsert_many([new_seed])
-            else:
-                await self._seed_repository.update_status(artist_clean, "fetched")
+            if tracks_saved > 0:
+                if existing is None:
+                    new_seed = SeedArtist(
+                        name=artist_clean,
+                        priority_score=1.0,
+                        category="electronic",
+                        status="fetched",
+                        source="user",
+                    )
+                    await self._seed_repository.upsert_many([new_seed])
+                else:
+                    await self._seed_repository.update_status(artist_clean, "fetched")
+            elif existing is not None:
+                target_status = "review_only" if review_items else "filtered_empty"
+                await self._seed_repository.update_status(artist_clean, target_status)
 
         # 5. Auto-index if requested
         tracks_indexed = 0

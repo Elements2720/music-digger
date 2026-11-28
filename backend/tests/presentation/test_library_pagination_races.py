@@ -309,9 +309,145 @@ async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
             assert await track_repo.get_by_id("itunes:broad1") is not None
             assert await track_repo.get_by_id("itunes:drop1") is None
 
+            # 5. Cleanup filter carryover: set Hub Min year -> click BULK CLEANUP -> verify Min Year carried
+            await page.get_by_role("tab", name="ARTISTS HUB").click()
+            await page.get_by_label("Minimum release year").fill("2020")
+            await page.get_by_role("button", name="BULK CLEANUP").click()
+            assert await page.get_by_label("Min Year").input_value() == "2020"
+
             await browser.close()
     finally:
         server.should_exit = True
         await serve_task
+        await vectors.close()
+        await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
+    """Pipeline UI disambiguates shared untagged Colab results via original upload ZIP."""
+    import io
+    import json
+    import socket
+    import zipfile
+    import uvicorn
+    from playwright.async_api import async_playwright
+
+    from data.colab_pilot.bundle import ColabExportLedgerStore, export_upload_bundle_from_repo
+    from data.colab_pilot.results_format import (
+        EXPECTED_DTYPE,
+        EXPECTED_EMBEDDING_DIMENSION,
+        EXPECTED_MODEL_ID,
+        EXPECTED_MODEL_REVISION,
+        EXPECTED_PREPROCESSING,
+        RESULT_FORMAT_VERSION,
+    )
+    from data.datasources.local.lancedb_client import LanceDBClient
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from data.repositories.track_repository import HybridTrackRepository
+    from domain.entities.track import Track
+
+    sqlite = SQLiteClient(tmp_path / "pipe_rec.db")
+    vectors = LanceDBClient(tmp_path / "lancedb_pipe", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        ledger = tmp_path / ".colab_pilot_manifests.json"
+        colab = ColabExportLedgerStore(sqlite, ledger)
+
+        tracks = [
+            Track(
+                id=f"itunes:p{i:02d}",
+                title=f"Pipe {i:02d}",
+                artist="Pipe Artist",
+                genre="Techno",
+                source="itunes",
+                preview_url=f"https://audio-ssl.itunes.apple.com/p{i:02d}.m4a",
+            )
+            for i in range(4)
+        ]
+        await repo.upsert_many(tracks)
+
+        e1 = await export_upload_bundle_from_repo(
+            repo, total_limit=4, batch_size=2, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        await repo.delete_by_ids(["itunes:p02", "itunes:p03"])
+        await export_upload_bundle_from_repo(
+            repo, total_limit=2, batch_size=2, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        await repo.upsert_many(tracks[2:])
+
+        # Build untagged B1 results ZIP
+        vec = [1.0 / (512 ** 0.5)] * 512
+        b1_payload = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "manifest_sha256": e1.batch_shas[0],
+            "manifest_track_count": 2,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"counts": {"succeeded": 2, "failed": 0, "skipped": 0}},
+            "outcomes": [
+                {"track_id": "itunes:p00", "status": "ok", "bpm": 130.0, "key": "8A", "embedding": vec},
+                {"track_id": "itunes:p01", "status": "ok", "bpm": 130.0, "key": "8A", "embedding": vec},
+            ],
+        }
+        res_buf = io.BytesIO()
+        with zipfile.ZipFile(res_buf, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(b1_payload))
+
+        results_path = tmp_path / "untagged_b1_results.zip"
+        results_path.write_bytes(res_buf.getvalue())
+        upload_path = tmp_path / "e1_upload.zip"
+        upload_path.write_bytes(e1.zip_bytes)
+
+        container = make_container(tracks=[])
+        container.settings = type("S", (), {"storage_dir": tmp_path})()
+        container.track_repository = repo
+        container.blacklist_repository = bl
+        container.colab_work_tracker = colab
+
+        app = create_app(container=container)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        serve_task = asyncio.create_task(server.serve())
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            for _ in range(50):
+                if server.started:
+                    break
+                await asyncio.sleep(0.05)
+
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page(viewport={"width": 1440, "height": 900})
+                await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+
+                # Upload untagged shared-batch results -> triggers original-ZIP recovery prompt
+                await page.get_by_test_id("pilot-import-input").set_input_files(str(results_path))
+                await page.get_by_test_id("pilot-verify-prompt").wait_for(timeout=15_000)
+
+                # Attach original E1 upload ZIP -> resolves and imports cleanly
+                await page.get_by_test_id("pilot-verify-upload-input").set_input_files(str(upload_path))
+                await page.get_by_test_id("pilot-import-report").wait_for(timeout=15_000)
+                assert await repo.count_embedded() == 2
+                exports_by_id = {e.export_id: e for e in await colab.list_exports()}
+                assert exports_by_id[e1.export_id].status == "partial"
+                await browser.close()
+        finally:
+            server.should_exit = True
+            await serve_task
+    finally:
         await vectors.close()
         await sqlite.close()

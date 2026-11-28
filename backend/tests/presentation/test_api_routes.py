@@ -729,6 +729,49 @@ async def test_staging_review_and_pilot_exports_discard_routes() -> None:
         assert disc.json()["discarded"] is True
 
 
+async def test_explicit_empty_selection_422_and_reset_embeddings_colab_409() -> None:
+    container = make_container(tracks=[make_track("itunes:1", title="T1", artist="A1")])
+    from domain.interfaces.repositories import ColabExportSummary
+
+    container.colab_work_tracker.exports.append(
+        ColabExportSummary(
+            export_id="exp_active",
+            status="active",
+            total_selected=1,
+            resolved_tracks=0,
+            pending_tracks=1,
+            error_tracks=0,
+            created_at="2026-11-28T00:00:00Z",
+            updated_at="2026-11-28T00:00:00Z",
+        )
+    )
+    async def _outstanding() -> frozenset[str]:
+        return frozenset({"itunes:1"})
+
+    container.colab_work_tracker.list_outstanding_track_ids = _outstanding
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        # explicit_artists: [] with min_year: 2019 MUST return 422
+        empty_sel = await c.post(
+            "/api/catalog/artists/bulk-cleanup/preview",
+            json={"explicit_artists": [], "min_year": 2019},
+        )
+        assert empty_sel.status_code == 422
+
+        # Omitted explicit_artists with min_year: 2019 succeeds
+        ok_filter = await c.post(
+            "/api/catalog/artists/bulk-cleanup/preview",
+            json={"min_year": 2019},
+        )
+        assert ok_filter.status_code == 200
+
+        # reset-embeddings blocked while Colab export is active -> 409
+        rst = await c.post("/api/reset-embeddings", json={"confirm": True})
+        assert rst.status_code == 409
+
+
 async def test_download_track_endpoint_success(client: httpx.AsyncClient) -> None:
     res = await client.post("/api/catalog/tracks/itunes:1/download")
     assert res.status_code == 200

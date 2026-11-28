@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from domain.interfaces.repositories import AmbiguousExportAttributionError
 from domain.use_cases import DEFAULT_TECHNO_TERMS, IndexCatalog
 
 from .schemas import set_summary_payload
@@ -788,6 +789,12 @@ class JobManager:
                 progress=on_progress,
                 telemetry_interval_seconds=1.0,
             )
+        except AmbiguousExportAttributionError as exc:
+            job.result = {
+                "error_code": "ambiguous_export_attribution",
+                "matching_export_ids": list(exc.matching_export_ids),
+            }
+            raise
         except ValueError as exc:
             missing_digests = getattr(exc, "missing_digests", None)
             if isinstance(missing_digests, tuple):
@@ -995,7 +1002,7 @@ class JobManager:
             "retry_failed": _as_bool(params, "retry_failed", False),
             "min_year": _as_optional_year(params, "min_year"),
             "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
-            "electronic_only": _as_bool(params, "electronic_only", False),
+            "electronic_only": _as_bool(params, "electronic_only", True),
             "allow_missing_genre": _as_bool(params, "allow_missing_genre", True),
         }
 
@@ -1066,7 +1073,7 @@ class JobManager:
             "expand_compilations": _as_bool(params, "expand_compilations", True),
             "save_tracks": _as_bool(params, "save_tracks", True),
             "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", False),
+            "electronic_only": _as_bool(params, "electronic_only", True),
             "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
         }
 

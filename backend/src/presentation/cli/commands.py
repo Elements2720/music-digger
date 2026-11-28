@@ -235,16 +235,18 @@ def index(
                         memory=_format_memory(container.hardware_probe),
                     )
 
-                result = await container.index_catalog.execute(
-                    # `--limit 0` means "no cap": translate to a huge number.
-                    limit=limit or 10**9,
-                    batch_size=container.settings.track_batch_size,
-                    # `--retry-failed` re-queues tracks regardless of how many
-                    # times they have failed before (transient-bug recovery).
-                    max_failures=10**9 if retry_failed else 3,
-                    reindex=reindex,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("index"):
+                    result = await container.index_catalog.execute(
+                        # `--limit 0` means "no cap": translate to a huge number.
+                        limit=limit or 10**9,
+                        batch_size=container.settings.track_batch_size,
+                        # `--retry-failed` re-queues tracks regardless of how many
+                        # times they have failed before (transient-bug recovery).
+                        max_failures=10**9 if retry_failed else 3,
+                        reindex=reindex,
+                        progress=on_progress,
+                    )
 
             table = Table(title="Index run")
             table.add_column("Metric")
@@ -327,14 +329,16 @@ def import_local(
                         description=desc,
                     )
 
-                result = await container.import_local_library.execute(
-                    folder_path,
-                    recursive=recursive,
-                    batch_size=batch_size,
-                    reindex=reindex,
-                    seed_artists=seed_artists,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("import_local"):
+                    result = await container.import_local_library.execute(
+                        folder_path,
+                        recursive=recursive,
+                        batch_size=batch_size,
+                        reindex=reindex,
+                        seed_artists=seed_artists,
+                        progress=on_progress,
+                    )
 
             table = Table(title="Local library import")
             table.add_column("Metric")
@@ -372,7 +376,16 @@ def reset_embeddings(
                 )
                 if not confirmed:
                     raise typer.Abort()
-            cleared = await container.track_repository.reset_embeddings()
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("reset_embeddings"):
+                if container.colab_work_tracker is not None:
+                    outstanding = await container.colab_work_tracker.list_outstanding_track_ids()
+                    if outstanding:
+                        console.print(
+                            "[red]Cannot reset embeddings while a Colab export is active or partial.[/]"
+                        )
+                        raise typer.Exit(1)
+                cleared = await container.track_repository.reset_embeddings()
             console.print(
                 f"[green]Cleared {cleared} embedding(s).[/] "
                 "Run `dig index` to re-embed the catalog."
@@ -1161,14 +1174,16 @@ def fetch_metadata(
                         description=f"[cyan]{seed.name}[/]",
                     )
 
-                result = await container.fetch_catalog_metadata.execute(
-                    artists_limit=artists_limit,
-                    tracks_per_artist=tracks_per_artist,
-                    retry_failed=retry_failed,
-                    min_year=min_year,
-                    electronic_only=electronic_only,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("fetch_metadata"):
+                    result = await container.fetch_catalog_metadata.execute(
+                        artists_limit=artists_limit,
+                        tracks_per_artist=tracks_per_artist,
+                        retry_failed=retry_failed,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        progress=on_progress,
+                    )
                 progress.update(task, completed=result.artists_processed)
 
             table = Table(title="Metadata fetch")
@@ -1248,16 +1263,18 @@ def fetch_artist(
                         description=f"[cyan]{p.stage}[/] - {p.message}",
                     )
 
-                result = await container.fetch_artist_tracks.execute(
-                    artist,
-                    tracks_limit=tracks,
-                    auto_index=auto_index,
-                    discover_related=discover_related,
-                    related_limit=related_limit,
-                    min_year=min_year,
-                    electronic_only=electronic_only,
-                    progress=on_progress,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("fetch_artist"):
+                    result = await container.fetch_artist_tracks.execute(
+                        artist,
+                        tracks_limit=tracks,
+                        auto_index=auto_index,
+                        discover_related=discover_related,
+                        related_limit=related_limit,
+                        min_year=min_year,
+                        electronic_only=electronic_only,
+                        progress=on_progress,
+                    )
                 progress.update(task, completed=result.tracks_saved)
 
             table = Table(title=f"Fetch Artist: {result.artist}")
@@ -1339,9 +1356,11 @@ def delete_track(
     async def run() -> None:
         async with Container() as container:
             assert container.manage_catalog is not None
-            res = await container.manage_catalog.delete_track(
-                track_id, blacklist=blacklist, reason=reason
-            )
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("delete_track"):
+                res = await container.manage_catalog.delete_track(
+                    track_id, blacklist=blacklist, reason=reason
+                )
             if not res.deleted:
                 console.print(
                     f"[yellow]Track {track_id!r} not found or already deleted.[/]"
@@ -1377,9 +1396,11 @@ def delete_artist(
     async def run() -> None:
         async with Container() as container:
             assert container.manage_catalog is not None
-            res = await container.manage_catalog.delete_artist(
-                artist_name, blacklist=blacklist, reason=reason
-            )
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("delete_artist"):
+                res = await container.manage_catalog.delete_artist(
+                    artist_name, blacklist=blacklist, reason=reason
+                )
             msg = (
                 f"[green]Deleted artist {artist_name!r}: "
                 f"{res.tracks_deleted} tracks removed, seed removed: {res.seed_removed}[/]"
@@ -2429,17 +2450,14 @@ def cleanup_retry(
     """Resume an interrupted or failed exact-track cleanup run."""
 
     async def _exec() -> None:
-        container = Container()
-        await container.start()
-        try:
+        async with Container() as container:
+            assert container.manage_catalog is not None
             res = await container.manage_catalog.retry_cleanup_run(run_id)
             console.print(
                 f"[green]Resumed {run_id}[/]: tracks_deleted={res.tracks_deleted}, "
                 f"artists_deleted={res.artists_deleted}, blacklisted={res.blacklisted_count}, "
                 f"blocks_withheld={res.blocks_withheld}"
             )
-        finally:
-            await container.stop()
 
     _run(_exec())
 
@@ -2451,17 +2469,15 @@ def pilot_discard(
     """Explicitly discard an active/partial Colab export and release protection."""
 
     async def _exec() -> None:
-        container = Container()
-        await container.start()
-        try:
+        async with Container() as container:
+            assert container.catalog_write_lock is not None
+            assert container.colab_work_tracker is not None
             async with container.catalog_write_lock.acquire("pilot_discard"):
                 discarded = await container.colab_work_tracker.discard_export(export_id)
             if not discarded:
                 console.print(f"[red]Colab export '{export_id}' not found.[/]")
                 raise typer.Exit(1)
             console.print(f"[green]Discarded Colab export {export_id}.[/]")
-        finally:
-            await container.stop()
 
     _run(_exec())
 

@@ -377,7 +377,7 @@ async def test_repro_rejected_fetch_must_not_create_fetched_seed(tmp_path: Path)
             staged_review_repository=staged,
         )
         res = await uc.execute("Pop Only Artist", electronic_only=True)
-        assert res.saved == 0
+        assert res.tracks_saved == 0
         assert await seeds.get_by_name("Pop Only Artist") is None
     finally:
         await vectors.close()

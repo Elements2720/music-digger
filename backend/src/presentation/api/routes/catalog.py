@@ -645,9 +645,13 @@ async def delete_track(
     Never deletes user audio files on disk (only DB rows).
     """
     async with acquire_catalog_write_lock(container, "delete_track"):
-        result = await container.manage_catalog.delete_track(
-            track_id, blacklist=blacklist, reason=reason
-        )
+        try:
+            result = await container.manage_catalog.delete_track(
+                track_id, blacklist=blacklist, reason=reason
+            )
+        except Exception as err:
+            _raise_cleanup_http_error(err)
+            raise
     return {
         "success": result.deleted,
         "track_id": track_id,
@@ -696,16 +700,32 @@ def _raise_cleanup_http_error(err: Exception) -> None:
     raise err
 
 
-_MASS_DELETE_GATE_MSG = "Mass deletion is disabled until Phase C disposable proofs pass."
-
-
 @router.post("/catalog/artists/bulk-delete")
 async def bulk_delete_artists_endpoint(
     req: BulkDeleteArtistsRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Execute a persisted preview-bound selection deletion (gated until Phase C passes)."""
-    raise HTTPException(status_code=503, detail=_MASS_DELETE_GATE_MSG)
+    """Execute a persisted preview-bound selection deletion.
+
+    Strictly requires ``preview_id`` and ``preview_digest`` from
+    ``POST /api/catalog/artists/bulk-cleanup/preview``. Never deletes or
+    previews directly from raw ``artist_names``.
+    """
+    if not req.preview_id or not req.preview_id.strip() or not req.preview_digest or not req.preview_digest.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Preview required: call POST /api/catalog/artists/bulk-cleanup/preview first and pass preview_id and preview_digest.",
+        )
+    try:
+        res = await container.manage_catalog.execute_cleanup_run(
+            req.preview_id.strip(),
+            expected_preview_digest=req.preview_digest.strip(),
+            blacklist_override=req.blacklist,
+        )
+    except Exception as err:
+        _raise_cleanup_http_error(err)
+        raise
+    return bulk_delete_artists_result_payload(res)
 
 
 @router.post("/catalog/artists/bulk-cleanup/preview")
@@ -714,6 +734,15 @@ async def preview_bulk_cleanup_endpoint(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Preview catalog artists matching cleanup rules or explicit selection."""
+    if req.explicit_artists is not None:
+        cleaned_explicit = tuple(a.strip() for a in req.explicit_artists if a and a.strip())
+        if not cleaned_explicit:
+            raise HTTPException(
+                status_code=422,
+                detail="explicit_artists must contain at least one non-empty artist name when provided.",
+            )
+    else:
+        cleaned_explicit = ()
     try:
         criteria = BulkCleanupCriteria(
             max_taste_percent=req.max_taste_percent,
@@ -732,7 +761,7 @@ async def preview_bulk_cleanup_endpoint(
             max_tracks=req.max_tracks,
             name_query=req.name_query,
             name_pattern=req.name_pattern,
-            explicit_artists=tuple(req.explicit_artists),
+            explicit_artists=cleaned_explicit,
             excluded_artists=tuple(req.excluded_artists),
             protect_liked=req.protect_liked,
             protect_local=req.protect_local,
@@ -742,7 +771,7 @@ async def preview_bulk_cleanup_endpoint(
             reason=req.reason,
         )
         preview = await container.manage_catalog.prepare_cleanup_preview(
-            criteria, sample_limit=25
+            criteria, sample_limit=100
         )
     except Exception as err:
         _raise_cleanup_http_error(err)
@@ -767,7 +796,16 @@ async def execute_bulk_cleanup_endpoint(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Execute bulk deletion strictly for a persisted preview run and digest."""
-    raise HTTPException(status_code=503, detail=_MASS_DELETE_GATE_MSG)
+    try:
+        res = await container.manage_catalog.execute_cleanup_run(
+            req.preview_id,
+            expected_preview_digest=req.preview_digest,
+            blacklist_override=req.blacklist,
+        )
+    except Exception as err:
+        _raise_cleanup_http_error(err)
+        raise
+    return bulk_delete_artists_result_payload(res)
 
 
 @router.get("/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks")
@@ -909,9 +947,14 @@ async def delete_artist(
 
     Never deletes user audio files on disk (only DB rows).
     """
-    result = await container.manage_catalog.delete_artist(
-        artist_name, blacklist=blacklist, reason=reason
-    )
+    async with acquire_catalog_write_lock(container, "delete_artist"):
+        try:
+            result = await container.manage_catalog.delete_artist(
+                artist_name, blacklist=blacklist, reason=reason
+            )
+        except Exception as err:
+            _raise_cleanup_http_error(err)
+            raise
     return {
         "success": True,
         "artist": artist_name,
@@ -1071,16 +1114,17 @@ async def like_artist(
             )
     if not getattr(container, "liked_artist_repository", None):
         raise HTTPException(status_code=500, detail="LikedArtistRepository unavailable")
-    liked = await container.liked_artist_repository.like(clean_name)
-    if getattr(container, "seed_repository", None) and hasattr(
-        container.seed_repository, "record_discovery"
-    ):
-        await container.seed_repository.record_discovery(
-            [SeedArtist(clean_name, 1.0, "electronic", source="liked-artist")],
-            priority_increment=0.5,
-        )
-    if hasattr(container.track_repository, "_invalidate_taste_cache"):
-        container.track_repository._invalidate_taste_cache()
+    async with acquire_catalog_write_lock(container, "like_artist"):
+        liked = await container.liked_artist_repository.like(clean_name)
+        if getattr(container, "seed_repository", None) and hasattr(
+            container.seed_repository, "record_discovery"
+        ):
+            await container.seed_repository.record_discovery(
+                [SeedArtist(clean_name, 1.0, "electronic", source="liked-artist")],
+                priority_increment=0.5,
+            )
+        if hasattr(container.track_repository, "_invalidate_taste_cache"):
+            container.track_repository._invalidate_taste_cache()
     return {"liked": True, "artist": liked_artist_payload(liked)}
 
 
@@ -1093,9 +1137,10 @@ async def unlike_artist(
     clean_name = artist_name.strip()
     if not getattr(container, "liked_artist_repository", None):
         return {"deleted": False, "unliked": False, "artist": clean_name}
-    deleted = await container.liked_artist_repository.unlike(clean_name)
-    if hasattr(container.track_repository, "_invalidate_taste_cache"):
-        container.track_repository._invalidate_taste_cache()
+    async with acquire_catalog_write_lock(container, "unlike_artist"):
+        deleted = await container.liked_artist_repository.unlike(clean_name)
+        if hasattr(container.track_repository, "_invalidate_taste_cache"):
+            container.track_repository._invalidate_taste_cache()
     return {"deleted": deleted, "unliked": deleted, "artist": clean_name}
 
 

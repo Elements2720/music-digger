@@ -689,14 +689,14 @@ async def test_proof_untrusted_crawl_staging_comma_artist_and_100k_streaming_mem
         assert await track_repo.count() == 0
         assert await staged_repo.count() == 1
 
-        # 2. 100,000-track disposable catalog streaming preview + execution (< 64 MiB peak)
+        # 2. 100,000-track disposable catalog selecting & deleting ALL 100,000 tracks (< 64 MiB peak)
         rows = [
             (
                 f"t_{i}",
                 f"Title {i}",
                 f"Artist {i // 10}",
                 f"artist {i // 10}|title {i}",
-                "Pop" if i < 200 else "Techno",
+                "Pop",
                 "itunes",
                 0,
             )
@@ -714,10 +714,10 @@ async def test_proof_untrusted_crawl_staging_comma_artist_and_100k_streaming_mem
         tracemalloc.start()
         try:
             preview = await manage.prepare_cleanup_preview(
-                BulkCleanupCriteria(genre="Pop")
+                BulkCleanupCriteria(genre="Pop", blacklist=False)
             )
-            assert preview.track_count == 200
-            assert preview.artist_count == 20
+            assert preview.track_count == 100_000
+            assert preview.artist_count == 10_000
             assert preview.preview_id is not None and preview.preview_digest is not None
             _, peak_preview = tracemalloc.get_traced_memory()
 
@@ -725,7 +725,7 @@ async def test_proof_untrusted_crawl_staging_comma_artist_and_100k_streaming_mem
             res = await manage.execute_cleanup_run(
                 preview.preview_id, expected_preview_digest=preview.preview_digest
             )
-            assert res.tracks_deleted == 200
+            assert res.tracks_deleted == 100_000
             _, peak_exec = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()

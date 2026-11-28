@@ -10,9 +10,17 @@ import type {
 import { ErrorState, PanelHead } from "./ui";
 import { fmtPercent } from "../lib/format";
 
+export interface ArtistCleanupInitialFilters {
+  likedOnly?: boolean;
+  genre?: string;
+  source?: string;
+  minYear?: string;
+}
+
 export interface ArtistCleanupPanelProps {
   explicitArtists?: string[];
   initialLikedOnly?: boolean;
+  initialFilters?: ArtistCleanupInitialFilters;
   onExecuted?: (res: BulkCleanupExecuteResponse) => void;
   onCancelSelection?: () => void;
 }
@@ -20,16 +28,31 @@ export interface ArtistCleanupPanelProps {
 export function ArtistCleanupPanel({
   explicitArtists,
   initialLikedOnly = false,
+  initialFilters,
   onExecuted,
   onCancelSelection,
 }: ArtistCleanupPanelProps) {
   const isSelection = Boolean(explicitArtists && explicitArtists.length > 0);
-  const [maxTaste, setMaxTaste] = useState<string>(isSelection ? "" : "40");
+  const hasCarriedFilters = Boolean(
+    initialFilters?.genre || initialFilters?.source || initialFilters?.minYear,
+  );
+  const [maxTaste, setMaxTaste] = useState<string>(
+    isSelection || hasCarriedFilters ? "" : "40",
+  );
   const [minEvidence, setMinEvidence] = useState<number>(3);
   const [includeUnindexed, setIncludeUnindexed] = useState<boolean>(false);
-  const [likedOnly, setLikedOnly] = useState<boolean>(initialLikedOnly);
-  const [genre, setGenre] = useState("");
-  const [source, setSource] = useState("");
+  const [likedOnly, setLikedOnly] = useState<boolean>(
+    initialFilters?.likedOnly ?? initialLikedOnly,
+  );
+  const [genre, setGenre] = useState(initialFilters?.genre ?? "");
+  const [source, setSource] = useState(initialFilters?.source ?? "");
+  const [minYear, setMinYear] = useState(initialFilters?.minYear ?? "");
+  const [maxYear, setMaxYear] = useState("");
+  const [includeUnknownYear, setIncludeUnknownYear] = useState(false);
+  const [indexedStatus, setIndexedStatus] = useState<
+    "all" | "unindexed" | "partial" | "indexed"
+  >("all");
+  const [keepInput, setKeepInput] = useState("");
   const [namePattern, setNamePattern] = useState<
     "none" | "corrupted" | "non_club_keywords" | "slowed_slop" | "all_junk"
   >("none");
@@ -69,6 +92,8 @@ export function ArtistCleanupPanel({
 
   const currentPayload = useMemo<BulkCleanupPreviewPayload>(() => {
     const parsedTaste = maxTaste.trim() === "" ? null : Number(maxTaste);
+    const parsedMinYear = minYear.trim() === "" ? null : Number(minYear);
+    const parsedMaxYear = maxYear.trim() === "" ? null : Number(maxYear);
     return {
       max_taste_percent:
         !isSelection && parsedTaste !== null && Number.isFinite(parsedTaste)
@@ -80,8 +105,18 @@ export function ArtistCleanupPanel({
       liked_only: likedOnly,
       genre: !isSelection && genre.trim() ? genre.trim() : null,
       source: !isSelection && source.trim() ? source.trim() : null,
+      min_year:
+        !isSelection && parsedMinYear !== null && Number.isFinite(parsedMinYear)
+          ? parsedMinYear
+          : null,
+      max_year:
+        !isSelection && parsedMaxYear !== null && Number.isFinite(parsedMaxYear)
+          ? parsedMaxYear
+          : null,
+      include_unknown_year: includeUnknownYear,
+      indexed_status: !isSelection ? indexedStatus : "all",
       name_pattern: !isSelection ? namePattern : "none",
-      explicit_artists: isSelection ? explicitArtists : [],
+      explicit_artists: isSelection ? explicitArtists : undefined,
       excluded_artists: excludedArtists,
       protect_liked: protectLiked,
       protect_local: protectLocal,
@@ -95,11 +130,15 @@ export function ArtistCleanupPanel({
     excludedArtists,
     explicitArtists,
     genre,
+    includeUnknownYear,
     includeUnindexed,
+    indexedStatus,
     isSelection,
     likedOnly,
     maxTaste,
+    maxYear,
     minEvidence,
+    minYear,
     namePattern,
     protectColab,
     protectLiked,
@@ -294,6 +333,45 @@ export function ArtistCleanupPanel({
               />
             </label>
             <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Min Year
+              <input
+                type="number"
+                min={1900}
+                max={2100}
+                value={minYear}
+                onChange={(e) => setMinYear(e.target.value)}
+                placeholder="e.g. 2020"
+                className="input"
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Max Year
+              <input
+                type="number"
+                min={1900}
+                max={2100}
+                value={maxYear}
+                onChange={(e) => setMaxYear(e.target.value)}
+                placeholder="e.g. 2024"
+                className="input"
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Indexed Status
+              <select
+                value={indexedStatus}
+                onChange={(e) =>
+                  setIndexedStatus(e.target.value as typeof indexedStatus)
+                }
+                className="input"
+              >
+                <option value="all">All</option>
+                <option value="unindexed">Unindexed only</option>
+                <option value="partial">Partially indexed</option>
+                <option value="indexed">Fully indexed</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
               Name Pattern
               <select
                 value={namePattern}
@@ -332,6 +410,15 @@ export function ArtistCleanupPanel({
                   className="h-4 w-4 accent-accent"
                 />
                 Include unindexed (0 embedded)
+              </label>
+              <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+                <input
+                  type="checkbox"
+                  checked={includeUnknownYear}
+                  onChange={(e) => setIncludeUnknownYear(e.target.checked)}
+                  className="h-4 w-4 accent-accent"
+                />
+                Include unknown year
               </label>
               <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
                 <input
@@ -465,6 +552,30 @@ export function ArtistCleanupPanel({
                 ? ` · Planned sets protected: ${preview.protected_planned_set_tracks} tracks`
                 : ""}
             </p>
+          ) : null}
+          {preview.artist_count > 0 ? (
+            <form
+              className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = keepInput.trim();
+                if (!clean) return;
+                setKeepInput("");
+                keepArtist(clean);
+              }}
+            >
+              <input
+                type="text"
+                value={keepInput}
+                onChange={(e) => setKeepInput(e.target.value)}
+                placeholder="Keep artist by exact name (even beyond sample)…"
+                aria-label="Keep artist by name"
+                className="input !h-8 flex-1 text-xs"
+              />
+              <button type="submit" className="btn btn-ghost !min-h-0 px-2.5 py-1 font-mono text-[10px]">
+                <ShieldCheck size={12} /> KEEP ARTIST
+              </button>
+            </form>
           ) : null}
           {preview.artist_count === 0 ? (
             <p className="px-3 py-3 font-mono text-xs text-ink-dim" role="status">

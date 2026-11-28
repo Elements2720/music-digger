@@ -260,13 +260,10 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
                     withheld += 1
                     continue
                 if track_repo is not None:
-                    existing_tracks, _ = await track_repo.list_artists_summary(
-                        query=artist_name, limit=50, include_taste=False, include_artwork=False
+                    norm_counts = await track_repo.count_tracks_by_normalized_keys(
+                        [norm_key]
                     )
-                    if any(
-                        normalize_artist_key(a.artist) == norm_key
-                        for a in existing_tracks
-                    ):
+                    if norm_counts.get(norm_key, 0) > 0:
                         withheld += 1
                         continue
                 await blacklist_repo.add(

@@ -21,7 +21,10 @@ import {
   clampPage,
   computePageRange,
 } from "./artistPagination";
-import { ArtistCleanupPanel } from "../components/ArtistCleanupPanel";
+import {
+  ArtistCleanupPanel,
+  type ArtistCleanupInitialFilters,
+} from "../components/ArtistCleanupPanel";
 import type {
   ArtistSummary,
   ArtistTracksResponse,
@@ -275,7 +278,7 @@ function ArtistModal({
 function ArtistsHub({
   onOpenCleanup,
 }: {
-  onOpenCleanup: (likedOnly: boolean) => void;
+  onOpenCleanup: (filters: ArtistCleanupInitialFilters) => void;
 }) {
   const artistsPerPage = useSettingsStore((s) => s.artistsPerPage);
   const playerTrack = usePlayerStore((s) => s.current);
@@ -713,7 +716,14 @@ function ArtistsHub({
           <button
             type="button"
             className="btn btn-ghost min-h-10 gap-1 px-2.5 py-1.5 font-mono text-[10px] sm:!min-h-0"
-            onClick={() => onOpenCleanup(likedOnly)}
+            onClick={() =>
+              onOpenCleanup({
+                likedOnly,
+                genre: genre || undefined,
+                source: source || undefined,
+                minYear: minYear || undefined,
+              })
+            }
           >
             <RotateCcw size={12} /> BULK CLEANUP
           </button>
@@ -1541,7 +1551,7 @@ function StagingReview() {
 
 export function LibraryView() {
   const [sub, setSub] = useState<SubTab>("artists");
-  const [cleanupLikedOnly, setCleanupLikedOnly] = useState(false);
+  const [cleanupFilters, setCleanupFilters] = useState<ArtistCleanupInitialFilters>({});
   const TABS: { id: SubTab; label: string }[] = [
     { id: "artists", label: "ARTISTS HUB" },
     { id: "cleanup", label: "TRACKS CLEANUP" },
@@ -1585,14 +1595,14 @@ export function LibraryView() {
       </div>
       {sub === "artists" ? (
         <ArtistsHub
-          onOpenCleanup={(liked) => {
-            setCleanupLikedOnly(liked);
+          onOpenCleanup={(filters) => {
+            setCleanupFilters(filters);
             setSub("cleanup");
           }}
         />
       ) : null}
       {sub === "cleanup" ? (
-        <ArtistCleanupPanel initialLikedOnly={cleanupLikedOnly} />
+        <ArtistCleanupPanel initialFilters={cleanupFilters} />
       ) : null}
       {sub === "staging" ? <StagingReview /> : null}
       {sub === "seeds" ? <SeedsBlacklist /> : null}

@@ -116,7 +116,7 @@ class BulkCleanupCriteriaRequest(BaseModel):
     name_pattern: Literal[
         "none", "corrupted", "non_club_keywords", "slowed_slop", "all_junk"
     ] = "none"
-    explicit_artists: list[str] = Field(default_factory=list)
+    explicit_artists: list[str] | None = None
     excluded_artists: list[str] = Field(default_factory=list)
     protect_liked: bool = True
     protect_local: bool = True
