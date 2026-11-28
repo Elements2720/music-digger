@@ -504,7 +504,14 @@ class ISeedRepository(ABC):
 
     @abstractmethod
     async def list_by_status(
-        self, status: SeedStatus, limit: int = 100
+        self,
+        status: SeedStatus,
+        limit: int = 100,
+        *,
+        category: str | None = None,
+        exclude_malformed: bool = False,
+        trusted_only: bool = False,
+        excluded_sources: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         """Return seeds with the given status, highest priority first."""
 
@@ -568,6 +575,10 @@ class ISeedRepository(ABC):
         exclude_sources: Sequence[str] = (),
     ) -> int:
         """Purge seeds matching criteria, returning the count of deleted seeds."""
+        return 0
+
+    async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
+        """Purge only malformed bracketed seed names."""
         return 0
 
     async def get_dashboard_counts(self) -> dict[str, int]:
@@ -675,3 +686,64 @@ class IPlannedSetRepository(ABC):
     @abstractmethod
     async def delete(self, set_id: int) -> bool:
         """Delete a planned set by its ID."""
+
+
+@dataclass(frozen=True, slots=True)
+class StagedReviewTrack:
+    """Metadata-only track held for review without preview audio download."""
+
+    track: Track
+    reason: str
+    seed_name: str | None = None
+    created_at: str | None = None
+
+
+class IStagedReviewRepository(ABC):
+    """Metadata-only staging queue for untrusted broad Dance/Electronic or unknown hits."""
+
+    @abstractmethod
+    async def stage_tracks(
+        self,
+        items: Sequence[tuple[Track, str, str | None]],
+    ) -> int:
+        """Insert or ignore staged review items ``(track, reason, seed_name)``."""
+
+    @abstractmethod
+    async def list_staged(
+        self,
+        *,
+        reason: str | None = None,
+        artist_query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[Sequence[StagedReviewTrack], int]:
+        """Return paged staged review items and total count."""
+
+    @abstractmethod
+    async def count(self) -> int:
+        """Return total staged review tracks awaiting decision."""
+
+    @abstractmethod
+    async def approve_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        blacklist_repo: IBlacklistRepository | None = None,
+        track_repo: ITrackRepository | None = None,
+        seed_repo: ISeedRepository | None = None,
+        promote_seed: bool = True,
+    ) -> dict[str, int]:
+        """Idempotently move staged tracks to ``tracks`` after fresh blacklist check."""
+
+    @abstractmethod
+    async def dismiss_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        blacklist_artist: bool = False,
+        blacklist_repo: IBlacklistRepository | None = None,
+        track_repo: ITrackRepository | None = None,
+        liked_repo: ILikedArtistRepository | None = None,
+        reason: str | None = None,
+    ) -> dict[str, int]:
+        """Idempotently dismiss staged tracks, optionally blacklisting safe artist keys."""

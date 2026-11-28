@@ -12,16 +12,17 @@ from domain.entities.track import (
     SeedArtist,
     SeedStatus,
 )
+from domain.genres import TRUSTED_SEED_SOURCES
 from domain.interfaces.repositories import IBlacklistRepository, ISeedRepository
 
 from ..datasources.local.sqlite_client import SQLiteClient
 from ..mappers.seed_mapper import row_to_seed, seed_to_row
 from ..normalization import normalize_artist_key, normalize_seed_name
 
-# No conflict target: either unique constraint may fire (name_normalized or
-# the partial index on deezer_id). On a deezer_id collision the existing row
-# wins its identity; we only merge metadata and raise priority.
-_UPSERT_SQL = """
+_TRUSTED_SQL_LIST = ", ".join(f"'{s}'" for s in sorted(TRUSTED_SEED_SOURCES))
+
+# Preserve curated electronic category and trusted sources against snowball/general overwrites.
+_UPSERT_SQL = f"""
 INSERT INTO seed_artists (
     name, name_normalized, deezer_id, priority_score, category, status, source
 )
@@ -29,12 +30,23 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO UPDATE SET
     deezer_id = COALESCE(excluded.deezer_id, seed_artists.deezer_id),
     priority_score = MAX(seed_artists.priority_score, excluded.priority_score),
-    category = excluded.category,
-    source = excluded.source,
+    category = CASE
+        WHEN seed_artists.category = 'electronic' THEN 'electronic'
+        ELSE excluded.category
+    END,
+    source = CASE
+        WHEN LOWER(seed_artists.source) IN ({_TRUSTED_SQL_LIST})
+             AND LOWER(excluded.source) NOT IN ({_TRUSTED_SQL_LIST})
+            THEN seed_artists.source
+        WHEN LOWER(seed_artists.source) = 'itunes-crawl'
+             AND LOWER(excluded.source) = 'itunes-snowball'
+            THEN seed_artists.source
+        ELSE excluded.source
+    END,
     updated_at = CURRENT_TIMESTAMP
 """
 
-_DISCOVERY_SQL = """
+_DISCOVERY_SQL = f"""
 INSERT INTO seed_artists (
     name, name_normalized, deezer_id, priority_score, category, status, source
 )
@@ -42,13 +54,35 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT DO UPDATE SET
     deezer_id = COALESCE(excluded.deezer_id, seed_artists.deezer_id),
     priority_score = MIN(
-        1.0,
+        CASE
+            WHEN seed_artists.category = 'general' AND excluded.category = 'general'
+                THEN 0.55
+            ELSE 1.0
+        END,
         MAX(seed_artists.priority_score, excluded.priority_score) + ?
     ),
-    category = excluded.category,
-    source = excluded.source,
+    category = CASE
+        WHEN seed_artists.category = 'electronic' THEN 'electronic'
+        ELSE excluded.category
+    END,
+    source = CASE
+        WHEN LOWER(seed_artists.source) IN ({_TRUSTED_SQL_LIST})
+             AND LOWER(excluded.source) NOT IN ({_TRUSTED_SQL_LIST})
+            THEN seed_artists.source
+        WHEN LOWER(seed_artists.source) = 'itunes-crawl'
+             AND LOWER(excluded.source) = 'itunes-snowball'
+            THEN seed_artists.source
+        ELSE excluded.source
+    END,
     updated_at = CURRENT_TIMESTAMP
 """
+
+
+def _cap_general_priority(row: dict[str, Any]) -> float:
+    score = float(row["priority_score"])
+    if row["category"] == "general":
+        return min(score, 0.55)
+    return score
 
 
 class SQLiteSeedRepository(ISeedRepository):
@@ -75,7 +109,7 @@ class SQLiteSeedRepository(ISeedRepository):
                 row["name"],
                 row["name_normalized"],
                 row["deezer_id"],
-                row["priority_score"],
+                _cap_general_priority(row),
                 row["category"],
                 row["status"],
                 row["source"],
@@ -105,7 +139,7 @@ class SQLiteSeedRepository(ISeedRepository):
                 row["name"],
                 row["name_normalized"],
                 row["deezer_id"],
-                row["priority_score"],
+                _cap_general_priority(row),
                 row["category"],
                 row["status"],
                 row["source"],
@@ -127,18 +161,43 @@ class SQLiteSeedRepository(ISeedRepository):
         self,
         status: SeedStatus,
         limit: int = 100,
+        *,
+        category: str | None = None,
+        exclude_malformed: bool = False,
+        trusted_only: bool = False,
+        excluded_sources: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         self._validate_status(status)
         if limit <= 0:
             return ()
+        clauses: list[str] = ["status = ?"]
+        params: list[Any] = [status]
+        if category:
+            if category not in SEED_CATEGORIES:
+                raise ValueError(f"category must be one of {sorted(SEED_CATEGORIES)}")
+            clauses.append("category = ?")
+            params.append(category)
+        if exclude_malformed:
+            clauses.append(
+                "(name NOT LIKE '%(%' AND name NOT LIKE '%)%' AND name NOT LIKE '%[%' AND name NOT LIKE '%]%')"
+            )
+        if trusted_only:
+            clauses.append(f"LOWER(source) IN ({_TRUSTED_SQL_LIST})")
+        if excluded_sources:
+            placeholders = ", ".join("?" for _ in excluded_sources)
+            clauses.append(f"source NOT IN ({placeholders})")
+            params.extend(excluded_sources)
+
+        where = " AND ".join(clauses)
+        params.append(limit)
         rows = await self._sqlite.fetchall(
-            """
+            f"""
             SELECT * FROM seed_artists
-            WHERE status = ?
+            WHERE {where}
             ORDER BY priority_score DESC, name COLLATE NOCASE ASC
             LIMIT ?
             """,
-            (status, limit),
+            tuple(params),
         )
         return tuple(row_to_seed(row) for row in rows)
 
@@ -228,29 +287,27 @@ class SQLiteSeedRepository(ISeedRepository):
     async def delete_by_name(self, name: str) -> bool:
         norm_name = normalize_seed_name(name)
         cursor = await self._sqlite.execute(
-            "DELETE FROM seed_artists WHERE name_normalized = ? OR name = ? COLLATE NOCASE",
-            (norm_name, name),
+            "DELETE FROM seed_artists WHERE name_normalized = ?",
+            (norm_name,),
         )
         return (cursor.rowcount or 0) > 0
 
     async def delete_by_names(self, names: Sequence[str]) -> int:
-        """Delete seeds matching any of the artist names, returning total removed."""
         if not names:
             return 0
-        total_removed = 0
-        chunk_size = 100
-        for i in range(0, len(names), chunk_size):
-            chunk = names[i : i + chunk_size]
-            clauses: list[str] = []
-            params: list[str] = []
-            for name in chunk:
-                norm = normalize_seed_name(name)
-                clauses.append("(name_normalized = ? OR name = ? COLLATE NOCASE)")
-                params.extend([norm, name])
-            sql = f"DELETE FROM seed_artists WHERE {' OR '.join(clauses)}"
-            cursor = await self._sqlite.execute(sql, tuple(params))
-            total_removed += cursor.rowcount or 0
-        return total_removed
+        norms = [normalize_seed_name(n) for n in names if n and n.strip()]
+        if not norms:
+            return 0
+        deleted = 0
+        for start in range(0, len(norms), 500):
+            chunk = norms[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            cursor = await self._sqlite.execute(
+                f"DELETE FROM seed_artists WHERE name_normalized IN ({placeholders})",
+                tuple(chunk),
+            )
+            deleted += int(cursor.rowcount or 0)
+        return deleted
 
     async def list_seeds(
         self,
@@ -281,10 +338,11 @@ class SQLiteSeedRepository(ISeedRepository):
             params.append(f"%{query.strip()}%")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-
-        count_sql = f"SELECT COUNT(*) AS total FROM seed_artists {where}"
-        count_row = await self._sqlite.fetchone(count_sql, tuple(params))
-        total = int(count_row["total"]) if count_row is not None else 0
+        count_row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) AS total FROM seed_artists {where}",
+            tuple(params),
+        )
+        total = int(count_row["total"]) if count_row else 0
         if total == 0 or limit <= 0:
             return ((), total)
 
@@ -376,6 +434,22 @@ class SQLiteSeedRepository(ISeedRepository):
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"DELETE FROM seed_artists {where}"
         cursor = await self._sqlite.execute(sql, tuple(params))
+        return int(cursor.rowcount or 0)
+
+    async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
+        clauses = [
+            "(name LIKE '%(%' OR name LIKE '%)%' OR name LIKE '%[%' OR name LIKE '%]%')"
+        ]
+        params: list[Any] = []
+        if status:
+            self._validate_status(status)
+            clauses.append("status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        cursor = await self._sqlite.execute(
+            f"DELETE FROM seed_artists WHERE {where}",
+            tuple(params),
+        )
         return int(cursor.rowcount or 0)
 
     @staticmethod

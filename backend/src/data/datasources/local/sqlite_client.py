@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS seed_artists (
     category TEXT NOT NULL
         CHECK (category IN ('electronic', 'general')),
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'fetched', 'failed')),
+        CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
     source TEXT NOT NULL DEFAULT 'unknown',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -185,6 +185,30 @@ CREATE TABLE IF NOT EXISTS planned_set_tracks (
 CREATE INDEX IF NOT EXISTS idx_planned_set_tracks_set_id
     ON planned_set_tracks(set_id);
 
+CREATE TABLE IF NOT EXISTS staged_review_tracks (
+    id TEXT PRIMARY KEY,
+    external_id TEXT,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT,
+    genre TEXT,
+    release_year INTEGER,
+    duration_sec REAL,
+    preview_url TEXT,
+    artwork_url TEXT,
+    store_url TEXT,
+    isrc TEXT,
+    source TEXT NOT NULL DEFAULT 'itunes',
+    seed_name TEXT,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_staged_review_reason
+    ON staged_review_tracks(reason, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_staged_review_artist
+    ON staged_review_tracks(artist);
+
 """
 
 
@@ -265,6 +289,48 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         )
         await connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_blacklist_normalized_key ON blacklist(normalized_key)"
+        )
+        await connection.execute("PRAGMA foreign_keys = ON")
+        migrated_any = True
+
+    # Ensure seed_artists supports 'filtered_empty' and 'review_only' statuses
+    async with connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='seed_artists'"
+    ) as cursor:
+        sa_row = await cursor.fetchone()
+    if sa_row and sa_row[0] and "'filtered_empty'" not in sa_row[0]:
+        await connection.execute("PRAGMA foreign_keys = OFF")
+        await connection.execute("""
+            CREATE TABLE seed_artists_migrated (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_normalized TEXT NOT NULL UNIQUE,
+                deezer_id TEXT,
+                priority_score REAL NOT NULL DEFAULT 0.0
+                    CHECK (priority_score >= 0.0 AND priority_score <= 1.0),
+                category TEXT NOT NULL
+                    CHECK (category IN ('electronic', 'general')),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
+                source TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await connection.execute("""
+            INSERT INTO seed_artists_migrated (
+                id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
+            )
+            SELECT id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
+            FROM seed_artists
+        """)
+        await connection.execute("DROP TABLE seed_artists")
+        await connection.execute("ALTER TABLE seed_artists_migrated RENAME TO seed_artists")
+        await connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_seed_artists_deezer_id ON seed_artists(deezer_id) WHERE deezer_id IS NOT NULL"
+        )
+        await connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_seed_artists_status_priority ON seed_artists(status, priority_score DESC)"
         )
         await connection.execute("PRAGMA foreign_keys = ON")
         migrated_any = True

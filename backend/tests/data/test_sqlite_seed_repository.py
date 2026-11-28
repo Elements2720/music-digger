@@ -160,6 +160,91 @@ async def test_counts(repository: SQLiteSeedRepository) -> None:
         await repository.count_by_category("rock")
 
 
+async def test_trust_preservation_and_filtering_before_limit(
+    repository: SQLiteSeedRepository,
+    sqlite_client: SQLiteClient,
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("Solomun", 0.9, "electronic", status="pending", source="liked-artist"),
+            SeedArtist("Noisy Snowball", 0.99, "electronic", status="pending", source="itunes-snowball"),
+            SeedArtist("Crawl Hit", 0.98, "electronic", status="pending", source="itunes-crawl"),
+            SeedArtist("Bad) [Name", 0.97, "electronic", status="pending", source="user"),
+            SeedArtist("Failed Snowball", 0.95, "electronic", status="failed", source="itunes-snowball"),
+            SeedArtist("Failed Trusted", 0.6, "electronic", status="failed", source="llm"),
+        ]
+    )
+    # Rediscovering Solomun as general snowball MUST NOT overwrite liked-artist/electronic
+    await repository.record_discovery(
+        [SeedArtist("Solomun", 0.5, "general", source="itunes-snowball")],
+        priority_increment=0.05,
+    )
+    sol = await repository.get_by_name("Solomun")
+    assert sol is not None
+    assert sol.source == "liked-artist"
+    assert sol.category == "electronic"
+
+    # General category priority must be capped <= 0.55
+    await repository.upsert_many(
+        [SeedArtist("Pop Artist", 0.95, "general", source="itunes-snowball")]
+    )
+    pop = await repository.get_by_name("Pop Artist")
+    assert pop is not None and pop.priority_score <= 0.55
+
+    # trusted_only + exclude_malformed applied before LIMIT on both pending and failed
+    pending = await repository.list_by_status(
+        "pending", limit=1, trusted_only=True, exclude_malformed=True
+    )
+    assert [s.name for s in pending] == ["Solomun"]
+    failed = await repository.list_by_status(
+        "failed", limit=1, trusted_only=True, exclude_malformed=True
+    )
+    assert [s.name for s in failed] == ["Failed Trusted"]
+
+    # purge_malformed_seeds deletes only malformed bracketed names
+    purged = await repository.purge_malformed_seeds(status="pending")
+    assert purged == 1
+    assert await repository.get_by_name("Bad) [Name") is None
+    assert await repository.get_by_name("Solomun") is not None
+
+
+async def test_preexisting_seed_artists_table_migrates_check_constraint(tmp_path) -> None:
+    import aiosqlite
+
+    db_path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.execute(
+            """
+            CREATE TABLE seed_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_normalized TEXT NOT NULL UNIQUE,
+                deezer_id TEXT,
+                priority_score REAL NOT NULL DEFAULT 0.0,
+                category TEXT NOT NULL CHECK (category IN ('electronic', 'general')),
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'fetched', 'failed')),
+                source TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        await raw.execute(
+            "INSERT INTO seed_artists (name, name_normalized, category, status, source) VALUES ('Carl Cox', 'carl cox', 'electronic', 'pending', 'user')"
+        )
+        await raw.commit()
+
+    client = SQLiteClient(db_path)
+    await client.connect()
+    try:
+        repo = SQLiteSeedRepository(client)
+        await repo.update_status("Carl Cox", "filtered_empty")
+        found = await repo.get_by_name("Carl Cox")
+        assert found is not None and found.status == "filtered_empty"
+    finally:
+        await client.close()
+
+
 async def test_list_by_source(repository: SQLiteSeedRepository) -> None:
     await repository.record_discovery(
         [

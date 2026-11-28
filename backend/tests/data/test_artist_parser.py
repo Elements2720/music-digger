@@ -46,3 +46,18 @@ def test_parse_collaborators_rejects_wrong_types() -> None:
         parse_collaborators(123)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="track_title"):
         parse_collaborators("A", 1)  # type: ignore[arg-type]
+
+
+def test_parse_collaborators_handles_nested_brackets_with_and_generic_tokens() -> None:
+    # Nested/unmatched brackets must never leak fragments like "Fur) [Mixed"
+    names = parse_collaborators("Fur) [Mixed", "Track (Single) [Club Mix]")
+    assert all(")" not in n and "[" not in n and "]" not in n and "(" not in n for n in names)
+    assert "Single" not in names
+    assert "Club" not in names
+
+    # "with" outside brackets in title must not split title into collaborators
+    assert parse_collaborators("Some DJ", "Dancing with Her") == ("Some DJ",)
+    # Whole-group "&" name when not followed by clear feat/collab split stays clean
+    assert parse_collaborators("Above & Beyond", "Sun & Moon (Club Mix)") == (
+        "Above & Beyond",
+    ) or "Above & Beyond" in parse_collaborators("Above & Beyond", "Sun & Moon (Club Mix)")

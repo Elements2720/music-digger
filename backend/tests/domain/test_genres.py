@@ -5,9 +5,18 @@ import pytest
 from domain.entities.search import SearchFilter
 from domain.entities.track import Track
 from domain.genres import (
+    BROAD_ELECTRONIC_ONLY_TOKENS,
     ELECTRONIC_ALLOWED_GENRE_TOKENS,
     NON_ELECTRONIC_BLOCKED_GENRE_TOKENS,
     TECHNO_SUBGENRE_PRESETS,
+    TRUSTED_SEED_SOURCES,
+    UNTRUSTED_DISCOVERY_SOURCES,
+    artist_matches_name_pattern,
+    artist_matches_query,
+    classify_fetched_track,
+    genre_matches_token_or_family,
+    is_corrupted_artist_name,
+    is_trusted_seed_source,
     track_matches_genre_guard,
     track_matches_year,
 )
@@ -89,3 +98,136 @@ def test_search_filter_rejects_inverted_year() -> None:
         ValueError, match="min_year must be less than or equal to max_year"
     ):
         SearchFilter(min_year=2025, max_year=2020)
+
+
+def test_genre_matches_token_or_family() -> None:
+    assert genre_matches_token_or_family("Melodic Techno", ("Techno",))
+    assert genre_matches_token_or_family("Hard Techno", ("Techno",))
+    assert genre_matches_token_or_family("Deep House", ("House",))
+    assert not genre_matches_token_or_family("Dance", ("Techno",))
+    assert not genre_matches_token_or_family(
+        "Melodic Techno", ("Techno",), exact_only=True
+    )
+    assert genre_matches_token_or_family("Techno", ("Techno",), exact_only=True)
+
+
+def test_trust_sources_classification() -> None:
+    for src in ("user", "liked-artist", "local-library", "llm", "deezer", "user-approved-review"):
+        assert src in TRUSTED_SEED_SOURCES
+        assert is_trusted_seed_source(src) is True
+    for src in ("itunes-snowball", "itunes-crawl", "unknown", None, "", "random-source"):
+        if src:
+            assert src not in TRUSTED_SEED_SOURCES
+        assert is_trusted_seed_source(src) is False
+    assert "itunes-crawl" in UNTRUSTED_DISCOVERY_SOURCES
+    assert "dance" in BROAD_ELECTRONIC_ONLY_TOKENS
+    assert "electronic" in BROAD_ELECTRONIC_ONLY_TOKENS
+
+
+def test_artist_matches_query_group_names_and_remixes() -> None:
+    assert artist_matches_query("Above & Beyond", "Sun & Moon", "Above & Beyond")
+    assert artist_matches_query(
+        "Earth, Wind & Fire", "September", "Earth, Wind & Fire"
+    )
+    assert artist_matches_query(
+        "Dua Lipa", "Houdini (Adam Beyer Remix)", "Adam Beyer"
+    )
+    assert not artist_matches_query("Colton Dixon", "Through All of It", "Time")
+
+
+def test_classify_fetched_track_precedence_and_blocked_tokens() -> None:
+    assert classify_fetched_track(
+        "Colton Dixon", "Through All of It", "Techno", 2022, query_artist="Time"
+    ) == ("reject", "artist_mismatch")
+
+    for bad_genre in ("Pop", "Modern Dancehall", "African Dancehall", "CCM", "Holiday"):
+        assert classify_fetched_track(
+            "Artist", "Track", bad_genre, 2022, electronic_only=True
+        ) == ("reject", "blocked_genre")
+
+    # Known old year -> reject even for untrusted
+    assert classify_fetched_track(
+        "Artist", "Track", "Techno", 2010, trusted_artist=False, min_year=2018
+    ) == ("reject", "year_before_min")
+
+    # Missing year -> review for untrusted when min_year active
+    assert classify_fetched_track(
+        "Artist", "Track", "Techno", None, trusted_artist=False, min_year=2018
+    ) == ("review", "missing_year_untrusted")
+
+    # Known specific off-allowlist genre -> reject
+    assert classify_fetched_track(
+        "Artist",
+        "Track",
+        "Trance",
+        2022,
+        trusted_artist=False,
+        electronic_only=True,
+        allowed_genres=("Techno",),
+    ) == ("reject", "off_allowlist_genre")
+
+    # Broad Dance from untrusted with allowlist ("Techno",) -> review, NOT reject!
+    assert classify_fetched_track(
+        "Artist",
+        "Track",
+        "Dance",
+        2022,
+        trusted_artist=False,
+        electronic_only=True,
+        allowed_genres=("Techno",),
+    ) == ("review", "broad_electronic_untrusted")
+
+    # Broad / missing genre from untrusted under electronic_only -> review
+    assert classify_fetched_track(
+        "Artist", "Track", "Electronic", 2022, trusted_artist=False, electronic_only=True
+    ) == ("review", "broad_electronic_untrusted")
+    assert classify_fetched_track(
+        "Artist", "Track", None, 2022, trusted_artist=False, electronic_only=True
+    ) == ("review", "missing_genre_untrusted")
+
+    # Specific club subgenre from untrusted -> accept
+    assert classify_fetched_track(
+        "Artist",
+        "Track",
+        "Melodic Techno",
+        2022,
+        trusted_artist=False,
+        electronic_only=True,
+        allowed_genres=("Techno",),
+    ) == ("accept", "accepted")
+
+    # Trusted artist with broad Dance -> accept
+    assert classify_fetched_track(
+        "Solomun", "Track", "Dance", 2022, trusted_artist=True, electronic_only=True
+    ) == ("accept", "accepted")
+
+    # Opt-outs: strict_review_broad_electronic=False and all-genres mode
+    assert classify_fetched_track(
+        "Artist",
+        "Track",
+        "Dance",
+        2022,
+        trusted_artist=False,
+        electronic_only=True,
+        strict_review_broad_electronic=False,
+    ) == ("accept", "accepted")
+    assert classify_fetched_track(
+        "Artist",
+        "Track",
+        "Pop",
+        2022,
+        trusted_artist=False,
+        electronic_only=False,
+        allowed_genres=(),
+        strict_review_broad_electronic=False,
+    ) == ("accept", "accepted")
+
+
+def test_name_junk_patterns() -> None:
+    assert is_corrupted_artist_name("Fur) [Mixed")
+    assert not is_corrupted_artist_name("Above & Beyond")
+    assert artist_matches_name_pattern("Lo-Fi Karaoke", (), "non_club_keywords")
+    assert artist_matches_name_pattern(
+        "Some Artist", ("Track (Slowed + Reverb)",), "slowed_slop"
+    )
+    assert artist_matches_name_pattern("Bad) [Name", (), "all_junk")
