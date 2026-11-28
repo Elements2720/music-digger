@@ -31,11 +31,20 @@ from domain.entities.track import (
 )
 from domain.interfaces.downloader import ITrackDownloader, TrackDownloadResult
 from domain.interfaces.repositories import (
+    CleanupRunRecord,
+    CleanupRunTrackEntry,
+    CleanupStateError,
+    CleanupTrackRef,
+    ColabExportSummary,
     IBlacklistRepository,
+    ICleanupRunRepository,
+    IColabWorkTracker,
     ILikedArtistRepository,
     IPlannedSetRepository,
     ISetRepository,
+    IStagedReviewRepository,
     ITrackRepository,
+    StagedReviewTrack,
 )
 from domain.use_cases import (
     DigSimilarTracks,
@@ -557,6 +566,72 @@ class FakeTrackRepository(ITrackRepository):
     ) -> tuple[dict[str, float], int]:
         local_count = sum(1 for t in self.tracks.values() if t.source == "local")
         return ({}, local_count)
+
+    async def get_artist_taste_scores_with_counts(
+        self,
+        *,
+        mode: str = "both",
+        liked_artist_keys: frozenset[str] = frozenset(),
+    ) -> tuple[dict[str, tuple[float, int]], int]:
+        scores, seed_cnt = await self.get_artist_taste_scores(
+            mode=mode, liked_artist_keys=liked_artist_keys
+        )
+        return ({a: (pct, 1) for a, pct in scores.items()}, seed_cnt)
+
+    async def get_artists_with_planned_set_tracks(self) -> frozenset[str]:
+        return frozenset()
+
+    async def get_planned_set_track_ids(self) -> frozenset[str]:
+        return frozenset()
+
+    async def count_tracks_by_normalized_keys(
+        self, norm_keys: Sequence[str]
+    ) -> dict[str, int]:
+        from data.normalization import normalize_artist_key
+
+        wanted = set(norm_keys)
+        counts: dict[str, int] = {k: 0 for k in wanted}
+        for t in self.tracks.values():
+            nk = normalize_artist_key(t.artist)
+            if nk in counts:
+                counts[nk] += 1
+        return counts
+
+    async def count_tracks_by_artists(self, artists: Sequence[str]) -> dict[str, int]:
+        wanted = set(artists)
+        counts: dict[str, int] = {a: 0 for a in wanted}
+        for t in self.tracks.values():
+            if t.artist in counts:
+                counts[t.artist] += 1
+        return counts
+
+    async def list_cleanup_track_refs_page(
+        self,
+        artists: Sequence[str],
+        *,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> Sequence[CleanupTrackRef]:
+        wanted = set(artists)
+        refs = sorted(
+            (
+                CleanupTrackRef(
+                    track_id=t.id,
+                    artist=t.artist,
+                    is_embedded=t.embedding is not None,
+                )
+                for t in self.tracks.values()
+                if t.artist in wanted
+            ),
+            key=lambda r: (r.artist, r.track_id),
+        )
+        return tuple(refs[offset : offset + limit])
+
+    async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
+        return len(track_ids)
+
+    def invalidate_all_caches(self) -> None:
+        return None
 
     async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
         genres_map: dict[str, list[Track]] = {}
@@ -1417,11 +1492,231 @@ def make_container(
     liked_artist_repository = FakeLikedArtistRepository()
     planned_set_repository = FakePlannedSetRepository()
     seed_repository = FakeSeedRepository()
+
+    class _FakeCleanupRunRepo(ICleanupRunRepository):
+        def __init__(self) -> None:
+            self.runs: dict[str, CleanupRunRecord] = {}
+            self.tracks: dict[str, list[CleanupRunTrackEntry]] = {}
+            self.order: list[str] = []
+
+        async def create_preview_run(self, record, track_ref_chunks):
+            self.runs[record.run_id] = record
+            entries = []
+            seq = 0
+            for chunk in track_ref_chunks:
+                for ref in chunk:
+                    entries.append(
+                        CleanupRunTrackEntry(
+                            seq=seq,
+                            track_id=ref.track_id,
+                            artist=ref.artist,
+                            is_embedded=ref.is_embedded,
+                        )
+                    )
+                    seq += 1
+            self.tracks[record.run_id] = entries
+            self.order.append(record.run_id)
+            return record
+
+        async def get_run(self, run_id):
+            return self.runs.get(run_id)
+
+        async def get_latest_run(self):
+            return self.runs[self.order[-1]] if self.order else None
+
+        async def list_preview_tracks(self, run_id, *, limit=100, offset=0):
+            rows = self.tracks.get(run_id, [])
+            return tuple(rows[offset : offset + limit]), len(rows)
+
+        async def list_preview_artists(self, run_id):
+            seen = []
+            seen_s = set()
+            for e in self.tracks.get(run_id, []):
+                if e.artist not in seen_s:
+                    seen_s.add(e.artist)
+                    seen.append(e.artist)
+            return tuple(seen)
+
+        async def claim_run_for_execution(self, run_id, *, allow_resume=False):
+            rec = self.runs.get(run_id)
+            if rec is None:
+                raise CleanupStateError(f"Unknown run {run_id}")
+            if not allow_resume and rec.status != "previewed":
+                raise CleanupStateError(f"Run {run_id} is {rec.status}")
+            if allow_resume and rec.status not in ("failed", "running"):
+                raise CleanupStateError(f"Run {run_id} cannot retry from {rec.status}")
+            from dataclasses import replace
+
+            updated = replace(
+                rec,
+                status="running",
+                phase="deleting_vectors" if rec.phase == "previewed" else rec.phase,
+            )
+            self.runs[run_id] = updated
+            return updated
+
+        async def fetch_track_chunk(self, run_id, *, start_seq, limit=500):
+            return tuple(
+                e for e in self.tracks.get(run_id, []) if e.seq >= start_seq
+            )[:limit]
+
+        async def advance_vector_cursor(self, run_id, *, new_cursor):
+            from dataclasses import replace
+
+            self.runs[run_id] = replace(self.runs[run_id], vector_cursor=new_cursor)
+
+        async def set_phase(self, run_id, *, phase):
+            from dataclasses import replace
+
+            self.runs[run_id] = replace(self.runs[run_id], phase=phase)
+
+        async def delete_sqlite_chunk_and_advance_cursor(
+            self, run_id, *, track_ids, new_cursor, tracks_deleted_delta
+        ):
+            from dataclasses import replace
+
+            deleted = 0
+            for tid in track_ids:
+                if tid in track_repository.tracks:
+                    del track_repository.tracks[tid]
+                    deleted += 1
+            rec = self.runs[run_id]
+            self.runs[run_id] = replace(
+                rec,
+                track_cursor=new_cursor,
+                tracks_deleted_count=rec.tracks_deleted_count + deleted,
+            )
+            return deleted
+
+        async def advance_seed_cursor(
+            self,
+            run_id,
+            *,
+            new_cursor,
+            artists_deleted_delta,
+            artists_blacklisted_delta,
+            blocks_withheld_delta,
+        ):
+            from dataclasses import replace
+
+            rec = self.runs[run_id]
+            self.runs[run_id] = replace(
+                rec,
+                seed_cursor=new_cursor,
+                artists_deleted_count=rec.artists_deleted_count + artists_deleted_delta,
+                artists_blacklisted_count=rec.artists_blacklisted_count
+                + artists_blacklisted_delta,
+                blocks_withheld_count=rec.blocks_withheld_count + blocks_withheld_delta,
+            )
+
+        async def mark_completed(self, run_id):
+            from dataclasses import replace
+
+            self.runs[run_id] = replace(
+                self.runs[run_id], status="completed", phase="completed"
+            )
+
+        async def mark_failed(self, run_id, *, error_message):
+            from dataclasses import replace
+
+            self.runs[run_id] = replace(
+                self.runs[run_id], status="failed", error_message=error_message
+            )
+
+    class _FakeStagedReviewRepo(IStagedReviewRepository):
+        def __init__(self) -> None:
+            self.items: dict[str, StagedReviewTrack] = {}
+
+        async def stage_tracks(self, items):
+            added = 0
+            for trk, reason, seed_name in items:
+                if trk.id not in self.items:
+                    self.items[trk.id] = StagedReviewTrack(
+                        track=trk, reason=reason, seed_name=seed_name
+                    )
+                    added += 1
+            return added
+
+        async def list_staged(
+            self, *, reason=None, artist_query=None, limit=50, offset=0
+        ):
+            rows = list(self.items.values())
+            if reason:
+                rows = [r for r in rows if r.reason == reason]
+            if artist_query:
+                rows = [
+                    r
+                    for r in rows
+                    if artist_query.casefold() in r.track.artist.casefold()
+                ]
+            return tuple(rows[offset : offset + limit]), len(rows)
+
+        async def count(self):
+            return len(self.items)
+
+        async def approve_tracks(
+            self,
+            track_ids,
+            *,
+            blacklist_repo=None,
+            track_repo=None,
+            seed_repo=None,
+            promote_seed=True,
+        ):
+            approved = 0
+            for tid in track_ids:
+                item = self.items.pop(tid, None)
+                if item is not None:
+                    if track_repo is not None:
+                        await track_repo.upsert_many([item.track])
+                    approved += 1
+            return {"approved": approved, "skipped_blacklisted": 0}
+
+        async def dismiss_tracks(
+            self,
+            track_ids,
+            *,
+            blacklist_artist=False,
+            blacklist_repo=None,
+            track_repo=None,
+            liked_repo=None,
+            reason=None,
+        ):
+            dismissed = 0
+            for tid in track_ids:
+                if self.items.pop(tid, None) is not None:
+                    dismissed += 1
+            return {"dismissed": dismissed, "blacklisted": 0, "blocks_withheld": 0}
+
+    class _FakeColabTracker(IColabWorkTracker):
+        def __init__(self) -> None:
+            self.exports: list[ColabExportSummary] = []
+
+        async def list_outstanding_track_ids(self) -> frozenset[str]:
+            return frozenset()
+
+        async def list_exports(self):
+            return tuple(self.exports)
+
+        async def discard_export(self, export_id: str) -> bool:
+            for idx, e in enumerate(self.exports):
+                if e.export_id == export_id:
+                    from dataclasses import replace
+
+                    self.exports[idx] = replace(e, status="discarded", pending_tracks=0)
+                    return True
+            return False
+
+    cleanup_run_repository = _FakeCleanupRunRepo()
+    staged_review_repository = _FakeStagedReviewRepo()
+    colab_work_tracker = _FakeColabTracker()
     manage_catalog = ManageCatalog(
         track_repository=track_repository,
         seed_repository=seed_repository,
         blacklist_repository=blacklist_repository,
         liked_artist_repository=liked_artist_repository,
+        cleanup_run_repository=cleanup_run_repository,
+        colab_work_tracker=colab_work_tracker,
     )
     dj_set_helper = DJSetHelper(
         track_repository=track_repository,
@@ -1461,6 +1756,9 @@ def make_container(
         blacklist_repository=blacklist_repository,
         liked_artist_repository=liked_artist_repository,
         planned_set_repository=planned_set_repository,
+        cleanup_run_repository=cleanup_run_repository,
+        staged_review_repository=staged_review_repository,
+        colab_work_tracker=colab_work_tracker,
         manage_catalog=manage_catalog,
         dj_set_helper=dj_set_helper,
         track_downloader=track_downloader,

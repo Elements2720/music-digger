@@ -10,9 +10,11 @@ import type {
   BlacklistResponse,
   BridgeResponse,
   BulkCleanupExecuteResponse,
+  BulkCleanupPreviewPayload,
   BulkCleanupPreviewResponse,
   BulkDeleteArtistsResponse,
   CatalogAnalytics,
+  CleanupRunSummary,
   CatalogStatsResponse,
   DashboardResponse,
   DashboardSummaryResponse,
@@ -31,6 +33,7 @@ import type {
   JobEvent,
   JobStartResponse,
   LikedArtistsResponse,
+  PilotExportsResponse,
   PilotImportStartResponse,
   PilotStatusResponse,
   PlannedSet,
@@ -41,6 +44,7 @@ import type {
   SeedsResponse,
   SetDetailResponse,
   SetsListResponse,
+  StagedReviewResponse,
   SimilarArtistsResponse,
   SuggestNextResponse,
   TasteRankingResponse,
@@ -331,7 +335,8 @@ export const api = {
   },
 
   bulkDeleteArtists(payload: {
-    artist_names: string[];
+    preview_id: string;
+    preview_digest: string;
     blacklist?: boolean;
     reason?: string | null;
   }): Promise<BulkDeleteArtistsResponse> {
@@ -341,14 +346,9 @@ export const api = {
     });
   },
 
-  bulkCleanupPreview(payload: {
-    max_taste_percent?: number | null;
-    taste_mode?: "both" | "local" | "liked";
-    genre?: string | null;
-    source?: string | null;
-    protect_liked?: boolean;
-    protect_local?: boolean;
-  }): Promise<BulkCleanupPreviewResponse> {
+  bulkCleanupPreview(
+    payload: BulkCleanupPreviewPayload,
+  ): Promise<BulkCleanupPreviewResponse> {
     return request("/api/catalog/artists/bulk-cleanup/preview", {
       method: "POST",
       body: payload,
@@ -356,18 +356,75 @@ export const api = {
   },
 
   bulkCleanupExecute(payload: {
-    max_taste_percent?: number | null;
-    taste_mode?: "both" | "local" | "liked";
-    genre?: string | null;
-    source?: string | null;
-    protect_liked?: boolean;
-    protect_local?: boolean;
+    preview_id: string;
+    preview_digest: string;
     blacklist?: boolean;
     reason?: string | null;
   }): Promise<BulkCleanupExecuteResponse> {
     return request("/api/catalog/artists/bulk-cleanup", {
       method: "POST",
       body: payload,
+    });
+  },
+
+  bulkCleanupLatestRun(): Promise<{ run: CleanupRunSummary | null }> {
+    return request("/api/catalog/artists/bulk-cleanup/runs/latest");
+  },
+
+  bulkCleanupRetryRun(runId: string): Promise<BulkCleanupExecuteResponse> {
+    return request(`/api/catalog/artists/bulk-cleanup/runs/${encodedPath(runId)}/retry`, {
+      method: "POST",
+    });
+  },
+
+  purgeMalformedSeeds(dryRun = false): Promise<{
+    scanned: number;
+    removed_seeds: number;
+    sample_names: string[];
+  }> {
+    return request("/api/catalog/seeds/purge-malformed", {
+      method: "POST",
+      params: { dry_run: dryRun },
+    });
+  },
+
+  stagingList(params?: {
+    reason?: string;
+    artist_query?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<StagedReviewResponse> {
+    return request("/api/catalog/staging", { params });
+  },
+
+  stagingApprove(payload: {
+    track_ids: string[];
+    promote_seed?: boolean;
+  }): Promise<{ approved: number; skipped_blacklisted: number }> {
+    return request("/api/catalog/staging/approve", {
+      method: "POST",
+      body: payload,
+    });
+  },
+
+  stagingDismiss(payload: {
+    track_ids: string[];
+    blacklist_artist?: boolean;
+    reason?: string | null;
+  }): Promise<{ dismissed: number; blacklisted: number; blocks_withheld: number }> {
+    return request("/api/catalog/staging/dismiss", {
+      method: "POST",
+      body: payload,
+    });
+  },
+
+  pilotExports(): Promise<PilotExportsResponse> {
+    return request("/api/pilot/exports");
+  },
+
+  pilotDiscardExport(exportId: string): Promise<{ export_id: string; discarded: boolean }> {
+    return request(`/api/pilot/exports/${encodedPath(exportId)}/discard`, {
+      method: "POST",
     });
   },
 

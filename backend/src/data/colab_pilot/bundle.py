@@ -847,7 +847,7 @@ async def export_upload_bundle_from_repo(
         )
 
     zip_bytes = buf.getvalue()
-    if colab_tracker is not None:
+    if colab_tracker is not None and hasattr(colab_tracker, "record_export"):
         await colab_tracker.record_export(
             export_id=export_id,
             batches=batches,
@@ -1204,7 +1204,7 @@ async def import_results_bundle_to_repo(
     db_manifests: dict[str, _LedgerManifestEntry] | None = None
     db_export_group: _ExportGroupInfo | None = None
     resolved_export_id: str | None = None
-    if colab_tracker is not None:
+    if colab_tracker is not None and hasattr(colab_tracker, "resolve_export_attribution"):
         payloads_preview, _, _ = _extract_result_payloads(raw_bytes)
         batch_shas = [
             str(p["manifest_sha256"])
@@ -1526,7 +1526,11 @@ async def import_results_bundle_to_repo(
     if imported > 0:
         await track_repository.ensure_vector_index(wait=False)
 
-    if apply and colab_tracker is not None:
+    if (
+        apply
+        and colab_tracker is not None
+        and hasattr(colab_tracker, "record_import_outcomes")
+    ):
         target_export_id = (
             verified_export.export_id
             if verified_export is not None

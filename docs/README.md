@@ -28,7 +28,7 @@ Read in this order to pick up work cleanly without grepping blindly:
 
 ## Feature & Spec Status Matrix
 
-**Artist triage:** [Latest reviewer disposition](superpowers/reviews/2026-11-28-artist-triage-approval-check.md#amended-documents-phase-a-recommendation) recommends Phase A with the Library fetch check, pending the user's approval. The feature is not live.
+**Artist triage:** All four phases (A–D) are **Implemented** on the feature branch, with Phase C disposable proofs and integrated browser checks passing.
 
 | Initiative / Spec | Status | Code Reality Summary |
 |---|---|---|
@@ -39,7 +39,7 @@ Read in this order to pick up work cleanly without grepping blindly:
 | Opt-in Google Colab Indexing Pilot | **Implemented** | `data/colab_pilot/`, `dig pilot *` CLI (`storage_guard`-protected), Pipeline UI one-click export/import (`import-colab` SSE + `DiskWriteMonitor` + upload-ZIP digest recovery). |
 | Octave Editorial React Frontend | **Implemented** | `frontend/src/` React 19 + Vite + TS + Tailwind + Zustand SPA served from `frontend/dist` by FastAPI (`dig serve`). |
 | DJ Set Helper & AMDL Downloader | **Implemented** | `DJSetHelper`, `/api/set-helper/*`, `Builder.tsx`, `SetCrateDrawer`, `DownloadTracks`, Playwright `AmdlHttpTrackDownloader`, `/api/catalog/tracks/{id}/audio` Range streaming. |
-| Artist Triage, Exact Cleanup & Fetch Guard ([spec](superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md)) | **Phases A–C implemented; Phase D in progress** | Phases A–B and the Phase C disposable proof gate (`test_cleanup_disposable_proof.py`: truth table, OS two-process lock & cross-process cache sync, Colab shared-batch attribution & legacy migration, 100k streaming RAM) passed; Phase D (preview-only API/CLI & paginated React UI) is next. |
+| Artist Triage, Exact Cleanup & Fetch Guard ([spec](superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md)) | **Implemented** | Fetch precedence & metadata-only `staged_review_tracks`, comma-safe `fetch-artist`, backlog gates, durable Colab `export_id` attribution & discard, OS `catalog.write.lock` & `cache_revisions` sync, preview-bound resumable `ManageCatalog` cleanup, whole-artist `HAVING`, `artistsPerPage` (`25..200`, default `50`), numbered pagination, `ArtistCleanupPanel`, `STAGING REVIEW`, and `PURGE MALFORMED )[` are implemented and verified. |
 
 ## Known Repo Hygiene & Incomplete Work Tracker
 

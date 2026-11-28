@@ -79,9 +79,11 @@ class BlacklistCreateRequest(BaseModel):
 
 
 class BulkDeleteArtistsRequest(BaseModel):
-    """Payload to bulk-delete artists."""
+    """Payload to execute preview-bound bulk artist deletion."""
 
-    artist_names: list[str] = Field(..., min_length=1)
+    preview_id: str | None = None
+    preview_digest: str | None = None
+    artist_names: list[str] | None = None
     blacklist: bool = False
     reason: str | None = None
 
@@ -94,20 +96,51 @@ class ArtistTasteBadgesRequest(BaseModel):
 
 
 class BulkCleanupCriteriaRequest(BaseModel):
-    """Payload to filter catalog artists for bulk cleanup."""
+    """Payload to preview catalog artists matching cleanup rules or explicit selection."""
 
     max_taste_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     taste_mode: Literal["both", "local", "liked"] = "both"
+    min_taste_evidence: int = Field(default=1, ge=1, le=1000)
+    include_unindexed: bool = False
+    liked_only: bool = False
     genre: str | None = None
+    genres: list[str] = Field(default_factory=list)
+    genre_mode: Literal["any", "only", "none"] = "any"
     source: str | None = None
+    min_year: int | None = None
+    max_year: int | None = None
+    include_unknown_year: bool = False
+    indexed_status: Literal["all", "unindexed", "partial", "indexed"] = "all"
+    max_tracks: int | None = Field(default=None, ge=0)
+    name_query: str | None = None
+    name_pattern: Literal[
+        "none", "corrupted", "non_club_keywords", "slowed_slop", "all_junk"
+    ] = "none"
+    explicit_artists: list[str] = Field(default_factory=list)
+    excluded_artists: list[str] = Field(default_factory=list)
     protect_liked: bool = True
     protect_local: bool = True
-
-
-class BulkCleanupExecuteRequest(BulkCleanupCriteriaRequest):
-    """Payload to execute bulk cleanup."""
-
+    protect_colab: bool = True
+    protect_planned_sets: bool = True
     blacklist: bool = True
+    reason: str | None = None
+
+
+class BulkCleanupExecuteRequest(BaseModel):
+    """Payload to execute a persisted previewed cleanup run."""
+
+    preview_id: str = Field(..., min_length=1)
+    preview_digest: str = Field(..., min_length=1)
+    blacklist: bool | None = None
+    reason: str | None = None
+
+
+class StagingDecisionRequest(BaseModel):
+    """Payload to approve or dismiss staged review tracks."""
+
+    track_ids: list[str] = Field(..., min_length=1, max_length=500)
+    promote_seed: bool = True
+    blacklist_artist: bool = False
     reason: str | None = None
 
 
@@ -343,6 +376,8 @@ def artist_summary_payload(summary: Any) -> dict[str, Any]:
         "year_min": getattr(summary, "year_min", None),
         "year_max": getattr(summary, "year_max", None),
         "taste_match_percent": getattr(summary, "taste_match_percent", None),
+        "scored_track_count": getattr(summary, "scored_track_count", 0),
+        "sample_preview_url": getattr(summary, "sample_preview_url", None),
         "artwork_url": getattr(summary, "artwork_url", None),
         "is_liked": getattr(summary, "is_liked", False),
     }
@@ -407,6 +442,10 @@ def bulk_delete_artists_result_payload(result: Any) -> dict[str, Any]:
         "seeds_removed": result.seeds_removed,
         "blacklisted_count": result.blacklisted_count,
         "skipped_protected": result.skipped_protected,
+        "blocks_withheld": getattr(result, "blocks_withheld", 0),
+        "withheld_artists": list(getattr(result, "withheld_artists", ())),
+        "run_id": getattr(result, "run_id", None),
+        "resumed": getattr(result, "resumed", False),
     }
 
 

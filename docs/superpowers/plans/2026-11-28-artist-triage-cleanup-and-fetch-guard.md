@@ -340,11 +340,11 @@
 - `GET /api/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks`, `GET /api/catalog/artists/bulk-cleanup/runs/latest`, `POST /api/catalog/artists/bulk-cleanup/runs/{run_id}/retry`, `GET/POST /api/catalog/staging/{,approve,dismiss}`, `POST /api/pilot/exports/{export_id}/discard`.
 - Include API-level tests for truth-table sparse/unscored/cutoff/`liked_only`/empty-criteria cases AND mixed-version safety (`old-UI -> new-API` raw `/bulk-delete` / unpreviewed `/bulk-cleanup` -> `422`, zero writes; `new-UI -> old-API` selection calling `/bulk-cleanup/preview` with `explicit_artists` -> `422` on old handler, zero writes; `/purge-malformed` -> `404` on old handler, zero writes).
 
-- [ ] **Step 1: Write failing API/CLI tests (including truth-table API checks & mixed-version zero-write guarantees)**
-- [ ] **Step 2: Run tests to verify failure**
-- [ ] **Step 3: Implement routes, schemas, CLI commands & test fakes**
-- [ ] **Step 4: Run `cd backend && uv run pytest tests/presentation/ -v`**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing API/CLI tests (including truth-table API checks & mixed-version zero-write guarantees)**
+- [x] **Step 2: Run tests to verify failure**
+- [x] **Step 3: Implement routes, schemas, CLI commands & test fakes**
+- [x] **Step 4: Run `cd backend && uv run pytest tests/presentation/ -v`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(api): enforce preview-only selection endpoint, confirm digest binding, staging & discard routes"`
 
 ---
@@ -356,11 +356,11 @@
 - Modify: `frontend/src/stores/settingsStore.ts`, `frontend/src/views/Settings.tsx`
 - Create: `frontend/tests/settingsStore.test.ts`
 
-- [ ] **Step 1: Write failing `frontend/tests/settingsStore.test.ts`**
-- [ ] **Step 2: Run `cd frontend && node --experimental-strip-types --test tests/settingsStore.test.ts` (expect FAIL)**
-- [ ] **Step 3: Implement `settingsHelpers.ts` & Settings UI selector (`artistsPerPage` default `50`)**
-- [ ] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing `frontend/tests/settingsStore.test.ts`**
+- [x] **Step 2: Run `cd frontend && node --experimental-strip-types --test tests/settingsStore.test.ts` (expect FAIL)**
+- [x] **Step 3: Implement `settingsHelpers.ts` & Settings UI selector (`artistsPerPage` default `50`)**
+- [x] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(settings): add configurable artistsPerPage (25-200) option"`
 
 ---
@@ -382,11 +382,11 @@
 5. **Single-Phase Malformed Seed Purge UI:** `PURGE MALFORMED )[` button in `SeedsBlacklist` (`Library.tsx`) calls ONLY `POST /api/catalog/seeds/purge-malformed`.
 6. **Review Queue & Fetch Safety:** Preserve active `liked_only` filter in `ArtistCleanupPanel`; show `scored / total`, match reasons vs single-title hints, `"Keep (Exclude)"` button, Colab/planned-set/withheld-block warnings, retry banner, Staging Review tab (`Approve` / `Dismiss & Block`), and structured `artists: [...]` array when calling `fetch-artist` (comma-safe `"Earth, Wind & Fire"`).
 
-- [ ] **Step 1: Write failing frontend tests (`artistPagination.test.ts` + preview-only client/selection payload assertion ensuring selection preview never hits `/bulk-delete`)**
-- [ ] **Step 2: Run Node tests to verify failure**
-- [ ] **Step 3: Implement `artistPagination.ts`, `ArtistCleanupPanel.tsx`, `ArtistsHub`, `SeedsBlacklist` purge button, and Pipeline export discard UI**
-- [ ] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
-- [ ] **Step 5: Commit**
+- [x] **Step 1: Write failing frontend tests (`artistPagination.test.ts` + preview-only client/selection payload assertion ensuring selection preview never hits `/bulk-delete`)**
+- [x] **Step 2: Run Node tests to verify failure**
+- [x] **Step 3: Implement `artistPagination.ts`, `ArtistCleanupPanel.tsx`, `ArtistsHub`, `SeedsBlacklist` purge button, and Pipeline export discard UI**
+- [x] **Step 4: Run `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`**
+- [x] **Step 5: Commit**
   `git commit -m "feat(ui): ship numbered pagination, race-safe play, preview-only selection cleanup, and staging review"`
 
 ---
@@ -397,16 +397,16 @@
 - Modify: `backend/tests/presentation/test_library_pagination_races.py` (numbered pagination, rapid page/filter changes, ♥ like during preview, post-delete page clamping, delayed A -> B inline `▶` audition guard, preview-only `/bulk-cleanup/preview` verification for selection cleanup, zero passive audio downloads; build required — no silent skip!)
 - Sync docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `AGENTS.md` (if commands/layout changed), `docs/features/*.md`.
 
-- [ ] **Step 1: Build production frontend bundle**
+- [x] **Step 1: Build production frontend bundle**
   Run: `cd frontend && npm run build && node --experimental-strip-types --test tests/*.test.ts`
-- [ ] **Step 2: Run Playwright race suite & full backend suite**
+- [x] **Step 2: Run Playwright race suite & full backend suite**
   Run: `cd backend && uv run pytest tests/presentation/test_library_pagination_races.py -v`
   Run: `cd backend && uv run pytest -q && uv run pytest tests/domain/test_domain_purity.py -q`
   *(Note: pre-existing offline `ruff` dev-dependency absence in `backend/pyproject.toml` is documented in `docs/README.md` as deferred outside this feature's scope; if `ruff` is present, run `ruff check src tests` cleanly on modified files.)*
-- [ ] **Step 3: Disposable clone smoke check (`%TEMP%`, ZERO live `storage/` writes)**
+- [x] **Step 3: Disposable clone smoke check (`%TEMP%`, ZERO live `storage/` writes)**
   Clone via `clone_disposable_snapshot` (`refuse_live_storage`), benchmark `68k+` artist summary queries and `100k`-scale preview `tracemalloc < 64 MiB`, verify real Colab export/import lifecycle inside clone only, remove temp directory cleanly afterward.
-- [ ] **Step 4: Final doc sync & mark feature Shipped in `docs/README.md`**
-- [ ] **Step 5: Final commit**
+- [x] **Step 4: Final doc sync & mark feature Shipped in `docs/README.md`**
+- [x] **Step 5: Final commit**
   `git commit -m "test(browser): verify pagination/cleanup races and sync shipped feature documentation"`
 
 ---

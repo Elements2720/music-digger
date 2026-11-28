@@ -1,0 +1,502 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
+import { api } from "../api/client";
+import type {
+  BulkCleanupExecuteResponse,
+  BulkCleanupPreviewPayload,
+  BulkCleanupPreviewResponse,
+  CleanupRunSummary,
+} from "../types/apiTypes";
+import { ErrorState, PanelHead } from "./ui";
+import { fmtPercent } from "../lib/format";
+
+export interface ArtistCleanupPanelProps {
+  explicitArtists?: string[];
+  initialLikedOnly?: boolean;
+  onExecuted?: (res: BulkCleanupExecuteResponse) => void;
+  onCancelSelection?: () => void;
+}
+
+export function ArtistCleanupPanel({
+  explicitArtists,
+  initialLikedOnly = false,
+  onExecuted,
+  onCancelSelection,
+}: ArtistCleanupPanelProps) {
+  const isSelection = Boolean(explicitArtists && explicitArtists.length > 0);
+  const [maxTaste, setMaxTaste] = useState<string>(isSelection ? "" : "40");
+  const [minEvidence, setMinEvidence] = useState<number>(3);
+  const [includeUnindexed, setIncludeUnindexed] = useState<boolean>(false);
+  const [likedOnly, setLikedOnly] = useState<boolean>(initialLikedOnly);
+  const [genre, setGenre] = useState("");
+  const [source, setSource] = useState("");
+  const [namePattern, setNamePattern] = useState<
+    "none" | "corrupted" | "non_club_keywords" | "slowed_slop" | "all_junk"
+  >("none");
+  const [protectLiked, setProtectLiked] = useState(true);
+  const [protectLocal, setProtectLocal] = useState(true);
+  const [protectColab, setProtectColab] = useState(true);
+  const [protectPlannedSets, setProtectPlannedSets] = useState(true);
+  const [blacklist, setBlacklist] = useState(true);
+  const [reason, setReason] = useState(
+    isSelection ? "manual selection cleanup" : "bulk cleanup",
+  );
+  const [excludedArtists, setExcludedArtists] = useState<string[]>([]);
+
+  const [preview, setPreview] = useState<BulkCleanupPreviewResponse | null>(null);
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const [latestRun, setLatestRun] = useState<CleanupRunSummary | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+
+  const loadLatestRun = useCallback(() => {
+    api
+      .bulkCleanupLatestRun()
+      .then((res) => setLatestRun(res.run))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    loadLatestRun();
+  }, [loadLatestRun]);
+
+  useEffect(() => {
+    setExcludedArtists([]);
+    setPreview(null);
+    setPreviewKey(null);
+  }, [explicitArtists]);
+
+  const currentPayload = useMemo<BulkCleanupPreviewPayload>(() => {
+    const parsedTaste = maxTaste.trim() === "" ? null : Number(maxTaste);
+    return {
+      max_taste_percent:
+        !isSelection && parsedTaste !== null && Number.isFinite(parsedTaste)
+          ? parsedTaste
+          : null,
+      taste_mode: "both",
+      min_taste_evidence: minEvidence,
+      include_unindexed: includeUnindexed,
+      liked_only: likedOnly,
+      genre: !isSelection && genre.trim() ? genre.trim() : null,
+      source: !isSelection && source.trim() ? source.trim() : null,
+      name_pattern: !isSelection ? namePattern : "none",
+      explicit_artists: isSelection ? explicitArtists : [],
+      excluded_artists: excludedArtists,
+      protect_liked: protectLiked,
+      protect_local: protectLocal,
+      protect_colab: protectColab,
+      protect_planned_sets: protectPlannedSets,
+      blacklist,
+      reason: reason.trim() || null,
+    };
+  }, [
+    blacklist,
+    excludedArtists,
+    explicitArtists,
+    genre,
+    includeUnindexed,
+    isSelection,
+    likedOnly,
+    maxTaste,
+    minEvidence,
+    namePattern,
+    protectColab,
+    protectLiked,
+    protectLocal,
+    protectPlannedSets,
+    reason,
+    source,
+  ]);
+
+  const currentKey = useMemo(() => JSON.stringify(currentPayload), [currentPayload]);
+  const previewIsFresh =
+    preview !== null &&
+    preview.preview_id !== null &&
+    preview.preview_digest !== null &&
+    previewKey === currentKey;
+
+  const runPreview = useCallback(
+    async (overrideExcluded?: string[]) => {
+      setBusy(true);
+      setError(null);
+      setStatus(null);
+      const payload: BulkCleanupPreviewPayload =
+        overrideExcluded !== undefined
+          ? { ...currentPayload, excluded_artists: overrideExcluded }
+          : currentPayload;
+      try {
+        const res = await api.bulkCleanupPreview(payload);
+        setPreview(res);
+        setPreviewKey(JSON.stringify(payload));
+      } catch (err) {
+        if (err instanceof Error) setError(err.message);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [currentPayload],
+  );
+
+  useEffect(() => {
+    if (isSelection && explicitArtists && explicitArtists.length > 0) {
+      void runPreview([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [explicitArtists, isSelection]);
+
+  const keepArtist = (artistName: string) => {
+    if (excludedArtists.includes(artistName)) return;
+    const next = [...excludedArtists, artistName];
+    setExcludedArtists(next);
+    void runPreview(next);
+  };
+
+  const execute = async () => {
+    if (!previewIsFresh || !preview?.preview_id || !preview?.preview_digest) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = isSelection
+        ? await api.bulkDeleteArtists({
+            preview_id: preview.preview_id,
+            preview_digest: preview.preview_digest,
+            blacklist,
+            reason: reason.trim() || null,
+          })
+        : await api.bulkCleanupExecute({
+            preview_id: preview.preview_id,
+            preview_digest: preview.preview_digest,
+            blacklist,
+            reason: reason.trim() || null,
+          });
+      const withheldNote =
+        res.blocks_withheld && res.blocks_withheld > 0
+          ? ` · ${res.blocks_withheld} block(s) withheld (safe collision guard)`
+          : "";
+      setStatus(
+        `Deleted ${res.artists_deleted} artists / ${res.tracks_deleted} tracks · ${res.blacklisted_count} blacklisted${withheldNote}`,
+      );
+      setPreview(null);
+      setPreviewKey(null);
+      loadLatestRun();
+      onExecuted?.(res);
+    } catch (err) {
+      if (err instanceof Error) setError(err.message);
+      loadLatestRun();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const retryLatest = async () => {
+    if (!latestRun) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.bulkCleanupRetryRun(latestRun.run_id);
+      setStatus(
+        `Resumed cleanup: deleted ${res.artists_deleted} artists / ${res.tracks_deleted} tracks.`,
+      );
+      loadLatestRun();
+      onExecuted?.(res);
+    } catch (err) {
+      if (err instanceof Error) setError(err.message);
+      loadLatestRun();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {latestRun && (latestRun.status === "failed" || latestRun.status === "running") ? (
+        <div className="panel flex flex-wrap items-center justify-between gap-3 border-amber-400/50 p-3">
+          <div className="text-xs text-ink">
+            <span className="font-mono font-semibold uppercase text-amber-300">
+              Interrupted Cleanup ({latestRun.phase})
+            </span>{" "}
+            — {latestRun.tracks_deleted_count}/{latestRun.total_tracks} tracks deleted
+            {latestRun.error_message ? `: ${latestRun.error_message}` : ""}
+          </div>
+          <button
+            type="button"
+            className="btn btn-accent !min-h-0 py-1.5"
+            onClick={() => void retryLatest()}
+            disabled={busy}
+          >
+            <RotateCcw size={13} /> RETRY CLEANUP
+          </button>
+        </div>
+      ) : null}
+
+      <div className="panel flex flex-col gap-4 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-mono text-xs uppercase tracking-[0.12em] text-heading">
+            {isSelection
+              ? `CLEANUP SELECTION (${explicitArtists?.length ?? 0} ARTISTS)`
+              : "EXACT-TRACK CLEANUP BUILDER"}
+          </h3>
+          {onCancelSelection ? (
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
+              onClick={onCancelSelection}
+            >
+              CLOSE SELECTION
+            </button>
+          ) : null}
+        </div>
+
+        {!isSelection ? (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Max Taste %
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={maxTaste}
+                onChange={(e) => setMaxTaste(e.target.value)}
+                placeholder="e.g. 40"
+                className="input"
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Min Taste Evidence (scored tracks)
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={minEvidence}
+                onChange={(e) => setMinEvidence(Math.max(1, Number(e.target.value) || 1))}
+                className="input"
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Genre
+              <input
+                type="text"
+                value={genre}
+                onChange={(e) => setGenre(e.target.value)}
+                placeholder="e.g. Pop, Ambient"
+                className="input"
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Source
+              <input
+                type="text"
+                value={source}
+                onChange={(e) => setSource(e.target.value)}
+                placeholder="itunes, itunes-crawl..."
+                className="input"
+              />
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Name Pattern
+              <select
+                value={namePattern}
+                onChange={(e) =>
+                  setNamePattern(e.target.value as typeof namePattern)
+                }
+                className="input"
+              >
+                <option value="none">None</option>
+                <option value="corrupted">Corrupted / Malformed</option>
+                <option value="non_club_keywords">Non-club keywords</option>
+                <option value="slowed_slop">Slowed / Sped-up slop</option>
+                <option value="all_junk">All junk patterns</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 font-mono text-[10px] uppercase text-ink-dim">
+              Reason
+              <input
+                type="text"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                className="input"
+              />
+            </label>
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center gap-4">
+          {!isSelection ? (
+            <>
+              <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+                <input
+                  type="checkbox"
+                  checked={includeUnindexed}
+                  onChange={(e) => setIncludeUnindexed(e.target.checked)}
+                  className="h-4 w-4 accent-accent"
+                />
+                Include unindexed (0 embedded)
+              </label>
+              <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+                <input
+                  type="checkbox"
+                  checked={likedOnly}
+                  onChange={(e) => setLikedOnly(e.target.checked)}
+                  className="h-4 w-4 accent-accent"
+                />
+                Liked only
+              </label>
+            </>
+          ) : null}
+          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+            <input
+              type="checkbox"
+              checked={protectLiked}
+              onChange={(e) => setProtectLiked(e.target.checked)}
+              className="h-4 w-4 accent-accent"
+            />
+            Protect Liked
+          </label>
+          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+            <input
+              type="checkbox"
+              checked={protectLocal}
+              onChange={(e) => setProtectLocal(e.target.checked)}
+              className="h-4 w-4 accent-accent"
+            />
+            Protect Local
+          </label>
+          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+            <input
+              type="checkbox"
+              checked={protectColab}
+              onChange={(e) => setProtectColab(e.target.checked)}
+              className="h-4 w-4 accent-accent"
+            />
+            Protect Colab
+          </label>
+          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+            <input
+              type="checkbox"
+              checked={protectPlannedSets}
+              onChange={(e) => setProtectPlannedSets(e.target.checked)}
+              className="h-4 w-4 accent-accent"
+            />
+            Protect Planned Sets
+          </label>
+          <label className="flex items-center gap-2 font-mono text-[11px] uppercase text-ink-dim">
+            <input
+              type="checkbox"
+              checked={blacklist}
+              onChange={(e) => setBlacklist(e.target.checked)}
+              className="h-4 w-4 accent-accent"
+            />
+            {blacklist ? "Delete & Block" : "Delete Only"}
+          </label>
+
+          <button
+            type="button"
+            className="btn ml-auto"
+            onClick={() => void runPreview()}
+            disabled={busy}
+          >
+            {busy ? "WORKING…" : "PREVIEW"}
+          </button>
+        </div>
+
+        {excludedArtists.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-ink-dim">
+            <span className="font-mono text-[10px] uppercase">Kept (excluded):</span>
+            {excludedArtists.map((name) => (
+              <button
+                key={name}
+                type="button"
+                className="badge hover:border-accent"
+                onClick={() => {
+                  const next = excludedArtists.filter((x) => x !== name);
+                  setExcludedArtists(next);
+                  void runPreview(next);
+                }}
+                title="Remove exclusion"
+              >
+                {name} ×
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {error ? <ErrorState message={error} /> : null}
+      {status ? (
+        <p className="font-mono text-xs text-accent" role="status">
+          {status}
+        </p>
+      ) : null}
+
+      {preview ? (
+        <div className="panel">
+          <PanelHead
+            title={`${preview.artist_count} ARTISTS / ${preview.track_count} TRACKS QUEUED`}
+            right={
+              <button
+                type="button"
+                className="btn btn-danger !min-h-0 py-1.5"
+                onClick={() => void execute()}
+                disabled={busy || !previewIsFresh || preview.artist_count === 0}
+              >
+                <Trash2 size={13} />{" "}
+                {blacklist ? "CONFIRM DELETE & BLOCK" : "CONFIRM DELETE ONLY"}
+              </button>
+            }
+          />
+          {!previewIsFresh ? (
+            <p className="border-b border-line px-3 py-2 font-mono text-[11px] uppercase text-amber-300">
+              Options changed — click PREVIEW to refresh before confirming.
+            </p>
+          ) : null}
+          {preview.skipped_count > 0 ||
+          (preview.protected_colab_tracks ?? 0) > 0 ||
+          (preview.protected_planned_set_tracks ?? 0) > 0 ? (
+            <p
+              className="border-b border-line px-3 py-2 font-mono text-[11px] uppercase text-ink-dim"
+              role="status"
+            >
+              Skipped: {preview.skipped_count}
+              {preview.protected_colab_tracks
+                ? ` · Colab protected: ${preview.protected_colab_tracks} tracks`
+                : ""}
+              {preview.protected_planned_set_tracks
+                ? ` · Planned sets protected: ${preview.protected_planned_set_tracks} tracks`
+                : ""}
+            </p>
+          ) : null}
+          {preview.artist_count === 0 ? (
+            <p className="px-3 py-3 font-mono text-xs text-ink-dim" role="status">
+              No artists matched this preview.
+            </p>
+          ) : (
+            <ul className="divide-y divide-line">
+              {preview.sample_artists.map((a) => (
+                <li key={a.artist} className="flex items-center gap-3 px-3 py-2">
+                  <span className="min-w-0 flex-1 truncate text-sm text-heading">
+                    {a.artist}
+                  </span>
+                  <span className="font-num text-xs text-ink-dim">
+                    {a.scored_track_count ?? 0}/{a.track_count} scored
+                  </span>
+                  <span className="font-num text-xs text-ink-faint">
+                    {fmtPercent(a.taste_match_percent)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                    onClick={() => keepArtist(a.artist)}
+                    title={`Keep ${a.artist} (exclude from cleanup)`}
+                  >
+                    <ShieldCheck size={12} /> KEEP
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}

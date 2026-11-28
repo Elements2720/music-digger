@@ -148,4 +148,48 @@ async def pilot_import_bundle(
     return JSONResponse(status_code=202, content={"job": job})
 
 
+@router.get("/exports")
+async def pilot_list_exports(
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """List durable Colab export lifecycle records."""
+    tracker = getattr(container, "colab_work_tracker", None)
+    if tracker is None:
+        return {"exports": []}
+    exports = await tracker.list_exports()
+    return {
+        "exports": [
+            {
+                "export_id": e.export_id,
+                "status": e.status,
+                "total_selected": e.total_selected,
+                "resolved_tracks": e.resolved_tracks,
+                "pending_tracks": e.pending_tracks,
+                "error_tracks": e.error_tracks,
+                "created_at": e.created_at,
+                "updated_at": e.updated_at,
+            }
+            for e in exports
+        ]
+    }
+
+
+@router.post("/exports/{export_id}/discard")
+async def pilot_discard_export(
+    export_id: str,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Explicitly discard an active/partial Colab export and release protection."""
+    tracker = getattr(container, "colab_work_tracker", None)
+    if tracker is None:
+        raise HTTPException(status_code=503, detail="Colab tracker unavailable")
+    async with acquire_catalog_write_lock(container, "pilot_discard"):
+        discarded = await tracker.discard_export(export_id)
+    if not discarded:
+        raise HTTPException(
+            status_code=404, detail=f"Colab export '{export_id}' not found"
+        )
+    return {"export_id": export_id, "discarded": True}
+
+
 __all__ = ["router"]

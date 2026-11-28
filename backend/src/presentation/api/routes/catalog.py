@@ -15,6 +15,14 @@ from domain.entities.analytics import SimilarArtistMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
 from domain.genres import ELECTRONIC_ALLOWED_GENRE_TOKENS, TECHNO_SUBGENRE_PRESETS
+from domain.interfaces.repositories import (
+    CatalogWriteBusyError,
+    CleanupDriftError,
+    CleanupProtectedError,
+    CleanupStateError,
+    ColabProtectionUnavailableError,
+    DirtyCleanupRecoveryError,
+)
 from domain.use_cases import (
     BulkCleanupCriteria,
     TrackNotEmbeddedError,
@@ -30,6 +38,7 @@ from ..schemas import (
     HeardRequest,
     ResetEmbeddingsRequest,
     SeedPurgeRequest,
+    StagingDecisionRequest,
     VibeSearchRequest,
     artist_summary_payload,
     blacklist_entry_payload,
@@ -449,8 +458,12 @@ async def get_catalog_dashboard(
 async def get_artists_summary(
     q: str | None = Query(None),
     genre: str | None = Query(None),
+    genres: list[str] = Query(default=[]),
+    genre_mode: Literal["any", "only", "none"] = Query("any"),
     source: str | None = Query(None),
     min_year: int | None = Query(None, ge=1900, le=2100),
+    max_year: int | None = Query(None, ge=1900, le=2100),
+    include_unknown_year: bool = Query(False),
     sort: str = Query("tracks_desc"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -466,6 +479,14 @@ async def get_artists_summary(
         else frozenset()
     )
     mode = taste_mode if taste_mode in ("local", "liked", "both") else "both"
+    extra_kwargs: dict[str, Any] = {}
+    if genres:
+        extra_kwargs["genres"] = tuple(genres)
+        extra_kwargs["genre_mode"] = genre_mode
+    if max_year is not None:
+        extra_kwargs["max_year"] = max_year
+    if include_unknown_year:
+        extra_kwargs["include_unknown_year"] = True
     summaries, total = await container.track_repository.list_artists_summary(
         query=q,
         genre=genre,
@@ -478,6 +499,7 @@ async def get_artists_summary(
         liked_artist_keys=liked_keys,
         liked_only=liked_only,
         include_taste=include_taste,
+        **extra_kwargs,
     )
     return {
         "artists": [artist_summary_payload(s) for s in summaries],
@@ -625,20 +647,72 @@ async def delete_track(
     }
 
 
+def _cleanup_run_payload(run: Any) -> dict[str, Any]:
+    return {
+        "run_id": run.run_id,
+        "preview_digest": run.preview_digest,
+        "status": run.status,
+        "phase": run.phase,
+        "blacklist_artists": run.blacklist_artists,
+        "reason": run.reason,
+        "total_tracks": run.total_tracks,
+        "total_artists": run.total_artists,
+        "vector_cursor": run.vector_cursor,
+        "track_cursor": run.track_cursor,
+        "seed_cursor": run.seed_cursor,
+        "tracks_deleted_count": run.tracks_deleted_count,
+        "artists_deleted_count": run.artists_deleted_count,
+        "artists_blacklisted_count": run.artists_blacklisted_count,
+        "blocks_withheld_count": run.blocks_withheld_count,
+        "error_message": run.error_message,
+        "created_at": run.created_at,
+        "updated_at": run.updated_at,
+    }
+
+
+def _raise_cleanup_http_error(err: Exception) -> None:
+    if isinstance(err, ValueError):
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    if isinstance(
+        err,
+        (
+            CleanupDriftError,
+            CleanupStateError,
+            CleanupProtectedError,
+            ColabProtectionUnavailableError,
+            CatalogWriteBusyError,
+            DirtyCleanupRecoveryError,
+        ),
+    ):
+        raise HTTPException(status_code=409, detail=str(err)) from err
+    raise err
+
+
 @router.post("/catalog/artists/bulk-delete")
 async def bulk_delete_artists_endpoint(
     req: BulkDeleteArtistsRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Bulk delete multiple artists, optionally blacklisting them.
+    """Execute a persisted preview-bound selection deletion.
 
-    Never deletes user audio files on disk (only DB rows).
+    Strictly requires ``preview_id`` and ``preview_digest`` from
+    ``POST /api/catalog/artists/bulk-cleanup/preview``. Never deletes or
+    previews directly from raw ``artist_names``.
     """
-    res = await container.manage_catalog.bulk_delete_artists(
-        req.artist_names,
-        blacklist=req.blacklist,
-        reason=req.reason,
-    )
+    if not req.preview_id or not req.preview_id.strip() or not req.preview_digest or not req.preview_digest.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Preview required: call POST /api/catalog/artists/bulk-cleanup/preview first and pass preview_id and preview_digest.",
+        )
+    try:
+        res = await container.manage_catalog.execute_cleanup_run(
+            req.preview_id.strip(),
+            expected_preview_digest=req.preview_digest.strip(),
+            blacklist_override=req.blacklist,
+        )
+    except Exception as err:
+        _raise_cleanup_http_error(err)
+        raise
     return bulk_delete_artists_result_payload(res)
 
 
@@ -647,33 +721,50 @@ async def preview_bulk_cleanup_endpoint(
     req: BulkCleanupCriteriaRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Preview catalog artists matching cleanup rules."""
-    has_taste = req.max_taste_percent is not None
-    has_genre = req.genre is not None and bool(req.genre.strip())
-    if not has_taste and not has_genre:
-        raise HTTPException(
-            status_code=422,
-            detail="At least one criteria (max_taste_percent or genre) must be provided",
-        )
+    """Preview catalog artists matching cleanup rules or explicit selection."""
     try:
         criteria = BulkCleanupCriteria(
             max_taste_percent=req.max_taste_percent,
             taste_mode=req.taste_mode,
+            min_taste_evidence=req.min_taste_evidence,
+            include_unindexed=req.include_unindexed,
+            liked_only=req.liked_only,
             genre=req.genre,
+            genres=tuple(req.genres),
+            genre_mode=req.genre_mode,
             source=req.source,
+            min_year=req.min_year,
+            max_year=req.max_year,
+            include_unknown_year=req.include_unknown_year,
+            indexed_status=req.indexed_status,
+            max_tracks=req.max_tracks,
+            name_query=req.name_query,
+            name_pattern=req.name_pattern,
+            explicit_artists=tuple(req.explicit_artists),
+            excluded_artists=tuple(req.excluded_artists),
             protect_liked=req.protect_liked,
             protect_local=req.protect_local,
+            protect_colab=req.protect_colab,
+            protect_planned_sets=req.protect_planned_sets,
+            blacklist=req.blacklist,
+            reason=req.reason,
         )
-    except ValueError as err:
-        raise HTTPException(status_code=422, detail=str(err)) from err
-
-    preview = await container.manage_catalog.preview_bulk_cleanup(
-        criteria, sample_limit=25
-    )
+        preview = await container.manage_catalog.prepare_cleanup_preview(
+            criteria, sample_limit=25
+        )
+    except Exception as err:
+        _raise_cleanup_http_error(err)
+        raise
     return {
         "artist_count": preview.artist_count,
         "track_count": preview.track_count,
         "skipped_count": preview.skipped_count,
+        "preview_id": preview.preview_id,
+        "preview_digest": preview.preview_digest,
+        "blacklist": preview.blacklist,
+        "protected_colab_tracks": preview.protected_colab_tracks,
+        "protected_colab_artists": preview.protected_colab_artists,
+        "protected_planned_set_tracks": preview.protected_planned_set_tracks,
         "sample_artists": [artist_summary_payload(a) for a in preview.sample_artists],
     }
 
@@ -683,32 +774,145 @@ async def execute_bulk_cleanup_endpoint(
     req: BulkCleanupExecuteRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Execute bulk deletion for catalog artists matching cleanup rules."""
-    has_taste = req.max_taste_percent is not None
-    has_genre = req.genre is not None and bool(req.genre.strip())
-    if not has_taste and not has_genre:
-        raise HTTPException(
-            status_code=422,
-            detail="At least one criteria (max_taste_percent or genre) must be provided",
-        )
+    """Execute bulk deletion strictly for a persisted preview run and digest."""
     try:
-        criteria = BulkCleanupCriteria(
-            max_taste_percent=req.max_taste_percent,
-            taste_mode=req.taste_mode,
-            genre=req.genre,
-            source=req.source,
-            protect_liked=req.protect_liked,
-            protect_local=req.protect_local,
+        res = await container.manage_catalog.execute_cleanup_run(
+            req.preview_id,
+            expected_preview_digest=req.preview_digest,
+            blacklist_override=req.blacklist,
         )
-    except ValueError as err:
-        raise HTTPException(status_code=422, detail=str(err)) from err
-
-    res = await container.manage_catalog.execute_bulk_cleanup(
-        criteria,
-        blacklist=req.blacklist,
-        reason=req.reason,
-    )
+    except Exception as err:
+        _raise_cleanup_http_error(err)
+        raise
     return bulk_delete_artists_result_payload(res)
+
+
+@router.get("/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks")
+async def list_cleanup_preview_tracks(
+    preview_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """List exact track IDs queued in a persisted cleanup preview."""
+    run_repo = getattr(container, "cleanup_run_repository", None)
+    if run_repo is None:
+        raise HTTPException(status_code=503, detail="Cleanup run repository unavailable")
+    run = await run_repo.get_run(preview_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Preview '{preview_id}' not found")
+    entries, total = await run_repo.list_preview_tracks(
+        preview_id, limit=limit, offset=offset
+    )
+    return {
+        "preview_id": preview_id,
+        "total": total,
+        "tracks": [
+            {
+                "seq": e.seq,
+                "track_id": e.track_id,
+                "artist": e.artist,
+                "is_embedded": e.is_embedded,
+            }
+            for e in entries
+        ],
+    }
+
+
+@router.get("/catalog/artists/bulk-cleanup/runs/latest")
+async def get_latest_cleanup_run(
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Return the latest cleanup run for retry/recovery status banners."""
+    run_repo = getattr(container, "cleanup_run_repository", None)
+    if run_repo is None:
+        return {"run": None}
+    run = await run_repo.get_latest_run()
+    return {"run": _cleanup_run_payload(run) if run is not None else None}
+
+
+@router.post("/catalog/artists/bulk-cleanup/runs/{run_id}/retry")
+async def retry_cleanup_run_endpoint(
+    run_id: str,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Resume an interrupted or failed cleanup run from persisted cursors."""
+    try:
+        res = await container.manage_catalog.retry_cleanup_run(run_id)
+    except Exception as err:
+        _raise_cleanup_http_error(err)
+        raise
+    return bulk_delete_artists_result_payload(res)
+
+
+@router.get("/catalog/staging")
+async def list_staged_review_tracks(
+    reason: str | None = Query(None),
+    artist_query: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """List metadata-only staged review tracks awaiting triage."""
+    repo = getattr(container, "staged_review_repository", None)
+    if repo is None:
+        return {"items": [], "total": 0}
+    items, total = await repo.list_staged(
+        reason=reason, artist_query=artist_query, limit=limit, offset=offset
+    )
+    return {
+        "total": total,
+        "items": [
+            {
+                "track": track_payload(item.track),
+                "reason": item.reason,
+                "seed_name": item.seed_name,
+                "created_at": item.created_at,
+            }
+            for item in items
+        ],
+    }
+
+
+@router.post("/catalog/staging/approve")
+async def approve_staged_review_tracks(
+    req: StagingDecisionRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Promote selected staged review tracks into the catalog queue."""
+    repo = getattr(container, "staged_review_repository", None)
+    if repo is None:
+        raise HTTPException(status_code=503, detail="Staging repository unavailable")
+    async with acquire_catalog_write_lock(container, "staging_approve"):
+        res = await repo.approve_tracks(
+            req.track_ids,
+            blacklist_repo=getattr(container, "blacklist_repository", None),
+            track_repo=container.track_repository,
+            seed_repo=getattr(container, "seed_repository", None),
+            promote_seed=req.promote_seed,
+        )
+    return res
+
+
+@router.post("/catalog/staging/dismiss")
+async def dismiss_staged_review_tracks(
+    req: StagingDecisionRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Dismiss selected staged review tracks and optionally blacklist artist."""
+    repo = getattr(container, "staged_review_repository", None)
+    if repo is None:
+        raise HTTPException(status_code=503, detail="Staging repository unavailable")
+    async with acquire_catalog_write_lock(container, "staging_dismiss"):
+        res = await repo.dismiss_tracks(
+            req.track_ids,
+            blacklist_artist=req.blacklist_artist,
+            blacklist_repo=getattr(container, "blacklist_repository", None),
+            track_repo=container.track_repository,
+            liked_repo=getattr(container, "liked_artist_repository", None),
+            reason=req.reason,
+        )
+    return res
 
 
 @router.delete("/catalog/artists/{artist_name}")

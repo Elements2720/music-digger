@@ -1,5 +1,14 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import {
+  ARTISTS_PER_PAGE_OPTIONS,
+  DEFAULT_ARTISTS_PER_PAGE,
+  sanitizeArtistsPerPage,
+} from "./settingsHelpers";
+import type { ArtistsPerPage } from "./settingsHelpers";
+
+export { ARTISTS_PER_PAGE_OPTIONS, DEFAULT_ARTISTS_PER_PAGE, sanitizeArtistsPerPage };
+export type { ArtistsPerPage };
 
 export type HarmonicMode = "strict" | "energy_boost";
 export type TasteMode = "local" | "liked" | "both";
@@ -48,6 +57,7 @@ export interface SettingsState {
   accentTheme: AccentTheme;
   ambientGlow: boolean;
   rowDensity: RowDensity;
+  artistsPerPage: ArtistsPerPage;
   defaultCrateOpen: boolean;
 
   m3u8PathMode: M3u8PathMode;
@@ -121,6 +131,7 @@ const DEFAULTS = {
   accentTheme: "crimson" as const,
   ambientGlow: true,
   rowDensity: "cozy" as const,
+  artistsPerPage: DEFAULT_ARTISTS_PER_PAGE,
   defaultCrateOpen: false,
   m3u8PathMode: "file-url" as const,
   m3u8PathPrefix: "/music",

@@ -185,6 +185,8 @@ export interface ArtistSummary {
   year_min: number | null;
   year_max: number | null;
   taste_match_percent: number | null;
+  scored_track_count?: number;
+  sample_preview_url?: string | null;
   artwork_url: string | null;
   is_liked: boolean;
 }
@@ -283,16 +285,101 @@ export interface BulkDeleteArtistsResponse {
   seeds_removed: number;
   blacklisted_count: number;
   skipped_protected: number;
+  blocks_withheld?: number;
+  withheld_artists?: string[];
+  run_id?: string | null;
+  resumed?: boolean;
+}
+
+export interface BulkCleanupPreviewPayload {
+  max_taste_percent?: number | null;
+  taste_mode?: "both" | "local" | "liked";
+  min_taste_evidence?: number;
+  include_unindexed?: boolean;
+  liked_only?: boolean;
+  genre?: string | null;
+  genres?: string[];
+  genre_mode?: "any" | "only" | "none";
+  source?: string | null;
+  min_year?: number | null;
+  max_year?: number | null;
+  include_unknown_year?: boolean;
+  indexed_status?: "all" | "unindexed" | "partial" | "indexed";
+  max_tracks?: number | null;
+  name_query?: string | null;
+  name_pattern?: "none" | "corrupted" | "non_club_keywords" | "slowed_slop" | "all_junk";
+  explicit_artists?: string[];
+  excluded_artists?: string[];
+  protect_liked?: boolean;
+  protect_local?: boolean;
+  protect_colab?: boolean;
+  protect_planned_sets?: boolean;
+  blacklist?: boolean;
+  reason?: string | null;
 }
 
 export interface BulkCleanupPreviewResponse {
   artist_count: number;
   track_count: number;
   skipped_count: number;
+  preview_id: string | null;
+  preview_digest: string | null;
+  blacklist?: boolean;
+  protected_colab_tracks?: number;
+  protected_colab_artists?: number;
+  protected_planned_set_tracks?: number;
   sample_artists: ArtistSummary[];
 }
 
 export interface BulkCleanupExecuteResponse extends BulkDeleteArtistsResponse {}
+
+export interface CleanupRunSummary {
+  run_id: string;
+  preview_digest: string;
+  status: "previewed" | "running" | "failed" | "completed";
+  phase: string;
+  blacklist_artists: boolean;
+  reason: string | null;
+  total_tracks: number;
+  total_artists: number;
+  vector_cursor: number;
+  track_cursor: number;
+  seed_cursor: number;
+  tracks_deleted_count: number;
+  artists_deleted_count: number;
+  artists_blacklisted_count: number;
+  blocks_withheld_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StagedReviewItem {
+  track: Track;
+  reason: string;
+  seed_name: string | null;
+  created_at: string | null;
+}
+
+export interface StagedReviewResponse {
+  total: number;
+  items: StagedReviewItem[];
+}
+
+export interface PilotExportSummary {
+  export_id: string;
+  status: string;
+  total_selected: number;
+  resolved_tracks: number;
+  pending_tracks: number;
+  error_tracks: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PilotExportsResponse {
+  exports: PilotExportSummary[];
+}
 
 export interface DeleteTrackResponse {
   success: boolean;

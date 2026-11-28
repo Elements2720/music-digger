@@ -567,10 +567,39 @@ async def test_set_helper_endpoints(client: httpx.AsyncClient) -> None:
 
 
 async def test_bulk_delete_artists_api(client: httpx.AsyncClient) -> None:
-    res = await client.post(
+    # Old-UI / raw artist_names without preview_id + preview_digest MUST return 422 (zero writes)
+    raw_res = await client.post(
         "/api/catalog/artists/bulk-delete",
         json={
             "artist_names": ["Solomun", "Tale Of Us"],
+            "blacklist": True,
+            "reason": "Test API bulk delete",
+        },
+    )
+    assert raw_res.status_code == 422
+    assert (await client.get("/api/stats")).json()["tracks"]["total"] == 3
+
+    # Preview via /bulk-cleanup/preview with explicit_artists
+    prev = await client.post(
+        "/api/catalog/artists/bulk-cleanup/preview",
+        json={
+            "explicit_artists": ["Solomun", "Tale Of Us"],
+            "blacklist": True,
+            "reason": "Test API bulk delete",
+        },
+    )
+    assert prev.status_code == 200
+    prev_data = prev.json()
+    assert prev_data["artist_count"] == 2
+    assert prev_data["preview_id"]
+    assert prev_data["preview_digest"]
+
+    # Confirm via /bulk-delete bound to preview_id & preview_digest
+    res = await client.post(
+        "/api/catalog/artists/bulk-delete",
+        json={
+            "preview_id": prev_data["preview_id"],
+            "preview_digest": prev_data["preview_digest"],
             "blacklist": True,
             "reason": "Test API bulk delete",
         },
@@ -593,36 +622,111 @@ async def test_bulk_delete_artists_api(client: httpx.AsyncClient) -> None:
 async def test_bulk_cleanup_preview_and_execute_api(
     client: httpx.AsyncClient,
 ) -> None:
-    # 422 when empty
+    # 422 when empty or explicit_artists=[]
     err_res = await client.post(
         "/api/catalog/artists/bulk-cleanup/preview",
         json={},
     )
     assert err_res.status_code == 422
+    err_empty_sel = await client.post(
+        "/api/catalog/artists/bulk-cleanup/preview",
+        json={"explicit_artists": []},
+    )
+    assert err_empty_sel.status_code == 422
 
-    # Valid preview
+    # Old-UI unpreviewed /bulk-cleanup without preview_id/digest MUST return 422 (zero writes)
+    unprev_exec = await client.post(
+        "/api/catalog/artists/bulk-cleanup",
+        json={"genre": "Techno", "blacklist": True},
+    )
+    assert unprev_exec.status_code == 422
+    assert (await client.get("/api/stats")).json()["tracks"]["total"] == 3
+
+    # Valid preview by genre (all 3 fake tracks have genre="Techno")
     prev_res = await client.post(
         "/api/catalog/artists/bulk-cleanup/preview",
-        json={"max_taste_percent": 90.0, "genre": None},
+        json={"genre": "Techno", "blacklist": True, "reason": "Clean techno"},
     )
     assert prev_res.status_code == 200
     prev_data = prev_res.json()
-    assert "artist_count" in prev_data
-    assert "track_count" in prev_data
-    assert "sample_artists" in prev_data
+    assert prev_data["artist_count"] == 3
+    assert prev_data["preview_id"]
+    assert prev_data["preview_digest"]
 
-    # Execute
+    # Inspect exact preview tracks
+    tracks_res = await client.get(
+        f"/api/catalog/artists/bulk-cleanup/previews/{prev_data['preview_id']}/tracks"
+    )
+    assert tracks_res.status_code == 200
+    assert tracks_res.json()["total"] == 3
+
+    # Execute bound to preview_id & preview_digest
     exec_res = await client.post(
         "/api/catalog/artists/bulk-cleanup",
         json={
-            "max_taste_percent": 90.0,
+            "preview_id": prev_data["preview_id"],
+            "preview_digest": prev_data["preview_digest"],
             "blacklist": True,
-            "reason": "Clean low taste",
+            "reason": "Clean techno",
         },
     )
     assert exec_res.status_code == 200
     exec_data = exec_res.json()
     assert exec_data["artists_deleted"] == prev_data["artist_count"]
+
+    latest = await client.get("/api/catalog/artists/bulk-cleanup/runs/latest")
+    assert latest.status_code == 200
+    assert latest.json()["run"]["status"] == "completed"
+
+
+async def test_staging_review_and_pilot_exports_discard_routes() -> None:
+    container = make_container(tracks=[])
+    await container.staged_review_repository.stage_tracks(
+        [
+            (
+                make_track("itunes:st1", title="Staged Dance", artist="Staged Artist"),
+                "broad_electronic_untrusted",
+                "Dance",
+            )
+        ]
+    )
+    from domain.interfaces.repositories import ColabExportSummary
+
+    container.colab_work_tracker.exports.append(
+        ColabExportSummary(
+            export_id="exp_1",
+            status="active",
+            total_selected=10,
+            resolved_tracks=0,
+            pending_tracks=10,
+            error_tracks=0,
+            created_at="2026-11-28T00:00:00Z",
+            updated_at="2026-11-28T00:00:00Z",
+        )
+    )
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        st_list = await c.get("/api/catalog/staging")
+        assert st_list.status_code == 200
+        assert st_list.json()["total"] == 1
+
+        app_res = await c.post(
+            "/api/catalog/staging/approve",
+            json={"track_ids": ["itunes:st1"], "promote_seed": True},
+        )
+        assert app_res.status_code == 200
+        assert app_res.json()["approved"] == 1
+        assert await container.track_repository.get_by_id("itunes:st1") is not None
+
+        exp_list = await c.get("/api/pilot/exports")
+        assert exp_list.status_code == 200
+        assert len(exp_list.json()["exports"]) == 1
+
+        disc = await c.post("/api/pilot/exports/exp_1/discard")
+        assert disc.status_code == 200
+        assert disc.json()["discarded"] is True
 
 
 async def test_download_track_endpoint_success(client: httpx.AsyncClient) -> None:

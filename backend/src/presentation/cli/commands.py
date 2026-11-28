@@ -2422,6 +2422,50 @@ def _print_compare_report(report: dict[str, Any]) -> None:
     console.print(f"[green]Full report written to:[/] {report['report_path']}")
 
 
+@app.command("cleanup-retry")
+def cleanup_retry(
+    run_id: str = typer.Argument(..., help="Interrupted or failed cleanup run ID."),
+) -> None:
+    """Resume an interrupted or failed exact-track cleanup run."""
+
+    async def _exec() -> None:
+        container = Container()
+        await container.start()
+        try:
+            res = await container.manage_catalog.retry_cleanup_run(run_id)
+            console.print(
+                f"[green]Resumed {run_id}[/]: tracks_deleted={res.tracks_deleted}, "
+                f"artists_deleted={res.artists_deleted}, blacklisted={res.blacklisted_count}, "
+                f"blocks_withheld={res.blocks_withheld}"
+            )
+        finally:
+            await container.stop()
+
+    _run(_exec())
+
+
+@pilot_app.command("discard")
+def pilot_discard(
+    export_id: str = typer.Argument(..., help="Active/partial Colab export ID to discard."),
+) -> None:
+    """Explicitly discard an active/partial Colab export and release protection."""
+
+    async def _exec() -> None:
+        container = Container()
+        await container.start()
+        try:
+            async with container.catalog_write_lock.acquire("pilot_discard"):
+                discarded = await container.colab_work_tracker.discard_export(export_id)
+            if not discarded:
+                console.print(f"[red]Colab export '{export_id}' not found.[/]")
+                raise typer.Exit(1)
+            console.print(f"[green]Discarded Colab export {export_id}.[/]")
+        finally:
+            await container.stop()
+
+    _run(_exec())
+
+
 def _print_seed_result(result: Any) -> None:
     table = Table(title="Seed list")
     table.add_column("Metric")

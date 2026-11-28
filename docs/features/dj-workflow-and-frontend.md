@@ -83,9 +83,9 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - `/dig` (`Dig.tsx`) — Track-seed similarity & Vibe text search, filters, Dig Trail navigation
   - `/builder` (`Builder.tsx`) — Planned set workspace (suggest next, bridge, auto-sequence, save/export `.m3u8`)
   - `/mix` (`Mix.tsx`) — Analyzed DJ sets, passage tracklists, similar catalog tracks & similar sets
-  - `/library` (`Library.tsx`) — 50-row paged artists, async taste badges, track inspector, cleanup/curation/blacklist tools
-  - `/pipeline` (`Pipeline.tsx`) — Job launcher (with Turbo options & parameter forms in `pipelineParams.ts`), live SSE job progress/telemetry, Opt-in Colab Pilot export/import (`pilotImportState.ts`)
-  - `/settings` (`Settings.tsx`) — M3U8 export configuration, player seek step, API & hardware status
+  - `/library` (`Library.tsx`) — Numbered pagination (`artistsPerPage` `25..200`, default `50` in `settingsHelpers.ts`), async taste badges, inline `▶` audition (`playRequestSeqRef`), track inspector modal, `ArtistCleanupPanel` (preview-bound selection & rule cleanup, `KEEP` exclusions, Colab/planned-set guards, retry banner), `STAGING REVIEW` queue (`Approve` / `Dismiss & Block`), `PURGE MALFORMED )[` seed cleanup
+  - `/pipeline` (`Pipeline.tsx`) — Job launcher (with Turbo options & parameter forms in `pipelineParams.ts`), live SSE job progress/telemetry, Opt-in Colab Pilot export/import (`pilotImportState.ts`, active/partial export list + `DISCARD`)
+  - `/settings` (`Settings.tsx`) — M3U8 export configuration, `artistsPerPage` selector (`25..200`), player seek step, API & hardware status
 - **Zustand State Stores (`frontend/src/stores/`)**:
   - `playerStore.ts` — Audio playback element binding, queue navigation, repeat/mute/volume/seek/nudge
   - `crateStore.ts` — Set Crate drawer items, move/remove/clear controls, energy curve visualization
