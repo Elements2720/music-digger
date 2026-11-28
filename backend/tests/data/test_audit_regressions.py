@@ -472,3 +472,149 @@ async def test_partially_known_metadata_and_durable_seeds_removed(
         p2 = await c2.manage_catalog.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
     assert p1.preview_id is not None and p2.preview_id is not None
     assert p1.preview_id != p2.preview_id
+
+
+@pytest.mark.asyncio
+async def test_colab_identity_v1_lifecycle_mirror_and_discovery_on_rejection(
+    tmp_path: Path,
+) -> None:
+    import io
+    import zipfile
+
+    from domain.entities.track import SeedArtist
+
+    sqlite = SQLiteClient(tmp_path / "colab2.db")
+    vectors = LanceDBClient(tmp_path / "lancedb2", vector_dimension=512)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
+        staged = SQLiteStagedReviewRepository(sqlite)
+        ledger = tmp_path / ".colab_pilot_manifests.json"
+        colab = ColabExportLedgerStore(sqlite, ledger)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+
+        tracks = [
+            Track(
+                id=f"itunes:c{i:02d}",
+                title=f"Cut {i:02d}",
+                artist="Colab Artist",
+                genre="Techno",
+                source="itunes",
+                preview_url=f"https://audio-ssl.itunes.apple.com/c{i:02d}.m4a",
+            )
+            for i in range(20)
+        ]
+        await repo.upsert_many(tracks)
+
+        # 1. First native export + immediate mirror corruption must NOT block SQLite protection
+        e1 = await export_upload_bundle_from_repo(
+            repo, total_limit=20, batch_size=10, manifest_ledger_path=ledger, colab_tracker=colab
+        )
+        ledger.write_text("{corrupt json", encoding="utf-8")
+        outstanding = await colab.list_outstanding_track_ids()
+        assert "itunes:c00" in outstanding
+
+        # 2. Foreign explicit export_id with identical batch_sha must fail and NOT release e1
+        foreign_res = _make_results_zip(
+            e1.batch_shas[0], [f"itunes:c{i:02d}" for i in range(10)], export_id="foreign_exp_999"
+        )
+        with pytest.raises(ValueError, match="not found"):
+            await import_results_bundle_to_repo(
+                repo, raw_bytes=foreign_res, apply=True, manifest_ledger_path=ledger, colab_tracker=colab
+            )
+        assert "itunes:c00" in await colab.list_outstanding_track_ids()
+
+        # 3. Conflicting export_id between results_index.json and batch payload must fail
+        conflict_buf = io.BytesIO()
+        with zipfile.ZipFile(conflict_buf, "w") as zf:
+            zf.writestr("results_index.json", json.dumps({"export_id": e1.export_id, "batches": []}))
+            zf.writestr(
+                "batch_0001_results.json",
+                json.dumps(
+                    {
+                        "manifest_sha256": e1.batch_shas[0],
+                        "export_id": "other_exp_id",
+                        "outcomes": [],
+                    }
+                ),
+            )
+        with pytest.raises(ValueError, match="Conflicting export_id"):
+            await import_results_bundle_to_repo(
+                repo, raw_bytes=conflict_buf.getvalue(), apply=True, manifest_ledger_path=ledger, colab_tracker=colab
+            )
+
+        # 4. Partially retained v2 legacy export (total_selected=20, only 10 in manifests) fails closed
+        part_db = SQLiteClient(tmp_path / "part_legacy.db")
+        await part_db.connect()
+        try:
+            part_ledger = tmp_path / ".part_ledger.json"
+            part_ledger.write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "manifests": {"sha_1": {"track_ids": [f"t{i}" for i in range(10)], "export_id": "exp_part"}},
+                        "exports": {"exp_part": {"total_selected": 20, "batch_shas": ["sha_1", "sha_2"]}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            part_store = ColabExportLedgerStore(part_db, part_ledger)
+            with pytest.raises(ColabProtectionUnavailableError):
+                await part_store.list_outstanding_track_ids()
+        finally:
+            await part_db.close()
+
+        # 5. Missing 'manifests' in v2 ledger must not fall through to v1
+        bad_v2_db = SQLiteClient(tmp_path / "bad_v2.db")
+        await bad_v2_db.connect()
+        try:
+            bad_v2_ledger = tmp_path / ".bad_v2.json"
+            bad_v2_ledger.write_text(json.dumps({"version": 2, "exports": {}}), encoding="utf-8")
+            bad_v2_store = ColabExportLedgerStore(bad_v2_db, bad_v2_ledger)
+            with pytest.raises(ColabProtectionUnavailableError):
+                await bad_v2_store.list_outstanding_track_ids()
+        finally:
+            await bad_v2_db.close()
+
+        # 6. discover_related=True must NOT record related seeds on all-Pop rejection
+        class _MixedProvider:
+            async def list_artist_tracks(self, artist: str, *, limit: int = 50):
+                genre = "Pop" if artist == "Pop Rejected" else "Techno"
+                return (
+                    Track(
+                        id=f"itunes:{artist}",
+                        title="Cut",
+                        artist=artist,
+                        genre=genre,
+                        release_year=2023,
+                        source="itunes",
+                        preview_url="https://example.com/a.m4a",
+                    ),
+                )
+
+        class _DiscoveryStub:
+            async def discover(self, **kwargs):
+                return [SeedArtist("Related DJ", 0.8, "electronic")]
+
+        uc = FetchArtistTracks(
+            catalog_provider=_MixedProvider(),  # type: ignore[arg-type]
+            track_repository=repo,
+            seed_repository=seeds,
+            seed_discovery=_DiscoveryStub(),  # type: ignore[arg-type]
+            blacklist_repository=bl,
+            staged_review_repository=staged,
+        )
+        rej = await uc.execute("Pop Rejected", electronic_only=True, discover_related=True)
+        assert rej.tracks_saved == 0
+        assert rej.related_seeds_found == 0
+        assert await seeds.get_by_name("Related DJ") is None
+
+        acc = await uc.execute("Techno Accepted", electronic_only=True, discover_related=True)
+        assert acc.tracks_saved == 1
+        assert acc.related_seeds_found == 1
+        assert await seeds.get_by_name("Related DJ") is not None
+    finally:
+        await vectors.close()
+        await sqlite.close()

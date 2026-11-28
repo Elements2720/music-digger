@@ -191,7 +191,13 @@ def _load_manifest_ledger(
     manifests: dict[str, _LedgerManifestEntry] = {}
     exports: dict[str, _ExportGroupInfo] = {}
 
-    if raw.get("version") == 2 and isinstance(raw.get("manifests"), dict):
+    if raw.get("version") == 2:
+        if not isinstance(raw.get("manifests"), dict):
+            if strict:
+                raise ColabProtectionUnavailableError(
+                    "Colab manifest ledger v2 is missing 'manifests' map."
+                )
+            return manifests, exports
         for sha, entry in raw["manifests"].items():
             if not isinstance(sha, str) or not isinstance(entry, dict):
                 continue
@@ -420,6 +426,11 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
                 """
             )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO cache_revisions (scope, revision) VALUES ('colab_ledger_migrated', 1)
+                """
+            )
         if self._ledger_path is not None:
             _save_manifest_ledger(
                 self._ledger_path,
@@ -441,6 +452,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
     ) -> tuple[str | None, dict[str, list[str]], _ExportGroupInfo | None]:
         """Resolve which export owns ``batch_shas``, failing closed on shared-batch ambiguity."""
         await self.ensure_legacy_migrated()
+        unique_shas = [s for s in dict.fromkeys(batch_shas) if s]
         if (
             explicit_export_id
             and verified_export is not None
@@ -451,9 +463,52 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 f"but attached upload ZIP is {verified_export.export_id!r}."
             )
         if verified_export is not None:
+            if unique_shas and not set(unique_shas).issubset(set(verified_export.batch_shas)):
+                raise ValueError(
+                    "Attached upload ZIP does not contain all result batch manifests."
+                )
+            exp_row = await self._sqlite.fetchone(
+                "SELECT * FROM colab_exports WHERE export_id = ?",
+                (verified_export.export_id,),
+            )
+            if exp_row is not None:
+                return verified_export.export_id, {}, verified_export
+            if explicit_export_id:
+                raise ValueError(
+                    f"Export {explicit_export_id!r} was not found in this catalog's export ledger."
+                )
+            if unique_shas:
+                placeholders = ", ".join("?" for _ in unique_shas)
+                leg_rows = await self._sqlite.fetchall(
+                    f"""
+                    SELECT DISTINCT b.export_id
+                    FROM colab_export_batches b
+                    JOIN colab_exports e ON e.export_id = b.export_id
+                    WHERE b.manifest_sha256 IN ({placeholders})
+                      AND e.status = 'legacy_unattributed'
+                    """,
+                    tuple(unique_shas),
+                )
+                if len(leg_rows) == 1:
+                    leg_id = str(leg_rows[0]["export_id"])
+                    leg_row = await self._sqlite.fetchone(
+                        "SELECT * FROM colab_exports WHERE export_id = ?",
+                        (leg_id,),
+                    )
+                    if leg_row is not None:
+                        shas = tuple(json.loads(str(leg_row["batch_shas_json"])))
+                        return (
+                            leg_id,
+                            {},
+                            _ExportGroupInfo(
+                                export_id=leg_id,
+                                total_selected=int(leg_row["total_selected"]),
+                                batch_shas=shas,
+                                upload_bytes=int(leg_row["upload_bytes"]),
+                            ),
+                        )
             return verified_export.export_id, {}, verified_export
 
-        unique_shas = [s for s in dict.fromkeys(batch_shas) if s]
         if explicit_export_id:
             row = await self._sqlite.fetchone(
                 "SELECT * FROM colab_exports WHERE export_id = ?",
@@ -472,6 +527,9 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         upload_bytes=int(row["upload_bytes"]),
                     ),
                 )
+            raise ValueError(
+                f"Export {explicit_export_id!r} was not found in this catalog's export ledger."
+            )
 
         if not unique_shas:
             return None, {}, None
@@ -578,16 +636,30 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         )
 
             async with conn.execute(
-                "SELECT status FROM colab_exports WHERE export_id = ?",
+                "SELECT status, source_format FROM colab_exports WHERE export_id = ?",
                 (export_id,),
             ) as cur:
                 exp_row = await cur.fetchone()
             if exp_row is None:
                 return
             current_status = str(exp_row[0])
+            source_format = str(exp_row[1]) if exp_row[1] is not None else "v2_zip"
             # Never downgrade an already completed export on stale partial replay
             if current_status == "completed":
                 return
+
+            if verified_upload_manifests and source_format != "v2_zip":
+                for sha, entry in verified_upload_manifests.items():
+                    for tid in entry.track_ids:
+                        await conn.execute(
+                            """
+                            INSERT OR IGNORE INTO colab_export_tracks (
+                                export_id, manifest_sha256, track_id, outcome
+                            )
+                            VALUES (?, ?, ?, 'pending')
+                            """,
+                            (export_id, sha, tid),
+                        )
 
             for tid, outcome in outcomes_by_track:
                 await conn.execute(
@@ -627,8 +699,12 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 """,
                 (new_status, new_status, export_id),
             )
-            # Reconcile any synthetic legacy_manifest_<sha> holds when original upload ZIP resolves them
-            if new_status == "completed" and verified_upload_manifests:
+            # Reconcile any synthetic legacy_manifest_<sha> holds when original legacy upload ZIP resolves them
+            if (
+                new_status == "completed"
+                and verified_upload_manifests
+                and source_format != "v2_zip"
+            ):
                 for sha in verified_upload_manifests:
                     legacy_id = f"legacy_manifest_{sha}"
                     if legacy_id != export_id:
@@ -656,6 +732,11 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
                 """
             )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO cache_revisions (scope, revision) VALUES ('colab_ledger_migrated', 1)
+                """
+            )
 
     async def list_outstanding_track_ids(self) -> frozenset[str]:
         await self.ensure_legacy_migrated()
@@ -667,7 +748,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
             WHERE e.status IN ('active', 'partial', 'legacy_unattributed')
               AND e.total_selected > 0
             GROUP BY e.export_id
-            HAVING COUNT(t.track_id) = 0
+            HAVING COUNT(t.track_id) < e.total_selected
             LIMIT 1
             """
         )
@@ -1099,6 +1180,7 @@ def _extract_explicit_export_id(
     payloads: Sequence[dict[str, Any]],
     raw_bytes: bytes,
 ) -> str | None:
+    index_exp_id: str | None = None
     if raw_bytes[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
@@ -1106,16 +1188,23 @@ def _extract_explicit_export_id(
                     idx_raw = json.loads(zf.read("results_index.json").decode("utf-8"))
                     exp = idx_raw.get("export_id")
                     if isinstance(exp, str) and exp.strip():
-                        return exp.strip()
+                        index_exp_id = exp.strip()
         except Exception:
             pass
-    exp_ids = {
+    batch_exp_ids = {
         str(p["export_id"]).strip()
         for p in payloads
         if isinstance(p, dict) and isinstance(p.get("export_id"), str) and p["export_id"].strip()
     }
-    if len(exp_ids) == 1:
-        return next(iter(exp_ids))
+    all_exp_ids = set(batch_exp_ids)
+    if index_exp_id is not None:
+        all_exp_ids.add(index_exp_id)
+    if len(all_exp_ids) > 1:
+        raise ValueError(
+            f"Conflicting export_id values in results bundle: {sorted(all_exp_ids)}"
+        )
+    if len(all_exp_ids) == 1:
+        return next(iter(all_exp_ids))
     return None
 
 

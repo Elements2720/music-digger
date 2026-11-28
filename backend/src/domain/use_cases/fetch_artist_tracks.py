@@ -198,9 +198,14 @@ class FetchArtistTracks:
             )
             tracks_indexed = idx_res.processed
 
-        # 6. Discover related if requested
+        # 6. Discover related if requested (only when at least one track was accepted)
         related_seeds_count = 0
-        if discover_related and self._seed_discovery is not None and related_limit > 0:
+        if (
+            discover_related
+            and len(filtered_tracks) > 0
+            and self._seed_discovery is not None
+            and related_limit > 0
+        ):
             notify(
                 "discovering",
                 0,
