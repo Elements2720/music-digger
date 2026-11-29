@@ -192,6 +192,12 @@ class PlannedSetUpdateRequest(BaseModel):
     track_ids: list[str] | None = None
 
 
+class TrackLookupRequest(BaseModel):
+    """Look up fresh metadata and local_path status for up to 500 track IDs."""
+
+    track_ids: list[str] = Field(..., min_length=1, max_length=500)
+
+
 # ------------------------------------------------------------------ serializers
 
 

@@ -4,7 +4,6 @@ import { api } from "../api/client";
 import { ErrorState, PanelHead } from "../components/ui";
 import { useJobsStore } from "../stores/jobsStore";
 import type {
-  JobSnapshot,
   PilotExportSummary,
   PilotImportResponse,
   PilotStatusResponse,
@@ -19,6 +18,7 @@ import {
   derivePilotProgressDisplay,
   derivePilotRecoveryUiState,
 } from "./pilotImportState";
+import { deriveDownloadOutcome } from "./downloadResultState";
 
 function memoryLabel(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -42,14 +42,6 @@ function formatValue(value: unknown): string {
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "string") return value;
   return JSON.stringify(value);
-}
-
-function lastResultText(job: JobSnapshot | null): string | null {
-  if (!job) return null;
-  if (job.status === "cancelled") return "Job cancelled.";
-  if (job.status === "error") return job.error ?? "Job failed.";
-  if (!job.result || Object.keys(job.result).length === 0) return null;
-  return null;
 }
 
 export function PipelineView() {
@@ -257,11 +249,10 @@ export function PipelineView() {
     }
   };
 
-  const resultEntries = useMemo(
-    () => (job?.result ? Object.entries(job.result) : []),
-    [job],
-  );
-  const resultNote = lastResultText(job);
+  const downloadOutcome = useMemo(() => deriveDownloadOutcome(job), [job]);
+  const resultEntries = downloadOutcome.summaryEntries;
+  const resultErrors = downloadOutcome.errors;
+  const resultNote = downloadOutcome.statusLabel;
   const progressPct = job?.total
     ? Math.min(100, (job.processed / (job.total || 1)) * 100)
     : job
@@ -844,12 +835,22 @@ export function PipelineView() {
         />
         <div className="min-h-[92px] p-3.5">
           {resultNote ? (
-            <p className="text-sm text-ink-dim" data-testid="last-result">
+            <p
+              className={`mb-2 text-sm ${
+                job?.status === "error"
+                  ? "text-err"
+                  : downloadOutcome.outcome === "partial"
+                    ? "text-warn"
+                    : "text-ink-dim"
+              }`}
+              data-testid="last-result-note"
+            >
               {resultNote}
             </p>
-          ) : resultEntries.length === 0 ? (
+          ) : null}
+          {resultEntries.length === 0 ? (
             <p className="text-sm text-ink-faint" data-testid="last-result">
-              No result yet — launch a job to see its summary here.
+              {resultNote ? resultNote : "No result yet — launch a job to see its summary here."}
             </p>
           ) : (
             <dl
@@ -866,6 +867,18 @@ export function PipelineView() {
               ))}
             </dl>
           )}
+          {resultErrors.length > 0 ? (
+            <ul
+              className="mt-3 flex flex-col gap-1 border-t border-line pt-2.5 font-mono text-[11px] text-err"
+              data-testid="job-errors"
+            >
+              {resultErrors.map((errMsg, idx) => (
+                <li key={`${idx}-${errMsg}`} className="break-words">
+                  {errMsg}
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       </section>
 

@@ -272,6 +272,13 @@ export const api = {
     });
   },
 
+  lookupTracks(trackIds: string[]): Promise<{ tracks: DownloadTrackResponse[] }> {
+    return request("/api/catalog/tracks/lookup", {
+      method: "POST",
+      body: { track_ids: trackIds },
+    });
+  },
+
   deleteTrack(
     trackId: string,
     blacklist = false,

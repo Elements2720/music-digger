@@ -39,6 +39,7 @@ from ..schemas import (
     ResetEmbeddingsRequest,
     SeedPurgeRequest,
     StagingDecisionRequest,
+    TrackLookupRequest,
     VibeSearchRequest,
     artist_summary_payload,
     blacklist_entry_payload,
@@ -325,6 +326,7 @@ async def download_track(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Download single track audio and persist local_path."""
+    LOGGER.info("Single-track download requested: %s (force=%s)", track_id, force)
     try:
         async with acquire_catalog_write_lock(container, "download_track"):
             await container.download_tracks.download_one(track_id, force=force)
@@ -342,8 +344,25 @@ async def download_track(
         raise HTTPException(
             status_code=404, detail=f"Track {track_id!r} not found after download"
         )
+    LOGGER.info("Single-track download completed: %s (%s)", track_id, track.display_name)
     heard = await container.track_repository.get_heard_ids()
     return track_payload(track, heard=heard)
+
+
+@router.post("/catalog/tracks/lookup")
+async def lookup_tracks(
+    req: TrackLookupRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Return fresh SQLite metadata and local file status for ordered track IDs."""
+    deduped = list(dict.fromkeys(tid for tid in req.track_ids if tid))
+    if not deduped:
+        return {"tracks": []}
+    found = await container.track_repository.get_many(deduped)
+    by_id = {track.id: track for track in found}
+    ordered = [by_id[tid] for tid in deduped if tid in by_id]
+    heard = await container.track_repository.get_heard_ids_for([t.id for t in ordered])
+    return {"tracks": [track_payload(t, heard=heard) for t in ordered]}
 
 
 @router.get("/catalog/analytics")

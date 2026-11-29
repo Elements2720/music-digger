@@ -6,8 +6,8 @@ import { useLikesStore } from "../stores/likesStore";
 import { useCrateStore } from "../stores/crateStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
-import { useSettingsStore } from "../stores/settingsStore";
-import { api } from "../api/client";
+import { useDownloadActivityStore } from "../stores/downloadActivityStore";
+import { getTrackQueueStatus } from "../views/downloadResultState";
 import type { TasteRankedMatch, Track } from "../types/apiTypes";
 import { fmtBpm, hueOf, initials } from "../lib/format";
 import { camelotColor } from "../lib/camelot";
@@ -247,42 +247,49 @@ export function DownloadButton({
   track: Track;
   className?: string;
 }) {
-  const [state, setState] = useState<"idle" | "busy" | "done" | "error">(
-    track.has_local_file ? "done" : "idle",
-  );
-  const [message, setMessage] = useState<string | null>(null);
+  const active = useDownloadActivityStore((s) => s.active);
+  const queued = useDownloadActivityStore((s) => s.queued);
+  const failures = useDownloadActivityStore((s) => s.failures);
+  const enqueue = useDownloadActivityStore((s) => s.enqueue);
 
-  useEffect(() => {
-    setState(track.has_local_file ? "done" : "idle");
-  }, [track.id, track.has_local_file]);
+  if (track.has_local_file) return <LocalBadge has />;
 
-  if (state === "done") return <LocalBadge has />;
-
-  const download = async () => {
-    setState("busy");
-    setMessage(null);
-    try {
-      const updated = await api.downloadTrack(track.id);
-      setState("done");
-      const post = useSettingsStore.getState().postDownloadAction;
-      if (post === "play") usePlayerStore.getState().play(updated);
-      else if (post === "crate") useCrateStore.getState().add(updated);
-    } catch (err) {
-      setState("error");
-      setMessage(err instanceof Error ? err.message : "Download failed");
-    }
-  };
+  const { status, error } = getTrackQueueStatus({ active, queued, failures }, track.id);
+  const busy = status === "downloading" || status === "queued";
+  const label =
+    status === "downloading"
+      ? "DL…"
+      : status === "queued"
+        ? "QUEUED"
+        : status === "error"
+          ? "RETRY"
+          : "↓ DL";
+  const ariaLabel =
+    status === "downloading"
+      ? `Downloading ${track.artist} — ${track.title}`
+      : status === "queued"
+        ? `Queued ${track.artist} — ${track.title}`
+        : status === "error"
+          ? `Retry download ${track.artist} — ${track.title}`
+          : `Download ${track.title}`;
 
   return (
     <button
       type="button"
-      onClick={() => void download()}
-      disabled={state === "busy"}
+      onClick={() => void enqueue(track)}
+      disabled={busy}
       className={`btn btn-ghost !min-h-0 px-2 py-2 font-mono text-[10px] ${className}`}
-      aria-label={`Download ${track.title}`}
-      title={message ?? "Download full track from source"}
+      aria-label={ariaLabel}
+      title={
+        error ??
+        (status === "downloading"
+          ? `Downloading ${track.artist} — ${track.title}`
+          : status === "queued"
+            ? `Queued in this tab (1 active transfer)`
+            : "Download full track from source")
+      }
     >
-      {state === "busy" ? "…" : state === "error" ? "RETRY" : "↓ DL"}
+      {label}
     </button>
   );
 }
