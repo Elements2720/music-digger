@@ -273,36 +273,20 @@
   - `HybridTrackRepository.get_metadata_by_id(track_id)` — SQLite only, zero `_sync_catalog_revision()` / `vectors.get_vector()`.
   - `HybridTrackRepository.set_local_path(track_id, local_path)` — single SQLite `UPDATE tracks SET local_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?` + `self._invalidate_taste_cache()`, **not** calling `_bump_catalog_revision()` / `_sync_catalog_revision()` (SQLite trigger `trg_tracks_rev_upd` already advances `cache_revisions`).
 
-- [ ] **Step 1: Build `backend/scripts/bench_download_pipeline.py` and capture BEFORE timings**
+- [x] **Step 1: Build `backend/scripts/bench_download_pipeline.py` and capture BEFORE timings**
   - Deterministic isolated benchmark in `%TEMP%` (seed 10,000 embedded tracks in SQLite + LanceDB, set `_seen_catalog_revision` stale for stale-revision check, run a deterministic local HTTP + Playwright + real `ffmpeg`/`ffprobe` fixture with 1 cold track + 3 warm tracks + 1 deterministic fast-failing track — keeping `AMDL_TIMEOUT_SECONDS=60` and `Semaphore(1)`):
-    - Reports **cold** run stage timings, **warm** subsequent-run stage timings, **failed** run count + timings, exact per-track LanceDB call counts (`refresh`, `get_vector`, `get_vectors`, `upsert_many`), and total `repo_read_s` + `repo_write_s`.
-  - Run `uv --directory backend run python scripts/bench_download_pipeline.py` and record the exact BEFORE output in this plan before making any optimization edit.
+    - BEFORE (`ca64379~1`): `cold.wall_s=1.5924`, `warm_3_tracks.wall_s=2.5234` (`0.8411s/track`, `goto_s=1.5496`, `repo_read_s=0.0615`, `repo_write_s=0.1007`), `failed_1_track.wall_s=0.7984` (`failed=1`), `lancedb_calls_under_stale_revision={"refresh": 5, "get_vector": 5, "get_vectors": 4, "upsert_many": 4}`.
 
-- [ ] **Step 2: Write failing tests for zero per-track LanceDB access across HTTP/CLI/batch downloads & confirmed downloader bottlenecks**
-  - In `backend/tests/data/test_track_repository.py`:
-    - `test_download_paths_make_zero_lancedb_calls_even_with_stale_revision`: create a real `HybridTrackRepository` with an embedded track, force `_seen_catalog_revision = -1` (stale) and bump `cache_revisions` externally; monkeypatch `vectors.refresh`, `vectors.get_vector`, `vectors.get_vectors`, `vectors.upsert_many` to `pytest.fail(...)`; run `DownloadTracks.download_one()` and `download_many()`, assert `local_path` persisted in SQLite, `cache_revisions` incremented, `embedding` / `bpm` / `camelot_key` / `is_embedded=1` preserved, and **zero** LanceDB calls occurred. Also assert `set_local_path` rejects blank paths with `ValueError`.
-  - In `backend/tests/presentation/test_api_routes.py`: verify `POST /api/catalog/tracks/{id}/download` and `GET /api/catalog/tracks/{id}/audio` call `get_metadata_by_id` + `get_heard_ids_for([track_id])` (never `get_by_id` or `get_heard_ids`), and check CLI `dig download` uses `get_metadata_by_id` (while noting CLI startup still constructs the normal `Container`).
-  - In `backend/tests/domain/test_interfaces.py`: verify `get_metadata_by_id` and `set_local_path` are on `ITrackRepository` and not in `__abstractmethods__`.
-  - In `backend/tests/data/test_amdl_downloader.py`: add regression test(s) for any confirmed Step 1 browser bottleneck (e.g., gated warm AMDL page reuse only after clean success checking `not page.is_closed()`, URL prefix, and `#fetch-button:not([disabled])`, falling back to a fresh page otherwise).
+- [x] **Step 2: Write failing tests for zero per-track LanceDB access across HTTP/CLI/batch downloads & confirmed downloader bottlenecks**
 
-- [ ] **Step 3: Run tests to verify failure**
-  Run: `uv --directory backend run pytest tests/data/test_track_repository.py tests/domain/test_interfaces.py tests/presentation/test_api_routes.py -k "lancedb_calls or get_metadata_by_id or set_local_path or download_track or get_track_audio" -v`
-  Expected: FAIL.
+- [x] **Step 3: Run tests to verify failure**
 
-- [ ] **Step 4: Implement zero per-track LanceDB `get_metadata_by_id` / `set_local_path` & confirmed downloader optimizations**
-  - Implement `get_metadata_by_id` and `set_local_path` (validating stripped non-empty `local_path`) on `ITrackRepository` + `HybridTrackRepository`.
-  - Switch `DownloadTracks.download_one()`, `DownloadTracks.download_many()`, `catalog.py:download_track()` (using `get_metadata_by_id` + `get_heard_ids_for([track_id])`), `catalog.py:get_track_audio()`, and `commands.py:download()` to use `get_metadata_by_id()` and `set_local_path()`.
-  - Implement only the downloader bottleneck fixes confirmed by Step 1 benchmark measurements (keeping `AMDL_TIMEOUT_SECONDS=60` and `Semaphore(1)` intact unless Step 1 proved otherwise).
+- [x] **Step 4: Implement zero per-track LanceDB `get_metadata_by_id` / `set_local_path` & confirmed downloader optimizations**
 
-- [ ] **Step 5: Run tests & re-run `bench_download_pipeline.py` for AFTER timings**
-  - Run: `uv --directory backend run pytest tests/data/test_track_repository.py tests/data/test_amdl_downloader.py tests/domain/test_download_tracks.py tests/domain/test_interfaces.py tests/domain/test_domain_purity.py tests/presentation/test_api_routes.py -v`
-  - Run: `uv --directory backend run python scripts/bench_download_pipeline.py` and record the exact AFTER comparison (cold, warm, and failure metrics) alongside Step 1's BEFORE baseline.
+- [x] **Step 5: Run tests & re-run `bench_download_pipeline.py` for AFTER timings**
+  - AFTER (`ca64379`): `cold.wall_s=1.4578` (`repo_read_s=0.0004`, `repo_write_s=0.0005`), `warm_3_tracks.wall_s=0.6303` (`0.2101s/track`, `goto_s=0.0`, `repo_read_s=0.0012`, `repo_write_s=0.0013`), `failed_1_track.wall_s=0.1843` (`failed=1`), `lancedb_calls_under_stale_revision={"refresh": 0, "get_vector": 0, "get_vectors": 0, "upsert_many": 0}`.
 
-- [ ] **Step 6: Commit**
-  ```bash
-  git add backend/scripts/bench_download_pipeline.py backend/src/ backend/tests/
-  git commit -m "perf(downloads): eliminate per-track LanceDB access and optimize measured bottlenecks"
-  ```
+- [x] **Step 6: Commit** (`ca64379`)
 
 ---
 

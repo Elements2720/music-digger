@@ -77,7 +77,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 - **`DeezerSeedCrawler`** ([deezer_seed_crawler.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/deezer_seed_crawler.py)): BFS related-artist crawl from `CORE_ELECTRONIC_ARTISTS` + general charts via 8 req/s `AsyncTokenBucket`.
 - **`YtDlpSetDownloader`** ([ytdlp_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/ytdlp_downloader.py)): Downloads DJ sets to disk for windowed `TimeRange` decoding.
 - **`ShazamFingerprinter`** ([shazam_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/shazam_client.py)): Async `shazamio` wrapper (`MAX_CONCURRENCY=3`, `JITTER_SECONDS=0.25`, `15.0s` timeout, circuit breaker `max_consecutive_failures=5`).
-- **`AmdlHttpTrackDownloader`** ([amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py)): Headless Chromium via Playwright against `am-dl.pages.dev` (120s idle close), `>= 65%` duration guard, FFmpeg `-c copy -movflags +faststart` + BPM/`initialKey` tagging.
+- **`AmdlHttpTrackDownloader`** ([amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py)): Headless Chromium via Playwright against `am-dl.pages.dev` (generation-guarded 120s idle close without touching active FFmpeg jobs, `TargetClosedError` recovery, startup-race rejection/cleanup, gated warm page reuse), `>= 65%` duration guard, atomic `.staging_` FFmpeg `-c copy -movflags +faststart` + `os.replace`, sync `kill()` + `wait()` on cancel/shutdown, coarse `on_stage` callbacks, stage-specific timeout errors, and real per-track stage/failure logging.
 - **`MultiLLMClient`** ([multi_llm_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/llm/multi_llm_client.py)): OpenAI-compatible chat-completions client with per-request auth isolation and defensive JSON extraction.
 
 ### ML Stack & Colab Pilot (`ml/`, `colab_pilot/`)
@@ -93,9 +93,9 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 
 ## 5. Presentation Layer: FastAPI REST & SSE (`backend/src/presentation/api/`)
 
-Served via `uv run dig serve`. [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py) mounts `/api/*` routers, schedules startup `ensure_vector_index(wait=False)`, cancels active work & drains maintenance on shutdown, installs a Windows proactor `10054` noise handler, and serves `frontend/dist` with SPA fallback.
+Served via `uv run dig serve` ([server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py) `GracefulUvicornServer`). [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py) mounts `/api/*` routers, schedules startup `ensure_vector_index(wait=False)`, enforces a single bounded shutdown deadline via `await_within_deadline` / `shutdown_runtime` (waking SSE streams and stopping Playwright/jobs cleanly on Windows without force-kill timers), installs a Windows proactor `10054` noise handler, and serves `frontend/dist` with SPA fallback.
 
-[job_manager.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/job_manager.py) runs one background job at a time (9 `JobKind`s + `import-colab`), streams events over SSE, and applies job-scoped Turbo overrides (`cpu_workers=8`, `download_concurrency=24`, `track_batch_size=32`, `clap_batch_size="auto"`, queue `128`).
+[job_manager.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/job_manager.py) runs one background job at a time (9 `JobKind`s + `import-colab`), streams events over SSE (with `close_streams()` / `shutdown()` on server exit), streams coarse `download-tracks` stages + `"success" | "partial" | "failed"` outcomes, and applies job-scoped Turbo overrides (`cpu_workers=8`, `download_concurrency=24`, `track_batch_size=32`, `clap_batch_size="auto"`, queue `128`).
 
 ### Verified Route Inventory
 
@@ -104,7 +104,7 @@ Served via `uv run dig serve`. [app.py](file:///g:/AI/Projects/muisc-digger/back
 | Health & Hardware | `GET /api/health`, `GET /api/hardware` |
 | Jobs & SSE | `POST /api/jobs`, `GET /api/jobs/current`, `POST /api/jobs/cancel`, `GET /api/jobs/stream` |
 | Catalog, Search & Analytics | `GET /api/stats`, `GET /api/tracks/search`, `GET /api/catalog/filter`, `GET /api/tracks/recent`, `GET /api/catalog/genre-presets` (alias `/api/genre-presets`), `GET /api/dig/{track_id}`, `POST /api/vibe-search`, `PATCH /api/tracks/{track_id}/heard`, `POST /api/reset-embeddings`, `GET /api/catalog/analytics`, `GET /api/catalog/genres`, `GET /api/catalog/dashboard/summary`, `GET /api/catalog/dashboard`, `GET /api/catalog/taste-ranking` (`approx=false\|true`) |
-| Audio & Download | `GET /api/catalog/tracks/{track_id}/audio` (alias `/api/tracks/{track_id}/audio`, `206` Range), `POST /api/catalog/tracks/{track_id}/download` (alias `/api/tracks/{track_id}/download`) |
+| Audio & Download | `GET /api/catalog/tracks/{track_id}/audio` (alias `/api/tracks/{track_id}/audio`, `206` Range, metadata-only repo lookup), `POST /api/catalog/tracks/{track_id}/download` (alias `/api/tracks/{track_id}/download`), `POST /api/catalog/tracks/lookup` (`TrackLookupRequest`, SQLite-only `get_many` + `get_heard_ids_for`) |
 | Artists, Cleanup, Staging, Blacklist, Seeds & Likes | `GET /api/catalog/artists`, `POST /api/catalog/artists/taste-badges`, `GET /api/catalog/artists/{artist_name}/tracks`, `DELETE /api/catalog/tracks/{track_id}`, `POST /api/catalog/artists/bulk-delete` (requires `preview_id`+`preview_digest`), `POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`, `GET /api/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks`, `GET /api/catalog/artists/bulk-cleanup/runs/latest`, `POST /api/catalog/artists/bulk-cleanup/runs/{run_id}/retry`, `GET /api/catalog/staging`, `POST /api/catalog/staging/{approve,dismiss}`, `DELETE /api/catalog/artists/{artist_name}`, `GET\|POST /api/catalog/blacklist`, `DELETE /api/catalog/blacklist/{entry_id}`, `GET /api/catalog/seeds`, `DELETE /api/catalog/seeds/{name:path}`, `POST /api/catalog/seeds/purge`, `POST /api/catalog/seeds/purge-malformed`, `GET /api/catalog/liked-artists`, `POST\|DELETE /api/catalog/liked-artists/{artist_name:path}`, `GET /api/catalog/liked-artists/similar` |
 | DJ Sets | `GET /api/sets`, `GET /api/sets/{set_id}` (`view=tracklist\|tracks\|sets`) |
 | Set Helper / Builder | `POST /api/set-helper/{suggest-next,bridge,auto-sequence,evaluate}`, `GET\|POST /api/set-helper/sets`, `GET\|PUT\|DELETE /api/set-helper/sets/{set_id}`, `GET /api/set-helper/sets/{set_id}/export.m3u8` |
@@ -134,9 +134,9 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 - **Shell & Components (`src/components/`)**:
   - `Shell.tsx`, `MobileChrome.tsx`, `PlayerDock.tsx`, `SetCrateDrawer.tsx`, `DigSeedPanel.tsx`, `SeedCard.tsx`, `ArtistCleanupPanel.tsx`, `ErrorBoundary.tsx`, `ui.tsx`; keyboard shortcuts `Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`
 - **Zustand Stores (`src/stores/`)**:
-  - `playerStore.ts`, `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`)
+  - `playerStore.ts`, `crateStore.ts` (`mergeTracks`), `downloadActivityStore.ts` (same-tab FIFO single-track download queue), `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`)
 - **Utilities & Helpers**:
-  - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts`, `src/views/{artistPagination,pipelineParams,pilotImportState}.ts`
+  - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts`, `src/views/{artistPagination,downloadResultState,pipelineParams,pilotImportState}.ts`
 
 ---
 
@@ -144,6 +144,7 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 
 - **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `LLM_AUDIO_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
 - **Tests & Benchmarks**:
-  - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_job_manager.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
-  - `frontend/tests/` (`pipelineParams.test.ts`, `pilotImportState.test.ts`).
+  - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_job_manager.py`, `test_server_shutdown.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
+  - `frontend/tests/` (`artistPagination.test.ts`, `downloadResultState.test.ts`, `pipelineParams.test.ts`, `pilotImportState.test.ts`, `settingsStore.test.ts`).
   - `backend/scripts/bench_index_pipeline.py` — synthetic Phase 2 benchmark script.
+  - `backend/scripts/bench_download_pipeline.py` — isolated 10k-row cold/warm/failure download benchmark script.
