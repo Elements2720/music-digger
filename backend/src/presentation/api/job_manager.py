@@ -13,6 +13,7 @@ no second container is built.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -98,6 +99,7 @@ class JobManager:
         self._task: asyncio.Task[None] | None = None
         self._cancel_sent = False
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._shutdown_event = asyncio.Event()
         self._started_monotonic = 0.0
         self._pilot_import_payload: tuple[bytes, bytes | None, int] | None = None
 
@@ -195,24 +197,69 @@ class JobManager:
         if self._task is not None:
             await asyncio.gather(self._task, return_exceptions=True)
 
+    def close_streams(self) -> None:
+        """Signal all connected SSE stream generators to exit immediately."""
+        self._shutdown_event.set()
+
+    async def shutdown(self, *, drain_timeout: float = 2.0) -> None:
+        """Close SSE streams and cancel/drain active job within ``drain_timeout``."""
+        self.close_streams()
+        task = self._task
+        job = self._job
+        if task is None:
+            return
+        if not task.done():
+            if not self._cancel_sent:
+                self._cancel_sent = True
+                task.cancel()
+            done, pending = await asyncio.wait({task}, timeout=max(0.0, drain_timeout))
+            if task in pending:
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            elif task in done:
+                with contextlib.suppress(BaseException):
+                    task.result()
+        if job is not None and job.status == "running":
+            job.status = "cancelled"
+            job.stage = "Cancelled"
+            job.finished_at = time.time()
+            self._emit_final(job)
+
     # ------------------------------------------------------------- SSE stream
 
     async def stream(self, request: Any) -> AsyncIterator[str]:
         """Yield SSE frames: state snapshot, progress events, heartbeats."""
+        if self._shutdown_event.is_set():
+            return
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
         self._subscribers.add(queue)
         try:
             yield _sse({"type": "state", "job": self.snapshot()})
-            while True:
+            while not self._shutdown_event.is_set():
                 if await request.is_disconnected():
                     break
+                get_task = asyncio.create_task(queue.get())
+                stop_task = asyncio.create_task(self._shutdown_event.wait())
                 try:
-                    event = await asyncio.wait_for(
-                        queue.get(), timeout=_HEARTBEAT_SECONDS
+                    done, pending = await asyncio.wait(
+                        {get_task, stop_task},
+                        timeout=_HEARTBEAT_SECONDS,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                except TimeoutError:
+                    for pending_task in pending:
+                        pending_task.cancel()
+                    for pending_task in pending:
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await pending_task
+                except BaseException:
+                    get_task.cancel()
+                    stop_task.cancel()
+                    raise
+                if stop_task in done or self._shutdown_event.is_set():
+                    break
+                if not done:
                     yield ": heartbeat\n\n"
                     continue
+                event = get_task.result()
                 yield _sse(event)
                 if event.get("type") in {"done", "error", "cancelled"}:
                     break

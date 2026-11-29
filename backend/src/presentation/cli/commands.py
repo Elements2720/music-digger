@@ -1739,14 +1739,19 @@ def serve(
     """Launch the local Mission Control web UI (FastAPI + SSE)."""
 
     # Imported lazily: the CLI stays fast for users who never open the UI.
-    import uvicorn
-
     from presentation.api import create_app
+    from presentation.api.server import create_uvicorn_server
 
     console.print(
         f"[green]DigDeeper Local[/] -> [bold]http://{host}:{port}[/] (Ctrl+C to stop)"
     )
-    uvicorn.run(create_app(), host=host, port=port, log_level="info")
+    create_uvicorn_server(
+        create_app(),
+        host=host,
+        port=port,
+        log_level="info",
+        shutdown_deadline=5.0,
+    ).run()
 
 
 def _pilot_guard(fn: Any) -> Any:
