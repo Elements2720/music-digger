@@ -582,12 +582,159 @@ async def test_download_tracks_job_streams_progress_and_finishes() -> None:
     assert snapshot is not None
     assert snapshot["status"] == "done"
     assert snapshot["result"] == {
+        "outcome": "success",
         "total": 2,
         "downloaded": 2,
         "skipped": 0,
         "failed": 0,
         "errors": [],
+        "timings": {},
     }
+
+
+async def test_download_tracks_streams_starting_track_and_coarse_stages(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from domain.interfaces.downloader import TrackDownloadResult
+    from domain.use_cases.download_tracks import DownloadTracks
+
+    class StageFakeDownloader:
+        async def download_track(self, track, output_dir, *, on_stage=None):
+            if on_stage is not None:
+                on_stage("launching_browser")
+                on_stage("waiting_on_provider")
+                on_stage("remuxing")
+                on_stage("verifying")
+            return TrackDownloadResult(
+                track_id=track.id,
+                file_path=f"{output_dir}/{track.id}.m4a",
+                timings=(("amdl_download_s", 0.5),),
+            )
+
+    container = make_container()
+    container.download_tracks = DownloadTracks(
+        track_repository=container.track_repository,
+        downloader=StageFakeDownloader(),
+        output_dir="storage/downloads",
+    )
+    manager = make_manager(container)
+    stream = manager.stream(FakeRequest())
+    await stream.__anext__()  # initial state
+
+    with caplog.at_level(logging.INFO):
+        await manager.start(
+            "download-tracks",
+            {"track_ids": ["itunes:1", "itunes:1", "itunes:2"], "skip_existing": True},
+        )
+        events = []
+        async for frame in stream:
+            event = parse_frame(frame)
+            if event is not None:
+                events.append(event)
+
+    progress_events = [e for e in events if e["type"] == "progress"]
+    # Initial starting message must not be blank
+    assert all(e["job"]["message"] != "" for e in progress_events)
+    assert progress_events[0]["job"]["total"] == 2
+    stages = [e["job"]["stage"] for e in progress_events]
+    assert "starting" in stages
+    assert "waiting_on_provider" in stages
+    assert "saving" in stages
+    assert any("waiting_on_provider" in rec.message for rec in caplog.records)
+
+
+async def test_download_tracks_partial_and_total_failure_semantics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from domain.interfaces.downloader import TrackDownloadResult
+    from domain.use_cases.download_tracks import DownloadTracks
+
+    class PartialFailDownloader:
+        def __init__(self, fail_ids: set[str]) -> None:
+            self.fail_ids = fail_ids
+
+        async def download_track(self, track, output_dir, *, on_stage=None):
+            if track.id in self.fail_ids:
+                raise RuntimeError(f"Provider timeout on {track.id}")
+            return TrackDownloadResult(
+                track_id=track.id,
+                file_path=f"{output_dir}/{track.id}.m4a",
+            )
+
+    # 1. Partial failure (downloaded=1, failed=1) -> done + outcome="partial"
+    c1 = make_container()
+    c1.download_tracks = DownloadTracks(
+        track_repository=c1.track_repository,
+        downloader=PartialFailDownloader({"itunes:2"}),
+        output_dir="storage/downloads",
+    )
+    m1 = make_manager(c1)
+    s1 = m1.stream(FakeRequest())
+    await s1.__anext__()
+    with caplog.at_level(logging.WARNING):
+        await m1.start("download-tracks", {"track_ids": ["itunes:1", "itunes:2"]})
+        async for _ in s1:
+            pass
+    snap1 = m1.snapshot()
+    assert snap1 is not None
+    assert snap1["status"] == "done"
+    assert snap1["result"]["outcome"] == "partial"
+    assert snap1["result"]["downloaded"] == 1
+    assert snap1["result"]["failed"] == 1
+    assert len(snap1["result"]["errors"]) == 1
+    assert any("Provider timeout on itunes:2" in rec.message for rec in caplog.records)
+
+    # 2. Total failure (downloaded=0, failed=2) -> status="error" with result preserved
+    c2 = make_container()
+    c2.download_tracks = DownloadTracks(
+        track_repository=c2.track_repository,
+        downloader=PartialFailDownloader({"itunes:1", "itunes:2"}),
+        output_dir="storage/downloads",
+    )
+    m2 = make_manager(c2)
+    s2 = m2.stream(FakeRequest())
+    await s2.__anext__()
+    await m2.start("download-tracks", {"track_ids": ["itunes:1", "itunes:2"]})
+    events2 = []
+    async for frame in s2:
+        ev = parse_frame(frame)
+        if ev is not None:
+            events2.append(ev)
+    assert events2[-1]["type"] == "error"
+    snap2 = m2.snapshot()
+    assert snap2 is not None
+    assert snap2["status"] == "error"
+    assert snap2["error"]
+    assert snap2["result"]["outcome"] == "failed"
+    assert snap2["result"]["failed"] == 2
+    assert len(snap2["result"]["errors"]) == 2
+
+    # 3. Zero downloaded + skipped=1 + failed=1 -> also outcome="failed" (status="error")
+    c3 = make_container()
+    t1 = c3.track_repository.tracks["itunes:1"]
+    c3.track_repository.tracks["itunes:1"] = t1.with_local_path("storage/downloads/existing.m4a")
+    c3.download_tracks = DownloadTracks(
+        track_repository=c3.track_repository,
+        downloader=PartialFailDownloader({"itunes:2"}),
+        output_dir="storage/downloads",
+    )
+    m3 = make_manager(c3)
+    s3 = m3.stream(FakeRequest())
+    await s3.__anext__()
+    await m3.start(
+        "download-tracks",
+        {"track_ids": ["itunes:1", "itunes:2"], "skip_existing": True},
+    )
+    async for _ in s3:
+        pass
+    snap3 = m3.snapshot()
+    assert snap3 is not None
+    assert snap3["status"] == "error"
+    assert snap3["result"]["outcome"] == "failed"
+    assert snap3["result"]["skipped"] == 1
+    assert snap3["result"]["failed"] == 1
 
 
 async def test_double_cancel_during_persistence_drain_blocks_restart_until_settled() -> None:

@@ -579,6 +579,7 @@ class Container:
             track_repository=track_repository,
             downloader=track_downloader,
             output_dir=str(settings.download_dir),
+            clock=time.monotonic,
         )
         self.track_downloader = track_downloader
         self.download_tracks = download_tracks

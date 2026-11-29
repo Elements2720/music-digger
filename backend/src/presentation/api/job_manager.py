@@ -724,18 +724,65 @@ class JobManager:
         job.total = len(track_ids)
         job.stage = "downloading"
         job.message = f"Starting download of {len(track_ids)} tracks..."
-        self._progress(job, stage="downloading", processed=0, total=len(track_ids))
+        self._progress(
+            job,
+            stage="downloading",
+            processed=0,
+            total=len(track_ids),
+            message=job.message,
+        )
+        seen_error_count = 0
+
+        stage_labels = {
+            "starting": "Starting",
+            "launching_browser": "Launching browser",
+            "waiting_on_provider": "Waiting on provider",
+            "remuxing": "Remuxing audio",
+            "verifying": "Verifying audio",
+            "saving": "Saving to catalog",
+            "downloading": "Downloading",
+        }
 
         def on_progress(p: Any) -> None:
+            nonlocal seen_error_count
             elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
             speed = round(p.processed / elapsed, 2) if p.processed > 0 else None
+            phase = getattr(p, "phase", "completed")
+            stage = getattr(p, "stage", "downloading")
+
+            if p.failed > seen_error_count:
+                seen_error_count = p.failed
+                LOGGER.warning(
+                    "job download-tracks track failed (%s): processed=%d/%d failed=%d",
+                    p.current_track,
+                    p.processed,
+                    p.total,
+                    p.failed,
+                )
+            elif phase in {"starting", "stage"}:
+                LOGGER.info(
+                    "job download-tracks %s (%s) [%d/%d]",
+                    stage,
+                    p.current_track,
+                    min(p.processed + 1, p.total),
+                    p.total,
+                )
+
+            if phase in {"starting", "stage"}:
+                label = stage_labels.get(stage, stage.replace("_", " ").capitalize())
+                msg = f"{label} — {p.current_track} ({min(p.processed + 1, p.total)}/{p.total})"
+                out_stage = stage
+            else:
+                msg = f"Downloaded {p.downloaded}/{p.total} ({p.skipped} skipped, {p.failed} failed) — {p.current_track}"
+                out_stage = "downloading"
+
             self._progress(
                 job,
-                stage="downloading",
+                stage=out_stage,
                 processed=p.processed,
                 failed=p.failed,
                 total=p.total,
-                message=f"Downloaded {p.downloaded}/{p.total} ({p.skipped} skipped, {p.failed} failed) - {p.current_track}",
+                message=msg,
                 speed=speed,
             )
 
@@ -744,13 +791,34 @@ class JobManager:
             skip_existing=skip_existing,
             progress=on_progress,
         )
+        if result.failed > 0 and result.downloaded == 0:
+            outcome = "failed"
+        elif result.failed > 0:
+            outcome = "partial"
+        else:
+            outcome = "success"
+
+        timings_dict = {
+            k: round(float(v), 3) for k, v in getattr(result, "timings", ())
+        }
         job.result = {
+            "outcome": outcome,
             "total": result.total,
             "downloaded": result.downloaded,
             "skipped": result.skipped,
             "failed": result.failed,
             "errors": list(result.errors),
+            "timings": timings_dict,
         }
+        for err_msg in result.errors:
+            LOGGER.warning("job download-tracks error: %s", err_msg)
+
+        if outcome == "failed":
+            raise RuntimeError(f"All {result.failed} track download(s) failed")
+        if outcome == "partial":
+            job.message = (
+                f"Downloaded {result.downloaded}/{result.total} ({result.failed} failed)"
+            )
 
     async def _run_import_colab(
         self, job: JobState, container: Any, config: dict[str, Any]
@@ -1023,10 +1091,14 @@ class JobManager:
         if not isinstance(raw_ids, (list, tuple)) or len(raw_ids) == 0:
             raise JobParamError("track_ids must be a non-empty list of track IDs")
         track_ids: list[str] = []
+        seen: set[str] = set()
         for item in raw_ids:
             if not isinstance(item, str) or not item.strip():
                 raise JobParamError("track_ids must contain non-empty strings")
-            track_ids.append(item.strip())
+            cleaned = item.strip()
+            if cleaned not in seen:
+                seen.add(cleaned)
+                track_ids.append(cleaned)
         return {
             "track_ids": track_ids,
             "skip_existing": _as_bool(params, "skip_existing", True),
