@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import os
 import re
 import tempfile
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 import httpx
 
@@ -20,6 +23,8 @@ if TYPE_CHECKING:
     from playwright.async_api import BrowserContext, Playwright
 
 LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 _INVALID_FILENAME_CHARS: Final[re.Pattern[str]] = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _FONT_PATTERN: Final[re.Pattern[str]] = re.compile(
@@ -36,13 +41,42 @@ def sanitize_filename(name: str) -> str:
     return cleaned if cleaned else "unnamed"
 
 
+def _is_playwright_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    try:
+        from playwright.async_api import TimeoutError as PwTimeoutError
+
+        if isinstance(exc, PwTimeoutError):
+            return True
+    except ImportError:
+        pass
+    return type(exc).__name__ == "TimeoutError" and type(exc).__module__.startswith(
+        "playwright"
+    )
+
+
+def _is_target_closed_error(exc: BaseException) -> bool:
+    try:
+        from playwright._impl._errors import TargetClosedError
+
+        if isinstance(exc, TargetClosedError):
+            return True
+    except ImportError:
+        pass
+    name = type(exc).__name__
+    msg = str(exc)
+    return "TargetClosedError" in name or "has been closed" in msg
+
+
 class AmdlHttpTrackDownloader(ITrackDownloader):
     """Resource-safe Playwright browser + ffmpeg downloader for full-length tracks.
 
     Runs browser-side audio assembly inside headless Chromium with:
     - Single concurrency lock (asyncio.Semaphore(1))
     - Persistent browser profile/cache (ffmpeg-core loads once)
-    - 120s idle auto-shutdown to free all browser RAM
+    - Generation-guarded idle auto-shutdown to free browser RAM without touching FFmpeg
+    - Atomic FFmpeg temp staging + subprocess kill on cancellation/shutdown
     - Strict duration sanity guard ensuring full-length audio
     """
 
@@ -71,7 +105,51 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         self._semaphore = asyncio.Semaphore(1)
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
+        self._active_page: Any = None
+        self._page: Any = None
         self._idle_task: asyncio.Task[None] | None = None
+        self._idle_generation: int = 0
+        self._active_procs: set[asyncio.subprocess.Process] = set()
+        self._startup_tasks: set[asyncio.Task[Any]] = set()
+        self._shutting_down: bool = False
+
+    def _check_not_shutting_down(self) -> None:
+        if self._shutting_down:
+            raise RuntimeError("Downloader is shutting down")
+
+    async def _run_startup(self, awaitable: Awaitable[_T]) -> _T:
+        """Track a resource-creation await so shutdown can cancel or reject late results."""
+        if self._shutting_down:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise RuntimeError("Downloader is shutting down")
+        task = asyncio.ensure_future(awaitable)
+        self._startup_tasks.add(task)
+        try:
+            return await task
+        finally:
+            self._startup_tasks.discard(task)
+
+    @staticmethod
+    def _is_playwright_alive(pw: Playwright | None) -> bool:
+        if pw is None:
+            return False
+        impl = getattr(pw, "_impl_obj", None)
+        conn = getattr(impl, "_connection", None)
+        if conn is not None and getattr(conn, "_closed_error", None) is not None:
+            return False
+        return True
+
+    @staticmethod
+    def _is_context_alive(ctx: BrowserContext | None) -> bool:
+        if ctx is None:
+            return False
+        browser = getattr(ctx, "browser", None)
+        if browser is not None:
+            is_connected = getattr(browser, "is_connected", None)
+            if callable(is_connected) and is_connected() is False:
+                return False
+        return True
 
     def _build_target_url(self, track: Track) -> str:
         """Derive the Apple Music song URL for single-track lookup."""
@@ -88,30 +166,81 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         )
 
     async def _ensure_context(self) -> BrowserContext:
-        """Initialize or reuse persistent Playwright context with route filtering."""
+        """Initialize or reuse persistent Playwright context with liveness & shutdown guards."""
+        self._check_not_shutting_down()
+
         if self._idle_task is not None and not self._idle_task.done():
             self._idle_task.cancel()
             self._idle_task = None
+
+        if self._playwright is not None and not self._is_playwright_alive(self._playwright):
+            await self.close(shutting_down=False)
+        elif self._context is not None and not self._is_context_alive(self._context):
+            ctx = self._context
+            self._context = None
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ctx.close(), timeout=2.0)
+
+        self._check_not_shutting_down()
 
         if self._playwright is None:
             try:
                 from playwright.async_api import async_playwright
 
-                self._playwright = await async_playwright().start()
+                pw = await self._run_startup(async_playwright().start())
             except ImportError as exc:
                 raise RuntimeError(
                     "Playwright is required for full-length track downloads. "
                     "Install with 'uv add playwright' and run 'playwright install chromium'."
                 ) from exc
 
+            if self._shutting_down:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(pw.stop(), timeout=2.0)
+                raise RuntimeError("Downloader is shutting down")
+            self._playwright = pw
+
         if self._context is None:
             self._playwright_storage_dir.mkdir(parents=True, exist_ok=True)
-            self._context = await self._playwright.chromium.launch_persistent_context(
-                user_data_dir=str(self._playwright_storage_dir),
-                headless=True,
-                accept_downloads=True,
-                args=["--disable-dev-shm-usage", "--no-sandbox"],
-            )
+            try:
+                ctx = await self._run_startup(
+                    self._playwright.chromium.launch_persistent_context(
+                        user_data_dir=str(self._playwright_storage_dir),
+                        headless=True,
+                        accept_downloads=True,
+                        args=["--disable-dev-shm-usage", "--no-sandbox"],
+                    )
+                )
+            except Exception as exc:
+                if not self._shutting_down and _is_target_closed_error(exc):
+                    LOGGER.warning(
+                        "Playwright launch_persistent_context target closed; resetting Playwright and retrying once"
+                    )
+                    await self.close(shutting_down=False)
+                    self._check_not_shutting_down()
+                    from playwright.async_api import async_playwright
+
+                    pw = await self._run_startup(async_playwright().start())
+                    if self._shutting_down:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(pw.stop(), timeout=2.0)
+                        raise RuntimeError("Downloader is shutting down") from exc
+                    self._playwright = pw
+                    ctx = await self._run_startup(
+                        self._playwright.chromium.launch_persistent_context(
+                            user_data_dir=str(self._playwright_storage_dir),
+                            headless=True,
+                            accept_downloads=True,
+                            args=["--disable-dev-shm-usage", "--no-sandbox"],
+                        )
+                    )
+                else:
+                    raise
+            if self._shutting_down:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(ctx.close(), timeout=2.0)
+                raise RuntimeError("Downloader is shutting down")
+            self._context = ctx
             # Filter non-essential routes (fonts, analytics) to minimize network & CPU
             await self._context.route(
                 _FONT_PATTERN,
@@ -126,75 +255,285 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
 
     def _schedule_idle_shutdown(self) -> None:
         """Schedule closing of the background browser after idle timeout."""
+        if self._shutting_down:
+            return
+        self._idle_generation += 1
+        expected_gen = self._idle_generation
         if self._idle_task is not None and not self._idle_task.done():
             self._idle_task.cancel()
 
         async def _idle_worker() -> None:
             try:
                 await asyncio.sleep(self._playwright_idle_timeout)
-                LOGGER.info(
-                    "Closing idle Playwright Chromium context after %.0fs of inactivity",
-                    self._playwright_idle_timeout,
-                )
-                await self.close()
+                async with self._semaphore:
+                    if self._idle_generation != expected_gen or self._shutting_down:
+                        return
+                    LOGGER.info(
+                        "Closing idle Playwright Chromium context after %.0fs of inactivity",
+                        self._playwright_idle_timeout,
+                    )
+                    await self.close(shutting_down=False)
             except asyncio.CancelledError:
                 pass
+            finally:
+                if self._idle_task is asyncio.current_task():
+                    self._idle_task = None
 
         self._idle_task = asyncio.create_task(_idle_worker())
 
-    async def close(self) -> None:
-        """Close browser context and stop Playwright cleanly."""
-        if self._idle_task is not None and not self._idle_task.done():
+    async def close(
+        self,
+        *,
+        shutting_down: bool = False,
+        timeout: float = 5.0,
+    ) -> None:
+        """Close browser handles, and on shutdown also stop active subprocesses/startups.
+
+        Idle cleanup (``shutting_down=False``) ONLY closes browser handles so an
+        active FFmpeg remux/verify job running outside ``_semaphore`` is never
+        disturbed.
+        """
+        if shutting_down:
+            self._shutting_down = True
+
+        current = asyncio.current_task()
+        if (
+            self._idle_task is not None
+            and self._idle_task is not current
+            and not self._idle_task.done()
+        ):
             self._idle_task.cancel()
+        if self._idle_task is not current:
             self._idle_task = None
 
-        if self._context is not None:
-            try:
-                await self._context.close()
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("Error closing browser context: %s", exc)
-            self._context = None
+        if shutting_down:
+            # Give in-flight startup awaits a tiny window to observe _shutting_down and
+            # self-clean returned handles/processes before forcing cancellation.
+            startup = [t for t in self._startup_tasks if t is not current and not t.done()]
+            if startup:
+                _, pending = await asyncio.wait(
+                    startup, timeout=min(0.05, max(0.0, timeout * 0.1))
+                )
+                for task in pending:
+                    task.cancel()
 
-        if self._playwright is not None:
-            try:
-                await self._playwright.stop()
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("Error stopping Playwright: %s", exc)
+            procs = list(self._active_procs)
+            for proc in procs:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+            if procs:
+                wait_tasks = [asyncio.create_task(proc.wait()) for proc in procs]
+                _, pending_waits = await asyncio.wait(
+                    wait_tasks, timeout=min(1.0, max(0.05, timeout * 0.25))
+                )
+                for wt in pending_waits:
+                    wt.cancel()
+                self._active_procs.clear()
+
+        active_page = self._active_page
+        warm_page = self._page
+        ctx = self._context
+        pw = self._playwright
+        self._active_page = None
+        self._page = None
+        self._context = None
+        self._playwright = None
+
+        per_step_timeout = max(0.2, timeout / 3.0)
+        try:
+            for page in (active_page, warm_page):
+                if page is not None:
+                    with contextlib.suppress(Exception, TimeoutError):
+                        await asyncio.wait_for(page.close(), timeout=per_step_timeout)
+            if ctx is not None:
+                with contextlib.suppress(Exception, TimeoutError):
+                    await asyncio.wait_for(ctx.close(), timeout=per_step_timeout)
+            if pw is not None:
+                with contextlib.suppress(Exception, TimeoutError):
+                    await asyncio.wait_for(pw.stop(), timeout=per_step_timeout)
+        finally:
+            self._active_page = None
+            self._page = None
+            self._context = None
             self._playwright = None
 
     async def _download_via_browser(
         self,
         target_url: str,
         output_path: Path,
+        *,
+        on_stage: Callable[[str], None] | None = None,
+        timings: dict[str, float] | None = None,
+        track_label: str = "",
     ) -> None:
         """Run headless Chromium to let am-dl.pages.dev assemble the full track."""
+        label = track_label or target_url
+        self._check_not_shutting_down()
+
+        def emit(stage: str) -> None:
+            LOGGER.info("Track %s stage: %s", label, stage)
+            if on_stage is not None:
+                on_stage(stage)
+
         async with self._semaphore:
-            context = await self._ensure_context()
-            page = await context.new_page()
+            self._check_not_shutting_down()
+            self._idle_generation += 1
+
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                page = None
+                try:
+                    emit("launching_browser")
+                    t0 = time.monotonic()
+                    context = await self._ensure_context()
+                    page = await self._run_startup(context.new_page())
+                    if self._shutting_down:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(page.close(), timeout=1.0)
+                        raise RuntimeError("Downloader is shutting down")
+                    self._active_page = page
+                    if timings is not None:
+                        timings["browser_ensure_s"] = (
+                            timings.get("browser_ensure_s", 0.0) + (time.monotonic() - t0)
+                        )
+
+                    emit("waiting_on_provider")
+                    t_goto = time.monotonic()
+                    try:
+                        await page.goto(
+                            self._base_url,
+                            wait_until="networkidle",
+                            timeout=int(self._timeout_seconds * 1000),
+                        )
+                    except Exception as exc:
+                        if _is_playwright_timeout_error(exc):
+                            raise RuntimeError(
+                                f"Download timed out during goto after {self._timeout_seconds:.0f}s for {label}"
+                            ) from exc
+                        raise
+                    if timings is not None:
+                        timings["goto_s"] = (
+                            timings.get("goto_s", 0.0) + (time.monotonic() - t_goto)
+                        )
+
+                    t_sel = time.monotonic()
+                    try:
+                        await page.wait_for_selector(
+                            "#fetch-button:not([disabled])",
+                            timeout=15000,
+                        )
+                    except Exception as exc:
+                        if _is_playwright_timeout_error(exc):
+                            raise RuntimeError(
+                                f"Download timed out during selector after 15s for {label}"
+                            ) from exc
+                        raise
+                    if timings is not None:
+                        timings["selector_s"] = (
+                            timings.get("selector_s", 0.0) + (time.monotonic() - t_sel)
+                        )
+
+                    await page.fill("#urlInput", target_url)
+
+                    t_dl = time.monotonic()
+                    try:
+                        async with page.expect_download(
+                            timeout=int(self._timeout_seconds * 1000)
+                        ) as download_info:
+                            await page.click("#fetch-button")
+                        download = await download_info.value
+                        await download.save_as(str(output_path))
+                    except Exception as exc:
+                        if _is_playwright_timeout_error(exc):
+                            raise RuntimeError(
+                                f"Download timed out during amdl_download after {self._timeout_seconds:.0f}s for {label}"
+                            ) from exc
+                        raise
+                    if timings is not None:
+                        timings["amdl_download_s"] = (
+                            timings.get("amdl_download_s", 0.0)
+                            + (time.monotonic() - t_dl)
+                        )
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if (
+                        attempt == 0
+                        and not self._shutting_down
+                        and _is_target_closed_error(exc)
+                    ):
+                        LOGGER.warning(
+                            "Playwright target closed for %s; resetting browser and retrying once",
+                            label,
+                        )
+                        await self.close(shutting_down=False)
+                        continue
+                    raise
+                finally:
+                    if self._active_page is page:
+                        self._active_page = None
+                    if page is not None:
+                        with contextlib.suppress(Exception):
+                            await page.close()
+                    if not self._shutting_down:
+                        self._schedule_idle_shutdown()
+            if last_exc is not None:
+                raise last_exc
+
+    async def _run_subprocess(
+        self,
+        cmd: list[str],
+        *,
+        stage: str,
+        timeout: float,
+        track_label: str,
+    ) -> tuple[int | None, bytes, bytes]:
+        """Spawn and await a subprocess with startup-race guard and kill-on-cancel."""
+        self._check_not_shutting_down()
+        proc = await self._run_startup(
+            asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        )
+        self._active_procs.add(proc)
+        try:
+            if self._shutting_down:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(proc.wait())
+                raise RuntimeError("Downloader is shutting down")
+
             try:
-                await page.goto(
-                    self._base_url,
-                    wait_until="networkidle",
-                    timeout=int(self._timeout_seconds * 1000),
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=timeout,
                 )
-                # Wait for fetch button to activate
-                await page.wait_for_selector(
-                    "#fetch-button:not([disabled])",
-                    timeout=15000,
-                )
-                await page.fill("#urlInput", target_url)
-
-                async with page.expect_download(
-                    timeout=int(self._timeout_seconds * 1000)
-                ) as download_info:
-                    await page.click("#fetch-button")
-
-                download = await download_info.value
-                await download.save_as(str(output_path))
-            finally:
-                with contextlib.suppress(Exception):
-                    await page.close()
-                self._schedule_idle_shutdown()
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(proc.wait())
+                raise RuntimeError(
+                    f"Download timed out during {stage} after {timeout:.0f}s for {track_label}"
+                ) from exc
+            except BaseException:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(proc.wait())
+                raise
+            return proc.returncode, stdout, stderr
+        finally:
+            self._active_procs.discard(proc)
 
     async def _verify_audio_file(self, file_path: Path, track: Track) -> float:
         """Verify audio file exists, decodes cleanly, and satisfies duration sanity."""
@@ -213,20 +552,17 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             "default=noprint_wrappers=1:nokey=1",
             str(file_path),
         ]
-        probe_proc = await asyncio.create_subprocess_exec(
-            *ffprobe_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        probe_out, probe_err = await asyncio.wait_for(
-            probe_proc.communicate(),
+        probe_code, probe_out, probe_err = await self._run_subprocess(
+            ffprobe_cmd,
+            stage="verify",
             timeout=10.0,
+            track_label=track.display_name,
         )
-        if probe_proc.returncode != 0:
+        if probe_code != 0:
             file_path.unlink(missing_ok=True)
             err_msg = probe_err.decode("utf-8", errors="replace").strip()
             raise RuntimeError(
-                f"ffprobe failed (code {probe_proc.returncode}) for {track.display_name}: {err_msg}"
+                f"ffprobe failed (code {probe_code}) for {track.display_name}: {err_msg}"
             )
 
         raw_dur = probe_out.decode("utf-8", errors="replace").strip()
@@ -251,16 +587,13 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             "null",
             "-",
         ]
-        dec_proc = await asyncio.create_subprocess_exec(
-            *decode_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, dec_err = await asyncio.wait_for(
-            dec_proc.communicate(),
+        dec_code, _, dec_err = await self._run_subprocess(
+            decode_cmd,
+            stage="verify",
             timeout=10.0,
+            track_label=track.display_name,
         )
-        if dec_proc.returncode != 0:
+        if dec_code != 0:
             file_path.unlink(missing_ok=True)
             err_msg = dec_err.decode("utf-8", errors="replace").strip()
             raise RuntimeError(
@@ -283,8 +616,11 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         self,
         track: Track,
         output_dir: str,
+        *,
+        on_stage: Callable[[str], None] | None = None,
     ) -> TrackDownloadResult:
-        """Download full-length audio and remux into ``output_dir`` as an .m4a file."""
+        """Download full-length audio, verify atomically, and replace destination .m4a."""
+        self._check_not_shutting_down()
         target_url = self._build_target_url(track)
         out_dir = Path(output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -297,11 +633,41 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         os.close(temp_fd)
         temp_raw = Path(temp_raw_str)
 
+        staged_fd, temp_staged_str = tempfile.mkstemp(
+            prefix=".staging_", suffix=".m4a", dir=str(out_dir)
+        )
+        os.close(staged_fd)
+        temp_staged = Path(temp_staged_str)
+
+        timings: dict[str, float] = {}
+        current_stage = "launching_browser"
+
+        def emit(stage: str) -> None:
+            nonlocal current_stage
+            current_stage = stage
+            LOGGER.info("Track %s (%s) stage: %s", track.id, track.display_name, stage)
+            if on_stage is not None:
+                on_stage(stage)
+
         try:
             # 1. Download via resource-safe Playwright browser engine
-            await self._download_via_browser(target_url, temp_raw)
+            sig = inspect.signature(self._download_via_browser)
+            if "on_stage" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                await self._download_via_browser(
+                    target_url,
+                    temp_raw,
+                    on_stage=on_stage,
+                    timings=timings,
+                    track_label=f"{track.id} ({track.display_name})",
+                )
+            else:
+                await self._download_via_browser(target_url, temp_raw)
 
-            # 2. Remux with faststart and inject any missing domain tags (BPM, initialKey)
+            # 2. Remux into staged temp file in out_dir (never overwrite dest_file pre-verify)
+            emit("remuxing")
             ffmpeg_cmd = [
                 self._ffmpeg_binary,
                 "-y",
@@ -321,34 +687,57 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     else str(track.key)
                 )
                 ffmpeg_cmd.extend(["-metadata", f"initialKey={key_notation}"])
+            ffmpeg_cmd.append(str(temp_staged))
 
-            ffmpeg_cmd.append(str(dest_file))
-
-            ff_proc = await asyncio.create_subprocess_exec(
-                *ffmpeg_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, ff_stderr = await asyncio.wait_for(
-                ff_proc.communicate(),
+            t_remux = time.monotonic()
+            ff_code, _, ff_stderr = await self._run_subprocess(
+                ffmpeg_cmd,
+                stage="remux",
                 timeout=60.0,
+                track_label=track.display_name,
             )
-            if ff_proc.returncode != 0:
+            timings["remux_s"] = time.monotonic() - t_remux
+            if ff_code != 0:
                 err_text = ff_stderr.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(
-                    f"FFmpeg post-processing failed (code {ff_proc.returncode}) for {track.display_name}: {err_text[-300:]}"
+                    f"FFmpeg post-processing failed (code {ff_code}) for {track.display_name}: {err_text[-300:]}"
                 )
 
-            # 3. Duration sanity guard & decode verification
-            await self._verify_audio_file(dest_file, track)
+            # 3. Duration sanity guard & decode verification on staged file
+            emit("verifying")
+            t_verify = time.monotonic()
+            await self._verify_audio_file(temp_staged, track)
+            timings["verify_s"] = time.monotonic() - t_verify
 
+            # 4. Atomic swap onto destination only after verification succeeds
+            os.replace(temp_staged, dest_file)
+            LOGGER.info(
+                "Track %s (%s) download completed (timings=%s)",
+                track.id,
+                track.display_name,
+                {k: round(v, 3) for k, v in timings.items()},
+            )
+
+        except Exception as exc:
+            LOGGER.error(
+                "Track %s (%s) failed during %s: %s",
+                track.id,
+                track.display_name,
+                current_stage,
+                exc,
+            )
+            raise
         finally:
             if temp_raw.exists():
                 with contextlib.suppress(Exception):
                     temp_raw.unlink(missing_ok=True)
+            if temp_staged.exists():
+                with contextlib.suppress(Exception):
+                    temp_staged.unlink(missing_ok=True)
 
         return TrackDownloadResult(
             track_id=track.id,
             file_path=str(dest_file.resolve()),
             format="m4a",
+            timings=tuple((k, float(v)) for k, v in timings.items()),
         )
