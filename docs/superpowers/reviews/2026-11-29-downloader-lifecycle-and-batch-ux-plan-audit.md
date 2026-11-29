@@ -1,64 +1,57 @@
 # Downloader Lifecycle, Clean Shutdown, Batch UX & Performance — Spec & Plan Audit
 
-**Verdict: PASS -> READY FOR FINAL APPROVAL (Single PR / Inline Execution on Isolated Worktree)**
+**Verdict: PASS -> UPDATED WITH FINAL ACCEPTANCE CRITERIA (Inline Execution / Single PR / Fresh Worktree)**
 
 Audit of:
 - [Design Spec](../specs/2026-11-29-downloader-lifecycle-and-batch-ux-design.md)
 - [Implementation Plan](../plans/2026-11-29-downloader-lifecycle-and-batch-ux.md)
 
-against `master` (`a925a13`). No production code has been modified or started.
+against `master` (`a925a13`). No production code or worktree has been started yet.
 
 ## Baseline & Code Checks Verified During Audit
 
-- Inspected installed `uvicorn 0.54.0` (`uvicorn/server.py` `Server.shutdown`, `Server._serve`, `Server.run` and `uvicorn/config.py` `Config.load`):
+- Inspected installed `uvicorn 0.54.0` (`uvicorn/server.py` `Server.shutdown`, `Server._serve`, `Server.run`, `Server.capture_signals`, `Server.handle_exit`, and `uvicorn/config.py` `Config.load`):
   - `Config.load()` wraps `loaded_app` in `ProxyHeadersMiddleware` when `proxy_headers=True`, stripping `.state`. Passing `app: FastAPI` explicitly to `GracefulUvicornServer` is required.
   - `Server.shutdown` sleeps `await asyncio.sleep(0.1)` unconditionally, calls `await asyncio.wait_for(self._wait_tasks_to_complete(), timeout=self.config.timeout_graceful_shutdown)`, cancels `server_state.tasks` on timeout, and then calls `await self.lifespan.shutdown()`.
-  - Verified Python `asyncio.wait_for` behavior: `asyncio.wait_for(fut, timeout)` awaits cancellation unwinding (`finally: await asyncio.sleep(...)`), so a `20 ms` budget can stretch past `200+ ms`. Non-blocking `asyncio.wait` bounded waits with explicit warning logs identify any stalling component instead of masking hangs.
+  - `capture_signals()` handles `(SIGINT, SIGTERM, SIGBREAK)` on Windows and re-raises captured signals after `serve()` exits cleanly (`CTRL_BREAK_EVENT` fires `SIGBREAK`).
+  - Python 3.13 `asyncio.Runner.close()` calls `loop.shutdown_default_executor()` with a `300.0`s default (`BaseEventLoop.shutdown_default_executor` defaults `timeout=None`, while `Runner.close()` passes `300` seconds) unless `GracefulUvicornServer.run()` invokes `await loop.shutdown_default_executor(timeout=remaining)` inside remaining budget — and clean process teardown (killing subprocesses, closing Playwright/SQLite/LanceDB, and non-blocking async deadline waits) enables clean Windows OS process exit **without** a force-kill timer or `os._exit`.
 - Inspected installed `playwright` (`playwright._impl._errors.TimeoutError`, `BrowserContext.browser`, `Connection._closed_error`):
-  - `issubclass(playwright.async_api.TimeoutError, TimeoutError)` is `False`; Playwright `TimeoutError` inherits only from `playwright._impl._errors.Error -> Exception`. Stage-timeout wrappers must catch both Playwright `TimeoutError` and built-in `(TimeoutError, asyncio.TimeoutError)`.
-- Inspected `backend/src/presentation/api/app.py:73` (`owns_container = app.state.container is None`), `job_manager.py:175-192`, `amdl_http_downloader.py`, `track_repository.py`, `sqlite_client.py:342-346`, `catalog.py:295-347`, `commands.py:1693-1750`, `frontend/src/components/ui.tsx:243-288`, `frontend/src/App.tsx:112-130`, and existing tests (`test_amdl_downloader.py`, `test_job_manager.py`, `test_interfaces.py`, `test_domain_purity.py`).
+  - `issubclass(playwright.async_api.TimeoutError, TimeoutError)` is `False`; Playwright `TimeoutError` inherits only from `playwright._impl._errors.Error -> Exception`.
+- Inspected `backend/src/presentation/api/app.py:73` (`owns_container = app.state.container is None`), `job_manager.py:175-192`, `amdl_http_downloader.py`, `track_repository.py`, `sqlite_client.py:342-346`, `catalog.py:295-347`, `commands.py:1693-1750`, `frontend/src/components/ui.tsx:243-288`, `frontend/src/components/Shell.tsx:270-305`, `frontend/src/App.tsx:112-130`, and existing tests (`test_amdl_downloader.py`, `test_job_manager.py`, `test_interfaces.py`, `test_domain_purity.py`).
 
-## Blocking Audit Findings & Applied Revisions
+## Revisions Recorded & Verified
 
-### B1. Bounded Shutdown Without `asyncio.wait_for` Unwind Hangs + Real Clean Server Process Exit
-- **Finding 1 (First Pass):** `plan:118` set `timeout_graceful_shutdown = max(0.25, remaining)`, risking deadline overshoot and zero budget left for `lifespan.shutdown()`.
-- **Finding 2 (Second Pass):** Replacing only sequential waits with `asyncio.wait_for(asyncio.gather(...), timeout=...)` still allows delayed cancellation cleanup (`finally: await asyncio.sleep(...)`) to block past the deadline (verified: `20 ms` budget stretching to `246 ms`); additionally, an automatic `os._exit` kill timer would mask genuine exit hangs instead of proving clean shutdown.
-- **Resolution applied to Spec §3.1/§4.2 & Plan Task 2:**
-  - Removed `max(0.25, remaining)`, reserved `teardown_reserve = min(1.0, shutdown_deadline * 0.3)` for `lifespan.shutdown()`, subtracted Uvicorn's `0.1s` sleep from `timeout_graceful_shutdown`, and omitted any automatic `os._exit` / process-kill timer.
-  - Replaced `asyncio.wait_for(gather(...))` across `shutdown_runtime()`, `JobManager.shutdown()`, `lifespan` `finally:`, and `GracefulUvicornServer.shutdown()` (`super().shutdown(...)`) with `await_within_deadline(..., label=...)` backed by `asyncio.create_task` + `asyncio.wait({task}, timeout=max(0.0, timeout))` + `task.cancel()` + done-callback exception drain, logging `LOGGER.warning(...)` naming the stalling component and returning without awaiting delayed cancellation unwinding.
-  - Added `test_shutdown_delayed_cancellation_cleanup_returns_within_budget` (asserting `< 0.1s` on `0.02s` budget and warning log naming the stalled component) and `test_shutdown_real_server_process_exits_cleanly_for_idle_single_and_batch` (spawning a real child Python OS server process with open SSE stream across idle, active single download, and active batch cases and verifying natural clean process exit `returncode == 0` with zero forced kills).
+### R1. Hard Shutdown Deadline Without `asyncio.wait_for` Unwind Hangs + Timer-Free Windows Process Exit
+- Replaced `asyncio.wait_for(gather(...))` across `shutdown_runtime()`, `JobManager.shutdown()`, `lifespan` `finally:`, and `GracefulUvicornServer.shutdown()` (`super().shutdown(...)`) with `await_within_deadline(...)` backed by `asyncio.create_task` + `asyncio.wait({task}, timeout=max(0.0, timeout))` + `task.cancel()` + done-callback exception consumer, returning immediately at deadline without waiting for delayed cancellation unwinding.
+- Removed the `os._exit` / daemon `threading.Timer` force-kill workaround; `GracefulUvicornServer.run()` uses `asyncio.Runner` with bounded `loop.shutdown_default_executor(timeout=max(0.05, remaining))` and relies on clean task/subprocess/Playwright teardown so the OS process exits cleanly on Windows.
+- Retains explicit budget reservation for `lifespan.shutdown()` (`teardown_reserve = min(1.0, shutdown_deadline * 0.3)`) minus Uvicorn's `0.1s` pre-wait sleep (`max(0.0, ...)` — never `max(0.25, remaining)`).
+- Covered in `test_server_shutdown.py` (`proxy_headers=True`, `create_app()` with patched `Container` -> `owns_container=True`): idle SSE, active single HTTP download, active batch download, slow `container.close()`, `test_shutdown_delayed_cancellation_cleanup_returns_within_budget`, and `test_shutdown_process_exits_cleanly_on_windows_without_force_kill`.
 
-### B2. Concurrent Shutdown Runtime Unblocking + Browser/FFmpeg Startup-Race Guard & Idle Isolation
-- **Finding 1 (First Pass):** Sequential `manager.cancel()` before `track_downloader.close(shutting_down=True)` deadlocks behind Playwright/FFmpeg during active batch downloads.
-- **Finding 2 (Second Pass):** Tracking resources only *after* creation misses browsers or `ffmpeg`/`ffprobe` processes still awaiting startup when `close(shutting_down=True)` runs; additionally, idle browser cleanup (`close(shutting_down=False)`) must never kill an active FFmpeg remux/verify job running outside `self._semaphore`.
-- **Resolution applied to Spec §4.1/§4.2 & Plan Tasks 1–2:**
-  - `shutdown_runtime(app, timeout=...)` closes SSE streams synchronously and runs `track_downloader.close(shutting_down=True)` concurrently with `JobManager.shutdown()` inside `await_within_deadline`.
-  - `AmdlHttpTrackDownloader` rejects new work immediately once `self._shutting_down` is `True`, tracks resource-creation tasks in `_startup_tasks`, re-checks `self._shutting_down` immediately after every startup `await` (`async_playwright().start()`, `launch_persistent_context()`, `new_page()`, `create_subprocess_exec()`) with immediate close/kill on late completion or cancellation, and splits `close(shutting_down=False)` (idle browser cleanup only — **never** setting `_shutting_down`, cancelling startup tasks, or touching `_active_procs`) from `close(shutting_down=True)` (monotonically setting `_shutting_down = True`, cancelling `_startup_tasks`, killing `_active_procs`, and closing browser handles).
-  - Added `test_shutdown_while_browser_and_ffmpeg_are_starting_rejects_and_closes_late_resources` and `test_idle_browser_cleanup_does_not_kill_active_ffmpeg_job`.
+### R2. Shutdown Startup-Race Rejection & Cleanup + Idle Browser vs. Active FFmpeg Isolation
+- `AmdlHttpTrackDownloader` rejects new work immediately once `_shutting_down=True`, tracks resource-creation awaits (`async_playwright().start()`, `launch_persistent_context()`, `new_page()`, `create_subprocess_exec()`) in `_startup_tasks`, and re-checks `_shutting_down` immediately after every creation `await` with immediate close/kill on late return or cancellation.
+- Split `close(shutting_down=False)` (idle browser cleanup only: **never** sets `_shutting_down`, never cancels startup tasks, never kills `self._active_procs`) from `close(shutting_down=True)` (monotonically sets `_shutting_down = True`, cancels `_startup_tasks`, synchronously kills `_active_procs`, closes browser handles).
+- Covers atomic FFmpeg temp staging (`mkstemp` + `os.close(staged_fd)` inside `out_dir`, verify then `os.replace`), synchronous `proc.kill()` + `await asyncio.shield(proc.wait())`, catching both `playwright.async_api.TimeoutError` and built-in `TimeoutError`, real `LOGGER` per-track stage/failure logs, and 2-arg `_download_via_browser` compat.
+- Covered in `test_amdl_downloader.py` including `test_shutdown_while_browser_and_ffmpeg_are_starting_rejects_and_closes_late_resources` and `test_idle_browser_cleanup_does_not_kill_active_ffmpeg_job`.
 
-### B3. Single-Track UI Visibility + Existing Code/Test Compatibility Contracts
-- **Findings:**
-  1. `DownloadButton` (`ui.tsx:243-288`) showed only `…` while downloading and hid failure text in `title=` instead of visibly displaying `"Downloading Artist — Title"` and the error reason.
-  2. `test_amdl_downloader.py:102,155` monkeypatches 2-arg `_download_via_browser(url, output_path)`.
-  3. `test_job_manager.py:584-590` asserts exact 5-key equality on `snapshot["result"]`.
-  4. `app.py:73` (`owns_container = app.state.container is None`) skips `container.close()` when tests pass `container=...`.
-- **Resolutions applied to Spec §4.1/§4.3/§4.4 & Plan Tasks 1–4:**
-  1. Added `downloadActivityStore.ts` + global `SingleDownloadBanner` (`data-testid="single-download-banner"`, rendered in `App.tsx`) + updated `DownloadButton` (`ui.tsx`) so clicking single-track DL visibly displays `"Downloading Artist — Title"` in flight and the exact artist/title + error reason on failure (with unit tests in `frontend/tests/downloadResultState.test.ts`).
-  2. Inspect `_download_via_browser` (and `_downloader.download_track`) signature with `inspect.signature` before forwarding `on_stage`.
-  3. Included updating `test_job_manager.py:584-590` in Task 3 Step 3.
-  4. Updated `test_server_shutdown.py` to patch `container.Container` with `create_app()` (`container=None`, `owns_container=True`) and `proxy_headers=True`.
+### R3. Visible Same-Tab FIFO Download Queue + Batch UX & Edit-Preserving Builder Refresh
+- **Same-tab FIFO single-track queue (`downloadActivityStore.ts`, `downloadResultState.ts`, `SingleDownloadBanner` in `App.tsx`, `DownloadButton` in `ui.tsx`):**
+  - Rapid clicks on A, B, C immediately start A (**`"Downloading Artist A — Title A"`**), show B and C as **`Queued`** on buttons and in `data-testid="single-download-queue"`, and automatically advance B then C (`concurrency = 1`).
+  - Duplicate clicks on an already-active or already-queued `track.id` across any button/view in the tab are deduplicated (no duplicate transfer).
+  - A failed track records a visible error (`data-testid="single-download-errors"` with dismiss button alongside `"RETRY"`) and **never stops** subsequent queued tracks.
+  - Preserves backend `acquire_catalog_write_lock` per active transfer, with the explicit scope boundary that this **same-tab queue does not coordinate across browser tabs or unblock unrelated catalog writes during a running `download-tracks` batch**.
+- **Batch stages, errors & Builder refresh:** `DownloadTracks` emits `starting`/`stage`/`completed` events via injected `clock` (zero `time` or `loop.time()` in `domain/`), logs real per-track stages & failures, updates `test_job_manager.py:584-590`, renders counts + `errors` (`data-testid="job-errors"`, excluded from `<dl>`) in `Pipeline.tsx` even on `"error"`, and refreshes `useCrateStore` via chunked (`<=500`) `POST /api/catalog/tracks/lookup` + `mergeTracks` preserving concurrent crate edits.
 
-## Wording & Scope Clarifications Applied
-
-- **Zero per-track LanceDB access:** Clarified across Spec, Plan, and Audit that CLI `dig download` / API startup still constructs the normal `Container` (opening LanceDB at startup); Task 5 guarantees **zero per-track LanceDB reads, writes, or `vectors.refresh()` calls** across single, batch, HTTP (`download_track`, `get_track_audio`, `lookup`), and CLI per-track download paths, even when `_seen_catalog_revision` is stale.
-- **Non-blocking safeguards retained:** Catching both `playwright.async_api.TimeoutError` and built-in `TimeoutError`; `os.close(staged_fd)` before FFmpeg + synchronous `proc.kill()` + `await asyncio.shield(proc.wait())` before temp unlink; injected `clock` keeping `domain/` pure; `track_ids` deduplication in `JobManager`; `errors` excluded from `Pipeline.tsx` `<dl>`; `500`-ID chunking + empty-crate guard in `Builder.tsx`; `catalog.py:download_track()` switched to `get_heard_ids_for([track_id])`; stripped non-empty `local_path` validation in `set_local_path`; deterministic fast-fail fixture in `bench_download_pipeline.py` keeping `AMDL_TIMEOUT_SECONDS=60` and `Semaphore(1)`.
+### R4. Zero Per-Track LanceDB Access & Reproducible Same-PR Benchmark
+- Clarified wording: CLI/API startup still constructs the normal `Container` (opening LanceDB); single, batch, HTTP (`download_track` including `get_heard_ids_for([track_id])`, `get_track_audio`, `lookup`), and CLI `dig download` paths perform **zero per-track LanceDB reads, writes, or `vectors.refresh()` calls**, even when `_seen_catalog_revision` is stale (`set_local_path` validates stripped non-empty paths and relies on SQLite trigger `trg_tracks_rev_upd` + `_invalidate_taste_cache()`).
+- Repeatable `backend/scripts/bench_download_pipeline.py` (cold vs. warm vs. fast-fail + exact LanceDB counters, keeping `AMDL_TIMEOUT_SECONDS=60` and `Semaphore(1)`) captures BEFORE baseline in Task 5 Step 1 prior to Task 5 optimization edits and verifies AFTER gains in the same PR.
 
 ## Final Acceptance Matrix
 
-| # | Review Requirement | Status |
+| # | Acceptance Criterion | Spec & Plan Coverage |
 |---|---|---|
-| 1 | Idle self-cancel, `TargetClosedError` recovery, startup-race rejection/cleanup & idle cleanup vs. active FFmpeg isolation | Covered in Spec §4.1 & Plan Task 1 |
-| 2 | Atomic FFmpeg temp staging & synchronous `kill()` + `wait()` on cancel/shutdown (Windows-safe) | Covered in Spec §4.1 & Plan Task 1 |
-| 3 | Explicit-app bounded shutdown (`asyncio.wait`, component stall warnings, zero `wait_for` unwind hangs, zero forced exit), `ProxyHeadersMiddleware`-safe & clean real server process exit across idle/single/batch | Covered in Spec §3.1/§4.2 & Plan Task 2 |
-| 4 | Single-track `"Downloading Artist — Title"` + visible failure reason, coarse live batch stages, domain clock purity, honest partial/total failures & edit-preserving Builder refresh | Covered in Spec §4.3/§4.4 & Plan Tasks 3–4 |
-| 5 | Zero per-track LanceDB reads/writes/refresh (stale-revision tested) & repeatable before/after cold/warm/failure benchmark in one PR | Covered in Spec §4.5 & Plan Task 5 |
+| 1 | Playwright idle self-cancel, `TargetClosedError` recovery, startup-race rejection/cleanup & idle vs. active FFmpeg isolation | Spec §4.1, Plan Task 1 |
+| 2 | Atomic FFmpeg temp staging & synchronous `kill()` + `wait()` preserving pre-existing `dest_file` | Spec §4.1, Plan Task 1 |
+| 3 | Explicit-app single-deadline shutdown (`asyncio.wait`, never `wait_for(gather)`), `ProxyHeadersMiddleware`-safe & clean Windows exit **without force-kill timer** | Spec §3.1/§4.2, Plan Task 2 |
+| 4 | Real per-track stage & failure logging; coarse batch stages & honest partial/total failure UI | Spec §4.1/§4.3/§4.4, Plan Tasks 1/3/4 |
+| 5 | Visible same-tab FIFO single-track queue (A active `"Downloading Artist — Title"`, B/C `"Queued"` auto-drain, dedup, continue-on-failure, visible errors, explicit batch lock scope) & edit-preserving Builder refresh | Spec §3.2/§4.4, Plan Task 4 |
+| 6 | Zero per-track LanceDB access (stale-revision tested) & repeatable before/after cold/warm/failure benchmark in one PR | Spec §4.5, Plan Task 5 |
