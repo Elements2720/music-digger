@@ -1704,7 +1704,7 @@ def download(
 
     async def run() -> None:
         async with Container() as container:
-            track = await container.track_repository.get_by_id(track_id)
+            track = await container.track_repository.get_metadata_by_id(track_id)
             if track is None:
                 console.print(f"[red]Track not found:[/] {track_id}")
                 raise typer.Exit(1)

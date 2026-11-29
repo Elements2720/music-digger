@@ -871,3 +871,110 @@ async def test_idle_browser_cleanup_does_not_kill_active_ffmpeg_job(
     assert pw_stopped["count"] == 1
     assert downloader._context is None
     assert downloader._playwright is None
+
+
+@pytest.mark.asyncio
+async def test_warm_page_reuse_skips_goto_after_clean_success_and_falls_back_on_error(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        base_url="https://am-dl.pages.dev",
+        playwright_idle_timeout=10.0,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+
+    goto_calls = {"count": 0}
+    new_page_calls = {"count": 0}
+
+    class FakeDownload:
+        async def save_as(self, path: str) -> None:
+            Path(path).write_bytes(b"RAW")
+
+    class FakeExpectDownload:
+        def __init__(self) -> None:
+            self.value = asyncio.Future()
+            self.value.set_result(FakeDownload())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class WarmPage:
+        def __init__(self) -> None:
+            self.url = "https://am-dl.pages.dev/"
+            self._closed = False
+
+        async def goto(self, *args, **kwargs) -> None:
+            goto_calls["count"] += 1
+
+        async def wait_for_selector(self, *args, **kwargs) -> None:
+            return None
+
+        async def fill(self, *args, **kwargs) -> None:
+            return None
+
+        def expect_download(self, *args, **kwargs):
+            return FakeExpectDownload()
+
+        async def click(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            self._closed = True
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    class WarmContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
+            self.pages: list[WarmPage] = []
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def new_page(self):
+            new_page_calls["count"] += 1
+            p = WarmPage()
+            self.pages.append(p)
+            return p
+
+        async def close(self) -> None:
+            return None
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = AsyncMock(
+                return_value=WarmContext()
+            )
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    out1 = tmp_path / "1.m4a"
+    out2 = tmp_path / "2.m4a"
+    out3 = tmp_path / "3.m4a"
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        await downloader._download_via_browser("https://music.apple.com/us/song/1", out1)
+        await downloader._download_via_browser("https://music.apple.com/us/song/2", out2)
+        assert goto_calls["count"] == 1
+        assert new_page_calls["count"] == 1
+
+        # Simulate closed warm page -> must fall back cleanly to fresh page + goto
+        assert downloader._page is not None
+        downloader._page._closed = True
+        await downloader._download_via_browser("https://music.apple.com/us/song/3", out3)
+        assert goto_calls["count"] == 2
+        assert new_page_calls["count"] == 2
+
+    await downloader.close()

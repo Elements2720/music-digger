@@ -300,7 +300,7 @@ async def get_track_audio(
     container: Any = Depends(get_container),
 ) -> FileResponse:
     """Stream a local audio file safely."""
-    track = await container.track_repository.get_by_id(track_id)
+    track = await container.track_repository.get_metadata_by_id(track_id)
     if track is None or not getattr(track, "local_path", None):
         raise HTTPException(
             status_code=404, detail=f"Local track {track_id!r} not found"
@@ -339,13 +339,13 @@ async def download_track(
         LOGGER.exception("Download failed for track %s", track_id)
         raise HTTPException(status_code=502, detail=f"Download failed: {exc}") from exc
 
-    track = await container.track_repository.get_by_id(track_id)
+    track = await container.track_repository.get_metadata_by_id(track_id)
     if track is None:
         raise HTTPException(
             status_code=404, detail=f"Track {track_id!r} not found after download"
         )
     LOGGER.info("Single-track download completed: %s (%s)", track_id, track.display_name)
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for([track_id])
     return track_payload(track, heard=heard)
 
 

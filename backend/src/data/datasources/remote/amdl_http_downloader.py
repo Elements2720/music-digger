@@ -383,15 +383,32 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             last_exc: Exception | None = None
             for attempt in range(2):
                 page = None
+                reused_warm = False
+                succeeded = False
                 try:
                     emit("launching_browser")
                     t0 = time.monotonic()
                     context = await self._ensure_context()
-                    page = await self._run_startup(context.new_page())
-                    if self._shutting_down:
-                        with contextlib.suppress(Exception):
-                            await asyncio.wait_for(page.close(), timeout=1.0)
-                        raise RuntimeError("Downloader is shutting down")
+
+                    candidate = self._page
+                    if (
+                        candidate is not None
+                        and not getattr(candidate, "is_closed", lambda: True)()
+                        and str(getattr(candidate, "url", "")).startswith(self._base_url)
+                    ):
+                        page = candidate
+                        reused_warm = True
+                    else:
+                        if candidate is not None:
+                            self._page = None
+                            with contextlib.suppress(Exception):
+                                await candidate.close()
+                        page = await self._run_startup(context.new_page())
+                        if self._shutting_down:
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait_for(page.close(), timeout=1.0)
+                            raise RuntimeError("Downloader is shutting down")
+
                     self._active_page = page
                     if timings is not None:
                         timings["browser_ensure_s"] = (
@@ -399,40 +416,63 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                         )
 
                     emit("waiting_on_provider")
-                    t_goto = time.monotonic()
-                    try:
-                        await page.goto(
-                            self._base_url,
-                            wait_until="networkidle",
-                            timeout=int(self._timeout_seconds * 1000),
-                        )
-                    except Exception as exc:
-                        if _is_playwright_timeout_error(exc):
-                            raise RuntimeError(
-                                f"Download timed out during goto after {self._timeout_seconds:.0f}s for {label}"
-                            ) from exc
-                        raise
-                    if timings is not None:
-                        timings["goto_s"] = (
-                            timings.get("goto_s", 0.0) + (time.monotonic() - t_goto)
-                        )
+                    if reused_warm:
+                        t_sel = time.monotonic()
+                        try:
+                            await page.wait_for_selector(
+                                "#fetch-button:not([disabled])",
+                                timeout=2000,
+                            )
+                            if timings is not None:
+                                timings["selector_s"] = (
+                                    timings.get("selector_s", 0.0)
+                                    + (time.monotonic() - t_sel)
+                                )
+                        except Exception:
+                            # Warm page was not ready; fall back to fresh page + full goto
+                            reused_warm = False
+                            self._page = None
+                            self._active_page = None
+                            with contextlib.suppress(Exception):
+                                await page.close()
+                            page = await self._run_startup(context.new_page())
+                            self._active_page = page
 
-                    t_sel = time.monotonic()
-                    try:
-                        await page.wait_for_selector(
-                            "#fetch-button:not([disabled])",
-                            timeout=15000,
-                        )
-                    except Exception as exc:
-                        if _is_playwright_timeout_error(exc):
-                            raise RuntimeError(
-                                f"Download timed out during selector after 15s for {label}"
-                            ) from exc
-                        raise
-                    if timings is not None:
-                        timings["selector_s"] = (
-                            timings.get("selector_s", 0.0) + (time.monotonic() - t_sel)
-                        )
+                    if not reused_warm:
+                        t_goto = time.monotonic()
+                        try:
+                            await page.goto(
+                                self._base_url,
+                                wait_until="networkidle",
+                                timeout=int(self._timeout_seconds * 1000),
+                            )
+                        except Exception as exc:
+                            if _is_playwright_timeout_error(exc):
+                                raise RuntimeError(
+                                    f"Download timed out during goto after {self._timeout_seconds:.0f}s for {label}"
+                                ) from exc
+                            raise
+                        if timings is not None:
+                            timings["goto_s"] = (
+                                timings.get("goto_s", 0.0) + (time.monotonic() - t_goto)
+                            )
+
+                        t_sel = time.monotonic()
+                        try:
+                            await page.wait_for_selector(
+                                "#fetch-button:not([disabled])",
+                                timeout=15000,
+                            )
+                        except Exception as exc:
+                            if _is_playwright_timeout_error(exc):
+                                raise RuntimeError(
+                                    f"Download timed out during selector after 15s for {label}"
+                                ) from exc
+                            raise
+                        if timings is not None:
+                            timings["selector_s"] = (
+                                timings.get("selector_s", 0.0) + (time.monotonic() - t_sel)
+                            )
 
                     await page.fill("#urlInput", target_url)
 
@@ -455,6 +495,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                             timings.get("amdl_download_s", 0.0)
                             + (time.monotonic() - t_dl)
                         )
+                    succeeded = True
                     return
                 except asyncio.CancelledError:
                     raise
@@ -476,8 +517,17 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     if self._active_page is page:
                         self._active_page = None
                     if page is not None:
-                        with contextlib.suppress(Exception):
-                            await page.close()
+                        if (
+                            succeeded
+                            and not self._shutting_down
+                            and not getattr(page, "is_closed", lambda: True)()
+                        ):
+                            self._page = page
+                        else:
+                            if self._page is page:
+                                self._page = None
+                            with contextlib.suppress(Exception):
+                                await page.close()
                     if not self._shutting_down:
                         self._schedule_idle_shutdown()
             if last_exc is not None:

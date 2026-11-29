@@ -116,7 +116,7 @@ class DownloadTracks:
         force: bool = False,
     ) -> TrackDownloadResult:
         """Download a single track by id and persist its local_path."""
-        track = await self._track_repository.get_by_id(track_id)
+        track = await self._track_repository.get_metadata_by_id(track_id)
         if track is None:
             raise ValueError(f"Track not found: {track_id}")
 
@@ -128,8 +128,7 @@ class DownloadTracks:
             )
 
         result = await self._downloader.download_track(track, self._output_dir)
-        updated_track = track.with_local_path(result.file_path)
-        await self._track_repository.upsert_many([updated_track])
+        await self._track_repository.set_local_path(track.id, result.file_path)
         return result
 
     async def download_many(
@@ -185,7 +184,7 @@ class DownloadTracks:
             track_label = track_id
             try:
                 t_read = self._clock() if self._clock is not None else 0.0
-                track = await self._track_repository.get_by_id(track_id)
+                track = await self._track_repository.get_metadata_by_id(track_id)
                 if self._clock is not None:
                     add_timing("repo_read_s", max(0.0, self._clock() - t_read))
                 if track is None:
@@ -230,8 +229,9 @@ class DownloadTracks:
                         stage="saving",
                     )
                     t_write = self._clock() if self._clock is not None else 0.0
-                    updated_track = track.with_local_path(result.file_path)
-                    await self._track_repository.upsert_many([updated_track])
+                    await self._track_repository.set_local_path(
+                        track.id, result.file_path
+                    )
                     if self._clock is not None:
                         add_timing("repo_write_s", max(0.0, self._clock() - t_write))
                     downloaded += 1

@@ -156,6 +156,8 @@ def test_track_repository_exposes_phase1_default_contracts() -> None:
         "get_heard_ids_for",
         "count_heard",
         "ensure_vector_index",
+        "get_metadata_by_id",
+        "set_local_path",
     ):
         assert hasattr(ITrackRepository, method)
         assert method not in ITrackRepository.__abstractmethods__
