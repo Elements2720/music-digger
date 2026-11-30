@@ -273,8 +273,9 @@
 
 - [ ] **Step 1: Verify the zustand contract**
   After `npm --prefix frontend install`, read the persist typings under `frontend/node_modules/zustand/middleware/`. Confirm that `PersistStorage<S>.setItem(name, value)` receives `{ state: S; version?: number }`, that `persist` calls it after every `set`, and that `createJSONStorage` may return `undefined`. If any of these differs, stop and report.
+  **NOT DONE** — there is no `node_modules` and no network on the execution machine, so the zustand 5.1.0 typings could not be read. The owner said to proceed. The guard was written against the documented zustand 5 contract (`setItem(name, { state, version })`, `createJSONStorage` may return `undefined`) and is defensive where that is cheap: a value without a `state` object is always forwarded. **Read the typings and run `npm --prefix frontend run build` before merge.** If `tsc` rejects the `storage:` line, the fix is an explicit type argument on `createJSONStorage`, not a change to the guard.
 
-- [ ] **Step 2: Write failing tests**
+- [x] **Step 2: Write failing tests**
   With a fake storage that records calls:
   - forwards the first write for a name;
   - skips a second write whose `state` fields and `version` are all identical by `Object.is`;
@@ -284,21 +285,25 @@
   - a `setItem` that throws is retried on the next identical call;
   - `getItem` is forwarded and returns the base result;
   - `skipUnchangedWrites(undefined)` returns `undefined`.
+  As written: 10 tests. Beyond the list above they cover a key swapped for another key, a state object mutated after it was written, and values that have no `state` object.
 
-- [ ] **Step 3: Run tests to verify failure**
+- [x] **Step 3: Run tests to verify failure**
   Run: `npm --prefix frontend test`
   Expected: FAIL (module does not exist).
+  Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 41 tests, 40 pass, 1 fail (`ERR_MODULE_NOT_FOUND` for `persistGuard.ts`).
 
-- [ ] **Step 4: Implement**
+- [x] **Step 4: Implement**
   - `persistGuard.ts`: `skipUnchangedWrites` as specified in spec §4.6. No imports, so the node test runner can load it.
   - `playerStore.ts`: `storage: skipUnchangedWrites(createJSONStorage(() => localStorage))`. Leave `name`, `partialize` and everything else alone.
+  As built: the public signature is one generic overload, `skipUnchangedWrites<T>(storage: T | undefined): T | undefined`, so the wrapped storage keeps the exact type zustand gave it.
 
 - [ ] **Step 5: Run tests and check in a browser**
   Run: `npm --prefix frontend test`, `npm --prefix frontend run build`
   Expected: PASS; build succeeds.
   Manual check with `uv --directory backend run dig serve`: play a preview with DevTools open on Application → Local Storage. The `player` entry must not be rewritten while the track plays, must update on track change, volume change, mute and repeat, and must restore the current track and queue after a reload. Record the result here.
+  Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 50 tests, 50 pass, 0 fail. **`npm run build` NOT RUN** (no `tsc`, no `vite`): the new module and the `playerStore.ts` edit have not been type-checked. **Browser check NOT DONE.**
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
   ```bash
   git add frontend/src/stores/persistGuard.ts frontend/src/stores/playerStore.ts frontend/tests/persistGuard.test.ts
   git commit -m "perf(player): skip localStorage writes when persisted state is unchanged"

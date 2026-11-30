@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { Track } from "../types/apiTypes";
 import { useLikesStore } from "./likesStore";
+import { skipUnchangedWrites } from "./persistGuard";
 import { useSettingsStore } from "./settingsStore";
 
 type RepeatMode = "off" | "one" | "all";
@@ -252,7 +253,9 @@ export const usePlayerStore = create<PlayerState>()(
     }),
     {
       name: "player",
-      storage: createJSONStorage(() => localStorage),
+      // Playback ticks call set() several times a second without touching a
+      // persisted field; skip those writes.
+      storage: skipUnchangedWrites(createJSONStorage(() => localStorage)),
       partialize: (state) => ({
         current: state.current,
         queue: state.queue,
