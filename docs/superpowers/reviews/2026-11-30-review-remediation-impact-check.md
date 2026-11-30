@@ -81,7 +81,7 @@ Whole-repository word search (source, tests, scripts, notebook, docs):
 | `ClapAudioEmbedder.window_batch_size` | definition; the phrase also appears in an old plan's prose |
 | `_FLUX_DIM`, `_CHROMA_DIM` | definitions only (`_MFCC_DIM` is used and stays) |
 
-Dropped from the removal list after checking: `backend/src/config.py` (may belong to the downloader plan) and `ITunesProvider._discover_from_tracks` (removal cascades into constructor parameters, `_is_electronic_genre` and tests).
+Dropped from the backend removal list after checking: `backend/src/config.py` (may belong to the downloader plan) and `ITunesProvider._discover_from_tracks` (removal cascades into constructor parameters, `_is_electronic_genre` and tests).
 
 ### Task 8 — frontend removals
 
@@ -89,9 +89,10 @@ Dropped from the removal list after checking: `backend/src/config.py` (may belon
 |---|---|---|
 | `api.stats`, `dashboard`, `recentTracks`, `genrePresets`, `likedArtists` | none outside `client.ts` | the five response types in `client.ts` |
 | `SourcePill`, `TasteRow` | none | `TasteRankedMatch` in `ui.tsx` |
-| `camelotWheel` | none | none (`CamelotColor` is still used) |
 | `artworkFor`, `isHeard`, `matchPercent`, `tastePercent`, `artistTaste`, `copyText` | none | the whole type import in `format.ts` |
 | `CatalogStatsResponse`, `RecentTracksResponse`, `GenrePresetsResponse`, `GenrePreset`, `LikedArtistsResponse`, `LikedArtist`, `JobKind` | only `client.ts` and each other | — |
+
+Dropped from the frontend removal list at the owner's request (2026-11-30): `camelotWheel` in `lib/camelot.ts`. It has no importer; `Dashboard.tsx:49` and `:783` are the local component `CamelotWheel`, which does not use it. Keeping it changes nothing.
 
 `DashboardResponse` stays: `DashboardSummaryResponse` reads `DashboardResponse["stats"]`. `noUnusedLocals` is on, so `npm run build` fails on any missed import; that is the gate.
 

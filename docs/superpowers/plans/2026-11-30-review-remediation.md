@@ -37,23 +37,32 @@
 
 **Files:** none.
 
-- [ ] **Step 1: Confirm the workspace**
+> **Execution note (2026-11-30).** The machine this plan was executed on has no `uv`, no Python packages beyond the standard library, no `node_modules` and no network (`npm ci --offline` fails with `ENOTCACHED`). Steps 2 and 3 therefore stay **unchecked**. The owner said to start anyway. What stands in for them is listed under each step, and every later step whose command needs `uv`, `tsc` or `vite` is marked **NOT RUN** instead of being checked. **Do not merge this branch until Steps 2 and 3 and the NOT RUN commands have been run.**
+>
+> Stand-in harness (not committed; it is not pytest, and its fakes are not the real libraries):
+> - Domain tests: the real test files, collected by a small stdlib-only runner that implements `pytest.raises`, `approx`, `parametrize`, fixtures, `monkeypatch` and `tmp_path`.
+> - Data tests (Tasks 4–5): the same runner with a thread-free stand-in for `aiosqlite` over stdlib `sqlite3` and an in-memory stand-in for `LanceDBClient`. The SQLite schema, triggers and all repository code are the real ones.
+> - Presentation tests (Task 3) cannot be run at all: there is no FastAPI.
+
+- [x] **Step 1: Confirm the workspace**
   Run: `git -C .worktrees/review-remediation status -s` and `git -C .worktrees/review-remediation branch --show-current`
   Expected: no output; `fix/review-remediation`.
+  Observed 2026-11-30: clean apart from the plan/spec revision in progress; `fix/review-remediation`.
 
 - [ ] **Step 2: Record the backend baseline**
   Run: `uv --directory backend sync`, then `uv --directory backend run pytest -q` and `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`
   Expected: PASS. Write the pass count here. If anything fails, stop and report; do not start Task 1.
+  **NOT RUN** (no `uv`). Stand-in observed 2026-11-30: all 25 files in `backend/tests/domain/` under the stdlib runner → 590 passed, 0 failed, including the 39 cases of `test_domain_purity.py`.
 
 - [ ] **Step 3: Record the frontend baseline**
   Run: `npm --prefix frontend install`, `npm --prefix frontend run build`, `npm --prefix frontend test`
   Expected: build succeeds; tests pass.
-  Recorded on the authoring machine (2026-11-30, no `node_modules`): `node --experimental-strip-types --test tests/*.test.ts` → 40 passed. Build not run there.
+  **Install and build NOT RUN** (no network). Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 40 passed, 0 failed.
 
-- [ ] **Step 4: Run the probe**
+- [x] **Step 4: Run the probe**
   Run: `python3 docs/superpowers/reviews/probes/review_remediation_preflight.py`
   Expected today: two `OPEN` lines, eight `OK` lines, exit 0. Any `FAIL` line: stop and report; Task 4 must not start.
-  Recorded on the authoring machine (2026-11-30): exactly that output.
+  Observed 2026-11-30: exactly that output (`bugs fixed: 0/2; revision arithmetic holds: True`).
 
 ---
 
@@ -325,7 +334,6 @@
 **Files:**
 - Modify: `frontend/src/api/client.ts` (`stats`, `dashboard`, `recentTracks`, `genrePresets`, `likedArtists`; imports `CatalogStatsResponse`, `DashboardResponse`, `RecentTracksResponse`, `GenrePresetsResponse`, `LikedArtistsResponse`)
 - Modify: `frontend/src/components/ui.tsx` (`SourcePill`, `TasteRow`; import `TasteRankedMatch`)
-- Modify: `frontend/src/lib/camelot.ts` (`camelotWheel`)
 - Modify: `frontend/src/lib/format.ts` (`artworkFor`, `isHeard`, `matchPercent`, `tastePercent`, `artistTaste`, `copyText`; the type import)
 - Modify: `frontend/src/types/apiTypes.ts` (`CatalogStatsResponse`, `RecentTracksResponse`, `GenrePresetsResponse`, `GenrePreset`, `LikedArtistsResponse`, `LikedArtist`, `JobKind`)
 
@@ -334,7 +342,7 @@
   Expected: hits only in the defining file (plus the `client.ts` import and return type for the five response types). `DashboardResponse` must stay in `apiTypes.ts`: `DashboardSummaryResponse` uses it. Any other hit: leave that symbol and report it.
 
 - [ ] **Step 2: Remove**
-  Delete the definitions and exactly the imports listed. `CamelotColor` stays (used by `camelotColor`).
+  Delete the definitions and exactly the imports listed. Do not touch `frontend/src/lib/camelot.ts`: `camelotWheel` stays at the owner's request (spec §4.7).
 
 - [ ] **Step 3: Run the gates**
   Run: `npm --prefix frontend run build`, `npm --prefix frontend test`

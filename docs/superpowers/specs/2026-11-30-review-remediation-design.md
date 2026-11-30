@@ -1,6 +1,6 @@
 # Design Spec — Code Review Remediation (Set Builder Fixes, Wasted Work, Dead Code)
 
-**Status:** Draft for approval
+**Status:** Approved by the owner on 2026-11-30 ("start executing"), with one revision: `camelotWheel` is kept (§4.7). The owner did not answer the decisions in §7; the assumptions used are recorded there.
 **Date:** 2026-11-30
 **Baseline commit:** `32ec040` (`master`). Worktree `.worktrees/review-remediation`, branch `fix/review-remediation`.
 **Baseline suites:** backend suite **not run** on the authoring machine (no `uv`, no venv, no network). Frontend pure-logic tests ran there: `node --experimental-strip-types --test tests/*.test.ts` → 40 passed. `tsc` and `vite build` could not run (no `node_modules`).
@@ -33,7 +33,7 @@ Every item was confirmed by reading the code at `32ec040`. Items 1–2 were repr
 
 7. **Code with no references anywhere in the repository** (source, tests, scripts, notebook):
    - Backend: `_CandidateSource.iter_tracks` (`index_catalog.py:118`), `passages_to_rows` (`set_mapper.py:151`), `set_detail_payload` (`schemas.py:298`), `ManageCatalog.get_latest_cleanup_run` (`manage_catalog.py:933`), `ClapAudioEmbedder.window_batch_size` (`clap_embedder.py:142`), `_FLUX_DIM` / `_CHROMA_DIM` (`set_segmenter.py:57-58`).
-   - Frontend: `api.stats`, `api.dashboard`, `api.recentTracks`, `api.genrePresets`, `api.likedArtists`; `SourcePill`, `TasteRow` (`ui.tsx`); `camelotWheel` (`camelot.ts`); `artworkFor`, `isHeard`, `matchPercent`, `tastePercent`, `artistTaste`, `copyText` (`format.ts`); types `CatalogStatsResponse`, `RecentTracksResponse`, `GenrePresetsResponse`, `GenrePreset`, `LikedArtistsResponse`, `LikedArtist`, `JobKind`.
+   - Frontend: `api.stats`, `api.dashboard`, `api.recentTracks`, `api.genrePresets`, `api.likedArtists`; `SourcePill`, `TasteRow` (`ui.tsx`); `artworkFor`, `isHeard`, `matchPercent`, `tastePercent`, `artistTaste`, `copyText` (`format.ts`); types `CatalogStatsResponse`, `RecentTracksResponse`, `GenrePresetsResponse`, `GenrePreset`, `LikedArtistsResponse`, `LikedArtist`, `JobKind`.
 
 8. **Stale configuration and documentation.**
    - `.env.example` lists `DEVICE_FP16`, `LOG_LEVEL`, `LLM_AUDIO_MODEL`, `PREVIEW_SECONDS`, `TARGET_SAMPLE_RATE`; no code reads them. `SET_CACHE_DIR` is read (`container.py:208`) but not listed.
@@ -142,6 +142,7 @@ Backend and frontend lists as in §1.7. For each frontend removal the imports it
 - `ui.tsx`: `TasteRankedMatch`.
 - `format.ts`: the whole type import (`ArtistSummary`, `Match`, `TasteRankedMatch`, `Track`).
 - `DashboardResponse` stays; `DashboardSummaryResponse` uses it.
+- `camelotWheel` (`frontend/src/lib/camelot.ts:230`) **stays, at the owner's request** (2026-11-30). For the record: a word search of `frontend/src` and `frontend/tests` finds only its definition. `Dashboard.tsx:49` and `:783` are a separate, local React component named `CamelotWheel` (capital C) that draws its own geometry and imports nothing from `lib/camelot.ts`. Removing the lowercase helper would therefore not affect the Dashboard, but it is harmless and is left alone.
 
 No backend route, interface method or test is removed.
 
@@ -186,3 +187,9 @@ No backend route, interface method or test is removed.
 3. **Gate 2 hygiene items.** The two open tracker items (`ruff` dependency and lint errors; unarchived benchmark steps) were deferred for the previous plan only. Two remote branches are also unmerged: `origin/ML-REFACTOR` (2 commits) and `origin/ui-editorial-crate` (9 commits), both from 2026-11-24 and both predating the React rebuild. Decision needed: defer these again for this plan, or close them first.
 4. **Where the plan runs.** Backend tests, `tsc` and `vite build` cannot run on the authoring machine. Execution needs a checkout where `uv run pytest` and `npm install` work, or the owner runs the suites and reports results per task.
 5. **Unused API routes and test-only methods.** Listed in Non-Goals; removing them is the owner's call.
+
+**Assumptions used after the 2026-11-30 approval** (the owner said to start and did not answer items 1–4):
+- Item 1: the reserved downloader files stay untouched; nothing in this plan depends on the answer.
+- Item 2: the score change is accepted, because it is the fix the owner approved.
+- Item 3: the Gate 2 hygiene items stay deferred for this plan and remain open in `docs/README.md`.
+- Item 4: still open. The execution machine cannot run the backend suite, `tsc` or `vite build`, so those gates are recorded as **not run** in the plan and the branch must not be merged until the owner runs them.
