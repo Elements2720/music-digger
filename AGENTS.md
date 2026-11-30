@@ -6,7 +6,7 @@ DigDeeper Local is a **100% local** DJ set analyzer, streaming catalog indexer, 
 
 **NON-NEGOTIABLE REQUIREMENTS FOR EVERY AGENT WORKING ON THIS REPOSITORY:**
 
-### 1. Mandatory Skill-Driven Delivery Workflow (`C:\Users\shree\.gemini\config\skills\`)
+### 1. Mandatory Skill-Driven Delivery Workflow (`.agent/skills/`)
 
 Agents MUST follow the repository's Superpowers workflow skills rather than improvising ad-hoc changes:
 
@@ -150,6 +150,7 @@ Hard engineering constraints for this repository:
 ## Repository Layout
 
 ```text
+.agent/skills/                   # Repo-local workflow skills (Superpowers delivery & debugging)
 .env.example                     # Copy to .env at repo root
 AGENTS.md                        # Mandatory rules, architecture, commands, doc-sync gate
 CODEBASE_CONTEXT.md              # Full system reference (schemas, APIs, CLI, modules)

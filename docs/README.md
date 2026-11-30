@@ -52,7 +52,7 @@ Agents MUST inspect this list (alongside `git status -s` and baseline checks) un
 - **Unarchived Live-DB/Hardware Benchmark Steps & Remote/Stash Residuals**: Implemented code tasks in Phase 1 ([phase1 plan](file:///g:/AI/Projects/muisc-digger/docs/superpowers/plans/2026-11-27-phase1-db-ui-performance.md) Tasks 1–7) and Phase 2 ([phase2 plan](file:///g:/AI/Projects/muisc-digger/docs/superpowers/plans/2026-11-27-phase2-streaming-index-pipeline.md) Tasks 1–5, Task 6 Steps 1/2/4) are checked off; only manual live-`storage/` / hardware benchmark runs remain unchecked (Phase 1 Task 8 and Phase 2 Task 6 Step 3 — `%TEMP%\digdeeper_bench\` snapshots exist from `2026-11-27`, without archived repo metrics). Local branch `ML-REFACTOR` was removed; `origin/ML-REFACTOR` and `stash@{0}` (`On ML-REFACTOR: local-wip-before-ml-refactor`) remain untouched.
 ## Mandatory Workflow & Documentation Maintenance Protocol
 
-Per [AGENTS.md](file:///g:/AI/Projects/muisc-digger/AGENTS.md), every agent working here follows the Superpowers skill gates (`C:\Users\shree\.gemini\config\skills\`) **and** updates matching documentation before finishing:
+Per [AGENTS.md](file:///g:/AI/Projects/muisc-digger/AGENTS.md), every agent working here follows the Superpowers skill gates (`.agent/skills/`) **and** updates matching documentation before finishing:
 
 1. **Pre-Work Gate**: Check `git status -s`, this tracker, and active audits; refuse new feature work if unresolved blockers or broken baseline items remain.
 2. **Spec + Plan Gate**: Never build or agree to build a feature without an approved `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md` and `docs/superpowers/plans/YYYY-MM-DD-<topic>.md`.
