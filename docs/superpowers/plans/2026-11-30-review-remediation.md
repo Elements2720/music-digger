@@ -386,12 +386,13 @@
 - Modify: `docs/features/dj-workflow-and-frontend.md`, `docs/features/database-and-performance.md`
 - Modify: this plan (checkboxes, recorded results)
 
-- [ ] **Step 1: `.env.example`**
+- [x] **Step 1: `.env.example`**
   - Delete `DEVICE_FP16`, `LOG_LEVEL`, `LLM_AUDIO_MODEL`, `PREVIEW_SECONDS`, `TARGET_SAMPLE_RATE`.
   - Add `SET_CACHE_DIR=./storage/cache` under the storage paths block.
   - Check: `grep -rn "DEVICE_FP16\|LOG_LEVEL\|LLM_AUDIO_MODEL\|PREVIEW_SECONDS\|TARGET_SAMPLE_RATE" backend/src` prints nothing.
+  Observed 2026-11-30: the `grep` over `backend/src` prints nothing. `SET_CACHE_DIR` goes through the same `_resolve_storage_child` helper as `SQLITE_PATH` and `LANCEDB_PATH`, and the listed value is its default.
 
-- [ ] **Step 2: Correct stale statements**
+- [x] **Step 2: Correct stale statements**
   - `AGENTS.md` and `CODEBASE_CONTEXT.md`: remove `LLM_AUDIO_MODEL` from the environment lists.
   - `AGENTS.md`: replace the "Pending Design Spec (NOT YET IMPLEMENTED)" bullet with the implemented status recorded in `docs/README.md`.
 
@@ -400,12 +401,14 @@
   - `database-and-performance.md`: heard writes keep the repository caches warm; the heard and audio routes are SQLite-only; staging dismiss issues one count query.
   - `CODEBASE_CONTEXT.md`: the frontend client and helper lists no longer name the removed symbols.
   - `docs/README.md`: move this spec's row to **Implemented** and update the hygiene tracker.
+  Done except the status: `docs/README.md` records this spec as **code complete, not verified, not merged** instead of **Implemented**, because the gates in Step 4 have not run. Move the row to **Implemented** once they pass. `CODEBASE_CONTEXT.md` never named the removed frontend symbols; it gained the `persistGuard.ts` and `_write_heard_flag` notes.
 
 - [ ] **Step 4: Final verification**
   Run: `uv --directory backend run pytest -q`, `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`, `python3 docs/superpowers/reviews/probes/review_remediation_preflight.py`, `git status -s`
   Expected: all PASS; probe prints `FIXED` twice; working tree clean after the commit below. Record the counts here.
+  **`uv` and `npm run build` commands NOT RUN.** Observed 2026-11-30 on the execution machine: domain tests (stdlib runner, all 25 files) 603 passed, 0 failed, with `test_domain_purity.py` 39 passed; data tests (stand-in harness, 9 files) 97 passed, 18 failed — the same 18 LanceDB-only tests that failed before any change (baseline 90 passed, 18 failed; the 7 extra passes are the new tests); `node --experimental-strip-types --test tests/*.test.ts` 50 pass, 0 fail (baseline 40); the probe prints `FIXED` twice and `OK` eight times, exit 0; every changed `.py` file parses. Never executed: all of `tests/presentation/`, `test_colab_pilot.py`, `test_cleanup_disposable_proof.py`, `test_set_repository.py`, `test_lancedb_client.py`, the ML adapter tests, `tsc`, `vite build`, `dig --help`, the browser check.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add .env.example AGENTS.md CODEBASE_CONTEXT.md docs
   git commit -m "docs: sync review remediation and drop unread env keys"

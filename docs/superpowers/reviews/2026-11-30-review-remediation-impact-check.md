@@ -117,3 +117,5 @@ Dropped from the frontend removal list at the owner's request (2026-11-30): `cam
 1. Owner approves the spec and plan, including the visible score change in Task 1.
 2. Owner answers the three decisions in spec §7 (downloader plan, Gate 2 deferral, where the suites run).
 3. Task 0 shows a green backend suite and a successful frontend build on a machine that can run them.
+
+**Outcome (2026-11-30).** Condition 1 was met ("start executing"; `camelotWheel` kept). Condition 2 was not answered; the assumptions used are in spec §7. Condition 3 was **not met**: the owner chose to start on a machine that cannot run those suites. The plan records what was observed in their place, and the branch stays unmerged until they run.

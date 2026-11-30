@@ -1,6 +1,6 @@
 # Design Spec — Code Review Remediation (Set Builder Fixes, Wasted Work, Dead Code)
 
-**Status:** Approved by the owner on 2026-11-30 ("start executing"), with one revision: `camelotWheel` is kept (§4.7). The owner did not answer the decisions in §7; the assumptions used are recorded there.
+**Status:** Approved by the owner on 2026-11-30 ("start executing"), with one revision: `camelotWheel` is kept (§4.7). The owner did not answer the decisions in §7; the assumptions used are recorded there. **Code complete on `fix/review-remediation`; not verified by the backend suite, `tsc` or `vite build`; not merged.** Per-step results are in the plan.
 **Date:** 2026-11-30
 **Baseline commit:** `32ec040` (`master`). Worktree `.worktrees/review-remediation`, branch `fix/review-remediation`.
 **Baseline suites:** backend suite **not run** on the authoring machine (no `uv`, no venv, no network). Frontend pure-logic tests ran there: `node --experimental-strip-types --test tests/*.test.ts` → 40 passed. `tsc` and `vite build` could not run (no `node_modules`).
