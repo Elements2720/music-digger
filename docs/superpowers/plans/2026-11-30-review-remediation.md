@@ -233,17 +233,19 @@
 - Modify: `backend/src/data/repositories/staged_review_repository.py` (`dismiss_tracks`)
 - Test: `backend/tests/data/test_staged_review_repository.py`
 
-- [ ] **Step 1: Write the characterization test, then the failing test**
+- [x] **Step 1: Write the characterization test, then the failing test**
   Reuse the fixtures in the file (real `SQLiteClient`, `HybridTrackRepository`, `SQLiteBlacklistRepository`; add `SQLiteLikedArtistRepository`).
   - `test_dismiss_blacklists_only_artists_without_likes_or_catalog_tracks`: stage one track each for a liked artist, an artist who has a catalog track, and a third artist. Dismiss all three with `blacklist_artist=True`. Assert the result is `{"dismissed": 3, "blacklisted": 1, "blocks_withheld": 2, "already_resolved": 0}`, the blacklist holds only the third artist's key, and the staged rows are gone. **This must pass before Step 3**: it pins current behaviour.
   - `test_dismiss_counts_catalog_tracks_once`: wrap the track repository's `count_tracks_by_normalized_keys` to record its arguments; dismiss tracks by three unliked artists. Assert exactly one call whose keys are those three, in first-seen order.
   - `test_dismiss_without_blacklist_flag_never_counts`: `blacklist_artist=False` makes no count call.
+  As written: the characterization test stages four tracks (two by the third artist) plus one unknown ID, so its expected result is `{"dismissed": 4, "blacklisted": 1, "blocks_withheld": 2, "already_resolved": 1}`; the catalog artist is stored as `CATALOG DJ` and staged as `Catalog DJ`. The count-once test also includes a liked artist and a case-variant duplicate, and expects one call with the three remaining keys.
 
-- [ ] **Step 2: Run tests**
+- [x] **Step 2: Run tests**
   Run: `uv --directory backend run pytest tests/data/test_staged_review_repository.py -v`
   Expected: the characterization test and the no-flag test PASS; `test_dismiss_counts_catalog_tracks_once` FAILS (three calls today).
+  Observed 2026-11-30 (stand-in harness, not `uv`), before the refactor: 3 passed, 1 failed — only `test_dismiss_counts_catalog_tracks_once` failed.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - First pass over `by_id.values()`: build the ordered list of distinct, non-empty artist keys with their display names.
   - Call `count_tracks_by_normalized_keys` once with the keys that are not liked, only when `track_repo is not None` and that list is non-empty.
   - Second pass in the same order: liked → `withheld += 1`; count `> 0` → `withheld += 1`; otherwise `blacklist_repo.add(...)` with the same `BlacklistEntry` fields and `blacklisted += 1`.
@@ -252,8 +254,9 @@
 - [ ] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/data/test_staged_review_repository.py tests/presentation -v`, then `uv --directory backend run pytest -q`
   Expected: PASS.
+  **`uv` commands NOT RUN.** Observed 2026-11-30 (stand-in harness): `test_staged_review_repository.py` 4 passed, `test_blacklist_repository.py` 7 passed, `test_liked_artist_repository.py` 4 passed, 0 failed. `tests/presentation` (the staging dismiss route) was **not run**.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/data/repositories/staged_review_repository.py backend/tests/data/test_staged_review_repository.py
   git commit -m "perf(staging): count catalog tracks once per dismiss"

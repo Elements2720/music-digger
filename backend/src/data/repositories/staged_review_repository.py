@@ -249,23 +249,28 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
             liked_keys: frozenset[str] = (
                 await liked_repo.get_liked_keys() if liked_repo is not None else frozenset()
             )
-            seen_artists: set[str] = set()
+            # First-seen display name per distinct artist key.
+            artists: dict[str, str] = {}
             for item in by_id.values():
-                artist_name = item.track.artist
-                norm_key = normalize_artist_key(artist_name)
-                if not norm_key or norm_key in seen_artists:
-                    continue
-                seen_artists.add(norm_key)
+                norm_key = normalize_artist_key(item.track.artist)
+                if norm_key and norm_key not in artists:
+                    artists[norm_key] = item.track.artist
+
+            # One call for all artists: each call aggregates the whole tracks table.
+            unliked_keys = [key for key in artists if key not in liked_keys]
+            norm_counts: dict[str, int] = {}
+            if track_repo is not None and unliked_keys:
+                norm_counts = await track_repo.count_tracks_by_normalized_keys(
+                    unliked_keys
+                )
+
+            for norm_key, artist_name in artists.items():
                 if norm_key in liked_keys:
                     withheld += 1
                     continue
-                if track_repo is not None:
-                    norm_counts = await track_repo.count_tracks_by_normalized_keys(
-                        [norm_key]
-                    )
-                    if norm_counts.get(norm_key, 0) > 0:
-                        withheld += 1
-                        continue
+                if norm_counts.get(norm_key, 0) > 0:
+                    withheld += 1
+                    continue
                 await blacklist_repo.add(
                     BlacklistEntry(
                         id=None,
