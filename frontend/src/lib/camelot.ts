@@ -160,16 +160,28 @@ export interface KeySortable {
 
 /**
  * Order Dig matches without mutating the input. `similarity` keeps the given
- * (API) order. The key sorts put unknown keys last and break ties by audio
- * similarity, then by the given order.
+ * (API) order; with `rankWithin` it lists keys within that key distance of
+ * the reference first, each group in the given order. The key sorts put
+ * unknown keys last and break ties by audio similarity, then by the given
+ * order; they ignore `rankWithin`.
  */
 export function sortMatches<T extends KeySortable>(
   matches: readonly T[],
   referenceKey: string | null | undefined,
   sort: DigSort,
+  options: { rankWithin?: number | null } = {},
 ): T[] {
   const reference = parseCamelot(referenceKey);
-  if (sort === "similarity" || !reference) return [...matches];
+  if (!reference) return [...matches];
+  if (sort === "similarity") {
+    const rankWithin = options.rankWithin ?? null;
+    if (rankWithin === null) return [...matches];
+    const inRange = (match: T) => {
+      const distance = keyDistance(referenceKey, match.track.key);
+      return distance !== null && distance <= rankWithin;
+    };
+    return [...matches.filter(inRange), ...matches.filter((match) => !inRange(match))];
+  }
 
   const ranked = matches.map((match, index) => {
     const parsed = parseCamelot(match.track.key);

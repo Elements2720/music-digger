@@ -279,3 +279,66 @@ test("keySortNote explains a row's position", () => {
   assert.equal(keySortNote("8A", "9A", "similarity"), null);
   assert.equal(keySortNote(null, "9A", "fifths"), null);
 });
+
+test("sortMatches similarity with rankWithin lists in-range keys first, each group in input order", () => {
+  const rows = [
+    row("far-top", "2A", 99),
+    row("nokey", null, 95),
+    row("near-1", "9A", 90),
+    row("diag", "9B", 85),
+    row("near-2", "8B", 80),
+    row("same", "8A", 10),
+  ];
+  assert.deepEqual(ids(sortMatches(rows, "8A", "similarity", { rankWithin: 1 })), [
+    "near-1",
+    "near-2",
+    "same",
+    "far-top",
+    "nokey",
+    "diag",
+  ]);
+  assert.deepEqual(ids(sortMatches(rows, "8A", "similarity", { rankWithin: 2 })), [
+    "near-1",
+    "diag",
+    "near-2",
+    "same",
+    "far-top",
+    "nokey",
+  ]);
+  assert.deepEqual(ids(sortMatches(rows, "8A", "similarity", { rankWithin: 0 })), [
+    "same",
+    "far-top",
+    "nokey",
+    "near-1",
+    "diag",
+    "near-2",
+  ]);
+});
+
+test("rankWithin null or omitted keeps the input order", () => {
+  const rows = [row("far", "2A", 99), row("same", "8A", 10)];
+  assert.deepEqual(ids(sortMatches(rows, "8A", "similarity", { rankWithin: null })), [
+    "far",
+    "same",
+  ]);
+  assert.deepEqual(ids(sortMatches(rows, "8A", "similarity", {})), ["far", "same"]);
+});
+
+test("rankWithin is ignored by the key sorts and when the reference key is unknown", () => {
+  const rows = [row("fifth", "9A", 99), row("semitone", "3A", 10), row("same", "8A", 5)];
+  assert.deepEqual(ids(sortMatches(rows, "8A", "pitch", { rankWithin: 1 })), [
+    "same",
+    "semitone",
+    "fifth",
+  ]);
+  assert.deepEqual(ids(sortMatches(rows, "8A", "fifths", { rankWithin: 0 })), [
+    "same",
+    "fifth",
+    "semitone",
+  ]);
+  assert.deepEqual(ids(sortMatches(rows, null, "similarity", { rankWithin: 1 })), [
+    "fifth",
+    "semitone",
+    "same",
+  ]);
+});

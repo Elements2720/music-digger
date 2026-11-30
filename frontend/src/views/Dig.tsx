@@ -73,18 +73,26 @@ export function DigView() {
   const maxPerArtist = useSettingsStore((s) => s.maxPerArtist);
   const hideHeard = useSettingsStore((s) => s.hideHeard);
   const excludeLocal = useSettingsStore((s) => s.excludeLocal);
-  const harmonicMode = useSettingsStore((s) => s.harmonicMode);
+  const maxKeyDistance = useSettingsStore((s) => s.maxKeyDistance);
+  const keyMatchMode = useSettingsStore((s) => s.keyMatchMode);
+  const includeUnknownKeys = useSettingsStore((s) => s.includeUnknownKeys);
   const keyNotation = useSettingsStore((s) => s.keyNotation);
   const [harmonic, setHarmonic] = useState(() => useSettingsStore.getState().defaultHarmonic);
   const [digSort, setDigSort] = useState<DigSort>(
     () => useSettingsStore.getState().defaultDigSort,
   );
+  // Filter mode asks the backend to drop out-of-range keys; rank mode keeps
+  // every track and only re-orders the fetched results.
+  const filterByKey = harmonic && keyMatchMode === "filter";
+  const requestMaxKeyDistance = filterByKey ? maxKeyDistance : undefined;
+  const requestIncludeUnknownKey = filterByKey && includeUnknownKeys;
+  const rankWithin = harmonic && keyMatchMode === "rank" ? maxKeyDistance : null;
   const referenceKey = digResult?.reference.key ?? null;
   const referenceHasKey = isCamelotKey(referenceKey);
   // Re-orders what was fetched; changing the sort never triggers a request.
   const sortedMatches = useMemo(
-    () => sortMatches(digResult?.matches ?? [], referenceKey, digSort),
-    [digResult, referenceKey, digSort],
+    () => sortMatches(digResult?.matches ?? [], referenceKey, digSort, { rankWithin }),
+    [digResult, referenceKey, digSort, rankWithin],
   );
   const sortedQueue = useMemo(() => sortedMatches.map((m) => m.track), [sortedMatches]);
   const [bpmToleranceInput, setBpmToleranceInput] = useState(() =>
@@ -191,7 +199,7 @@ export function DigView() {
   };
 
   const makeDigKey = (id: string) =>
-    `${id}|${bpmTolerance}|${harmonic}|${limit}|${digGenre}|${digMinYear}|${excludeHeard}|${harmonicMode}|${maxPerArtist}|${digNonce}`;
+    `${id}|${bpmTolerance}|${filterByKey}|${limit}|${digGenre}|${digMinYear}|${excludeHeard}|${requestMaxKeyDistance ?? ""}|${requestIncludeUnknownKey}|${maxPerArtist}|${digNonce}`;
 
   // One place fetches matches: the active trail seed, the BPM window or the
   // harmonic switch changing. Debounced so dragging the slider is one request.
@@ -209,8 +217,9 @@ export function DigView() {
         .dig(seedId, {
           limit,
           bpm_tolerance: bpmTolerance,
-          harmonic,
-          harmonic_mode: harmonicMode,
+          harmonic: filterByKey,
+          max_key_distance: requestMaxKeyDistance,
+          include_unknown_key: requestIncludeUnknownKey || undefined,
           max_per_artist: maxPerArtist,
           genre: digGenre.trim() || undefined,
           min_year: digMinYear ? Number(digMinYear) : undefined,
@@ -234,8 +243,9 @@ export function DigView() {
     mode,
     seedId,
     bpmTolerance,
-    harmonic,
-    harmonicMode,
+    filterByKey,
+    requestMaxKeyDistance,
+    requestIncludeUnknownKey,
     maxPerArtist,
     limit,
     digGenre,
@@ -262,8 +272,9 @@ export function DigView() {
       .dig(seedParam, {
         limit,
         bpm_tolerance: bpmTolerance,
-        harmonic,
-        harmonic_mode: harmonicMode,
+        harmonic: filterByKey,
+        max_key_distance: requestMaxKeyDistance,
+        include_unknown_key: requestIncludeUnknownKey || undefined,
         max_per_artist: maxPerArtist,
         genre: digGenre.trim() || undefined,
         min_year: digMinYear ? Number(digMinYear) : undefined,

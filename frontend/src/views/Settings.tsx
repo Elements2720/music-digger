@@ -18,10 +18,10 @@ import {
 import type {
   AccentTheme,
   ArtistsPerPage,
-  HarmonicMode,
   RowDensity,
   TasteMode,
 } from "../stores/settingsStore";
+import type { KeyMatchMode, MaxKeyDistance } from "../stores/settingsHelpers";
 import { formatKeyLabel } from "../lib/camelot";
 import type { DigSort, KeyNotation } from "../lib/camelot";
 
@@ -80,10 +80,12 @@ function Toggle({
   checked,
   onChange,
   label,
+  disabled = false,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -91,8 +93,9 @@ function Toggle({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative h-7 w-12 shrink-0 rounded-pill border transition-colors duration-150 ${
+      className={`relative h-7 w-12 shrink-0 rounded-pill border transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
         checked
           ? "border-accent/60 bg-accent/90"
           : "border-line bg-white/10 hover:bg-white/15"
@@ -568,17 +571,49 @@ export function SettingsView() {
             />
           </Field>
           <Field
-            label="Harmonic reach"
-            hint="Strict keeps same key, relative and ±1. Energy boost also allows one lift step."
+            label="Max key distance"
+            hint="How far from the seed's key a match may sit on the Camelot wheel. 0 same key only · 1 strict (relative and ±1) · 2 energy boost · 3–4 wide."
           >
-            <Chips<HarmonicMode>
-              label="Harmonic reach"
-              value={settings.harmonicMode}
+            <Chips<MaxKeyDistance>
+              label="Max key distance"
+              value={settings.maxKeyDistance}
               options={[
-                { value: "strict", label: "Strict" },
-                { value: "energy_boost", label: "Energy boost" },
+                { value: 0, label: "0" },
+                { value: 1, label: "1" },
+                { value: 2, label: "2" },
+                { value: 3, label: "3" },
+                { value: 4, label: "4" },
               ]}
-              onChange={(v) => settings.update({ harmonicMode: v })}
+              onChange={(v) => settings.update({ maxKeyDistance: v })}
+            />
+          </Field>
+          <Field
+            label="Key matching"
+            hint="Filter removes tracks beyond the max key distance. Rank only keeps every track and lists the in-range ones first."
+          >
+            <Chips<KeyMatchMode>
+              label="Key matching"
+              value={settings.keyMatchMode}
+              options={[
+                { value: "filter", label: "Filter" },
+                { value: "rank", label: "Rank only" },
+              ]}
+              onChange={(v) => settings.update({ keyMatchMode: v })}
+            />
+          </Field>
+          <Field
+            label="Include tracks without a key"
+            hint={
+              settings.keyMatchMode === "rank"
+                ? "Rank only never removes tracks, so tracks without a key are always kept."
+                : "Keep tracks whose key was not detected when the harmonic filter is on."
+            }
+          >
+            <Toggle
+              label="Include tracks without a key"
+              checked={settings.includeUnknownKeys}
+              disabled={settings.keyMatchMode === "rank"}
+              onChange={(v) => settings.update({ includeUnknownKeys: v })}
             />
           </Field>
         </Section>
