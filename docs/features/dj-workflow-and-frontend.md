@@ -34,7 +34,11 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 ## 2. Audio & Vibe Similarity Search
 
 - **Seed Track Similarity (`DigSimilarTracks`, `GET /api/dig/{track_id}`, `dig dig`)**:
-  - Searches `track_vectors` by cosine similarity with configurable `bpm_tolerance`, `harmonic` / `harmonic_mode` (`strict` exact/relative/±1 Camelot neighbors with `12 ↔ 1` wrap-around, or `energy_boost`), `max_per_artist`, genre presets, and `exclude_heard`.
+  - Searches `track_vectors` by cosine similarity with configurable `bpm_tolerance`, `harmonic` / `harmonic_mode` (`strict` exact/relative/±1 Camelot neighbors with `12 ↔ 1` wrap-around, or `energy_boost`), `max_key_distance`, `include_unknown_key`, `max_per_artist`, genre presets, and `exclude_heard`.
+  - **Key distance** (`CamelotKey.distance_to`, mirrored by `keyDistance` in `frontend/src/lib/camelot.ts`): wheel steps (0–6) plus 1 when the letter differs. The harmonic allow-list is every key within a maximum distance of the seed: `strict` = 1, `energy_boost` = 2, and `max_key_distance` (0–7) overrides both. `include_unknown_key=true` also keeps tracks whose key is `NULL` (`SearchFilter.include_unknown_key`).
+  - **Key matching settings** (Settings → `03 / DIGGING`): `maxKeyDistance` (0–4, default 1; replaces the former `harmonicMode`), `keyMatchMode` (`filter` default / `rank`), `includeUnknownKeys` (default off). In `rank` mode the UI sends `harmonic=false` and lists results within `maxKeyDistance` first instead of removing the rest.
+  - **Result order** (`SORT` select in Match a Track, default from `defaultDigSort`): `similarity` (API order), `fifths` (key distance, then audio similarity) or `pitch` (semitones between key signatures, relative major/minor = 0, same mode first, then audio similarity). Sorting is done in the browser on the fetched results by `sortMatches`; tracks without a key go last and the play queue follows the displayed order.
+  - **Key notation** (`keyNotation`: `camelot` default / `musical`; `showRelativeKey`): `formatKeyLabel` renders `8A`, `A min`, `8A / 8B` or `A min / C maj` in `KeyPill`, the Dig catalog key select, Builder transitions/chart and Mix passage pills. Stored keys, API payloads, select values and `/dig?camelot=` deep links stay Camelot.
 - **Natural-Language Vibe Search (`VibeSearch`, `POST /api/vibe-search`)**:
   - Source: [vibe_search.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/vibe_search.py)
   - Embeds text prompts (e.g., `"dark hypnotic peak-time techno"`) via `IAudioEmbedder.embed_text` (`asyncio.to_thread`) into the shared 512-dim CLAP space and searches LanceDB using absolute `SearchFilter` bounds.
@@ -82,17 +86,17 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 - **Stack**: React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide icons, local WOFF2 fonts (`inter-var-latin`, `jetbrains-mono-var-latin`), compiled into `frontend/dist` and served by FastAPI (`dig serve`).
 - **Routes ([App.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/App.tsx))**:
   - `/` (`Dashboard.tsx`) — Catalog health KPIs, analytics charts, `<TopPicks />`
-  - `/dig` (`Dig.tsx`) — Track-seed similarity & Vibe text search, filters, Dig Trail navigation
+  - `/dig` (`Dig.tsx`) — Track-seed similarity (with `SORT` by audio match, circle of fifths or pitch distance) & Vibe text search, filters, Dig Trail navigation
   - `/builder` (`Builder.tsx`) — Planned set workspace (suggest next, bridge, auto-sequence, save/export `.m3u8`)
   - `/mix` (`Mix.tsx`) — Analyzed DJ sets, passage tracklists, similar catalog tracks & similar sets
   - `/library` (`Library.tsx`) — Numbered pagination (`artistsPerPage` `25..200`, default `50` in `settingsHelpers.ts`), async taste badges, inline `▶` audition (`playRequestSeqRef`), track inspector modal, `ArtistCleanupPanel` (preview-bound selection & rule cleanup, `KEEP` exclusions, Colab/planned-set guards, retry banner), `STAGING REVIEW` queue (`Approve` / `Dismiss & Block`), `PURGE MALFORMED )[` seed cleanup
   - `/pipeline` (`Pipeline.tsx`) — Job launcher (with Turbo options & parameter forms in `pipelineParams.ts`), live SSE job progress/telemetry, Opt-in Colab Pilot export/import (`pilotImportState.ts`, active/partial export list + `DISCARD`)
-  - `/settings` (`Settings.tsx`) — M3U8 export configuration, `artistsPerPage` selector (`25..200`), player seek step, API & hardware status
+  - `/settings` (`Settings.tsx`) — M3U8 export configuration, `artistsPerPage` selector (`25..200`), key notation / default result order / key matching (`03 / DIGGING`), player seek step, API & hardware status
 - **Zustand State Stores (`frontend/src/stores/`)**:
   - `playerStore.ts` — Audio playback element binding, queue navigation, repeat/mute/volume/seek/nudge
   - `crateStore.ts` — Set Crate drawer items, move/remove/clear controls, energy curve visualization
   - `digTrailStore.ts` — `sessionStorage`-backed Dig Trail (`MAX_SEEDS = 30`, source `"recent" | "local" | "taste"`)
   - `likesStore.ts` — Optimistic `heardIds` / `pendingIds` synchronized with `/api/tracks/{id}/heard` + rollback on HTTP failure
   - `jobsStore.ts` — SSE stream (`/api/jobs/stream`) subscriber for job lifecycle & bottleneck/Colab metrics
-  - `settingsStore.ts` — Persistent M3U8 & playback preferences
+  - `settingsStore.ts` — Persistent M3U8, playback and key preferences (`persist` version 2; `migrateSettings` in `settingsHelpers.ts` maps the former `harmonicMode` to `maxKeyDistance`)
 - **Global Controls**: Persistent `Shell`, `MobileChrome`, `PlayerDock`, `SetCrateDrawer`, and keyboard shortcuts (`Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`).

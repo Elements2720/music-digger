@@ -42,7 +42,7 @@
 - Test: `frontend/tests/camelot.test.ts` (new)
 - Test: `frontend/tests/settingsStore.test.ts`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `tests/camelot.test.ts`:
     - `musicalKeyName maps all 24 Camelot keys`: assert the full table from spec section 4.2, written out literally in the test.
     - `relativeKey flips the letter and keeps the number` for `8A`, `8B`, `12A`, `1B`.
@@ -51,11 +51,11 @@
     - `keyTooltip always includes Camelot, name and relative`: `8A` → `8A · A min · relative 8B C maj`.
   - `tests/settingsStore.test.ts`: `sanitizeKeyNotation accepts camelot|musical and falls back to camelot`.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `npm --prefix frontend test`
   Expected: FAIL (functions missing).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - Add the 24-entry name table and the four functions to `lib/camelot.ts`, reusing the existing Camelot regex/parse from `camelotColor`.
   - Add `keyNotation` (default `"camelot"`) and `showRelativeKey` (default `false`) to the store, to `ENUM_KEYS` / `BOOLEAN_KEYS` so `importJson` accepts them, and to `exportJson`.
   - No `persist` version bump: missing keys take their defaults through the existing shallow merge.
@@ -64,7 +64,7 @@
   Run: `npm --prefix frontend test`, then `npm --prefix frontend run build`
   Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add frontend/src/lib/camelot.ts frontend/src/stores/settingsHelpers.ts frontend/src/stores/settingsStore.ts frontend/tests/camelot.test.ts frontend/tests/settingsStore.test.ts
   git commit -m "feat(keys): musical key labels and notation settings"
@@ -81,7 +81,7 @@
 - Modify: `frontend/src/views/Mix.tsx` (passage pill text)
 - Modify: `frontend/src/views/Settings.tsx` (Section `03 / DIGGING`: title, `Key notation` chips, `Show relative key` toggle)
 
-- [ ] **Step 1: Implement**
+- [x] **Step 1: Implement**
   - `KeyPill`: read `keyNotation` and `showRelativeKey` from `useSettingsStore`; render `formatKeyLabel`; set `title` to `keyTooltip`; keep colour from `camelotColor`; add `whitespace-nowrap`.
   - Dig catalog `<select>`: `<option value={k}>` unchanged, label via `formatKeyLabel(k, { notation, showRelative: false })`. `aria-label` becomes `Key filter`, visible caption `KEY`.
   - Builder and Mix strings: `formatKeyLabel(..., { notation, showRelative: false })`.
@@ -94,7 +94,7 @@
 - [ ] **Step 3: Browser check**
   Run `uv --directory backend run dig serve` (or `npm --prefix frontend run dev` against a running API). For each of the four notation/relative combinations, check: Dig rows, seed card, seed panel, player dock, mobile chrome (≤ 400 px wide), Builder transitions and chart, Mix passages, Dig catalog key filter still filters by the right key. Record any row that wraps or overflows under **Notes** below and fix it before committing (fallback: pair in tooltip only for the compact pill variant, with the spec updated).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   ```bash
   git add frontend/src/components/ui.tsx frontend/src/views/Dig.tsx frontend/src/views/Builder.tsx frontend/src/views/Mix.tsx frontend/src/views/Settings.tsx
   git commit -m "feat(keys): render keys in the chosen notation"
@@ -112,7 +112,7 @@
 - Modify: `frontend/src/views/Settings.tsx` (`Default result order` chips)
 - Test: `frontend/tests/camelot.test.ts`, `frontend/tests/settingsStore.test.ts`
 
-- [ ] **Step 1: Write failing tests** (`tests/camelot.test.ts`)
+- [x] **Step 1: Write failing tests** (`tests/camelot.test.ts`)
   - `key and pitch distance match the reference table`: the 12 rows of spec section 4.1.
   - `distances are symmetric for all 576 pairs`.
   - `pitch distance equals the semitone gap between the major-side note names`: derive each key's pitch class from the name table of Task 1 (major name of the same number) and compare with `pitchDistance` for all 576 pairs.
@@ -126,11 +126,11 @@
   - `keySortNote`: `0 steps`, `2 steps`, `1 st`, `key unknown`, and `null` for the similarity sort.
   - `tests/settingsStore.test.ts`: `sanitizeDigSort` accepts the three values and falls back to `similarity`.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `npm --prefix frontend test`
   Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - Pure functions in `lib/camelot.ts`. `sortMatches<T extends { track: { key: string | null }; similarity: number }>(matches: readonly T[], referenceKey: string | null, sort: DigSort): T[]`.
   - `defaultDigSort` in the store (default `"similarity"`, in `ENUM_KEYS` and `exportJson`).
   - `Dig.tsx`: `const [sort, setSort] = useState(() => useSettingsStore.getState().defaultDigSort)`; `const sortedMatches = useMemo(() => sortMatches(digResult?.matches ?? [], digResult?.reference.key ?? null, sort), [digResult, sort])`; render `sortedMatches`; pass `sortedMatches.map((x) => x.track)` as `queue`; pass `note={keySortNote(...)}`. `sort` is **not** added to `makeDigKey`.
@@ -140,7 +140,7 @@
   Run: `npm --prefix frontend test`, `npm --prefix frontend run build`
   Browser: on one seed, switch between the three sorts; confirm no network request fires on switching, the row notes match the keys shown, and autoplay-next follows the on-screen order.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add frontend/src/lib/camelot.ts frontend/src/stores/settingsHelpers.ts frontend/src/stores/settingsStore.ts frontend/src/views/Dig.tsx frontend/src/views/Settings.tsx frontend/tests/camelot.test.ts frontend/tests/settingsStore.test.ts
   git commit -m "feat(dig): sort results by circle-of-fifths or pitch distance"
@@ -156,7 +156,7 @@
 - Modify: `backend/src/presentation/api/routes/catalog.py` (`dig`)
 - Test: `backend/tests/domain/test_camelot_key.py`, `backend/tests/domain/test_dig_similar_tracks.py`, `backend/tests/presentation/test_api_routes.py`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `test_camelot_key.py`:
     - `test_distance_reference_table`: the key-distance column of spec section 4.1, parametrized.
     - `test_distance_is_symmetric_for_all_pairs`.
@@ -171,11 +171,11 @@
     - `test_dig_accepts_max_key_distance`: `GET /api/dig/{id}?harmonic=true&max_key_distance=3` → 200.
     - `test_dig_rejects_out_of_range_max_key_distance`: `-1` and `8` → 422.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/domain/test_camelot_key.py tests/domain/test_dig_similar_tracks.py tests/presentation/test_api_routes.py -k "distance" -v`
   Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - `wheel_steps` and `distance_to` on `CamelotKey` (type-check `other`, raise `TypeError`); `is_harmonic_compatible` returns `self.distance_to(other) <= 1`, docstring kept.
   - `DigSimilarTracks.execute(..., max_key_distance: int | None = None)`: validate 0–7; effective N = `max_key_distance` if not `None`, else 1 (`strict`) or 2 (`energy_boost`); allow-list = `[k for k in _all_camelot_keys() if reference.key.distance_to(k) <= N]`, merged with explicit `camelot_keys` as today. Delete `_energy_boost_keys`.
   - Route: `max_key_distance: int | None = Query(None, ge=0, le=7)`, passed through.
@@ -184,7 +184,7 @@
   Run: `uv --directory backend run pytest tests/domain -q`, `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`, then `uv --directory backend run pytest -q`
   Expected: PASS, with every pre-existing harmonic test unchanged.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/domain/value_objects/audio_features.py backend/src/domain/use_cases/dig_similar_tracks.py backend/src/presentation/api/routes/catalog.py backend/tests/domain/test_camelot_key.py backend/tests/domain/test_dig_similar_tracks.py backend/tests/presentation/test_api_routes.py
   git commit -m "feat(dig): key distance in the domain and max_key_distance filter"
@@ -204,7 +204,7 @@
 - [ ] **Step 1: Verify the LanceDB predicate on the installed version**
   In a temp directory, create a tiny real `LanceDBClient` table with one row whose `camelot_key` is `8A`, one `2B`, one `None`, and search with `where="(camelot_key IN ('8A') OR camelot_key IS NULL)"`. Expected: the `8A` and the `None` row. If the predicate is rejected, stop and report before changing code.
 
-- [ ] **Step 2: Write failing tests**
+- [x] **Step 2: Write failing tests**
   - `test_search_filter.py`:
     - `test_include_unknown_key_accepts_tracks_without_a_key`: `SearchFilter(camelot_keys=("8A",), include_unknown_key=True)` matches a keyless track and an `8A` track, rejects `2B`.
     - `test_include_unknown_key_defaults_to_false_and_requires_bool`.
@@ -216,11 +216,11 @@
     - `test_find_similar_includes_keyless_tracks_when_asked` on a real temp LanceDB table, and the same call without the flag still excludes them.
   - `test_api_routes.py`: `test_dig_accepts_include_unknown_key`.
 
-- [ ] **Step 3: Run tests to verify failure**
+- [x] **Step 3: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/domain/test_search_filter.py tests/domain/test_dig_similar_tracks.py tests/data/test_track_repository.py tests/presentation/test_api_routes.py -k "unknown_key or keyless" -v`
   Expected: FAIL.
 
-- [ ] **Step 4: Implement**
+- [x] **Step 4: Implement**
   - `SearchFilter.include_unknown_key: bool = False`, validated with `require_bool`; `matches()` accepts `track.key is None` when the flag is on and `camelot_keys` is non-empty.
   - `find_by_filter` and `_vector_where`: `(camelot_key IN (...) OR camelot_key IS NULL)` when the flag is on.
   - `DigSimilarTracks.execute(..., include_unknown_key: bool = False)` sets the flag on the effective filter.
@@ -230,7 +230,7 @@
   Run: `uv --directory backend run pytest tests/domain tests/data/test_track_repository.py tests/presentation -q`, purity test, then `uv --directory backend run pytest -q`
   Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
   ```bash
   git add backend/src/domain/entities/search.py backend/src/domain/use_cases/dig_similar_tracks.py backend/src/data/repositories/track_repository.py backend/src/presentation/api/routes/catalog.py backend/tests/domain/test_search_filter.py backend/tests/domain/test_dig_similar_tracks.py backend/tests/data/test_track_repository.py backend/tests/presentation/test_api_routes.py
   git commit -m "feat(dig): optionally keep tracks without a key in harmonic searches"
@@ -248,7 +248,7 @@
 - Modify: `frontend/src/views/Dig.tsx`, `frontend/src/views/Settings.tsx`
 - Test: `frontend/tests/settingsStore.test.ts`, `frontend/tests/camelot.test.ts`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `tests/settingsStore.test.ts`:
     - `sanitizeMaxKeyDistance accepts 0..4 integers and falls back to 1`.
     - `legacyHarmonicModeToDistance maps strict to 1 and energy_boost to 2`.
@@ -259,11 +259,11 @@
     - `sortMatches similarity with rankWithin lists in-range keys first, each group in input order`, with a keyless track in the second group.
     - `rankWithin is ignored by the fifths and pitch sorts` and `when the reference key is null`.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `npm --prefix frontend test`
   Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - Helpers in `settingsHelpers.ts`; store fields with defaults `maxKeyDistance: 1`, `keyMatchMode: "filter"`, `includeUnknownKeys: false`; remove `harmonicMode` and the `HarmonicMode` type.
   - `persist`: `version: 2`, `migrate: (state, version) => migrateSettings(state, version)`. Storage name unchanged.
   - `importJson`: accept `maxKeyDistance` (sanitized), `keyMatchMode`, `includeUnknownKeys`; when `maxKeyDistance` is absent and a legacy `harmonicMode` is present, map it. `exportJson` writes the new keys.
@@ -282,7 +282,7 @@
   - a browser profile holding a pre-change `digdeeper.settings.v1` entry with `harmonicMode: "energy_boost"` loads with max key distance 2;
   - export → reset → import restores all six new settings.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add frontend/src/stores/settingsHelpers.ts frontend/src/stores/settingsStore.ts frontend/src/lib/camelot.ts frontend/src/api/client.ts frontend/src/views/Dig.tsx frontend/src/views/Settings.tsx frontend/tests/settingsStore.test.ts frontend/tests/camelot.test.ts
   git commit -m "feat(dig): max key distance, rank-only and unknown-key settings"
@@ -291,6 +291,8 @@
 ---
 
 ### Task 7: Set Builder Diagonal Moves
+
+> **ON HOLD (2026-11-30):** the owner asked what this change is and has not approved it. Not implemented. Nothing else in this plan depends on it.
 
 **Files:**
 - Modify: `backend/src/domain/use_cases/dj_set_helper.py` (`evaluate_transition`)
@@ -329,7 +331,7 @@
 - Modify: `docs/README.md` (status matrix row → **Implemented**, one-line code reality summary)
 - Modify: this plan (check off steps, fill **Notes**)
 
-- [ ] **Step 1: Update the docs** with only what was implemented and observed.
+- [x] **Step 1: Update the docs** with only what was implemented and observed.
 - [ ] **Step 2: Full verification in one turn**
   ```bash
   uv --directory backend run pytest -q
@@ -338,11 +340,33 @@
   npm --prefix frontend test
   ```
   Expected: all PASS. Paste the summary lines under **Notes**.
-- [ ] **Step 3: Commit** `docs: sync key notation, sorting and matching settings`.
+- [x] **Step 3: Commit** `docs: sync key notation, sorting and matching settings`.
 - [ ] **Step 4: Finish the branch** (whole-branch review, merge or PR as the owner decides, remove the worktree).
 
 ---
 
 ## Notes
 
-_Filled in during execution: browser-check findings (Task 2, 3, 6), the LanceDB predicate check (Task 5 Step 1), and final suite outputs (Task 8)._
+### Execution status (2026-11-30)
+
+Implemented on branch `feat/key-notation-sorting-matching` (worktree `.worktrees/key-notation`), one commit per task. The design machine has no network, no `uv`/`pip` and no `node_modules`, so installing the environments failed and only the checks below could run there. Unchecked steps above are exactly the ones that still have to run on the owner's machine.
+
+**Ran on the design machine**
+- `node --experimental-strip-types --test tests/*.test.ts` in `frontend/`: 40 passed, 0 failed (12 existing + 28 new). Each new test file/group was seen failing before its implementation.
+- All of `backend/tests/domain/test_*.py` through a throwaway stdlib stand-in for pytest (parametrize, raises, async; not committed): 557 passed, 0 failed, 25 skipped (the skipped ones need pytest fixtures). This includes `test_domain_purity.py` and every pre-existing harmonic test, unchanged.
+- `HybridTrackRepository._vector_where` and `find_by_filter` with the third-party imports stubbed and a real in-memory SQLite table: the predicates are `camelot_key IN ('8A', '9A')` and `(camelot_key IN ('8A', '9A') OR camelot_key IS NULL)`, and the SQL returns the keyless row only when asked.
+- `python3 -m ast` syntax check of every changed Python file.
+
+**Not run anywhere yet (owner's machine)**
+- `uv --directory backend run pytest -q` — in particular the new tests in `tests/data/test_track_repository.py` (real SQLite + LanceDB, covers Task 5 Step 1) and `tests/presentation/test_api_routes.py`.
+- `npm --prefix frontend run build` — **no TypeScript compiler has seen the `.ts`/`.tsx` changes**; node only strips types from the pure modules. Treat the first `tsc` run as part of the review.
+- Every browser check (Task 2 Step 3, Task 3 Step 4, Task 6 Step 4).
+- Task 8 Step 2 and Step 4.
+
+### Deviations from the plan as written
+
+- Task 1/6: no `sanitizeKeyNotation`, `sanitizeMaxKeyDistance` or `sanitizeKeyMatchMode`. `importJson` validates the two enums through the existing `ENUM_KEYS` table (fed by `KEY_NOTATIONS` / `KEY_MATCH_MODES`) and the distance through an `isMaxKeyDistance` type guard; unused sanitizers would have been dead code.
+- Task 3: added `isCamelotKey` (used to disable the key sorts when the seed has no key).
+- Task 5: the unknown-key predicate matches `NULL` only, not empty strings (see spec 4.4).
+- Task 6: `Max key distance` is a five-button `Chips` control (0–4) instead of a slider, so the value is typed and cannot leave the allowed set. `Toggle` gained an optional `disabled` prop.
+- Task 6: the Dig request key is built from what is actually sent (`harmonic` as sent, `max_key_distance`, `include_unknown_key`), so toggling `HARMONIC` or changing the distance in rank mode re-orders without refetching.
