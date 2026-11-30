@@ -1643,3 +1643,28 @@ async def test_purge_malformed_seeds_and_comma_safe_fetch_artist_job() -> None:
     assert called_with == [("Earth, Wind & Fire", True)]
 
 
+async def test_planned_set_detail_loads_tracks_with_get_many() -> None:
+    from api_fakes import make_container
+    from domain.entities.set_plan import PlannedSet
+
+    c = make_container()
+    pset = await c.planned_set_repository.save(
+        PlannedSet(id=None, name="Order Check", track_ids=("itunes:2", "itunes:1"))
+    )
+
+    async def _forbid_get_by_id(tid: str) -> None:
+        raise AssertionError(f"get_by_id({tid!r}) should not be called")
+
+    c.track_repository.get_by_id = _forbid_get_by_id  # type: ignore[method-assign]
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        res = await client.get(f"/api/set-helper/sets/{pset.id}")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert [t["id"] for t in body["tracks"]] == ["itunes:2", "itunes:1"]
+
+

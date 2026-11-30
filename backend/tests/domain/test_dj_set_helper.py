@@ -153,6 +153,9 @@ async def test_auto_sequence_and_export_m3u8() -> None:
         async def get_by_id(self, tid: str) -> Track | None:
             return tracks.get(tid)
 
+        async def get_many(self, tids: list[str]) -> list[Track]:
+            return [tracks[tid] for tid in tids if tid in tracks]
+
     helper = DJSetHelper(FakeRepo())  # type: ignore
 
     # Auto-sequence with ramp_up should order t1 (124, 8A) -> t3 (126, 9A) -> t2 (128, 10A)
@@ -174,3 +177,70 @@ async def test_auto_sequence_and_export_m3u8() -> None:
     assert "#PLAYLIST:My Set" in m3u8
     assert "#EXTINF:30,A - Intro" in m3u8
     assert "/music/track.mp3" in m3u8
+
+
+async def test_sequence_methods_use_one_get_many_and_never_get_by_id() -> None:
+    tracks = {
+        "t1": _make_track("t1", title="Intro", artist="A", bpm=124.0, key="8A"),
+        "t2": _make_track("t2", title="Peak", artist="B", bpm=128.0, key="10A"),
+        "t3": _make_track("t3", title="Build", artist="C", bpm=126.0, key="9A"),
+    }
+
+    class BatchOnlyRepo:
+        def __init__(self) -> None:
+            self.get_many_calls: list[list[str]] = []
+
+        async def get_by_id(self, tid: str) -> Track | None:
+            raise AssertionError(f"get_by_id({tid!r}) should not be called")
+
+        async def get_many(self, tids: list[str]) -> list[Track]:
+            self.get_many_calls.append(list(tids))
+            return [tracks[tid] for tid in tids if tid in tracks]
+
+    repo = BatchOnlyRepo()
+    helper = DJSetHelper(repo)  # type: ignore[arg-type]
+
+    ordered_ids, score = await helper.auto_sequence(
+        ["t2", "t1", "t3"], flow="ramp_up", lock_first=False
+    )
+    assert ordered_ids == ("t1", "t3", "t2")
+    assert score > 80.0
+    assert len(repo.get_many_calls) == 1
+
+    evals = await helper.evaluate_sequence(["t1", "t3", "t2"], flow="ramp_up")
+    assert len(evals) == 2
+    assert evals[0].camelot_move == "+1"
+    assert evals[1].camelot_move == "+1"
+    assert len(repo.get_many_calls) == 2
+
+    m3u8 = await helper.export_m3u8("My Set", ["t1", "t3", "t2"])
+    assert "#EXTM3U" in m3u8
+    assert "#EXTINF:30,A - Intro" in m3u8
+    assert len(repo.get_many_calls) == 3
+
+
+async def test_sequence_methods_skip_unknown_ids_and_keep_duplicates() -> None:
+    tracks = {
+        "t1": _make_track("t1", title="Intro", artist="A", bpm=124.0, key="8A"),
+        "t2": _make_track("t2", title="Peak", artist="B", bpm=126.0, key="9A"),
+    }
+
+    class BatchOnlyRepo:
+        async def get_by_id(self, tid: str) -> Track | None:
+            raise AssertionError(f"get_by_id({tid!r}) should not be called")
+
+        async def get_many(self, tids: list[str]) -> list[Track]:
+            return [tracks[tid] for tid in tids if tid in tracks]
+
+    helper = DJSetHelper(BatchOnlyRepo())  # type: ignore[arg-type]
+
+    evals = await helper.evaluate_sequence(["t1", "missing", "t1", "t2"])
+    assert len(evals) == 3
+    assert evals[0].camelot_move == "unknown"
+    assert evals[1].camelot_move == "unknown"
+    assert evals[2].camelot_move == "+1"
+
+    m3u8 = await helper.export_m3u8("Dup Set", ["t1", "missing", "t1", "t2"])
+    assert m3u8.count("A - Intro") == 2
+    assert m3u8.count("B - Peak") == 1
+    assert "missing" not in m3u8

@@ -183,12 +183,11 @@ async def get_planned_set(
     if pset is None:
         raise HTTPException(status_code=404, detail=f"Planned set {set_id} not found")
 
-    tracks = []
-    if hasattr(container.track_repository, "get_by_id"):
-        for tid in pset.track_ids:
-            t = await container.track_repository.get_by_id(tid)
-            if t is not None:
-                tracks.append(t)
+    tracks = (
+        list(await container.track_repository.get_many(pset.track_ids))
+        if hasattr(container.track_repository, "get_many")
+        else []
+    )
 
     heard = (
         await container.track_repository.get_heard_ids()

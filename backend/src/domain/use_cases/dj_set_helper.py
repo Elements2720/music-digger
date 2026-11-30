@@ -291,11 +291,8 @@ class DJSetHelper:
             return (tuple(track_ids), 100.0)
 
         # Resolve tracks
-        tracks_map: dict[str, Track] = {}
-        for tid in track_ids:
-            t = await self._track_repo.get_by_id(tid)
-            if t is not None:
-                tracks_map[tid] = t
+        tracks = await self._track_repo.get_many(track_ids)
+        tracks_map: dict[str, Track] = {t.id: t for t in tracks}
 
         valid_ids = [tid for tid in track_ids if tid in tracks_map]
         n = len(valid_ids)
@@ -396,11 +393,8 @@ class DJSetHelper:
         if len(track_ids) < 2:
             return ()
 
-        tracks_map: dict[str, Track] = {}
-        for tid in track_ids:
-            t = await self._track_repo.get_by_id(tid)
-            if t is not None:
-                tracks_map[tid] = t
+        tracks = await self._track_repo.get_many(track_ids)
+        tracks_map: dict[str, Track] = {t.id: t for t in tracks}
 
         evaluations: list[TransitionEvaluation] = []
         for i in range(len(track_ids) - 1):
@@ -424,11 +418,8 @@ class DJSetHelper:
 
     async def export_m3u8(self, name: str, track_ids: Sequence[str]) -> str:
         """Generate a valid UTF-8 #EXTM3U playlist file content."""
-        tracks_map: dict[str, Track] = {}
-        for tid in track_ids:
-            t = await self._track_repo.get_by_id(tid)
-            if t is not None:
-                tracks_map[tid] = t
+        tracks = await self._track_repo.get_many(track_ids)
+        tracks_map: dict[str, Track] = {t.id: t for t in tracks}
 
         clean_name = name.strip() or "DJ Set Plan"
         lines = [
