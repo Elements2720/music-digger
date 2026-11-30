@@ -90,7 +90,7 @@ async def search_tracks(
 ) -> dict[str, Any]:
     """Case-insensitive title/artist search, capped at 30 rows."""
     tracks = await container.track_repository.search_tracks(q, limit)
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for([track.id for track in tracks])
     return {
         "tracks": [track_payload(track, heard=heard) for track in tracks],
         "query": q,
@@ -136,7 +136,7 @@ async def filter_catalog(
         raise HTTPException(status_code=422, detail=str(err)) from err
 
     tracks = await container.track_repository.find_by_filter(search_filter)
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     return {"tracks": [track_payload(t, heard=heard) for t in tracks]}
 
 
@@ -150,7 +150,7 @@ async def recent_tracks(
     tracks = await container.track_repository.list_embedded(
         limit, offset=offset, features_first=True
     )
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for([track.id for track in tracks])
     return {
         "tracks": [track_payload(track, heard=heard) for track in tracks],
         "embedded_total": await container.track_repository.count_embedded(),
@@ -208,7 +208,9 @@ async def dig(
     except TrackNotEmbeddedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for(
+        [result.reference.id, *(match.track.id for match in result.matches)]
+    )
     return {
         "reference": track_payload(result.reference, heard=heard),
         "matches": [match_payload(match, heard=heard) for match in result.matches],
@@ -234,7 +236,9 @@ async def vibe_search(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for(
+        [match.track.id for match in matches]
+    )
     return {
         "query": payload.query,
         "matches": [match_payload(match, heard=heard) for match in matches],
@@ -627,7 +631,7 @@ async def get_artist_tracks(
     tracks = await container.track_repository.list_by_artist(
         artist_name, limit=limit, offset=offset
     )
-    heard = await container.track_repository.get_heard_ids()
+    heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     return {
         "artist": artist_name,
         "tracks": [track_payload(t, heard=heard) for t in tracks],

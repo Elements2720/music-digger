@@ -54,8 +54,10 @@ async def suggest_next_track(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     heard = (
-        await container.track_repository.get_heard_ids()
-        if hasattr(container.track_repository, "get_heard_ids")
+        await container.track_repository.get_heard_ids_for(
+            [s.track.id for s in suggestions]
+        )
+        if hasattr(container.track_repository, "get_heard_ids_for")
         else frozenset()
     )
     return {
@@ -89,8 +91,10 @@ async def find_bridge_tracks(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     heard = (
-        await container.track_repository.get_heard_ids()
-        if hasattr(container.track_repository, "get_heard_ids")
+        await container.track_repository.get_heard_ids_for(
+            [b.bridge_track.id for b in bridges]
+        )
+        if hasattr(container.track_repository, "get_heard_ids_for")
         else frozenset()
     )
     return {
@@ -190,8 +194,8 @@ async def get_planned_set(
     )
 
     heard = (
-        await container.track_repository.get_heard_ids()
-        if hasattr(container.track_repository, "get_heard_ids")
+        await container.track_repository.get_heard_ids_for([t.id for t in tracks])
+        if hasattr(container.track_repository, "get_heard_ids_for")
         else frozenset()
     )
     return planned_set_payload(pset, tracks=tracks, heard=heard)

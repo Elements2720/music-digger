@@ -1668,3 +1668,123 @@ async def test_planned_set_detail_loads_tracks_with_get_many() -> None:
     assert [t["id"] for t in body["tracks"]] == ["itunes:2", "itunes:1"]
 
 
+@pytest.mark.parametrize(
+    ("method", "path", "json_body", "extractor"),
+    [
+        ("GET", "/api/tracks/search?q=Drive", None, lambda b: b["tracks"]),
+        ("GET", "/api/catalog/filter", None, lambda b: b["tracks"]),
+        ("GET", "/api/tracks/recent", None, lambda b: b["tracks"]),
+        ("GET", "/api/dig/itunes:1", None, lambda b: [b["reference"], *[m["track"] for m in b["matches"]]]),
+        ("POST", "/api/vibe-search", {"query": "techno"}, lambda b: [m["track"] for m in b["matches"]]),
+        ("GET", "/api/catalog/artists/Solomun/tracks", None, lambda b: b["tracks"]),
+        ("GET", "/api/sets/set:1?view=tracks", None, lambda b: [m["track"] for m in b["matches"]]),
+        ("POST", "/api/set-helper/suggest-next", {"from_track_id": "itunes:1"}, lambda b: [s["track"] for s in b["suggestions"]]),
+        ("POST", "/api/set-helper/bridge", {"track_a_id": "itunes:1", "track_b_id": "itunes:2"}, lambda b: [x["bridge_track"] for x in b["bridges"]]),
+        ("GET", "/api/set-helper/sets/1", None, lambda b: b["tracks"]),
+    ],
+)
+async def test_list_routes_never_fetch_all_heard_ids(
+    method: str,
+    path: str,
+    json_body: dict | None,
+    extractor,
+) -> None:
+    from api_fakes import make_container, make_track
+    from domain.entities.set_plan import PlannedSet
+
+    c = make_container(
+        tracks=[
+            make_track("itunes:1", title="Drive One", artist="Solomun", embedding=(1.0, 0.0)),
+            make_track("itunes:2", title="Drive Two", artist="Solomun", embedding=(0.0, 1.0)),
+            make_track("itunes:4", title="Drive Four", artist="Tale Of Us", embedding=(0.7, 0.7)),
+        ]
+    )
+    c.track_repository.heard.add("itunes:1")
+    c.track_repository.heard.add("itunes:4")
+    await c.planned_set_repository.save(
+        PlannedSet(id=None, name="Heard Check", track_ids=("itunes:1", "itunes:2"))
+    )
+
+    async def _forbid_get_heard_ids() -> frozenset[str]:
+        raise AssertionError("get_heard_ids() should not be called")
+
+    async def _scoped_get_heard_ids_for(track_ids) -> frozenset[str]:
+        return frozenset(tid for tid in track_ids if tid in c.track_repository.heard)
+
+    c.track_repository.get_heard_ids = _forbid_get_heard_ids  # type: ignore[method-assign]
+    c.track_repository.get_heard_ids_for = _scoped_get_heard_ids_for  # type: ignore[method-assign]
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        res = await client.request(method, path, json=json_body)
+
+    assert res.status_code == 200
+    items = extractor(res.json())
+    by_id = {item["id"]: item for item in items}
+    assert len(by_id) >= 1
+    for tid, item in by_id.items():
+        assert item["is_heard"] is (tid in {"itunes:1", "itunes:4"})
+
+
+async def test_dig_marks_reference_and_matches_heard() -> None:
+    from api_fakes import make_container, make_track
+
+    c = make_container(
+        tracks=[
+            make_track("itunes:1", title="Ref", artist="Solomun", embedding=(1.0, 0.0)),
+            make_track("itunes:2", title="Match", artist="Tale Of Us", embedding=(0.9, 0.1)),
+        ]
+    )
+    c.track_repository.heard.update({"itunes:1", "itunes:2"})
+
+    async def _forbid_get_heard_ids() -> frozenset[str]:
+        raise AssertionError("get_heard_ids() should not be called")
+
+    async def _scoped_get_heard_ids_for(track_ids) -> frozenset[str]:
+        return frozenset(tid for tid in track_ids if tid in c.track_repository.heard)
+
+    c.track_repository.get_heard_ids = _forbid_get_heard_ids  # type: ignore[method-assign]
+    c.track_repository.get_heard_ids_for = _scoped_get_heard_ids_for  # type: ignore[method-assign]
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        res = await client.get("/api/dig/itunes:1")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["reference"]["is_heard"] is True
+    assert [m["track"]["id"] for m in body["matches"]] == ["itunes:2"]
+    assert body["matches"][0]["track"]["is_heard"] is True
+
+
+async def test_set_detail_tracklist_marks_passage_matches_heard() -> None:
+    from api_fakes import make_container
+
+    c = make_container()
+    c.track_repository.heard.add("itunes:1")
+
+    async def _forbid_get_heard_ids() -> frozenset[str]:
+        raise AssertionError("get_heard_ids() should not be called")
+
+    async def _scoped_get_heard_ids_for(track_ids) -> frozenset[str]:
+        return frozenset(tid for tid in track_ids if tid in c.track_repository.heard)
+
+    c.track_repository.get_heard_ids = _forbid_get_heard_ids  # type: ignore[method-assign]
+    c.track_repository.get_heard_ids_for = _scoped_get_heard_ids_for  # type: ignore[method-assign]
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        res = await client.get("/api/sets/set:1?view=tracklist")
+
+    assert res.status_code == 200
+    passages = res.json()["passages"]
+    assert passages[0]["matches"][0]["track"]["id"] == "itunes:1"
+    assert passages[0]["matches"][0]["track"]["is_heard"] is True
+
+

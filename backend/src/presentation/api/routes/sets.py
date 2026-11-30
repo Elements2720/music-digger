@@ -52,13 +52,19 @@ async def set_detail(
     if dj_set is None:
         raise HTTPException(status_code=404, detail=f"DJ set {set_id!r} not found")
 
-    heard = await container.track_repository.get_heard_ids()
     payload: dict[str, Any] = {"set": set_summary_payload(dj_set), "view": view}
 
     if view == "tracklist":
+        passages = dj_set.ordered_passages()
+        heard = await container.track_repository.get_heard_ids_for(
+            [
+                match.track.id
+                for passage in passages
+                for match in passage.closest_matches
+            ]
+        )
         payload["passages"] = [
-            passage_payload(passage, heard=heard)
-            for passage in dj_set.ordered_passages()
+            passage_payload(passage, heard=heard) for passage in passages
         ]
         return payload
 
@@ -75,6 +81,9 @@ async def set_detail(
                 limit=limit,
                 bpm_tolerance=bpm_tolerance,
             )
+            heard = await container.track_repository.get_heard_ids_for(
+                [match.track.id for match in result.matches]
+            )
             payload["matches"] = [
                 match_payload(match, heard=heard) for match in result.matches
             ]
@@ -82,9 +91,7 @@ async def set_detail(
             matches = await container.find_similar_for_set.similar_sets(
                 set_id, limit=limit
             )
-            payload["sets"] = [
-                set_match_payload(match, heard=heard) for match in matches
-            ]
+            payload["sets"] = [set_match_payload(match) for match in matches]
     except SetNotEmbeddedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return payload
