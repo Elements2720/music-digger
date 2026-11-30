@@ -18,6 +18,9 @@ import { DigSeedPanel } from "../components/DigSeedPanel";
 import { SeedCard } from "../components/SeedCard";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
+import { formatKeyLabel, isCamelotKey, keySortNote, sortMatches } from "../lib/camelot";
+import type { DigSort } from "../lib/camelot";
+import { sanitizeDigSort } from "../stores/settingsHelpers";
 import { normalizePct } from "../lib/format";
 
 type SubMode = "match" | "foryou" | "vibe";
@@ -70,8 +73,28 @@ export function DigView() {
   const maxPerArtist = useSettingsStore((s) => s.maxPerArtist);
   const hideHeard = useSettingsStore((s) => s.hideHeard);
   const excludeLocal = useSettingsStore((s) => s.excludeLocal);
-  const harmonicMode = useSettingsStore((s) => s.harmonicMode);
+  const maxKeyDistance = useSettingsStore((s) => s.maxKeyDistance);
+  const keyMatchMode = useSettingsStore((s) => s.keyMatchMode);
+  const includeUnknownKeys = useSettingsStore((s) => s.includeUnknownKeys);
+  const keyNotation = useSettingsStore((s) => s.keyNotation);
   const [harmonic, setHarmonic] = useState(() => useSettingsStore.getState().defaultHarmonic);
+  const [digSort, setDigSort] = useState<DigSort>(
+    () => useSettingsStore.getState().defaultDigSort,
+  );
+  // Filter mode asks the backend to drop out-of-range keys; rank mode keeps
+  // every track and only re-orders the fetched results.
+  const filterByKey = harmonic && keyMatchMode === "filter";
+  const requestMaxKeyDistance = filterByKey ? maxKeyDistance : undefined;
+  const requestIncludeUnknownKey = filterByKey && includeUnknownKeys;
+  const rankWithin = harmonic && keyMatchMode === "rank" ? maxKeyDistance : null;
+  const referenceKey = digResult?.reference.key ?? null;
+  const referenceHasKey = isCamelotKey(referenceKey);
+  // Re-orders what was fetched; changing the sort never triggers a request.
+  const sortedMatches = useMemo(
+    () => sortMatches(digResult?.matches ?? [], referenceKey, digSort, { rankWithin }),
+    [digResult, referenceKey, digSort, rankWithin],
+  );
+  const sortedQueue = useMemo(() => sortedMatches.map((m) => m.track), [sortedMatches]);
   const [bpmToleranceInput, setBpmToleranceInput] = useState(() =>
     String(useSettingsStore.getState().defaultBpmTolerance),
   );
@@ -176,7 +199,7 @@ export function DigView() {
   };
 
   const makeDigKey = (id: string) =>
-    `${id}|${bpmTolerance}|${harmonic}|${limit}|${digGenre}|${digMinYear}|${excludeHeard}|${harmonicMode}|${maxPerArtist}|${digNonce}`;
+    `${id}|${bpmTolerance}|${filterByKey}|${limit}|${digGenre}|${digMinYear}|${excludeHeard}|${requestMaxKeyDistance ?? ""}|${requestIncludeUnknownKey}|${maxPerArtist}|${digNonce}`;
 
   // One place fetches matches: the active trail seed, the BPM window or the
   // harmonic switch changing. Debounced so dragging the slider is one request.
@@ -194,8 +217,9 @@ export function DigView() {
         .dig(seedId, {
           limit,
           bpm_tolerance: bpmTolerance,
-          harmonic,
-          harmonic_mode: harmonicMode,
+          harmonic: filterByKey,
+          max_key_distance: requestMaxKeyDistance,
+          include_unknown_key: requestIncludeUnknownKey || undefined,
           max_per_artist: maxPerArtist,
           genre: digGenre.trim() || undefined,
           min_year: digMinYear ? Number(digMinYear) : undefined,
@@ -219,8 +243,9 @@ export function DigView() {
     mode,
     seedId,
     bpmTolerance,
-    harmonic,
-    harmonicMode,
+    filterByKey,
+    requestMaxKeyDistance,
+    requestIncludeUnknownKey,
     maxPerArtist,
     limit,
     digGenre,
@@ -247,8 +272,9 @@ export function DigView() {
       .dig(seedParam, {
         limit,
         bpm_tolerance: bpmTolerance,
-        harmonic,
-        harmonic_mode: harmonicMode,
+        harmonic: filterByKey,
+        max_key_distance: requestMaxKeyDistance,
+        include_unknown_key: requestIncludeUnknownKey || undefined,
         max_per_artist: maxPerArtist,
         genre: digGenre.trim() || undefined,
         min_year: digMinYear ? Number(digMinYear) : undefined,
@@ -506,6 +532,23 @@ export function DigView() {
                 />
                 HARMONIC
               </label>
+              <label className="filter-field font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
+                {digResult && !referenceHasKey ? "SORT · SEED HAS NO KEY" : "SORT"}
+                <select
+                  className="input !min-h-0 !h-10 !w-auto py-1.5 text-xs"
+                  value={digSort}
+                  onChange={(e) => setDigSort(sanitizeDigSort(e.target.value))}
+                  aria-label="Result order"
+                >
+                  <option value="similarity">Audio match</option>
+                  <option value="fifths" disabled={!referenceHasKey}>
+                    Key similarity (circle of fifths)
+                  </option>
+                  <option value="pitch" disabled={!referenceHasKey}>
+                    Pitch distance (chromatic)
+                  </option>
+                </select>
+              </label>
               <label className="flex h-10 items-center gap-1.5 font-mono text-[10px] uppercase text-ink-dim">
                 <input
                   type="checkbox"
@@ -533,12 +576,13 @@ export function DigView() {
                 />
               ) : (
                 <div className="panel overflow-hidden">
-                  {digResult.matches.map((m) => (
+                  {sortedMatches.map((m) => (
                     <TrackRow
                       key={m.track.id}
                       track={m.track}
-                      queue={digResult.matches.map((x) => x.track)}
+                      queue={sortedQueue}
                       showMatch={normalizePct(m.similarity)}
+                      note={keySortNote(referenceKey, m.track.key, digSort)}
                     />
                   ))}
                 </div>
@@ -665,17 +709,17 @@ export function DigView() {
             <fieldset className="flex flex-wrap items-end gap-3 border-t border-line pt-3">
               <legend className="eyebrow mb-1">CATALOG FILTERS</legend>
               <label className="filter-field font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-                CAMELOT KEY
+                KEY
                 <select
                   className="input !w-auto font-num"
                   value={filterKey}
                   onChange={(e) => setFilterKey(e.target.value)}
-                  aria-label="Camelot key filter"
+                  aria-label="Key filter"
                 >
                   <option value="">ANY</option>
                   {CAMELOT_KEYS.map((k) => (
                     <option key={k} value={k}>
-                      {k}
+                      {formatKeyLabel(k, { notation: keyNotation, showRelative: false })}
                     </option>
                   ))}
                 </select>

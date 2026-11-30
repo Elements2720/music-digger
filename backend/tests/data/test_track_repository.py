@@ -430,6 +430,83 @@ async def test_find_by_filter_is_metadata_only(
     assert [track.id for track in keys] == ["itunes:2"]
 
 
+async def test_find_by_filter_includes_keyless_tracks_when_asked(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("itunes:1", key=CamelotKey("8A")),
+            _track("itunes:2", title="Other Key", artist="B", key=CamelotKey("2B")),
+            _track("itunes:3", title="No Key", artist="C"),
+        ]
+    )
+    strict = await repository.find_by_filter(
+        SearchFilter(limit=5, camelot_keys=(CamelotKey("8A"),))
+    )
+    assert {track.id for track in strict} == {"itunes:1"}
+
+    relaxed = await repository.find_by_filter(
+        SearchFilter(
+            limit=5, camelot_keys=(CamelotKey("8A"),), include_unknown_key=True
+        )
+    )
+    assert {track.id for track in relaxed} == {"itunes:1", "itunes:3"}
+
+    no_key_constraint = await repository.find_by_filter(
+        SearchFilter(limit=5, include_unknown_key=True)
+    )
+    assert len(no_key_constraint) == 3
+
+
+async def test_find_similar_includes_keyless_tracks_when_asked(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("itunes:1", embedding=_embedding(0.1), key=CamelotKey("8A")),
+            _track(
+                "itunes:2",
+                title="Other Key",
+                artist="B",
+                embedding=_embedding(0.1),
+                key=CamelotKey("2B"),
+            ),
+            _track("itunes:3", title="No Key", artist="C", embedding=_embedding(0.1)),
+        ]
+    )
+    strict = await repository.find_similar(
+        _embedding(0.1),
+        SearchFilter(limit=5, camelot_keys=(CamelotKey("8A"),)),
+    )
+    assert {match.track.id for match in strict} == {"itunes:1"}
+
+    relaxed = await repository.find_similar(
+        _embedding(0.1),
+        SearchFilter(
+            limit=5, camelot_keys=(CamelotKey("8A"),), include_unknown_key=True
+        ),
+    )
+    assert {match.track.id for match in relaxed} == {"itunes:1", "itunes:3"}
+
+
+def test_vector_where_adds_the_null_key_branch_only_when_asked() -> None:
+    keys = (CamelotKey("8A"), CamelotKey("9A"))
+    strict = HybridTrackRepository._vector_where(
+        SearchFilter(camelot_keys=keys), frozenset()
+    )
+    relaxed = HybridTrackRepository._vector_where(
+        SearchFilter(camelot_keys=keys, include_unknown_key=True), frozenset()
+    )
+    assert strict == "camelot_key IN ('8A', '9A')"
+    assert relaxed == "(camelot_key IN ('8A', '9A') OR camelot_key IS NULL)"
+    assert (
+        HybridTrackRepository._vector_where(
+            SearchFilter(include_unknown_key=True), frozenset()
+        )
+        is None
+    )
+
+
 async def test_find_by_filter_filters_local_before_limit(
     repository: HybridTrackRepository,
 ) -> None:

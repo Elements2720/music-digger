@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from domain.entities.track import Track
 from domain.use_cases.dj_set_helper import DJSetHelper, evaluate_transition
 from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
@@ -110,6 +112,37 @@ def test_evaluate_transition_clash() -> None:
     t1 = _make_track("1", key="8A")
     t2 = _make_track("2", key="2A")
     ev = evaluate_transition(t1, t2)
+    assert ev.harmonic_score == 28.0
+    assert ev.camelot_move == "clash"
+
+
+@pytest.mark.parametrize(
+    ("from_key", "to_key", "move"),
+    [
+        ("8A", "9B", "diag+1"),
+        ("8A", "7B", "diag-1"),
+        ("8B", "9A", "diag+1"),
+        ("12B", "1A", "diag+1"),
+        ("1A", "12B", "diag-1"),
+    ],
+)
+def test_evaluate_transition_diagonal_moves_are_not_clashes(
+    from_key: str, to_key: str, move: str
+) -> None:
+    ev = evaluate_transition(
+        _make_track("1", key=from_key), _make_track("2", key=to_key)
+    )
+    assert ev.harmonic_score == 78.0
+    assert ev.camelot_move == move
+
+
+@pytest.mark.parametrize(("from_key", "to_key"), [("8A", "10B"), ("8A", "2B"), ("8A", "3B")])
+def test_evaluate_transition_other_cross_mode_moves_stay_clashes(
+    from_key: str, to_key: str
+) -> None:
+    ev = evaluate_transition(
+        _make_track("1", key=from_key), _make_track("2", key=to_key)
+    )
     assert ev.harmonic_score == 28.0
     assert ev.camelot_move == "clash"
 

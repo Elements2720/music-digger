@@ -234,6 +234,8 @@ export const api = {
       exclude_heard?: boolean;
       max_per_artist?: number;
       harmonic_mode?: "strict" | "energy_boost";
+      max_key_distance?: number;
+      include_unknown_key?: boolean;
     } = {},
   ): Promise<DigResponse> {
     return request(`/api/dig/${encodedPath(trackId)}`, { params });

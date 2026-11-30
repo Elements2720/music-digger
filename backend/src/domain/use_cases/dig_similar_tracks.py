@@ -13,7 +13,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from .._validation import normalize_artist_key
+from .._validation import normalize_artist_key, require_bool, require_int
 from ..entities.dj_set import TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.track import Track
@@ -23,7 +23,10 @@ from ..value_objects.audio_features import BPM_MAX, BPM_MIN, CamelotKey
 LOGGER = logging.getLogger(__name__)
 
 _MAX_FILTER_LIMIT = 500
-_HARMONIC_MODES = ("strict", "energy_boost")
+# Harmonic reach of each named mode, as a maximum ``CamelotKey.distance_to``.
+_HARMONIC_MODE_DISTANCE = {"strict": 1, "energy_boost": 2}
+_HARMONIC_MODES = tuple(_HARMONIC_MODE_DISTANCE)
+_MAX_KEY_DISTANCE = 7
 
 
 class DigLookupError(Exception):
@@ -61,23 +64,38 @@ class DigSimilarTracks:
         harmonic: bool = False,
         harmonic_mode: str = "strict",
         max_per_artist: int = 0,
+        max_key_distance: int | None = None,
+        include_unknown_key: bool = False,
     ) -> DigResult:
         """Return the closest tracks to ``track_id``.
 
         ``bpm_tolerance`` narrows the filter to ``reference_bpm ± tolerance``
         (intersected with any explicit bounds). ``harmonic`` expands the
-        Camelot allow-list with the reference key's compatible neighbours
-        (same key, relative major/minor, ±1 on the same side);
-        ``harmonic_mode="energy_boost"`` widens that allow-list further with
-        the moves that lift a set's energy. ``max_per_artist`` keeps at most
-        that many matches per artist (0 = unlimited). One extra neighbour is
-        fetched so removing the reference itself still leaves
+        Camelot allow-list with every key within a maximum
+        :meth:`CamelotKey.distance_to` of the reference key:
+        ``harmonic_mode="strict"`` is distance 1 (same key, relative
+        major/minor, ±1 on the same side) and ``"energy_boost"`` is distance 2
+        (adds ±1 on the other side and ±2 on the same side).
+        ``max_key_distance`` (0–7), when given, replaces the distance implied
+        by ``harmonic_mode``. ``include_unknown_key`` keeps tracks without a
+        key when the harmonic allow-list applies. ``max_per_artist`` keeps at
+        most that many matches per artist (0 = unlimited). One extra neighbour
+        is fetched so removing the reference itself still leaves
         ``filter.limit`` results.
         """
         if harmonic_mode not in _HARMONIC_MODES:
             raise ValueError(
                 f"harmonic_mode must be one of {_HARMONIC_MODES}, got {harmonic_mode!r}"
             )
+        if max_key_distance is None:
+            key_distance = _HARMONIC_MODE_DISTANCE[harmonic_mode]
+        else:
+            key_distance = require_int(max_key_distance, "max_key_distance")
+            if not 0 <= key_distance <= _MAX_KEY_DISTANCE:
+                raise ValueError(
+                    f"max_key_distance must be between 0 and {_MAX_KEY_DISTANCE}"
+                )
+        require_bool(include_unknown_key, "include_unknown_key")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
         reference = await self._track_repository.get_by_id(track_id)
@@ -94,7 +112,8 @@ class DigSimilarTracks:
             base,
             bpm_tolerance=bpm_tolerance,
             harmonic=harmonic,
-            harmonic_mode=harmonic_mode,
+            max_key_distance=key_distance,
+            include_unknown_key=include_unknown_key,
         )
 
         # Over-fetch by one so dropping the reference still fills the limit;
@@ -132,7 +151,8 @@ class DigSimilarTracks:
         *,
         bpm_tolerance: float | None,
         harmonic: bool,
-        harmonic_mode: str = "strict",
+        max_key_distance: int = 1,
+        include_unknown_key: bool = False,
     ) -> SearchFilter:
         bpm_min = search_filter.bpm_min
         bpm_max = search_filter.bpm_max
@@ -152,16 +172,14 @@ class DigSimilarTracks:
             bpm_min, bpm_max = low, high
 
         camelot_keys = search_filter.camelot_keys
+        keep_unknown = search_filter.include_unknown_key
         if harmonic and reference.key is not None:
+            keep_unknown = keep_unknown or include_unknown_key
             compatible = [
                 key
                 for key in _all_camelot_keys()
-                if reference.key.is_harmonic_compatible(key)
+                if reference.key.distance_to(key) <= max_key_distance
             ]
-            if harmonic_mode == "energy_boost":
-                known = set(compatible)
-                extras = _energy_boost_keys(reference.key) - known
-                compatible.extend(sorted(extras, key=lambda key: key.notation))
             camelot_keys = tuple(
                 dict.fromkeys((*search_filter.camelot_keys, *compatible))
             )
@@ -171,6 +189,7 @@ class DigSimilarTracks:
             bpm_min=bpm_min,
             bpm_max=bpm_max,
             camelot_keys=camelot_keys,
+            include_unknown_key=keep_unknown,
         )
 
 
@@ -180,24 +199,6 @@ def _all_camelot_keys() -> Sequence[CamelotKey]:
         for number in range(1, 13)
         for letter in ("A", "B")
     )
-
-
-def _energy_boost_keys(reference_key: CamelotKey) -> set[CamelotKey]:
-    """Keys that lift a set's energy beyond the strict harmonic neighbourhood.
-
-    Adds the ±1 wheel positions on the other side (a fifth away from the
-    relative major/minor) and ±2 on the same side (two fifths, the whole-tone
-    lift) that strict harmonically rejects.
-    """
-    other_letter = "B" if reference_key.letter == "A" else "A"
-    boost: set[CamelotKey] = set()
-    for step in (1, -1):
-        number = (reference_key.number - 1 + step) % 12 + 1
-        boost.add(CamelotKey(f"{number}{other_letter}"))
-    for step in (2, -2):
-        number = (reference_key.number - 1 + step) % 12 + 1
-        boost.add(CamelotKey(f"{number}{reference_key.letter}"))
-    return boost
 
 
 __all__ = [

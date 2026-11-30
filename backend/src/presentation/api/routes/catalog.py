@@ -174,6 +174,17 @@ async def dig(
     bpm_tolerance: float | None = Query(None, ge=0),
     harmonic: bool = Query(False),
     harmonic_mode: Literal["strict", "energy_boost"] = Query("strict"),
+    max_key_distance: int | None = Query(
+        None,
+        ge=0,
+        le=7,
+        description="Camelot key distance kept by the harmonic filter; "
+        "overrides harmonic_mode (strict = 1, energy_boost = 2).",
+    ),
+    include_unknown_key: bool = Query(
+        False,
+        description="Keep tracks without a key when the harmonic filter is on.",
+    ),
     max_per_artist: int = Query(0, ge=0, le=50),
     genre: str | None = Query(None),
     genres: str | None = Query(None),
@@ -202,6 +213,8 @@ async def dig(
             harmonic=harmonic,
             harmonic_mode=harmonic_mode,
             max_per_artist=max_per_artist,
+            max_key_distance=max_key_distance,
+            include_unknown_key=include_unknown_key,
         )
     except TrackNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -126,3 +126,56 @@ def test_incompatible_pairs(left: str, right: str) -> None:
 def test_harmonic_compatibility_rejects_non_keys() -> None:
     with pytest.raises(TypeError, match="other must be a CamelotKey"):
         CamelotKey("8A").is_harmonic_compatible("9A")  # type: ignore[arg-type]
+
+
+# Same table as frontend/tests/camelot.test.ts (key-distance column).
+@pytest.mark.parametrize(
+    ("left", "right", "distance"),
+    [
+        ("8A", "8A", 0),
+        ("8A", "8B", 1),
+        ("8A", "9A", 1),
+        ("8A", "7A", 1),
+        ("8A", "9B", 2),
+        ("8A", "10A", 2),
+        ("8A", "3A", 5),
+        ("8A", "1A", 5),
+        ("8A", "2A", 6),
+        ("8A", "2B", 7),
+        ("12A", "1A", 1),
+        ("1B", "12B", 1),
+    ],
+)
+def test_distance_reference_table(left: str, right: str, distance: int) -> None:
+    assert CamelotKey(left).distance_to(CamelotKey(right)) == distance
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "steps"),
+    [("8A", "8B", 0), ("12A", "1B", 1), ("1A", "7A", 6), ("2B", "9A", 5)],
+)
+def test_wheel_steps_ignore_the_letter_and_wrap(left: str, right: str, steps: int) -> None:
+    assert CamelotKey(left).wheel_steps(CamelotKey(right)) == steps
+
+
+def test_distance_is_symmetric_and_bounded_for_all_pairs() -> None:
+    for left in ALL_KEYS:
+        for right in ALL_KEYS:
+            forward = CamelotKey(left).distance_to(CamelotKey(right))
+            assert forward == CamelotKey(right).distance_to(CamelotKey(left))
+            assert 0 <= forward <= 7
+            assert (forward == 0) == (left == right)
+
+
+def test_distance_one_matches_harmonic_compatibility_for_all_pairs() -> None:
+    for left in ALL_KEYS:
+        for right in ALL_KEYS:
+            a, b = CamelotKey(left), CamelotKey(right)
+            assert (a.distance_to(b) <= 1) == a.is_harmonic_compatible(b), (left, right)
+
+
+def test_distance_rejects_non_keys() -> None:
+    with pytest.raises(TypeError, match="other must be a CamelotKey"):
+        CamelotKey("8A").distance_to("9A")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="other must be a CamelotKey"):
+        CamelotKey("8A").wheel_steps("9A")  # type: ignore[arg-type]

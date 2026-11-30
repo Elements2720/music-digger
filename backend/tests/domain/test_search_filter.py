@@ -190,3 +190,31 @@ def test_search_filter_has_local_and_source_filter() -> None:
     assert not itunes_only.matches(remote_track)
     with pytest.raises(TypeError):
         SearchFilter(has_local="yes")  # type: ignore[arg-type]
+
+
+def test_include_unknown_key_accepts_tracks_without_a_key() -> None:
+    search_filter = SearchFilter(camelot_keys=("8A",), include_unknown_key=True)
+    assert search_filter.matches(make_track(key=None))
+    assert search_filter.matches(make_track(key="8A"))
+    assert not search_filter.matches(make_track(key="2B"))
+
+
+def test_include_unknown_key_defaults_to_false_and_requires_bool() -> None:
+    assert SearchFilter().include_unknown_key is False
+    assert not SearchFilter(camelot_keys=("8A",)).matches(make_track(key=None))
+    with pytest.raises(TypeError, match="include_unknown_key"):
+        SearchFilter(include_unknown_key=1)  # type: ignore[arg-type]
+
+
+def test_include_unknown_key_without_keys_changes_nothing() -> None:
+    search_filter = SearchFilter(include_unknown_key=True)
+    assert search_filter.matches(make_track(key=None))
+    assert search_filter.matches(make_track(key="2B"))
+
+
+def test_include_unknown_key_keeps_the_other_constraints() -> None:
+    search_filter = SearchFilter(
+        camelot_keys=("8A",), include_unknown_key=True, bpm_min=120.0, bpm_max=130.0
+    )
+    assert search_filter.matches(make_track(key=None, bpm=125.0))
+    assert not search_filter.matches(make_track(key=None, bpm=140.0))

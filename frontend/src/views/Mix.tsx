@@ -15,6 +15,7 @@ import {
   PanelHead,
   TrackRow,
 } from "../components/ui";
+import { formatKeyLabel } from "../lib/camelot";
 import { fmtBpm, fmtClock, fmtPercent, normalizePct } from "../lib/format";
 import { useJobsStore } from "../stores/jobsStore";
 import { useSettingsStore } from "../stores/settingsStore";
@@ -22,6 +23,7 @@ import { useSettingsStore } from "../stores/settingsStore";
 type DetailView = "tracklist" | "tracks" | "sets";
 
 function Timeline({ passages }: { passages: PassagePayload[] }) {
+  const keyNotation = useSettingsStore((s) => s.keyNotation);
   const total = Math.max(...passages.map((p) => p.end_seconds), 1);
   return (
     <div className="panel">
@@ -76,7 +78,9 @@ function Timeline({ passages }: { passages: PassagePayload[] }) {
         {passages.slice(0, 24).map((p, i) => (
           <span key={i} className="pill font-num">
             {fmtClock(p.start_seconds)} · {p.bpm == null ? "—" : `${fmtBpm(p.bpm)}`} BPM
-            {p.key ? ` · ${p.key}` : ""}
+            {p.key
+              ? ` · ${formatKeyLabel(p.key, { notation: keyNotation, showRelative: false })}`
+              : ""}
           </span>
         ))}
       </div>

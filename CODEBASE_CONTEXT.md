@@ -43,10 +43,10 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 | `_validation.py` | Strict type/range helpers (`optional_str`, `require_bool`, etc.) |
 | `entities/track.py` | `Track`, `SeedArtist`, `AudioBuffer`, `TrackReference`, `TrackVibe`, `SEED_CATEGORIES` |
 | `entities/dj_set.py` | `DJSet`, `Passage`, `TrackMatch`, `SetMatch` |
-| `entities/search.py` | `SearchFilter` (BPM bounds, Camelot allow-list, harmonic mode, `exclude_heard`, `max_per_artist`, genres) |
+| `entities/search.py` | `SearchFilter` (BPM bounds, Camelot allow-list, `include_unknown_key`, `exclude_heard`, genres, year/source/local filters) |
 | `entities/set_plan.py` | `PlannedSet` |
 | `entities/analytics.py` | Catalog analytics snapshot entities |
-| `value_objects/audio_features.py` | `BPM` (`BPM_MIN`, `BPM_MAX`), `CamelotKey` (`12↔1` + relative/±1 compatibility), `TimeRange`, `EmbeddingVector` |
+| `value_objects/audio_features.py` | `BPM` (`BPM_MIN`, `BPM_MAX`), `CamelotKey` (`wheel_steps`, `distance_to` = wheel steps + 1 for a major/minor change, `is_harmonic_compatible` = distance ≤ 1, `12↔1` wrap-around), `TimeRange`, `EmbeddingVector` |
 | `value_objects/hardware.py` | `HardwareInfo` (`torch_version`, `cuda_available`, `gpu_name`, VRAM/RAM/FFmpeg snapshot) |
 | `interfaces/` | Pure ABCs across `audio_engine.py` (`IAudioDecoder`, `IAudioEmbedder`, `IFeatureExtractor`, `IFingerprinter`), `catalog.py` (`ISeedCrawler`, `ISeedDiscovery`), `downloader.py`, `hardware.py` (`IHardwareProbe`), `llm.py` (`ILLMService`), `local_library.py` (`ILocalLibraryScanner`), `repositories.py` (`ITrackRepository`, `ISeedRepository`, `ISetRepository`, etc.) |
 | `use_cases/` | `IndexCatalog` (`IndexResult`), `DigSimilarTracks`, `VibeSearch`, `AnalyzeDJSet`, `FindSimilarForSet` (`SetDigResult`), `DJSetHelper`, `DownloadTracks`, `ManageCatalog`, `FetchArtistTracks`, `FetchCatalogMetadata`, `BuildSeedList` (`CrawlProgress`), `CrawlITunesSeeds`, `ImportLocalLibrary` (`ImportLocalProgress`, `ImportLocalResult`) |
@@ -105,7 +105,7 @@ Served via `uv run dig serve`. [app.py](file:///g:/AI/Projects/muisc-digger/back
 |---|---|
 | Health & Hardware | `GET /api/health`, `GET /api/hardware` |
 | Jobs & SSE | `POST /api/jobs`, `GET /api/jobs/current`, `POST /api/jobs/cancel`, `GET /api/jobs/stream` |
-| Catalog, Search & Analytics | `GET /api/stats`, `GET /api/tracks/search`, `GET /api/catalog/filter`, `GET /api/tracks/recent`, `GET /api/catalog/genre-presets` (alias `/api/genre-presets`), `GET /api/dig/{track_id}`, `POST /api/vibe-search`, `PATCH /api/tracks/{track_id}/heard`, `POST /api/reset-embeddings`, `GET /api/catalog/analytics`, `GET /api/catalog/genres`, `GET /api/catalog/dashboard/summary`, `GET /api/catalog/dashboard`, `GET /api/catalog/taste-ranking` (`approx=false\|true`) |
+| Catalog, Search & Analytics | `GET /api/stats`, `GET /api/tracks/search`, `GET /api/catalog/filter`, `GET /api/tracks/recent`, `GET /api/catalog/genre-presets` (alias `/api/genre-presets`), `GET /api/dig/{track_id}` (`harmonic`, `harmonic_mode`, `max_key_distance` 0–7, `include_unknown_key`, `bpm_tolerance`, `max_per_artist`, genre/year filters), `POST /api/vibe-search`, `PATCH /api/tracks/{track_id}/heard`, `POST /api/reset-embeddings`, `GET /api/catalog/analytics`, `GET /api/catalog/genres`, `GET /api/catalog/dashboard/summary`, `GET /api/catalog/dashboard`, `GET /api/catalog/taste-ranking` (`approx=false\|true`) |
 | Audio & Download | `GET /api/catalog/tracks/{track_id}/audio` (alias `/api/tracks/{track_id}/audio`, `206` Range), `POST /api/catalog/tracks/{track_id}/download` (alias `/api/tracks/{track_id}/download`) |
 | Artists, Cleanup, Staging, Blacklist, Seeds & Likes | `GET /api/catalog/artists`, `POST /api/catalog/artists/taste-badges`, `GET /api/catalog/artists/{artist_name}/tracks`, `DELETE /api/catalog/tracks/{track_id}`, `POST /api/catalog/artists/bulk-delete` (requires `preview_id`+`preview_digest`), `POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`, `GET /api/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks`, `GET /api/catalog/artists/bulk-cleanup/runs/latest`, `POST /api/catalog/artists/bulk-cleanup/runs/{run_id}/retry`, `GET /api/catalog/staging`, `POST /api/catalog/staging/{approve,dismiss}`, `DELETE /api/catalog/artists/{artist_name}`, `GET\|POST /api/catalog/blacklist`, `DELETE /api/catalog/blacklist/{entry_id}`, `GET /api/catalog/seeds`, `DELETE /api/catalog/seeds/{name:path}`, `POST /api/catalog/seeds/purge`, `POST /api/catalog/seeds/purge-malformed`, `GET /api/catalog/liked-artists`, `POST\|DELETE /api/catalog/liked-artists/{artist_name:path}`, `GET /api/catalog/liked-artists/similar` |
 | DJ Sets | `GET /api/sets`, `GET /api/sets/{set_id}` (`view=tracklist\|tracks\|sets`) |
@@ -136,9 +136,9 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 - **Shell & Components (`src/components/`)**:
   - `Shell.tsx`, `MobileChrome.tsx`, `PlayerDock.tsx`, `SetCrateDrawer.tsx`, `DigSeedPanel.tsx`, `SeedCard.tsx`, `ArtistCleanupPanel.tsx`, `ErrorBoundary.tsx`, `ui.tsx`; keyboard shortcuts `Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`
 - **Zustand Stores (`src/stores/`)**:
-  - `playerStore.ts`, `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`)
+  - `playerStore.ts`, `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`; key settings `keyNotation`, `showRelativeKey`, `defaultDigSort`, `maxKeyDistance` 0–4, `keyMatchMode`, `includeUnknownKeys`; `migrateSettings` for `persist` version 2)
 - **Utilities & Helpers**:
-  - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts`, `src/views/{artistPagination,pipelineParams,pilotImportState}.ts`
+  - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts` (`camelot.ts`: key colours, `formatKeyLabel`/`musicalKeyName`, `keyDistance`/`pitchDistance`, `sortMatches`), `src/views/{artistPagination,pipelineParams,pilotImportState}.ts`
 
 ---
 

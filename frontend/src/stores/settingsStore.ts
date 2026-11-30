@@ -1,16 +1,27 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { DigSort, KeyNotation } from "../lib/camelot";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DEFAULT_DIG_SORT,
+  DEFAULT_KEY_MATCH_MODE,
+  DEFAULT_KEY_NOTATION,
+  DEFAULT_MAX_KEY_DISTANCE,
+  DIG_SORTS,
+  KEY_MATCH_MODES,
+  KEY_NOTATIONS,
+  SETTINGS_STORE_VERSION,
+  isMaxKeyDistance,
+  legacyHarmonicModeToDistance,
+  migrateSettings,
   sanitizeArtistsPerPage,
 } from "./settingsHelpers";
-import type { ArtistsPerPage } from "./settingsHelpers";
+import type { ArtistsPerPage, KeyMatchMode, MaxKeyDistance } from "./settingsHelpers";
 
 export { ARTISTS_PER_PAGE_OPTIONS, DEFAULT_ARTISTS_PER_PAGE, sanitizeArtistsPerPage };
 export type { ArtistsPerPage };
 
-export type HarmonicMode = "strict" | "energy_boost";
 export type TasteMode = "local" | "liked" | "both";
 export type AccentTheme = "crimson" | "violet" | "amber" | "teal";
 export type RowDensity = "compact" | "cozy" | "roomy";
@@ -44,7 +55,12 @@ export interface SettingsState {
 
   defaultBpmTolerance: number;
   defaultHarmonic: boolean;
-  harmonicMode: HarmonicMode;
+  maxKeyDistance: MaxKeyDistance;
+  keyMatchMode: KeyMatchMode;
+  includeUnknownKeys: boolean;
+  keyNotation: KeyNotation;
+  showRelativeKey: boolean;
+  defaultDigSort: DigSort;
 
   autoSkipIntro: boolean;
   introJumpPercent: number;
@@ -74,6 +90,19 @@ export interface SettingsState {
   exportJson: () => string;
   importJson: (raw: string) => void;
 }
+
+type SettingsActions =
+  | "update"
+  | "addProfile"
+  | "updateProfile"
+  | "deleteProfile"
+  | "setActiveProfile"
+  | "resetToDefaults"
+  | "exportJson"
+  | "importJson";
+
+/** What `persist` writes to localStorage: every setting, no actions. */
+type PersistedSettings = Omit<SettingsState, SettingsActions>;
 
 export const PROFILE_LIMITS = [20, 30, 50] as const;
 
@@ -120,7 +149,12 @@ const DEFAULTS = {
   excludeLocal: false,
   defaultBpmTolerance: 6,
   defaultHarmonic: true,
-  harmonicMode: "strict" as const,
+  maxKeyDistance: DEFAULT_MAX_KEY_DISTANCE,
+  keyMatchMode: DEFAULT_KEY_MATCH_MODE,
+  includeUnknownKeys: false,
+  keyNotation: DEFAULT_KEY_NOTATION,
+  showRelativeKey: false,
+  defaultDigSort: DEFAULT_DIG_SORT,
   autoSkipIntro: false,
   introJumpPercent: 8,
   autoMarkHeard: false,
@@ -150,6 +184,8 @@ const BOOLEAN_KEYS = [
   "hideHeard",
   "excludeLocal",
   "defaultHarmonic",
+  "includeUnknownKeys",
+  "showRelativeKey",
   "autoSkipIntro",
   "autoMarkHeard",
   "autoplayNext",
@@ -161,7 +197,9 @@ const BOOLEAN_KEYS = [
 const ENUM_KEYS: Record<string, readonly string[]> = {
   accentTheme: ["crimson", "violet", "amber", "teal"],
   rowDensity: ["compact", "cozy", "roomy"],
-  harmonicMode: ["strict", "energy_boost"],
+  keyMatchMode: KEY_MATCH_MODES,
+  keyNotation: KEY_NOTATIONS,
+  defaultDigSort: DIG_SORTS,
   m3u8PathMode: ["file-url", "relative"],
   postDownloadAction: ["nothing", "play", "crate"],
 };
@@ -237,7 +275,12 @@ export const useSettingsStore = create<SettingsState>()(
           excludeLocal: s.excludeLocal,
           defaultBpmTolerance: s.defaultBpmTolerance,
           defaultHarmonic: s.defaultHarmonic,
-          harmonicMode: s.harmonicMode,
+          maxKeyDistance: s.maxKeyDistance,
+          keyMatchMode: s.keyMatchMode,
+          includeUnknownKeys: s.includeUnknownKeys,
+          keyNotation: s.keyNotation,
+          showRelativeKey: s.showRelativeKey,
+          defaultDigSort: s.defaultDigSort,
           autoSkipIntro: s.autoSkipIntro,
           introJumpPercent: s.introJumpPercent,
           autoMarkHeard: s.autoMarkHeard,
@@ -298,6 +341,14 @@ export const useSettingsStore = create<SettingsState>()(
         ) {
           next.maxPerArtist = maxPerArtist as SettingsState["maxPerArtist"];
         }
+        const importedKeyDistance = incoming.maxKeyDistance;
+        if (isMaxKeyDistance(importedKeyDistance)) {
+          next.maxKeyDistance = importedKeyDistance;
+        } else {
+          // Exports written before maxKeyDistance carried harmonicMode instead.
+          const legacy = legacyHarmonicModeToDistance(incoming.harmonicMode);
+          if (legacy !== null) next.maxKeyDistance = legacy;
+        }
         if (typeof incoming.m3u8PathPrefix === "string") {
           next.m3u8PathPrefix = incoming.m3u8PathPrefix.slice(0, 80);
         }
@@ -322,8 +373,10 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: "digdeeper.settings.v1",
-      version: 1,
-      partialize: (state) => {
+      version: SETTINGS_STORE_VERSION,
+      migrate: (persisted, version) =>
+        migrateSettings(persisted, version) as PersistedSettings,
+      partialize: (state): PersistedSettings => {
         const {
           update,
           addProfile,

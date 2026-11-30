@@ -10,7 +10,7 @@ import { useSettingsStore } from "../stores/settingsStore";
 import { api } from "../api/client";
 import type { TasteRankedMatch, Track } from "../types/apiTypes";
 import { fmtBpm, hueOf, initials } from "../lib/format";
-import { camelotColor } from "../lib/camelot";
+import { camelotColor, formatKeyLabel, keyTooltip } from "../lib/camelot";
 
 /** Trap focus inside a dialog/drawer while open, handle Escape, and restore prior focus on close. */
 export function useModalFocusTrap(
@@ -173,6 +173,8 @@ export function KeyPill({
   k: string | null | undefined;
   className?: string;
 }) {
+  const notation = useSettingsStore((s) => s.keyNotation);
+  const showRelative = useSettingsStore((s) => s.showRelativeKey);
   const tone = camelotColor(k);
   if (!k) {
     return <span className={`pill font-num text-ink-faint ${className}`}>—</span>;
@@ -180,11 +182,11 @@ export function KeyPill({
   if (!tone) return <span className={`pill pill-key font-num ${className}`}>{k}</span>;
   return (
     <span
-      className={`pill font-num ${className}`}
+      className={`pill font-num whitespace-nowrap ${className}`}
       style={{ color: tone.color, borderColor: tone.border, background: tone.bg }}
-      title={`Camelot ${tone.key}`}
+      title={keyTooltip(k) ?? undefined}
     >
-      {tone.key}
+      {formatKeyLabel(k, { notation, showRelative })}
     </span>
   );
 }
