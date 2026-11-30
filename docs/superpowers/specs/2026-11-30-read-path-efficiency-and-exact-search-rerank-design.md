@@ -124,8 +124,9 @@ File: `backend/src/data/datasources/local/lancedb_client.py`
 
 ---
 
-## 7. Open Items for Approval
+## 7. Owner Decisions & Open Items
 
-1. **Gate 2 hygiene items** in `docs/README.md` are still open (missing `ruff` dev dependency and lint errors; unarchived Phase 1/2 benchmark steps). `AGENTS.md` asks for these to be closed or explicitly deferred before new work. This spec needs the owner's explicit deferral.
-2. **Over-fetch constants** (`3×`, minimum 50 extra, cap 3,000) are a starting point chosen without measurement.
-3. **Order relative to the downloader plan:** independent, but both touch `routes/catalog.py`.
+1. **Gate 2 hygiene items — deferred by the owner on 2026-11-30 for this plan.** The two open items in `docs/README.md` (missing `ruff` dev dependency and existing lint errors; unarchived Phase 1/2 live-DB and hardware benchmark steps) stay open in the tracker and are not addressed here. This plan adds no dependency and does not fix lint findings.
+2. **Over-fetch constants — accepted by the owner on 2026-11-30** as the starting point (`3×`, minimum 50 extra, cap 3,000). Task 4 measures them.
+3. **Open: where the plan is executed.** The machine this spec was written on cannot run the backend tests and cannot push. Execution needs a checkout where `uv run pytest` works.
+4. **Order relative to the downloader plan:** independent, but both touch `routes/catalog.py`.
