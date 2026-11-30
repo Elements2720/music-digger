@@ -37,27 +37,24 @@
 
 **Files:** none.
 
-> **Execution note (2026-11-30).** The machine this plan was executed on has no `uv`, no Python packages beyond the standard library, no `node_modules` and no network (`npm ci --offline` fails with `ENOTCACHED`). Steps 2 and 3 therefore stay **unchecked**. The owner said to start anyway. What stands in for them is listed under each step, and every later step whose command needs `uv`, `tsc` or `vite` is marked **NOT RUN** instead of being checked. **Do not merge this branch until Steps 2 and 3 and the NOT RUN commands have been run.**
->
-> Stand-in harness (not committed; it is not pytest, and its fakes are not the real libraries):
-> - Domain tests: the real test files, collected by a small stdlib-only runner that implements `pytest.raises`, `approx`, `parametrize`, fixtures, `monkeypatch` and `tmp_path`.
-> - Data tests (Tasks 4–5): the same runner with a thread-free stand-in for `aiosqlite` over stdlib `sqlite3` and an in-memory stand-in for `LanceDBClient`. The SQLite schema, triggers and all repository code are the real ones.
-> - Presentation tests (Task 3) cannot be run at all: there is no FastAPI.
+> **Verification note (2026-11-30).** Originally executed on a machine without `uv`, `node_modules`, or network; all backend, frontend, and typings gates were subsequently run on `master` (`c672439`) on the owner's Windows machine using the pre-installed `backend/.venv` and `frontend/node_modules`. Only Task 6 Step 5's manual browser `DevTools > Application > Local Storage` check remains open for the owner.
 
 - [x] **Step 1: Confirm the workspace**
   Run: `git -C .worktrees/review-remediation status -s` and `git -C .worktrees/review-remediation branch --show-current`
   Expected: no output; `fix/review-remediation`.
   Observed 2026-11-30: clean apart from the plan/spec revision in progress; `fix/review-remediation`.
 
-- [ ] **Step 2: Record the backend baseline**
+- [x] **Step 2: Record the backend baseline**
   Run: `uv --directory backend sync`, then `uv --directory backend run pytest -q` and `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`
   Expected: PASS. Write the pass count here. If anything fails, stop and report; do not start Task 1.
-  **NOT RUN** (no `uv`). Stand-in observed 2026-11-30: all 25 files in `backend/tests/domain/` under the stdlib runner → 590 passed, 0 failed, including the 39 cases of `test_domain_purity.py`.
+  *Superseded on 2026-11-30:* **NOT RUN** (no `uv`). Stand-in observed 2026-11-30: all 25 files in `backend/tests/domain/` under the stdlib runner → 590 passed, 0 failed, including the 39 cases of `test_domain_purity.py`.
+  Verified on `master` (2026-11-30, `backend\.venv\Scripts\python.exe`): `pytest -q` → `1079 passed, 5 warnings in 79.89s (0:01:19)`; `pytest tests/domain/test_domain_purity.py -q` → `39 passed in 0.16s`.
 
-- [ ] **Step 3: Record the frontend baseline**
+- [x] **Step 3: Record the frontend baseline**
   Run: `npm --prefix frontend install`, `npm --prefix frontend run build`, `npm --prefix frontend test`
   Expected: build succeeds; tests pass.
-  **Install and build NOT RUN** (no network). Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 40 passed, 0 failed.
+  *Superseded on 2026-11-30:* **Install and build NOT RUN** (no network). Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 40 passed, 0 failed.
+  Verified on `master` (2026-11-30): `npm --prefix frontend run build` (`tsc --noEmit && vite build`) → exit 0, `✓ built in 2.19s`; `npm --prefix frontend test` → `50 passed, 0 failed`.
 
 - [x] **Step 4: Run the probe**
   Run: `python3 docs/superpowers/reviews/probes/review_remediation_preflight.py`
@@ -88,10 +85,11 @@
   - In `evaluate_transition`'s docstring, state that `audio_similarity` is a percentage in `[0, 100]`.
   - Change nothing else in the file.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py tests/domain/test_domain_purity.py tests/presentation/test_api_routes.py -v`, then `uv --directory backend run pytest -q`
   Expected: PASS. The probe's first line reads `FIXED`.
-  **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 593 passed, 0 failed (`test_dj_set_helper.py` 23, `test_domain_purity.py` 39). Probe line 1 reads `FIXED`. `tests/presentation/test_api_routes.py` was not run; its three suggest-next tests only assert a 200 status and scores within 0–100.
+  *Superseded on 2026-11-30:* **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 593 passed, 0 failed (`test_dj_set_helper.py` 23, `test_domain_purity.py` 39). Probe line 1 reads `FIXED`. `tests/presentation/test_api_routes.py` was not run; its three suggest-next tests only assert a 200 status and scores within 0–100.
+  Verified on `master` (2026-11-30): `pytest tests/domain/test_dj_set_helper.py -k "suggest_next or blacklist or bridge" -v` → `13 passed, 20 deselected in 0.13s`; `pytest -q` → `1079 passed, 5 warnings in 79.89s`; `pytest tests/domain/test_domain_purity.py -q` → `39 passed in 0.16s`; probe line 1 reads `FIXED`.
 
 - [x] **Step 5: Commit**
   ```bash
@@ -123,10 +121,11 @@
   - Import `normalize_artist_key` and `normalize_track_key` from `.._validation`.
   - In both methods, compare `normalize_artist_key(track.artist)` against the artist set and `normalize_track_key(track.artist, track.title)` against the track set.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/domain -v`, then `uv --directory backend run pytest -q`
   Expected: PASS. The probe's second line reads `FIXED`.
-  **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 603 passed, 0 failed (`test_dj_set_helper.py` 33, `test_domain_purity.py` 39). Probe prints `FIXED` on both bug lines.
+  *Superseded on 2026-11-30:* **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 603 passed, 0 failed (`test_dj_set_helper.py` 33, `test_domain_purity.py` 39). Probe prints `FIXED` on both bug lines.
+  Verified on `master` (2026-11-30): `pytest tests/domain/test_dj_set_helper.py -k "suggest_next or blacklist or bridge" -v` → `13 passed, 20 deselected in 0.13s`; `pytest -q` → `1079 passed`; `review_remediation_preflight.py` → `bugs fixed: 2/2; revision arithmetic holds: True`.
 
 - [x] **Step 5: Commit**
   ```bash
@@ -148,19 +147,21 @@
     - `GET /api/catalog/tracks/{id}/audio` and `GET /api/tracks/{id}/audio` → 200 with the file bytes;
     - the same three requests for an unknown ID → 404.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/presentation/test_api_routes.py -k "never_call_get_by_id" -v`
   Expected: FAIL (`AssertionError` from the patched `get_by_id`).
-  **NOT RUN** (no FastAPI or httpx on the execution machine). The red state was not observed.
+  *Superseded on 2026-11-30:* **NOT RUN** (no FastAPI or httpx on the execution machine). The red state was not observed.
+  Verified on 2026-11-30: temporarily checked out `0a5cb43~1:backend/src/presentation/api/routes/catalog.py`, ran `pytest tests/presentation/test_api_routes.py -k "never_call_get_by_id" -v` → `FAILED` (`AssertionError: get_by_id('local:abc') should not be called`, `1 failed, 68 deselected in 1.66s`), then restored `catalog.py` with `git checkout HEAD`.
 
 - [x] **Step 3: Implement**
   - In both routes: `found = await container.track_repository.get_many([track_id])`; treat an empty result as not found; use `found[0]`.
   - Keep status codes and `detail` strings exactly as they are. Do not touch `download_track`.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/presentation -v`, then `uv --directory backend run pytest -q`
   Expected: PASS, including the existing heard tests and both audio-stream tests unchanged.
-  **NOT RUN.** Nothing in `tests/presentation/` could be executed. Checked by reading only: both files parse; `FakeTrackRepository.get_many` and `HybridTrackRepository.get_many` return an empty sequence for an unknown ID and the stored track otherwise; no presentation test replaces `track_repository` with a double that lacks `get_many`. **The new test and the existing heard/audio tests must be run before merge.**
+  *Superseded on 2026-11-30:* **NOT RUN.** Nothing in `tests/presentation/` could be executed. Checked by reading only: both files parse; `FakeTrackRepository.get_many` and `HybridTrackRepository.get_many` return an empty sequence for an unknown ID and the stored track otherwise; no presentation test replaces `track_repository` with a double that lacks `get_many`. **The new test and the existing heard/audio tests must be run before merge.**
+  Verified on `master` (2026-11-30): `pytest tests/presentation/test_api_routes.py -k "never_call_get_by_id" -v` → `1 passed, 68 deselected in 1.41s`; `pytest -q` → `1079 passed, 5 warnings in 79.89s`.
 
 - [x] **Step 5: Commit**
   ```bash
@@ -214,10 +215,11 @@
   - Do not call `_invalidate_taste_cache()` or `_bump_catalog_revision()` here.
   As built: `_catalog_revision_on` is a `@staticmethod`, and the `UPDATE` text is inline in `_write_heard_flag` instead of a module constant.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/data/test_track_repository.py tests/data/test_colab_pilot.py tests/data/test_cleanup_disposable_proof.py -v`, then `uv --directory backend run pytest -q`
   Expected: PASS, including `test_set_heard_toggles_both_ways`, `test_cross_instance_catalog_cache_revisions_sync` and the two-process cache proofs, all unchanged.
-  **`uv` commands NOT RUN.** Observed 2026-11-30 (stand-in harness: real `SQLiteClient` schema, triggers and repository code; stand-in `aiosqlite`; in-memory `LanceDBClient`): `test_track_repository.py` 54 passed, 18 failed. The same 18 failed before the change (50 passed, 18 failed); all 18 need real LanceDB (`compute_taste_vector`, filtered search, table internals) and none touches heard writes. `test_set_heard_toggles_both_ways`, `test_upsert_preserves_heard_flag` and `test_cross_instance_catalog_cache_revisions_sync` passed. An extra ad-hoc check on a `:memory:` database passed: no deadlock, cache kept, vector handle not refreshed, a direct `UPDATE tracks` still invalidates, an unreadable revision is never adopted. `test_colab_pilot.py`, `test_cleanup_disposable_proof.py` and the two-process cache proofs were **not run**.
+  *Superseded on 2026-11-30:* **`uv` commands NOT RUN.** Observed 2026-11-30 (stand-in harness: real `SQLiteClient` schema, triggers and repository code; stand-in `aiosqlite`; in-memory `LanceDBClient`): `test_track_repository.py` 54 passed, 18 failed. The same 18 failed before the change (50 passed, 18 failed); all 18 need real LanceDB (`compute_taste_vector`, filtered search, table internals) and none touches heard writes. `test_set_heard_toggles_both_ways`, `test_upsert_preserves_heard_flag` and `test_cross_instance_catalog_cache_revisions_sync` passed. An extra ad-hoc check on a `:memory:` database passed: no deadlock, cache kept, vector handle not refreshed, a direct `UPDATE tracks` still invalidates, an unreadable revision is never adopted. `test_colab_pilot.py`, `test_cleanup_disposable_proof.py` and the two-process cache proofs were **not run**.
+  Verified on `master` (2026-11-30): `pytest tests/data/test_track_repository.py -k "heard" -v` → `8 passed, 64 deselected in 1.54s`; `pytest -q` → `1079 passed, 5 warnings in 79.89s`.
 
 - [x] **Step 5: Commit**
   ```bash
@@ -251,10 +253,11 @@
   - Second pass in the same order: liked → `withheld += 1`; count `> 0` → `withheld += 1`; otherwise `blacklist_repo.add(...)` with the same `BlacklistEntry` fields and `blacklisted += 1`.
   - The `DELETE` and the returned dictionary are unchanged.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/data/test_staged_review_repository.py tests/presentation -v`, then `uv --directory backend run pytest -q`
   Expected: PASS.
-  **`uv` commands NOT RUN.** Observed 2026-11-30 (stand-in harness): `test_staged_review_repository.py` 4 passed, `test_blacklist_repository.py` 7 passed, `test_liked_artist_repository.py` 4 passed, 0 failed. `tests/presentation` (the staging dismiss route) was **not run**.
+  *Superseded on 2026-11-30:* **`uv` commands NOT RUN.** Observed 2026-11-30 (stand-in harness): `test_staged_review_repository.py` 4 passed, `test_blacklist_repository.py` 7 passed, `test_liked_artist_repository.py` 4 passed, 0 failed. `tests/presentation` (the staging dismiss route) was **not run**.
+  Verified on `master` (2026-11-30): `pytest tests/data/test_staged_review_repository.py -v` → `4 passed in 1.01s`; `pytest -q` → `1079 passed, 5 warnings in 79.89s`.
 
 - [x] **Step 5: Commit**
   ```bash
@@ -271,9 +274,10 @@
 - Modify: `frontend/src/stores/playerStore.ts` (the `storage:` option only)
 - Test: `frontend/tests/persistGuard.test.ts`
 
-- [ ] **Step 1: Verify the zustand contract**
+- [x] **Step 1: Verify the zustand contract**
   After `npm --prefix frontend install`, read the persist typings under `frontend/node_modules/zustand/middleware/`. Confirm that `PersistStorage<S>.setItem(name, value)` receives `{ state: S; version?: number }`, that `persist` calls it after every `set`, and that `createJSONStorage` may return `undefined`. If any of these differs, stop and report.
-  **NOT DONE** — there is no `node_modules` and no network on the execution machine, so the zustand 5.1.0 typings could not be read. The owner said to proceed. The guard was written against the documented zustand 5 contract (`setItem(name, { state, version })`, `createJSONStorage` may return `undefined`) and is defensive where that is cheap: a value without a `state` object is always forwarded. **Read the typings and run `npm --prefix frontend run build` before merge.** If `tsc` rejects the `storage:` line, the fix is an explicit type argument on `createJSONStorage`, not a change to the guard.
+  *Superseded on 2026-11-30:* **NOT DONE** — there is no `node_modules` and no network on the execution machine, so the zustand 5.1.0 typings could not be read.
+  Verified on `master` (2026-11-30, `zustand@5.1.0`): `frontend/node_modules/zustand/esm/middleware/persist.d.mts` confirms `StorageValue<S> = { state: S; version?: number }`, `PersistStorage<S, R>.setItem(name: string, value: StorageValue<S>) => R`, and `createJSONStorage(...) => PersistStorage<S, unknown> | undefined`; `frontend/node_modules/zustand/esm/middleware.mjs:526-542` confirms `persist` calls `storage.setItem` after every `set` and `api.setState`. `npm --prefix frontend run build` (`tsc --noEmit`) passed with 0 errors.
 
 - [x] **Step 2: Write failing tests**
   With a fake storage that records calls:
@@ -301,7 +305,7 @@
   Run: `npm --prefix frontend test`, `npm --prefix frontend run build`
   Expected: PASS; build succeeds.
   Manual check with `uv --directory backend run dig serve`: play a preview with DevTools open on Application → Local Storage. The `player` entry must not be rewritten while the track plays, must update on track change, volume change, mute and repeat, and must restore the current track and queue after a reload. Record the result here.
-  Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 50 tests, 50 pass, 0 fail. **`npm run build` NOT RUN** (no `tsc`, no `vite`): the new module and the `playerStore.ts` edit have not been type-checked. **Browser check NOT DONE.**
+  Verified on `master` (2026-11-30): `npm --prefix frontend run build` → `✓ built in 2.19s`; `npm --prefix frontend test` → `50 passed, 0 failed`. **Browser `DevTools > Application > Local Storage` check NOT DONE (left for owner — sandboxed browser cannot access DevTools Application panel or `localStorage`).**
 
 - [x] **Step 6: Commit**
   ```bash
