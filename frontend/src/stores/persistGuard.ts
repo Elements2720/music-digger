@@ -50,8 +50,8 @@ export function skipUnchangedWrites(
   if (storage === undefined) return undefined;
   const lastWritten = new Map<string, PersistedValue>();
   return {
-    getItem: (name) => storage.getItem(name),
-    setItem: (name, value: unknown) => {
+    getItem: (name: string) => storage.getItem(name),
+    setItem: (name: string, value: unknown) => {
       if (!isPersistedValue(value)) {
         lastWritten.delete(name);
         return storage.setItem(name, value);
@@ -63,7 +63,7 @@ export function skipUnchangedWrites(
       lastWritten.set(name, { state: { ...value.state }, version: value.version });
       return result;
     },
-    removeItem: (name) => {
+    removeItem: (name: string) => {
       lastWritten.delete(name);
       return storage.removeItem(name);
     },
