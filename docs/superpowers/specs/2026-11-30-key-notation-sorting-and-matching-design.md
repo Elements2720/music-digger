@@ -1,6 +1,6 @@
 # Design Spec — Key Notation, Key Sorting & Key Matching Settings
 
-**Status:** Draft for approval
+**Status:** Approved by the owner on 2026-11-30, except section 4.5 (Set Builder diagonal moves), which is on hold pending the owner's answer
 **Date:** 2026-11-30
 **Baseline commit:** `9381d0a` (`master`, clean working tree). Frontend pure tests pass on the design machine (`node --experimental-strip-types --test tests/*.test.ts` → 12 passed). The backend suite, `tsc` and `vite build` were **not** run: the design machine has no `uv`, no `backend/.venv` and no `frontend/node_modules`.
 **Scope:** (A) show keys as musical names (`A min`, `C maj`) with an option to add the relative key, (B) sort Dig results by circle-of-fifths similarity or chromatic pitch distance, (C) three key-matching settings (max key distance, unknown keys, filter vs. rank only), (D) make the Set Builder score the diagonal moves that Dig already allows.
@@ -221,10 +221,8 @@ Decided by the owner on 2026-11-30:
 2. Relative major/minor count as pitch distance 0.
 3. Matching settings: max key distance, unknown-key handling, filter vs. rank only.
 
-Defaults chosen in this spec, to confirm or change at approval:
-
-4. **Where the plan is executed.** Backend tests and the frontend build cannot run on the design machine. Either run on the owner's machine, or approve creating `backend/.venv` and `frontend/node_modules` inside the project directory (large download: CUDA PyTorch wheels).
-5. **Note spelling:** flats except `F#` (`Ab min`, `Db maj`, `F# min`), ASCII `b`/`#`.
-6. **Max key distance always uses circle-of-fifths distance**, also when the list is sorted by pitch distance. Pitch-distance sorting is therefore most useful with `HARMONIC` off or in rank mode.
-7. **Builder diagonal score 78** (section 4.5). Task 7 can be dropped without affecting the rest.
+4. **Where the plan is executed — decided 2026-11-30.** The owner approved installing the environments inside the project directory. That was attempted and failed: the design machine has no network access (PyPI, npm and GitHub unreachable) and no `pip`/`uv`. Per the owner's fallback, the code is written and committed on branch `feat/key-notation-sorting-matching` in a git worktree; the owner's agent pulls the branch, runs the backend suite, `tsc`/`vite build` and the browser checks on the owner's machine, then merges to `master`. Only the node logic tests and stdlib-only checks of the domain code were run on the design machine.
+5. **Note spelling — accepted 2026-11-30:** flats except `F#` (`Ab min`, `Db maj`, `F# min`), ASCII `b`/`#`.
+6. **Max key distance always uses circle-of-fifths distance — accepted 2026-11-30**, also when the list is sorted by pitch distance. Pitch-distance sorting is therefore most useful with `HARMONIC` off or in rank mode.
+7. **Open: Builder diagonal score 78** (section 4.5). The owner asked what this is; Task 7 is not implemented until the owner answers. It can be dropped without affecting the rest.
 8. **Hygiene tracker items** in `docs/README.md` (missing `ruff` dev dependency and lint errors; unarchived benchmark steps) stay open and are not addressed here, as in the previous plan.
