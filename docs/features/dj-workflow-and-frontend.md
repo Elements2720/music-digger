@@ -40,6 +40,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - Embeds text prompts (e.g., `"dark hypnotic peak-time techno"`) via `IAudioEmbedder.embed_text` (`asyncio.to_thread`) into the shared 512-dim CLAP space and searches LanceDB using absolute `SearchFilter` bounds.
 - **Heard State (`PATCH /api/tracks/{track_id}/heard`, `dig mark-heard`)**:
   - Tracks marked heard update SQLite (`is_heard`) and optimistic Zustand state (`useLikesStore`).
+  - Read endpoints (`search_tracks`, `filter_catalog`, `recent_tracks`, `dig`, `vibe_search`, `get_artist_tracks`, `set_detail`, `suggest_next_track`, `find_bridge_tracks`, `get_planned_set`) look up heard flags only for the track IDs on the current page via `get_heard_ids_for(ids)`.
 
 ## 3. Multi-Probe DJ Set Analysis & Matching
 
@@ -63,6 +64,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - `POST /api/set-helper/auto-sequence` — optimizes tracklist ordering via 2-opt search
 - **Saved Planned Sets & M3U8 Export**:
   - CRUD via `GET|POST /api/set-helper/sets` and `GET|PUT|DELETE /api/set-helper/sets/{set_id}` (`SQLitePlannedSetRepository`).
+  - `DJSetHelper.auto_sequence`, `evaluate_sequence`, `export_m3u8`, and `GET /api/set-helper/sets/{set_id}` load track metadata in one SQLite-only batch via `get_many(track_ids)` instead of per-track `get_by_id` vector reads.
   - Export via `GET /api/set-helper/sets/{set_id}/export.m3u8` or client-side `.m3u8` export in `SetCrateDrawer` (honoring `m3u8PathMode`, `m3u8PathPrefix`, and `m3u8IncludeMetadata` settings).
 
 ## 5. Track Downloader & Range Audio Streaming

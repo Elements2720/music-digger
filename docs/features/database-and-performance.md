@@ -41,6 +41,12 @@ Covers Phase 1 storage and responsiveness optimizations ([spec](file:///g:/AI/Pr
   - Triggered cleanly at FastAPI startup (`app.py` runs `ensure_vector_index(wait=False)`) and after `IndexCatalog` / `ImportLocalLibrary` finishes.
   - FastAPI shutdown and `LanceDBClient.close()` await/drain pending background maintenance tasks cleanly so DB handles never close mid-compaction.
 - **Never full-RAM scan**: Vector similarity queries execute directly via LanceDB's disk-backed ANN/search paths.
+- **Direct Arrow → NumPy Vector Scans (`_vector_column_to_numpy`)**:
+  - `_scan_similarity_sync`, `_score_track_ids_sync`, `_compute_taste_vector_sync`, and `_get_vectors_sync` convert Arrow fixed-size-list `vector` columns directly into `float32` NumPy matrices (handling nulls, non-zero slice offsets, and chunked arrays) instead of calling `.to_pylist()`.
+  - Synthetic 50,000 × 512 `float16` taste scan median dropped from `7597.20 ms` to `180.06 ms` (3 runs).
+- **Exact Cosine Re-Rank in `LanceDBClient.search()`**:
+  - Over-fetches `min(max(limit * RERANK_OVERFETCH, limit + RERANK_MIN_EXTRA), RERANK_MAX_CANDIDATES)` candidates (`RERANK_OVERFETCH = 3`, `RERANK_MIN_EXTRA = 50`, `RERANK_MAX_CANDIDATES = 3000`), reads `id` and `vector` via `.select(["id", "vector"]).to_arrow()`, and re-ranks with exact `float32` cosine similarity (`_rerank_candidates`).
+  - On the 16,182-row real catalog (20 queries, `limit=50`), mean recall@50 improved from `0.7290` to `0.9340` at `19.21 ms` median latency (was `19.88 ms`).
 
 ## 3. Repository TTL Caching & Epoch Race Guard
 

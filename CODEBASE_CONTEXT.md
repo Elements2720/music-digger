@@ -63,6 +63,8 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 - **`LanceDBClient`** ([lancedb_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/lancedb_client.py)):
   - Disk-backed `float16` 512-dim tables: `track_vectors` and `set_vectors`.
   - `auto_index_on_upsert=False` defers IVF-PQ rebuilds/`optimize()` to `schedule_index_maintenance()` / `ensure_index_up_to_date()`, drained cleanly in `close()`.
+  - Vector scans (`_scan_similarity_sync`, `_score_track_ids_sync`, `_compute_taste_vector_sync`, `_get_vectors_sync`) convert Arrow fixed-size-list `vector` columns directly to `float32` NumPy via `_vector_column_to_numpy` without `.to_pylist()`.
+  - `search()` over-fetches `min(max(limit * RERANK_OVERFETCH, limit + RERANK_MIN_EXTRA), RERANK_MAX_CANDIDATES)` candidates (`RERANK_OVERFETCH = 3`, `RERANK_MIN_EXTRA = 50`, `RERANK_MAX_CANDIDATES = 3000`), reads `id` and `vector` as Arrow (`select(["id", "vector"])`), and re-ranks with exact `float32` cosine similarity (`_rerank_candidates`).
 - **`LocalLibraryScanner`** ([local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)): Scans local audio directories for `ImportLocalLibrary`.
 
 ### Repositories & Mappers (`repositories/`, `mappers/`)
