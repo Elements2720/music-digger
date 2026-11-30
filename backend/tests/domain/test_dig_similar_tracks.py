@@ -426,3 +426,83 @@ async def test_negative_max_per_artist_is_rejected() -> None:
 
     with pytest.raises(ValueError):
         await use_case.execute("ref", SearchFilter(), max_per_artist=-1)
+
+
+_STRICT_8A = {"7A", "8A", "9A", "8B"}
+_BOOST_8A = _STRICT_8A | {"6A", "10A", "7B", "9B"}
+
+
+@pytest.mark.parametrize(
+    ("max_key_distance", "expected"),
+    [
+        (0, {"8A"}),
+        (1, _STRICT_8A),
+        (2, _BOOST_8A),
+        (3, _BOOST_8A | {"5A", "11A", "6B", "10B"}),
+        (7, {f"{number}{letter}" for number in range(1, 13) for letter in "AB"}),
+    ],
+)
+async def test_max_key_distance_builds_the_allow_list(
+    max_key_distance: int, expected: set[str]
+) -> None:
+    repository = FakeTrackRepository([make_track("ref", key="8A")])
+    use_case = DigSimilarTracks(track_repository=repository)
+
+    await use_case.execute(
+        "ref",
+        SearchFilter(limit=10),
+        harmonic=True,
+        max_key_distance=max_key_distance,
+    )
+
+    _, used_filter = repository.similar_calls[-1]
+    assert {key.notation for key in used_filter.camelot_keys} == expected
+
+
+async def test_max_key_distance_overrides_harmonic_mode() -> None:
+    repository = FakeTrackRepository([make_track("ref", key="8A")])
+    use_case = DigSimilarTracks(track_repository=repository)
+
+    await use_case.execute(
+        "ref",
+        SearchFilter(limit=10),
+        harmonic=True,
+        harmonic_mode="energy_boost",
+        max_key_distance=0,
+    )
+
+    _, used_filter = repository.similar_calls[-1]
+    assert {key.notation for key in used_filter.camelot_keys} == {"8A"}
+
+
+async def test_max_key_distance_is_ignored_when_harmonic_is_off() -> None:
+    repository = FakeTrackRepository([make_track("ref", key="8A")])
+    use_case = DigSimilarTracks(track_repository=repository)
+
+    await use_case.execute("ref", SearchFilter(limit=10), max_key_distance=2)
+
+    _, used_filter = repository.similar_calls[-1]
+    assert used_filter.camelot_keys == ()
+
+
+@pytest.mark.parametrize("bad", [-1, 8])
+async def test_max_key_distance_out_of_range_is_rejected(bad: int) -> None:
+    use_case = make_use_case([make_track("ref")])
+
+    with pytest.raises(ValueError, match="max_key_distance"):
+        await use_case.execute(
+            "ref", SearchFilter(), harmonic=True, max_key_distance=bad
+        )
+
+
+@pytest.mark.parametrize("bad", [1.5, True, "2"])
+async def test_max_key_distance_must_be_an_integer(bad: object) -> None:
+    use_case = make_use_case([make_track("ref")])
+
+    with pytest.raises(TypeError, match="max_key_distance"):
+        await use_case.execute(
+            "ref",
+            SearchFilter(),
+            harmonic=True,
+            max_key_distance=bad,  # type: ignore[arg-type]
+        )

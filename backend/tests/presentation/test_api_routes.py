@@ -1054,6 +1054,39 @@ async def test_dig_accepts_harmonic_mode_and_max_per_artist(
         assert rejected.status_code == 422, params
 
 
+async def test_dig_passes_max_key_distance_to_the_key_allow_list() -> None:
+    container = make_container()
+    seen = []
+    original = container.track_repository.find_similar
+
+    async def _spy(embedding, search_filter):
+        seen.append(search_filter)
+        return await original(embedding, search_filter)
+
+    container.track_repository.find_similar = _spy  # type: ignore[method-assign]
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        same_key_only = await client.get(
+            "/api/dig/itunes:1", params={"harmonic": "true", "max_key_distance": 0}
+        )
+        default = await client.get("/api/dig/itunes:1", params={"harmonic": "true"})
+        for bad in (-1, 8, "wide"):
+            rejected = await client.get(
+                "/api/dig/itunes:1",
+                params={"harmonic": "true", "max_key_distance": bad},
+            )
+            assert rejected.status_code == 422, bad
+
+    assert same_key_only.status_code == 200
+    assert default.status_code == 200
+    assert len(seen) == 2
+    assert {key.notation for key in seen[0].camelot_keys} == {"8A"}
+    assert {key.notation for key in seen[1].camelot_keys} == {"7A", "8A", "9A", "8B"}
+
+
 async def test_dashboard_summary_genres_and_cold_artists_endpoints() -> None:
     container = make_container(
         tracks=[

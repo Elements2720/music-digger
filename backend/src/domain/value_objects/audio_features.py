@@ -88,6 +88,23 @@ class CamelotKey:
         """Alias for the canonical notation."""
         return self.notation
 
+    def wheel_steps(self, other: CamelotKey) -> int:
+        """Fifths between the two wheel positions (0–6), ignoring the letter."""
+        if not isinstance(other, CamelotKey):
+            raise TypeError("other must be a CamelotKey")
+        clockwise = (other.number - self.number) % 12
+        return min(clockwise, 12 - clockwise)
+
+    def distance_to(self, other: CamelotKey) -> int:
+        """Harmonic distance (0–7): wheel steps plus one for a major/minor change.
+
+        ``0`` is the same key; ``<= 1`` is the standard Camelot rule set (see
+        :meth:`is_harmonic_compatible`); ``<= 2`` adds ±1 on the other side and
+        ±2 on the same side.
+        """
+        steps = self.wheel_steps(other)
+        return steps + (0 if self.letter == other.letter else 1)
+
     def is_harmonic_compatible(self, other: CamelotKey) -> bool:
         """Return True when ``other`` can be mixed harmonically with this key.
 
@@ -100,16 +117,7 @@ class CamelotKey:
 
         The optional +7 "energy boost" move is intentionally not included.
         """
-        if not isinstance(other, CamelotKey):
-            raise TypeError("other must be a CamelotKey")
-        if self.notation == other.notation:
-            return True
-        if self.number == other.number:
-            return True
-        is_neighbour = self.letter == other.letter and (
-            self.number - other.number
-        ) % 12 in (1, 11)
-        return is_neighbour
+        return self.distance_to(other) <= 1
 
     def __str__(self) -> str:
         return self.notation
