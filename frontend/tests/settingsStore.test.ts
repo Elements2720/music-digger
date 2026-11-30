@@ -3,7 +3,9 @@ import { test } from "node:test";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
+  KEY_NOTATIONS,
   sanitizeArtistsPerPage,
+  sanitizeKeyNotation,
 } from "../src/stores/settingsHelpers.ts";
 
 test("artistsPerPage defaults to 50 and accepts 25..200 options", () => {
@@ -20,4 +22,13 @@ test("sanitizeArtistsPerPage rejects invalid values and falls back to 50", () =>
   assert.equal(sanitizeArtistsPerPage(50.5), 50);
   assert.equal(sanitizeArtistsPerPage("100"), 50);
   assert.equal(sanitizeArtistsPerPage(null), 50);
+});
+
+test("sanitizeKeyNotation accepts camelot|musical and falls back to camelot", () => {
+  assert.deepEqual([...KEY_NOTATIONS], ["camelot", "musical"]);
+  assert.equal(sanitizeKeyNotation("camelot"), "camelot");
+  assert.equal(sanitizeKeyNotation("musical"), "musical");
+  assert.equal(sanitizeKeyNotation("open-key"), "camelot");
+  assert.equal(sanitizeKeyNotation(null), "camelot");
+  assert.equal(sanitizeKeyNotation(1), "camelot");
 });

@@ -1,8 +1,11 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import type { KeyNotation } from "../lib/camelot";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DEFAULT_KEY_NOTATION,
+  KEY_NOTATIONS,
   sanitizeArtistsPerPage,
 } from "./settingsHelpers";
 import type { ArtistsPerPage } from "./settingsHelpers";
@@ -45,6 +48,8 @@ export interface SettingsState {
   defaultBpmTolerance: number;
   defaultHarmonic: boolean;
   harmonicMode: HarmonicMode;
+  keyNotation: KeyNotation;
+  showRelativeKey: boolean;
 
   autoSkipIntro: boolean;
   introJumpPercent: number;
@@ -121,6 +126,8 @@ const DEFAULTS = {
   defaultBpmTolerance: 6,
   defaultHarmonic: true,
   harmonicMode: "strict" as const,
+  keyNotation: DEFAULT_KEY_NOTATION,
+  showRelativeKey: false,
   autoSkipIntro: false,
   introJumpPercent: 8,
   autoMarkHeard: false,
@@ -150,6 +157,7 @@ const BOOLEAN_KEYS = [
   "hideHeard",
   "excludeLocal",
   "defaultHarmonic",
+  "showRelativeKey",
   "autoSkipIntro",
   "autoMarkHeard",
   "autoplayNext",
@@ -162,6 +170,7 @@ const ENUM_KEYS: Record<string, readonly string[]> = {
   accentTheme: ["crimson", "violet", "amber", "teal"],
   rowDensity: ["compact", "cozy", "roomy"],
   harmonicMode: ["strict", "energy_boost"],
+  keyNotation: KEY_NOTATIONS,
   m3u8PathMode: ["file-url", "relative"],
   postDownloadAction: ["nothing", "play", "crate"],
 };
@@ -238,6 +247,8 @@ export const useSettingsStore = create<SettingsState>()(
           defaultBpmTolerance: s.defaultBpmTolerance,
           defaultHarmonic: s.defaultHarmonic,
           harmonicMode: s.harmonicMode,
+          keyNotation: s.keyNotation,
+          showRelativeKey: s.showRelativeKey,
           autoSkipIntro: s.autoSkipIntro,
           introJumpPercent: s.introJumpPercent,
           autoMarkHeard: s.autoMarkHeard,

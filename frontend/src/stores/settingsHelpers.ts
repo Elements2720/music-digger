@@ -1,3 +1,5 @@
+import type { KeyNotation } from "../lib/camelot";
+
 export const ARTISTS_PER_PAGE_OPTIONS = [25, 50, 75, 100, 150, 200] as const;
 
 export type ArtistsPerPage = (typeof ARTISTS_PER_PAGE_OPTIONS)[number];
@@ -13,4 +15,14 @@ export function sanitizeArtistsPerPage(value: unknown): ArtistsPerPage {
     return value as ArtistsPerPage;
   }
   return DEFAULT_ARTISTS_PER_PAGE;
+}
+
+export const KEY_NOTATIONS: readonly KeyNotation[] = ["camelot", "musical"];
+
+export const DEFAULT_KEY_NOTATION: KeyNotation = "camelot";
+
+export function sanitizeKeyNotation(value: unknown): KeyNotation {
+  return (KEY_NOTATIONS as readonly unknown[]).includes(value)
+    ? (value as KeyNotation)
+    : DEFAULT_KEY_NOTATION;
 }
