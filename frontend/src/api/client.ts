@@ -15,8 +15,6 @@ import type {
   BulkDeleteArtistsResponse,
   CatalogAnalytics,
   CleanupRunSummary,
-  CatalogStatsResponse,
-  DashboardResponse,
   DashboardSummaryResponse,
   DeleteArtistResponse,
   DeleteTrackResponse,
@@ -24,7 +22,6 @@ import type {
   DownloadTrackResponse,
   EvaluateSequenceResponse,
   FilterCatalogResponse,
-  GenrePresetsResponse,
   GenresResponse,
   HardwareResponse,
   HeardToggleResponse,
@@ -32,12 +29,10 @@ import type {
   JobCurrentResponse,
   JobEvent,
   JobStartResponse,
-  LikedArtistsResponse,
   PilotExportsResponse,
   PilotImportStartResponse,
   PilotStatusResponse,
   PlannedSet,
-  RecentTracksResponse,
   ResetEmbeddingsResponse,
   SearchTracksResponse,
   SeedPurgeBody,
@@ -178,14 +173,6 @@ export const api = {
     return request("/api/hardware");
   },
 
-  stats(): Promise<CatalogStatsResponse> {
-    return request("/api/stats");
-  },
-
-  dashboard(): Promise<DashboardResponse> {
-    return request("/api/catalog/dashboard");
-  },
-
   dashboardSummary(options?: { signal?: AbortSignal }): Promise<DashboardSummaryResponse> {
     return request("/api/catalog/dashboard/summary", options);
   },
@@ -202,10 +189,6 @@ export const api = {
     return request("/api/tracks/search", { params: { q, limit } });
   },
 
-  recentTracks(limit = 24): Promise<RecentTracksResponse> {
-    return request("/api/tracks/recent", { params: { limit } });
-  },
-
   filterCatalog(params: {
     q?: string;
     key?: string;
@@ -215,10 +198,6 @@ export const api = {
     limit?: number;
   }): Promise<FilterCatalogResponse> {
     return request("/api/catalog/filter", { params });
-  },
-
-  genrePresets(): Promise<GenrePresetsResponse> {
-    return request("/api/catalog/genre-presets");
   },
 
   dig(
@@ -497,10 +476,6 @@ export const api = {
   },
 
   // -------------------------------------------------------- liked artists
-
-  likedArtists(): Promise<LikedArtistsResponse> {
-    return request("/api/catalog/liked-artists");
-  },
 
   likeArtist(artistName: string): Promise<{ liked: boolean }> {
     return request(`/api/catalog/liked-artists/${encodedPath(artistName)}`, {

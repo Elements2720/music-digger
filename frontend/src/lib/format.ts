@@ -1,10 +1,3 @@
-import type {
-  ArtistSummary,
-  Match,
-  TasteRankedMatch,
-  Track,
-} from "../types/apiTypes";
-
 export const fmtBpm = (bpm: number | null | undefined): string =>
   bpm == null ? "—" : `${Math.round(bpm * 100) / 100}`;
 
@@ -27,32 +20,10 @@ export function normalizePct(v: number | null | undefined): number | null {
 export const fmtCount = (n: number | null | undefined): string =>
   n == null ? "—" : n.toLocaleString("en-US");
 
-export const artworkFor = (t: {
-  artwork_url?: string | null;
-  title: string;
-  artist: string;
-}): string | null => t.artwork_url || null;
-
 export function initials(t: { title: string; artist: string }): string {
   const src = `${t.artist} ${t.title}`.trim();
   const parts = src.split(/\s+/).slice(0, 2);
   return parts.map((p) => p[0]?.toUpperCase() ?? "").join("") || "??";
-}
-
-export function isHeard(t: Track | { id: string }, heard: Set<string>): boolean {
-  return heard.has(t.id);
-}
-
-export function matchPercent(m: Match): string {
-  return fmtPercent(normalizePct(m.similarity));
-}
-
-export function tastePercent(t: TasteRankedMatch): string {
-  return fmtPercent(t.taste_percent);
-}
-
-export function artistTaste(a: ArtistSummary): string {
-  return fmtPercent(a.taste_match_percent);
 }
 
 /** Stable hue from a string, for deterministic artwork placeholders. */
@@ -62,13 +33,4 @@ export function hueOf(seed: string): number {
     h = (h * 31 + seed.charCodeAt(i)) % 360;
   }
   return h;
-}
-
-export async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
 }

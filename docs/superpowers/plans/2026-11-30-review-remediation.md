@@ -357,18 +357,20 @@
 - Modify: `frontend/src/lib/format.ts` (`artworkFor`, `isHeard`, `matchPercent`, `tastePercent`, `artistTaste`, `copyText`; the type import)
 - Modify: `frontend/src/types/apiTypes.ts` (`CatalogStatsResponse`, `RecentTracksResponse`, `GenrePresetsResponse`, `GenrePreset`, `LikedArtistsResponse`, `LikedArtist`, `JobKind`)
 
-- [ ] **Step 1: Re-check that each symbol is unreferenced**
+- [x] **Step 1: Re-check that each symbol is unreferenced**
   Run from `frontend/`: for every name above, `grep -rnw "<name>" src tests`.
   Expected: hits only in the defining file (plus the `client.ts` import and return type for the five response types). `DashboardResponse` must stay in `apiTypes.ts`: `DashboardSummaryResponse` uses it. Any other hit: leave that symbol and report it.
+  Observed 2026-11-30: hits only in the defining files, plus the `client.ts` import and return type for the five response types. `camelotWheel` was not removed (spec §4.7).
 
-- [ ] **Step 2: Remove**
+- [x] **Step 2: Remove**
   Delete the definitions and exactly the imports listed. Do not touch `frontend/src/lib/camelot.ts`: `camelotWheel` stays at the owner's request (spec §4.7).
 
 - [ ] **Step 3: Run the gates**
   Run: `npm --prefix frontend run build`, `npm --prefix frontend test`
   Expected: `tsc --noEmit` reports no errors (it fails on any leftover unused import or missing symbol); build succeeds; tests pass with the Task 6 count.
+  **`npm run build` NOT RUN** (no `tsc`, no `vite`). Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 50 pass, 0 fail; `format.ts`, `apiTypes.ts`, `client.ts`, `persistGuard.ts` and `camelot.ts` load under node; a regex-based scan of all 40 `src`/`tests` files found every relative named import still exported and no import left unused in `src` (the scan was confirmed to catch both kinds of error on a mutated copy). `ui.tsx` could not be parsed by any tool here; its diff is two whole-function deletions and one import edit. **This task is not verified until `tsc` passes.**
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   ```bash
   git add frontend/src
   git commit -m "chore(frontend): remove unreferenced client methods, helpers and types"

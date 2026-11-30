@@ -107,30 +107,6 @@ export interface ArtistTasteBadgesResponse {
   scores: Record<string, number>;
 }
 
-export interface CatalogStatsResponse {
-  seeds: {
-    total: number;
-    pending: number;
-    fetched: number;
-    failed: number;
-    electronic: number;
-    general: number;
-  };
-  tracks: { total: number; embedded: number };
-  sets: { total: number };
-}
-
-export interface GenrePreset {
-  label: string;
-  value: string;
-}
-
-export interface GenrePresetsResponse {
-  electronic: GenrePreset[];
-  general: GenrePreset[];
-  [key: string]: unknown;
-}
-
 export interface SeedPurgeBody {
   status?: string;
   source?: string | null;
@@ -155,10 +131,6 @@ export interface FilterCatalogResponse {
 export interface SearchTracksResponse {
   tracks: Track[];
   query: string;
-}
-
-export interface RecentTracksResponse {
-  tracks: Track[];
 }
 
 export interface HeardToggleResponse {
@@ -246,17 +218,6 @@ export interface SeedsResponse {
   seeds: Seed[];
   total: number;
   breakdown: SeedBreakdown;
-}
-
-export interface LikedArtist {
-  artist_name: string;
-  normalized_key: string;
-  created_at: string;
-}
-
-export interface LikedArtistsResponse {
-  liked_artists: LikedArtist[];
-  total: number;
 }
 
 export interface SimilarArtist {
@@ -506,18 +467,6 @@ export interface HardwareResponse {
 }
 
 // -------------------------------------------------------------------- jobs
-
-export type JobKind =
-  | "index"
-  | "seed-crawl"
-  | "seed-llm"
-  | "fetch-metadata"
-  | "analyze-set"
-  | "seed-itunes"
-  | "import-local"
-  | "fetch-artist"
-  | "download-tracks"
-  | "import-colab";
 
 export interface JobSnapshot {
   kind: string;

@@ -8,7 +8,7 @@ import { usePlayerStore } from "../stores/playerStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { api } from "../api/client";
-import type { TasteRankedMatch, Track } from "../types/apiTypes";
+import type { Track } from "../types/apiTypes";
 import { fmtBpm, hueOf, initials } from "../lib/format";
 import { camelotColor, formatKeyLabel, keyTooltip } from "../lib/camelot";
 
@@ -233,11 +233,6 @@ export function LocalBadge({ has }: { has: boolean }) {
       LOCAL
     </span>
   );
-}
-
-export function SourcePill({ source }: { source: string | null | undefined }) {
-  if (!source) return null;
-  return <span className="pill font-num uppercase text-ink-dim">{source}</span>;
 }
 
 // ------------------------------------------------------- download action
@@ -583,17 +578,5 @@ export function AlbumCard({
         ) : null}
       </div>
     </div>
-  );
-}
-
-export function TasteRow({
-  match,
-  index,
-}: {
-  match: TasteRankedMatch;
-  index: number;
-}) {
-  return (
-    <TrackRow track={match} index={index} showMatch={Math.round(match.taste_percent)} />
   );
 }
