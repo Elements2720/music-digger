@@ -82,6 +82,7 @@
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py -k "suggest_next" -v`
   Expected: the first two FAIL (today: `audio_score=0.9`, `score=70.3`; order A `70.1` then B `63.1`). The third passes already and stays as a guard.
   Observed 2026-11-30 (stdlib runner, not `uv`): 21 passed, 2 failed — the two expected failures; the clamp test passed.
+
 - [x] **Step 3: Implement**
   - In `suggest_next`, pass `audio_similarity=m.similarity_percent`.
   - In `evaluate_transition`'s docstring, state that `audio_similarity` is a percentage in `[0, 100]`.
@@ -91,6 +92,7 @@
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py tests/domain/test_domain_purity.py tests/presentation/test_api_routes.py -v`, then `uv --directory backend run pytest -q`
   Expected: PASS. The probe's first line reads `FIXED`.
   **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 593 passed, 0 failed (`test_dj_set_helper.py` 23, `test_domain_purity.py` 39). Probe line 1 reads `FIXED`. `tests/presentation/test_api_routes.py` was not run; its three suggest-next tests only assert a 200 status and scores within 0–100.
+
 - [x] **Step 5: Commit**
   ```bash
   git add backend/src/domain/use_cases/dj_set_helper.py backend/tests/domain/test_dj_set_helper.py
@@ -105,26 +107,28 @@
 - Modify: `backend/src/domain/use_cases/dj_set_helper.py` (`suggest_next`, `find_bridge`, imports)
 - Test: `backend/tests/domain/test_dj_set_helper.py`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   Add a fake blacklist repository exposing `get_blocked_artist_keys` and `get_blocked_track_keys`. Build its keys with `normalize_artist_key` / `normalize_track_key` from `domain._validation`, as the real writers do.
   - `test_suggest_next_filters_blacklisted_artist`: parametrized over `"Âme"`, `"M.A.N.D.Y."`, `"Booka Shade & M.A.N.D.Y."`, `"Solomun"`. The only candidate is by that artist; assert no suggestions.
   - `test_suggest_next_filters_blacklisted_track`: track key for (`"Âme"`, `"Rej (Original Mix)"`); assert that track is dropped and another track by the same artist is kept.
   - `test_find_bridge_filters_blacklisted_artist_and_track`: the same two cases through `find_bridge`.
   - `test_set_helper_keeps_artists_that_are_not_blacklisted`: a non-empty blacklist that names someone else leaves the candidate in place.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py -k "blacklist" -v`
   Expected: FAIL for the three non-ASCII/punctuated artists and for both track cases. `"Solomun"` and the keep-test pass already.
+  Observed 2026-11-30 (stdlib runner): 25 passed, 8 failed. Failing: `suggest_next` artist cases for the three non-ASCII/punctuated names, the track case, and all four `find_bridge` cases (each also carries the `Âme` track entry). `Solomun` through `suggest_next` and the keep-test passed.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - Import `normalize_artist_key` and `normalize_track_key` from `.._validation`.
   - In both methods, compare `normalize_artist_key(track.artist)` against the artist set and `normalize_track_key(track.artist, track.title)` against the track set.
 
 - [ ] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/domain -v`, then `uv --directory backend run pytest -q`
   Expected: PASS. The probe's second line reads `FIXED`.
+  **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 603 passed, 0 failed (`test_dj_set_helper.py` 33, `test_domain_purity.py` 39). Probe prints `FIXED` on both bug lines.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/domain/use_cases/dj_set_helper.py backend/tests/domain/test_dj_set_helper.py
   git commit -m "fix(set-helper): match blacklist entries with the canonical normalizers"

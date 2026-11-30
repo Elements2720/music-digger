@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from domain._validation import normalize_artist_key, normalize_track_key
 from domain.entities.dj_set import TrackMatch
 from domain.entities.track import Track
 from domain.use_cases.dj_set_helper import DJSetHelper, evaluate_transition
@@ -336,3 +337,81 @@ async def test_suggest_next_clamps_negative_similarity_to_zero() -> None:
 
     assert suggestions[0].evaluation.audio_score == 0.0
     assert suggestions[0].evaluation.score == 70.0
+
+
+class _Blacklist:
+    """Blacklist double holding keys built the way every blacklist writer builds them."""
+
+    def __init__(
+        self,
+        *,
+        artists: tuple[str, ...] = (),
+        tracks: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        self._artists = frozenset(normalize_artist_key(a) for a in artists)
+        self._tracks = frozenset(normalize_track_key(a, t) for a, t in tracks)
+
+    async def get_blocked_artist_keys(self) -> frozenset[str]:
+        return self._artists
+
+    async def get_blocked_track_keys(self) -> frozenset[str]:
+        return self._tracks
+
+
+_BLACKLISTED_ARTISTS = ["Âme", "M.A.N.D.Y.", "Booka Shade & M.A.N.D.Y.", "Solomun"]
+
+
+@pytest.mark.parametrize("artist", _BLACKLISTED_ARTISTS)
+async def test_suggest_next_filters_blacklisted_artist(artist: str) -> None:
+    candidate = _make_track("c1", artist=artist, bpm=124.0, key="8A")
+    repo = _SuggestionRepo(_reference(), (TrackMatch(candidate, 0.9),))
+    helper = DJSetHelper(repo, blacklist_repository=_Blacklist(artists=(artist,)))  # type: ignore[arg-type]
+
+    assert await helper.suggest_next("ref") == ()
+
+
+async def test_suggest_next_filters_blacklisted_track() -> None:
+    blocked = _make_track("c1", title="Rej (Original Mix)", artist="Âme", bpm=124.0)
+    kept = _make_track("c2", title="Howling", artist="Âme", bpm=124.0)
+    repo = _SuggestionRepo(
+        _reference(), (TrackMatch(blocked, 0.9), TrackMatch(kept, 0.8))
+    )
+    blacklist = _Blacklist(tracks=(("Âme", "Rej (Original Mix)"),))
+    helper = DJSetHelper(repo, blacklist_repository=blacklist)  # type: ignore[arg-type]
+
+    suggestions = await helper.suggest_next("ref")
+
+    assert [s.track.id for s in suggestions] == ["c2"]
+
+
+@pytest.mark.parametrize("artist", _BLACKLISTED_ARTISTS)
+async def test_find_bridge_filters_blacklisted_artist_and_track(artist: str) -> None:
+    by_artist = _make_track("c1", title="Any", artist=artist, bpm=124.0)
+    by_track = _make_track("c2", title="Rej (Original Mix)", artist="Âme", bpm=124.0)
+    kept = _make_track("c3", title="Kept", artist="Someone Else", bpm=124.0)
+    repo = _SuggestionRepo(
+        _reference(),
+        (
+            TrackMatch(by_artist, 0.9),
+            TrackMatch(by_track, 0.8),
+            TrackMatch(kept, 0.7),
+        ),
+    )
+    repo.add(_make_track("end", title="End", artist="End", bpm=124.0, key="8A"))
+    blacklist = _Blacklist(artists=(artist,), tracks=(("Âme", "Rej (Original Mix)"),))
+    helper = DJSetHelper(repo, blacklist_repository=blacklist)  # type: ignore[arg-type]
+
+    bridges = await helper.find_bridge("ref", "end")
+
+    assert [b.bridge_track.id for b in bridges] == ["c3"]
+
+
+async def test_set_helper_keeps_artists_that_are_not_blacklisted() -> None:
+    candidate = _make_track("c1", title="Rej", artist="Âme", bpm=124.0, key="8A")
+    repo = _SuggestionRepo(_reference(), (TrackMatch(candidate, 0.9),))
+    repo.add(_make_track("end", title="End", artist="End", bpm=124.0, key="8A"))
+    blacklist = _Blacklist(artists=("Someone Else",), tracks=(("Âme", "Other Title"),))
+    helper = DJSetHelper(repo, blacklist_repository=blacklist)  # type: ignore[arg-type]
+
+    assert [s.track.id for s in await helper.suggest_next("ref")] == ["c1"]
+    assert [b.bridge_track.id for b in await helper.find_bridge("ref", "end")] == ["c1"]
