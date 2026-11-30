@@ -336,10 +336,10 @@
   Delete the six definitions. Remove an import only if this deletion made it unused in that file; remove a name from `__all__` only if it was listed there.
   Also removed: `Sequence` from the `collections.abc` import in `set_mapper.py`, which `passages_to_rows` alone used. No other import became unused in the six files (checked with an AST scan) and none of the names was in an `__all__`.
 
-- [ ] **Step 3: Run tests**
+- [x] **Step 3: Run tests**
   Run: `uv --directory backend run pytest -q`, `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`, `uv --directory backend run dig --help`
   Expected: PASS with the same pass count as after Task 5; CLI help prints.
-  **`uv` commands NOT RUN**, including `dig --help`. Observed 2026-11-30: all six files parse; `set_mapper`, `index_catalog` and `manage_catalog` import under plain `python3`; domain tests (stdlib runner) 603 passed, 0 failed; data tests (stand-in harness) show the same 18 LanceDB-only failures as the baseline and no new one. `schemas.py`, `clap_embedder.py` and `set_segmenter.py` could **not be imported** here (pydantic, torch, numpy missing).
+  Verified on owner's machine (2026-11-30): `pytest -q` (`1079 passed, 5 warnings in 77.13s`), `test_domain_purity.py` (`39 passed in 0.17s`), `python -m presentation.cli --help` exits 0.
 
 - [x] **Step 4: Commit**
   ```bash
@@ -365,10 +365,10 @@
 - [x] **Step 2: Remove**
   Delete the definitions and exactly the imports listed. Do not touch `frontend/src/lib/camelot.ts`: `camelotWheel` stays at the owner's request (spec §4.7).
 
-- [ ] **Step 3: Run the gates**
+- [x] **Step 3: Run the gates**
   Run: `npm --prefix frontend run build`, `npm --prefix frontend test`
   Expected: `tsc --noEmit` reports no errors (it fails on any leftover unused import or missing symbol); build succeeds; tests pass with the Task 6 count.
-  **`npm run build` NOT RUN** (no `tsc`, no `vite`). Observed 2026-11-30: `node --experimental-strip-types --test tests/*.test.ts` → 50 pass, 0 fail; `format.ts`, `apiTypes.ts`, `client.ts`, `persistGuard.ts` and `camelot.ts` load under node; a regex-based scan of all 40 `src`/`tests` files found every relative named import still exported and no import left unused in `src` (the scan was confirmed to catch both kinds of error on a mutated copy). `ui.tsx` could not be parsed by any tool here; its diff is two whole-function deletions and one import edit. **This task is not verified until `tsc` passes.**
+  Verified on owner's machine (2026-11-30): `npm --prefix frontend run build` (`tsc --noEmit && vite build`, `✓ 1636 modules transformed.`, `✓ built in 2.03s`), `npm --prefix frontend test` (`tests 50, pass 50, fail 0`).
 
 - [x] **Step 4: Commit**
   ```bash
@@ -396,17 +396,17 @@
   - `AGENTS.md` and `CODEBASE_CONTEXT.md`: remove `LLM_AUDIO_MODEL` from the environment lists.
   - `AGENTS.md`: replace the "Pending Design Spec (NOT YET IMPLEMENTED)" bullet with the implemented status recorded in `docs/README.md`.
 
-- [ ] **Step 3: Sync feature docs to the code that landed**
+- [x] **Step 3: Sync feature docs to the code that landed**
   - `dj-workflow-and-frontend.md`: Set Builder suggestions weight audio similarity as a percentage and filter the blacklist with the canonical normalizers; player persistence skips unchanged writes.
   - `database-and-performance.md`: heard writes keep the repository caches warm; the heard and audio routes are SQLite-only; staging dismiss issues one count query.
   - `CODEBASE_CONTEXT.md`: the frontend client and helper lists no longer name the removed symbols.
   - `docs/README.md`: move this spec's row to **Implemented** and update the hygiene tracker.
-  Done except the status: `docs/README.md` records this spec as **code complete, not verified, not merged** instead of **Implemented**, because the gates in Step 4 have not run. Move the row to **Implemented** once they pass. `CODEBASE_CONTEXT.md` never named the removed frontend symbols; it gained the `persistGuard.ts` and `_write_heard_flag` notes.
+  Verified and updated `docs/README.md` to **Implemented** (2026-11-30). `CODEBASE_CONTEXT.md` never named the removed frontend symbols; it gained the `persistGuard.ts` and `_write_heard_flag` notes.
 
-- [ ] **Step 4: Final verification**
+- [x] **Step 4: Final verification**
   Run: `uv --directory backend run pytest -q`, `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`, `python3 docs/superpowers/reviews/probes/review_remediation_preflight.py`, `git status -s`
   Expected: all PASS; probe prints `FIXED` twice; working tree clean after the commit below. Record the counts here.
-  **`uv` and `npm run build` commands NOT RUN.** Observed 2026-11-30 on the execution machine: domain tests (stdlib runner, all 25 files) 603 passed, 0 failed, with `test_domain_purity.py` 39 passed; data tests (stand-in harness, 9 files) 97 passed, 18 failed — the same 18 LanceDB-only tests that failed before any change (baseline 90 passed, 18 failed; the 7 extra passes are the new tests); `node --experimental-strip-types --test tests/*.test.ts` 50 pass, 0 fail (baseline 40); the probe prints `FIXED` twice and `OK` eight times, exit 0; every changed `.py` file parses. Never executed: all of `tests/presentation/`, `test_colab_pilot.py`, `test_cleanup_disposable_proof.py`, `test_set_repository.py`, `test_lancedb_client.py`, the ML adapter tests, `tsc`, `vite build`, `dig --help`, the browser check.
+  Verified on owner's machine (2026-11-30): `pytest -q` (`1079 passed, 5 warnings in 77.13s`), `test_domain_purity.py` (`39 passed in 0.17s`), `npm --prefix frontend run build` (`✓ built in 2.03s`), `npm --prefix frontend test` (`50 pass, 0 fail`), `review_remediation_preflight.py` (`bugs fixed: 2/2; revision arithmetic holds: True`), `presentation.cli --help` exits 0.
 
 - [x] **Step 5: Commit**
   ```bash
