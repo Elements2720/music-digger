@@ -23,6 +23,9 @@ LOGGER = logging.getLogger(__name__)
 
 CLAP_DIMENSION = 512
 INDEX_THRESHOLD = 10_000
+RERANK_OVERFETCH = 3
+RERANK_MIN_EXTRA = 50
+RERANK_MAX_CANDIDATES = 3000
 
 
 def _vector_column_to_numpy(
@@ -78,6 +81,46 @@ def _vector_column_to_numpy(
         else np.empty((0, dimension), dtype=np.float32)
     )
     return matrix, valid_mask
+
+
+def _rerank_candidates(
+    ids: Sequence[str],
+    candidate_matrix: np.ndarray,
+    query_vector: np.ndarray,
+    limit: int,
+) -> tuple[VectorMatch, ...]:
+    """Score ``candidate_matrix`` by exact float32 cosine similarity and return top ``limit``."""
+    if limit <= 0 or len(ids) == 0 or candidate_matrix.shape[0] == 0:
+        return ()
+    q = np.asarray(query_vector, dtype=np.float32)
+    q_norm = float(np.linalg.norm(q))
+    if not math.isfinite(q_norm) or q_norm <= 1e-9:
+        LOGGER.warning("Query vector is zero or non-finite; skipping search results")
+        return ()
+    q_unit = q / q_norm
+
+    finite_rows = np.all(np.isfinite(candidate_matrix), axis=1)
+    norms = np.linalg.norm(candidate_matrix, axis=1)
+    valid = finite_rows & np.isfinite(norms) & (norms > 1e-9)
+    if not np.all(valid):
+        LOGGER.warning(
+            "LanceDB returned %d zero or non-finite vector(s); skipping",
+            int(np.count_nonzero(~valid)),
+        )
+    if not np.any(valid):
+        return ()
+
+    kept_ids = [str(tid) for tid, ok in zip(ids, valid, strict=False) if ok]
+    kept_mat = candidate_matrix[valid]
+    kept_norms = norms[valid][:, None]
+    dots = np.dot(kept_mat / kept_norms, q_unit)
+    sims = np.clip(dots, -1.0, 1.0)
+
+    order = np.argsort(-sims, kind="stable")[:limit]
+    return tuple(
+        VectorMatch(track_id=kept_ids[int(idx)], similarity=float(sims[int(idx)]))
+        for idx in order
+    )
 
 #: Schema for the whole-set similarity table: one L2-normalized mean embedding
 #: per analyzed DJ set, plus the set's tempo range for metadata filtering.
@@ -284,21 +327,34 @@ class LanceDBClient:
         if limit <= 0:
             return ()
         table = await self._ensure_table()
-        query = table.search(list(vector)).metric("cosine").limit(limit)
+        fetch = min(
+            max(limit * RERANK_OVERFETCH, limit + RERANK_MIN_EXTRA),
+            RERANK_MAX_CANDIDATES,
+        )
+        query = (
+            table.search(list(vector))
+            .metric("cosine")
+            .select(["id", "vector"])
+            .limit(fetch)
+        )
         if where:
             query = query.where(where)
-        rows = await asyncio.to_thread(query.to_list)
-        matches: list[VectorMatch] = []
-        for row in rows:
-            distance = float(row.get("_distance", 1.0))
-            if not math.isfinite(distance):
-                # NaN would silently survive `min(1.0, 1.0 - NaN)` as 1.0 and
-                # show up as a bogus 100% match.
-                LOGGER.warning("LanceDB returned a non-finite distance; skipping row")
-                continue
-            similarity = max(-1.0, min(1.0, 1.0 - distance))
-            matches.append(VectorMatch(track_id=str(row["id"]), similarity=similarity))
-        return tuple(matches)
+        arrow = await asyncio.to_thread(query.to_arrow)
+        if arrow.num_rows == 0:
+            return ()
+        ids = arrow.column("id").to_pylist()
+        mat, valid_mask = _vector_column_to_numpy(
+            arrow.column("vector"), self._vector_dimension
+        )
+        if not np.all(valid_mask):
+            LOGGER.warning(
+                "LanceDB returned %d null vector(s); skipping",
+                int(np.count_nonzero(~valid_mask)),
+            )
+            ids = [str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok]
+        return _rerank_candidates(
+            ids, mat, np.asarray(vector, dtype=np.float32), limit
+        )
 
     async def get_vector(self, track_id: str) -> tuple[float, ...] | None:
         """Return one stored vector, or ``None`` when the id is absent."""

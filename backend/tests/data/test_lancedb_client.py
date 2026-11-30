@@ -552,3 +552,144 @@ async def test_scan_functions_match_reference_list_conversion(tmp_path: Path) ->
         assert got_vecs == ref_get_vecs()
     finally:
         await client.close()
+
+
+def test_rerank_orders_candidates_by_exact_cosine() -> None:
+    from data.datasources.local.lancedb_client import _rerank_candidates
+
+    query = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    # Deliberately out of order: t:low, t:mid, t:high
+    ids = ["t:low", "t:mid", "t:high"]
+    mat = np.array(
+        [
+            [0.1, 0.9, 0.0, 0.0],
+            [0.6, 0.8, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    matches = _rerank_candidates(ids, mat, query, limit=2)
+    assert [m.track_id for m in matches] == ["t:high", "t:mid"]
+    assert matches[0].similarity == pytest.approx(1.0, abs=1e-6)
+    assert matches[1].similarity == pytest.approx(0.6, abs=1e-6)
+
+
+def test_rerank_skips_null_and_non_finite_rows() -> None:
+    import pyarrow as pa
+    from data.datasources.local.lancedb_client import (
+        _rerank_candidates,
+        _vector_column_to_numpy,
+    )
+
+    fsl_type = pa.list_(pa.float16(), 4)
+    col = pa.array(
+        [
+            None,
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        type=fsl_type,
+    )
+    raw_ids = ["t:null", "t:zero", "t:valid"]
+    mat, mask = _vector_column_to_numpy(col, 4)
+    valid_ids = [tid for tid, ok in zip(raw_ids, mask) if ok]
+    matches = _rerank_candidates(valid_ids, mat, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), limit=10)
+    assert [m.track_id for m in matches] == ["t:valid"]
+
+    # Also verify non-finite (NaN / Inf) rows in matrix are skipped
+    bad_mat = np.array([[np.nan, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    matches2 = _rerank_candidates(["t:nan", "t:ok"], bad_mat, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), limit=10)
+    assert [m.track_id for m in matches2] == ["t:ok"]
+
+
+async def test_search_overfetches_then_returns_at_most_limit(tmp_path: Path) -> None:
+    from data.datasources.local.lancedb_client import (
+        RERANK_MAX_CANDIDATES,
+        RERANK_MIN_EXTRA,
+        RERANK_OVERFETCH,
+    )
+
+    rng = np.random.default_rng(11)
+    client = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await client.connect()
+    try:
+        rows = [
+            {"id": f"t:{i}", "vector": rng.normal(size=(8,)).astype(np.float16).tolist()}
+            for i in range(120)
+        ]
+        await client.upsert_many(rows)
+        table = await client._ensure_table()
+
+        recorded_limits: list[int] = []
+        orig_search = table.search
+
+        def wrapped_search(*args, **kwargs):
+            q = orig_search(*args, **kwargs)
+            orig_limit = q.limit
+
+            def wrapped_limit(n: int):
+                recorded_limits.append(n)
+                return orig_limit(n)
+
+            q.limit = wrapped_limit
+            return q
+
+        with patch.object(table, "search", side_effect=wrapped_search):
+            res_small = await client.search(rows[0]["vector"], limit=10)
+            res_med = await client.search(rows[0]["vector"], limit=40)
+
+        assert len(res_small) == 10
+        assert len(res_med) == 40
+        assert recorded_limits == [
+            min(max(10 * RERANK_OVERFETCH, 10 + RERANK_MIN_EXTRA), RERANK_MAX_CANDIDATES),
+            min(max(40 * RERANK_OVERFETCH, 40 + RERANK_MIN_EXTRA), RERANK_MAX_CANDIDATES),
+        ]
+        assert recorded_limits == [60, 120]
+    finally:
+        await client.close()
+
+
+async def test_search_similarity_is_exact_cosine(tmp_path: Path) -> None:
+    rng = np.random.default_rng(12)
+    client = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await client.connect()
+    try:
+        vecs = rng.normal(size=(30, 8)).astype(np.float16)
+        rows = [{"id": f"t:{i}", "vector": vecs[i].tolist()} for i in range(30)]
+        await client.upsert_many(rows)
+
+        q = rng.normal(size=(8,)).astype(np.float32)
+        matches = await client.search(q.tolist(), limit=15)
+        assert len(matches) == 15
+
+        q_unit = q / np.linalg.norm(q)
+        sims = [m.similarity for m in matches]
+        assert sims == sorted(sims, reverse=True)
+        for m in matches:
+            idx = int(m.track_id.split(":")[1])
+            v = vecs[idx].astype(np.float32)
+            expected = float(np.dot(v / np.linalg.norm(v), q_unit))
+            assert m.similarity == pytest.approx(expected, abs=1e-5)
+    finally:
+        await client.close()
+
+
+async def test_search_where_filter_still_applies(tmp_path: Path) -> None:
+    rng = np.random.default_rng(13)
+    client = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await client.connect()
+    try:
+        rows = [
+            {
+                "id": f"t:{i}",
+                "bpm": 120.0 + i,
+                "vector": rng.normal(size=(8,)).astype(np.float16).tolist(),
+            }
+            for i in range(20)
+        ]
+        await client.upsert_many(rows)
+        matches = await client.search(rows[0]["vector"], limit=10, where="bpm >= 130")
+        assert len(matches) == 10
+        assert all(int(m.track_id.split(":")[1]) >= 10 for m in matches)
+    finally:
+        await client.close()
