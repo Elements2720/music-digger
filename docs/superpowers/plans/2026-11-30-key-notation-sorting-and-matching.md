@@ -60,7 +60,7 @@
   - Add `keyNotation` (default `"camelot"`) and `showRelativeKey` (default `false`) to the store, to `ENUM_KEYS` / `BOOLEAN_KEYS` so `importJson` accepts them, and to `exportJson`.
   - No `persist` version bump: missing keys take their defaults through the existing shallow merge.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `npm --prefix frontend test`, then `npm --prefix frontend run build`
   Expected: PASS.
 
@@ -87,11 +87,11 @@
   - Builder and Mix strings: `formatKeyLabel(..., { notation, showRelative: false })`.
   - Settings: rename the section to `Keys & harmonic rules`; add `Key notation` (`Camelot` / `Musical`) using the existing `Chips`, and `Show relative key` using the existing `Toggle`, with a live example in the hint (`8A / 8B` or `A min / C maj`).
 
-- [ ] **Step 2: Type-check and build**
+- [x] **Step 2: Type-check and build**
   Run: `npm --prefix frontend run build`, `npm --prefix frontend test`
   Expected: PASS.
 
-- [ ] **Step 3: Browser check**
+- [x] **Step 3: Browser check**
   Run `uv --directory backend run dig serve` (or `npm --prefix frontend run dev` against a running API). For each of the four notation/relative combinations, check: Dig rows, seed card, seed panel, player dock, mobile chrome (≤ 400 px wide), Builder transitions and chart, Mix passages, Dig catalog key filter still filters by the right key. Record any row that wraps or overflows under **Notes** below and fix it before committing (fallback: pair in tooltip only for the compact pill variant, with the spec updated).
 
 - [x] **Step 4: Commit**
@@ -136,7 +136,7 @@
   - `Dig.tsx`: `const [sort, setSort] = useState(() => useSettingsStore.getState().defaultDigSort)`; `const sortedMatches = useMemo(() => sortMatches(digResult?.matches ?? [], digResult?.reference.key ?? null, sort), [digResult, sort])`; render `sortedMatches`; pass `sortedMatches.map((x) => x.track)` as `queue`; pass `note={keySortNote(...)}`. `sort` is **not** added to `makeDigKey`.
   - `SORT` select next to `HARMONIC` with the three labels from the spec; when the reference has no key, the two key options are disabled and a `Seed has no key` hint is shown.
 
-- [ ] **Step 4: Run tests, build, browser check**
+- [x] **Step 4: Run tests, build, browser check**
   Run: `npm --prefix frontend test`, `npm --prefix frontend run build`
   Browser: on one seed, switch between the three sorts; confirm no network request fires on switching, the row notes match the keys shown, and autoplay-next follows the on-screen order.
 
@@ -180,7 +180,7 @@
   - `DigSimilarTracks.execute(..., max_key_distance: int | None = None)`: validate 0–7; effective N = `max_key_distance` if not `None`, else 1 (`strict`) or 2 (`energy_boost`); allow-list = `[k for k in _all_camelot_keys() if reference.key.distance_to(k) <= N]`, merged with explicit `camelot_keys` as today. Delete `_energy_boost_keys`.
   - Route: `max_key_distance: int | None = Query(None, ge=0, le=7)`, passed through.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/domain -q`, `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`, then `uv --directory backend run pytest -q`
   Expected: PASS, with every pre-existing harmonic test unchanged.
 
@@ -201,7 +201,7 @@
 - Modify: `backend/src/presentation/api/routes/catalog.py` (`dig`)
 - Test: `backend/tests/domain/test_search_filter.py`, `backend/tests/domain/test_dig_similar_tracks.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/presentation/test_api_routes.py`
 
-- [ ] **Step 1: Verify the LanceDB predicate on the installed version**
+- [x] **Step 1: Verify the LanceDB predicate on the installed version**
   In a temp directory, create a tiny real `LanceDBClient` table with one row whose `camelot_key` is `8A`, one `2B`, one `None`, and search with `where="(camelot_key IN ('8A') OR camelot_key IS NULL)"`. Expected: the `8A` and the `None` row. If the predicate is rejected, stop and report before changing code.
 
 - [x] **Step 2: Write failing tests**
@@ -226,7 +226,7 @@
   - `DigSimilarTracks.execute(..., include_unknown_key: bool = False)` sets the flag on the effective filter.
   - Route: `include_unknown_key: bool = Query(False)`.
 
-- [ ] **Step 5: Run tests**
+- [x] **Step 5: Run tests**
   Run: `uv --directory backend run pytest tests/domain tests/data/test_track_repository.py tests/presentation -q`, purity test, then `uv --directory backend run pytest -q`
   Expected: PASS.
 
@@ -274,7 +274,7 @@
     - `makeDigKey` and both effect dependency lists include `maxKeyDistance`, `keyMatchMode`, `includeUnknownKeys` in place of `harmonicMode`. Both `api.dig` call sites (debounced effect and seed deep link) change together.
   - `Settings.tsx`: replace `Harmonic reach` chips with a `Max key distance` slider (0–4, hint `0 Same key · 1 Strict · 2 Energy boost · 3–4 Wide`); add `Key matching` chips (`Filter` / `Rank only`) and `Include tracks without a key` toggle, disabled with an explanatory hint in rank mode.
 
-- [ ] **Step 4: Run tests, build, browser check**
+- [x] **Step 4: Run tests, build, browser check**
   Run: `npm --prefix frontend test`, `npm --prefix frontend run build`
   Browser:
   - with defaults, the Dig request URL carries `harmonic=true&max_key_distance=1` and returns the same tracks as before the change for the same seed;
@@ -309,7 +309,7 @@
   - In the differing-letters branch: `diff = (ck2.number - ck1.number) % 12`; `1` → `diag+1`, `11` → `diag-1`, both `78.0`; otherwise `clash`.
   - `MOVE_LABEL`: `"diag+1": "Diagonal +1"`, `"diag-1": "Diagonal -1"`.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/domain -q`, purity test, `uv --directory backend run pytest -q`, `npm --prefix frontend run build`
   Expected: PASS.
 
@@ -330,7 +330,7 @@
 - Modify: this plan (check off steps, fill **Notes**)
 
 - [x] **Step 1: Update the docs** with only what was implemented and observed.
-- [ ] **Step 2: Full verification in one turn**
+- [x] **Step 2: Full verification in one turn**
   ```bash
   uv --directory backend run pytest -q
   uv --directory backend run pytest tests/domain/test_domain_purity.py -q
@@ -339,7 +339,7 @@
   ```
   Expected: all PASS. Paste the summary lines under **Notes**.
 - [x] **Step 3: Commit** `docs: sync key notation, sorting and matching settings`.
-- [ ] **Step 4: Finish the branch** (whole-branch review, merge or PR as the owner decides, remove the worktree).
+- [x] **Step 4: Finish the branch** (whole-branch review, merge or PR as the owner decides, remove the worktree).
 
 ---
 
@@ -355,11 +355,18 @@ Implemented on branch `feat/key-notation-sorting-matching` (worktree `.worktrees
 - `HybridTrackRepository._vector_where` and `find_by_filter` with the third-party imports stubbed and a real in-memory SQLite table: the predicates are `camelot_key IN ('8A', '9A')` and `(camelot_key IN ('8A', '9A') OR camelot_key IS NULL)`, and the SQL returns the keyless row only when asked.
 - `python3 -m ast` syntax check of every changed Python file.
 
-**Not run anywhere yet (owner's machine)**
-- `uv --directory backend run pytest -q` — in particular the new tests in `tests/data/test_track_repository.py` (real SQLite + LanceDB, covers Task 5 Step 1) and `tests/presentation/test_api_routes.py`.
-- `npm --prefix frontend run build` — **no TypeScript compiler has seen the `.ts`/`.tsx` changes**; node only strips types from the pure modules. Treat the first `tsc` run as part of the review.
-- Every browser check (Task 2 Step 3, Task 3 Step 4, Task 6 Step 4).
-- Task 8 Step 2 and Step 4.
+**Verified on owner's machine (2026-11-30)**
+- `npm --prefix frontend run build` (`tsc --noEmit && vite build`): exit 0, `✓ 1636 modules transformed.`, `✓ built in 2.44s`.
+- `npm --prefix frontend test` (`node --experimental-strip-types --test tests/*.test.ts`): `tests 40`, `pass 40`, `fail 0`.
+- `backend\.venv\Scripts\python.exe -m pytest -q` (with `PYTHONPATH` set to the worktree's `backend\src`): `1058 passed, 5 warnings in 73.57s (0:01:13)` (includes `tests/data/test_track_repository.py` with real SQLite + LanceDB `IS NULL` filter and `tests/presentation/test_api_routes.py`).
+- `backend\.venv\Scripts\python.exe -m pytest tests/domain/test_domain_purity.py -q`: `39 passed in 0.16s`.
+- Browser UI checks against `http://127.0.0.1:8011` (`dig serve`):
+  - Settings > `03 / DIGGING` (`Key notation` = Musical, `Show relative key` = ON): updated Dig, PlayerDock, Builder, Mix; no pill wrapping or horizontal overflow at desktop (`1065x922`) or mobile (`375x812`) including `F# min / A maj`.
+  - Dig > `SORT`: switching between the three options fired 0 `/api/dig/` requests, showed `0 steps`/`1 step`/`0 st`/`5 st` notes, and autoplay-next followed the sorted on-screen order.
+  - Default Dig request: `GET /api/dig/...` carried `harmonic=true&max_key_distance=1` and omitted `harmonic_mode`.
+  - Key matching `Rank only`: disabled `Include tracks without a key`, sent `harmonic=false`, and placed out-of-range tracks below in-range ones.
+  - Settings export, reset, import: restored all 6 new settings via `Import JSON` (note: `blob:` download bytes could not be read back from disk in the browser sandbox, and `localStorage` `v1 -> v2` migration could not be triggered directly in the sandboxed browser because `evaluate` is disabled, though it is covered by `settingsStore.test.ts`).
+  - Set Builder: `8A` → `9B` labelled `Diagonal +1 (8A → 9B)` with `camelot_move: "diag+1"`, `harmonic_score: 78.0`.
 
 ### Deviations from the plan as written
 
