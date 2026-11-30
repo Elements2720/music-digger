@@ -1730,6 +1730,50 @@ async def test_planned_set_detail_loads_tracks_with_get_many() -> None:
     assert [t["id"] for t in body["tracks"]] == ["itunes:2", "itunes:1"]
 
 
+async def test_heard_toggle_and_audio_stream_never_call_get_by_id(
+    tmp_path: Path,
+) -> None:
+    audio_file = tmp_path / "local_track.mp3"
+    audio_file.write_bytes(b"FAKE_MP3_STREAM_CONTENT")
+    local_track = replace(
+        make_track("local:abc"), local_path=str(audio_file), source="local"
+    )
+    c = make_container(tracks=[local_track])
+
+    async def _forbid_get_by_id(tid: str) -> None:
+        raise AssertionError(f"get_by_id({tid!r}) should not be called")
+
+    c.track_repository.get_by_id = _forbid_get_by_id  # type: ignore[method-assign]
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        heard = await client.patch("/api/tracks/local:abc/heard", json={"heard": True})
+        assert heard.status_code == 200
+        assert heard.json() == {"id": "local:abc", "is_heard": True}
+        assert "local:abc" in c.track_repository.heard
+
+        for path in (
+            "/api/catalog/tracks/local:abc/audio",
+            "/api/tracks/local:abc/audio",
+        ):
+            audio = await client.get(path)
+            assert audio.status_code == 200
+            assert audio.content == b"FAKE_MP3_STREAM_CONTENT"
+
+        missing_heard = await client.patch(
+            "/api/tracks/local:missing/heard", json={"heard": True}
+        )
+        assert missing_heard.status_code == 404
+        assert "local:missing" not in c.track_repository.heard
+        for path in (
+            "/api/catalog/tracks/local:missing/audio",
+            "/api/tracks/local:missing/audio",
+        ):
+            assert (await client.get(path)).status_code == 404
+
+
 @pytest.mark.parametrize(
     ("method", "path", "json_body", "extractor"),
     [

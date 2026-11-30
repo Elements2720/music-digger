@@ -142,7 +142,7 @@
 - Modify: `backend/src/presentation/api/routes/catalog.py` (`set_heard`, `get_track_audio`)
 - Test: `backend/tests/presentation/test_api_routes.py`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `test_heard_toggle_and_audio_stream_never_call_get_by_id`: build the app with `make_container(tracks=[...])` holding one track whose `local_path` points at a file in `tmp_path`. Patch the fake repository's `get_by_id` to raise `AssertionError` (same pattern as `test_planned_set_detail_loads_tracks_with_get_many`). Assert:
     - `PATCH /api/tracks/{id}/heard` → 200 with `{"id": ..., "is_heard": true}`;
     - `GET /api/catalog/tracks/{id}/audio` and `GET /api/tracks/{id}/audio` → 200 with the file bytes;
@@ -151,16 +151,18 @@
 - [ ] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/presentation/test_api_routes.py -k "never_call_get_by_id" -v`
   Expected: FAIL (`AssertionError` from the patched `get_by_id`).
+  **NOT RUN** (no FastAPI or httpx on the execution machine). The red state was not observed.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - In both routes: `found = await container.track_repository.get_many([track_id])`; treat an empty result as not found; use `found[0]`.
   - Keep status codes and `detail` strings exactly as they are. Do not touch `download_track`.
 
 - [ ] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/presentation -v`, then `uv --directory backend run pytest -q`
   Expected: PASS, including the existing heard tests and both audio-stream tests unchanged.
+  **NOT RUN.** Nothing in `tests/presentation/` could be executed. Checked by reading only: both files parse; `FakeTrackRepository.get_many` and `HybridTrackRepository.get_many` return an empty sequence for an unknown ID and the stored track otherwise; no presentation test replaces `track_repository` with a double that lacks `get_many`. **The new test and the existing heard/audio tests must be run before merge.**
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/presentation/api/routes/catalog.py backend/tests/presentation/test_api_routes.py
   git commit -m "perf(api): stop loading vectors for heard toggles and audio streaming"

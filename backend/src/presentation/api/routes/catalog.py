@@ -266,8 +266,8 @@ async def set_heard(
 ) -> dict[str, Any]:
     """Two-way heard toggle (un-hearing is allowed)."""
     async with acquire_catalog_write_lock(container, "set_heard"):
-        track = await container.track_repository.get_by_id(track_id)
-        if track is None:
+        # get_many reads SQLite only; get_by_id would also load the vector.
+        if not await container.track_repository.get_many([track_id]):
             raise HTTPException(status_code=404, detail=f"track {track_id!r} not found")
         await container.track_repository.set_heard(track_id, payload.heard)
     return {"id": track_id, "is_heard": payload.heard}
@@ -316,7 +316,9 @@ async def get_track_audio(
     container: Any = Depends(get_container),
 ) -> FileResponse:
     """Stream a local audio file safely."""
-    track = await container.track_repository.get_by_id(track_id)
+    # get_many reads SQLite only; browsers send several Range requests per play.
+    found = await container.track_repository.get_many([track_id])
+    track = found[0] if found else None
     if track is None or not getattr(track, "local_path", None):
         raise HTTPException(
             status_code=404, detail=f"Local track {track_id!r} not found"
