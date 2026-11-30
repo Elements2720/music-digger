@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from domain.entities.dj_set import DJSet, Passage, TrackMatch
@@ -146,8 +146,3 @@ def _match_from_json(item: Mapping[str, Any]) -> TrackMatch:
         similarity_score=float(item.get("similarity", 0.0)),
         is_exact_id=bool(item.get("is_exact_id", False)),
     )
-
-
-def passages_to_rows(set_id: str, passages: Sequence[Passage]) -> list[dict[str, Any]]:
-    """Return insert-ready rows for every passage of a set."""
-    return [passage_to_row(set_id, passage) for passage in passages]

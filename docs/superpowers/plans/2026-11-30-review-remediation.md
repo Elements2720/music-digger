@@ -321,7 +321,7 @@
 - Modify: `backend/src/data/ml/clap_embedder.py` (`window_batch_size` property)
 - Modify: `backend/src/data/ml/set_segmenter.py` (`_FLUX_DIM`, `_CHROMA_DIM`)
 
-- [ ] **Step 1: Re-check that each symbol is unreferenced**
+- [x] **Step 1: Re-check that each symbol is unreferenced**
   Run from the repository root:
   ```bash
   for s in iter_tracks passages_to_rows set_detail_payload window_batch_size _FLUX_DIM _CHROMA_DIM; do
@@ -330,15 +330,18 @@
   grep -rnI "get_latest_cleanup_run" backend notebooks
   ```
   Expected: one line per symbol (its definition). `get_latest_cleanup_run` shows two: the use-case method to remove and the route function of the same name in `routes/catalog.py`, which stays and calls the repository directly. Any other hit: leave that symbol in place and report it.
+  Observed 2026-11-30: one definition line per symbol; `get_latest_cleanup_run` showed the use-case method and the route function only.
 
-- [ ] **Step 2: Remove**
+- [x] **Step 2: Remove**
   Delete the six definitions. Remove an import only if this deletion made it unused in that file; remove a name from `__all__` only if it was listed there.
+  Also removed: `Sequence` from the `collections.abc` import in `set_mapper.py`, which `passages_to_rows` alone used. No other import became unused in the six files (checked with an AST scan) and none of the names was in an `__all__`.
 
 - [ ] **Step 3: Run tests**
   Run: `uv --directory backend run pytest -q`, `uv --directory backend run pytest tests/domain/test_domain_purity.py -q`, `uv --directory backend run dig --help`
   Expected: PASS with the same pass count as after Task 5; CLI help prints.
+  **`uv` commands NOT RUN**, including `dig --help`. Observed 2026-11-30: all six files parse; `set_mapper`, `index_catalog` and `manage_catalog` import under plain `python3`; domain tests (stdlib runner) 603 passed, 0 failed; data tests (stand-in harness) show the same 18 LanceDB-only failures as the baseline and no new one. `schemas.py`, `clap_embedder.py` and `set_segmenter.py` could **not be imported** here (pydantic, torch, numpy missing).
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   ```bash
   git add backend/src
   git commit -m "chore(backend): remove unreferenced helpers"

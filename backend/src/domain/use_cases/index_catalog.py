@@ -115,12 +115,6 @@ class _CandidateSource:
         self._electronic_only = electronic_only
         self._allow_missing_genre = allow_missing_genre
 
-    async def iter_tracks(self) -> Sequence[Track]:
-        """Compatibility helper; prefer streaming via :meth:`feed`."""
-        collected: list[Track] = []
-        await self.feed(collected.append, stop_check=lambda: False)
-        return tuple(collected)
-
     async def feed(
         self,
         emit: Callable[[Track], Any],

@@ -930,11 +930,6 @@ class ManageCatalog:
             preview_id, limit=limit, offset=offset
         )
 
-    async def get_latest_cleanup_run(self) -> CleanupRunRecord | None:
-        if self._cleanup_run_repository is None:
-            return None
-        return await self._cleanup_run_repository.get_latest_run()
-
     async def execute_cleanup_run(
         self,
         preview_id: str,

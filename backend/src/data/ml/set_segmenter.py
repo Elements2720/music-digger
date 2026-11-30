@@ -54,8 +54,6 @@ BLOCK_OVERLAP_SECONDS = 4.0
 StftHop = 512
 StftNfft = 2048
 PoolGroup = int(SEGMENT_SAMPLE_RATE / StftHop / FEATURE_FPS)  # ~15.6 -> 16 frames
-_FLUX_DIM = 1
-_CHROMA_DIM = 12
 _MFCC_DIM = 13
 
 StreamFactory = Callable[[Sequence[str]], Iterator[bytes]]
