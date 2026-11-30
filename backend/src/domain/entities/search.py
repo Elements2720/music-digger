@@ -24,7 +24,9 @@ class SearchFilter:
 
     BPM bounds are inclusive. ``camelot_keys`` is an exact allow-list; callers
     that want harmonic neighbours should expand it with
-    :meth:`CamelotKey.is_harmonic_compatible` before constructing the filter.
+    :meth:`CamelotKey.distance_to` before constructing the filter.
+    ``include_unknown_key`` lets tracks without a key pass a non-empty
+    allow-list; it has no effect when ``camelot_keys`` is empty.
     """
 
     bpm_min: float | None = None
@@ -38,6 +40,7 @@ class SearchFilter:
     genres: tuple[str, ...] = ()
     has_local: bool | None = None
     source_filter: str | None = None
+    include_unknown_key: bool = False
 
     def __post_init__(self) -> None:
         minimum = self._normalize_bpm_bound(self.bpm_min, "bpm_min")
@@ -110,6 +113,11 @@ class SearchFilter:
             "source_filter",
             optional_str(self.source_filter, "source_filter"),
         )
+        object.__setattr__(
+            self,
+            "include_unknown_key",
+            require_bool(self.include_unknown_key, "include_unknown_key"),
+        )
 
     @staticmethod
     def _normalize_bpm_bound(value: object | None, field: str) -> float | None:
@@ -134,10 +142,12 @@ class SearchFilter:
         ):
             return False
 
-        if self.camelot_keys and (
-            track.key is None or track.key not in self.camelot_keys
-        ):
-            return False
+        if self.camelot_keys:
+            if track.key is None:
+                if not self.include_unknown_key:
+                    return False
+            elif track.key not in self.camelot_keys:
+                return False
 
         if self.exclude_heard and track.id in heard_ids:
             return False

@@ -202,7 +202,7 @@
 - Test: `backend/tests/domain/test_search_filter.py`, `backend/tests/domain/test_dig_similar_tracks.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/presentation/test_api_routes.py`
 
 - [ ] **Step 1: Verify the LanceDB predicate on the installed version**
-  In a temp directory, create a tiny real `LanceDBClient` table with one row whose `camelot_key` is `8A`, one `2B`, one `None`, and search with `where="(camelot_key IN ('8A') OR camelot_key IS NULL OR camelot_key = '')"`. Expected: the `8A` and the `None` row. If the predicate is rejected, stop and report before changing code.
+  In a temp directory, create a tiny real `LanceDBClient` table with one row whose `camelot_key` is `8A`, one `2B`, one `None`, and search with `where="(camelot_key IN ('8A') OR camelot_key IS NULL)"`. Expected: the `8A` and the `None` row. If the predicate is rejected, stop and report before changing code.
 
 - [ ] **Step 2: Write failing tests**
   - `test_search_filter.py`:
@@ -211,7 +211,8 @@
     - `test_include_unknown_key_without_keys_changes_nothing`.
   - `test_dig_similar_tracks.py`: `test_include_unknown_key_reaches_the_filter` (flag set on the `SearchFilter` passed to `find_similar` only when `harmonic` is on and the reference has a key).
   - `test_track_repository.py`:
-    - `test_find_by_filter_includes_keyless_tracks_when_asked` (rows with `NULL` and `''` keys).
+    - `test_find_by_filter_includes_keyless_tracks_when_asked` (rows with `NULL` keys).
+    - `test_vector_where_adds_the_null_key_branch_only_when_asked` (the exact predicate strings).
     - `test_find_similar_includes_keyless_tracks_when_asked` on a real temp LanceDB table, and the same call without the flag still excludes them.
   - `test_api_routes.py`: `test_dig_accepts_include_unknown_key`.
 
@@ -221,8 +222,7 @@
 
 - [ ] **Step 4: Implement**
   - `SearchFilter.include_unknown_key: bool = False`, validated with `require_bool`; `matches()` accepts `track.key is None` when the flag is on and `camelot_keys` is non-empty.
-  - `find_by_filter`: `(camelot_key IN (...) OR camelot_key IS NULL OR TRIM(camelot_key) = '')` when the flag is on.
-  - `_vector_where`: `(camelot_key IN (...) OR camelot_key IS NULL OR camelot_key = '')` when the flag is on.
+  - `find_by_filter` and `_vector_where`: `(camelot_key IN (...) OR camelot_key IS NULL)` when the flag is on.
   - `DigSimilarTracks.execute(..., include_unknown_key: bool = False)` sets the flag on the effective filter.
   - Route: `include_unknown_key: bool = Query(False)`.
 

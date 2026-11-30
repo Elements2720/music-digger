@@ -13,7 +13,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from .._validation import normalize_artist_key, require_int
+from .._validation import normalize_artist_key, require_bool, require_int
 from ..entities.dj_set import TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.track import Track
@@ -65,6 +65,7 @@ class DigSimilarTracks:
         harmonic_mode: str = "strict",
         max_per_artist: int = 0,
         max_key_distance: int | None = None,
+        include_unknown_key: bool = False,
     ) -> DigResult:
         """Return the closest tracks to ``track_id``.
 
@@ -76,9 +77,11 @@ class DigSimilarTracks:
         major/minor, ±1 on the same side) and ``"energy_boost"`` is distance 2
         (adds ±1 on the other side and ±2 on the same side).
         ``max_key_distance`` (0–7), when given, replaces the distance implied
-        by ``harmonic_mode``. ``max_per_artist`` keeps at most that many
-        matches per artist (0 = unlimited). One extra neighbour is fetched so
-        removing the reference itself still leaves ``filter.limit`` results.
+        by ``harmonic_mode``. ``include_unknown_key`` keeps tracks without a
+        key when the harmonic allow-list applies. ``max_per_artist`` keeps at
+        most that many matches per artist (0 = unlimited). One extra neighbour
+        is fetched so removing the reference itself still leaves
+        ``filter.limit`` results.
         """
         if harmonic_mode not in _HARMONIC_MODES:
             raise ValueError(
@@ -92,6 +95,7 @@ class DigSimilarTracks:
                 raise ValueError(
                     f"max_key_distance must be between 0 and {_MAX_KEY_DISTANCE}"
                 )
+        require_bool(include_unknown_key, "include_unknown_key")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
         reference = await self._track_repository.get_by_id(track_id)
@@ -109,6 +113,7 @@ class DigSimilarTracks:
             bpm_tolerance=bpm_tolerance,
             harmonic=harmonic,
             max_key_distance=key_distance,
+            include_unknown_key=include_unknown_key,
         )
 
         # Over-fetch by one so dropping the reference still fills the limit;
@@ -147,6 +152,7 @@ class DigSimilarTracks:
         bpm_tolerance: float | None,
         harmonic: bool,
         max_key_distance: int = 1,
+        include_unknown_key: bool = False,
     ) -> SearchFilter:
         bpm_min = search_filter.bpm_min
         bpm_max = search_filter.bpm_max
@@ -166,7 +172,9 @@ class DigSimilarTracks:
             bpm_min, bpm_max = low, high
 
         camelot_keys = search_filter.camelot_keys
+        keep_unknown = search_filter.include_unknown_key
         if harmonic and reference.key is not None:
+            keep_unknown = keep_unknown or include_unknown_key
             compatible = [
                 key
                 for key in _all_camelot_keys()
@@ -181,6 +189,7 @@ class DigSimilarTracks:
             bpm_min=bpm_min,
             bpm_max=bpm_max,
             camelot_keys=camelot_keys,
+            include_unknown_key=keep_unknown,
         )
 
 

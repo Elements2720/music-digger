@@ -169,8 +169,9 @@ Backend changes:
   - No reference key → no key constraint, as today.
 - `SearchFilter.include_unknown_key: bool = False`. With a non-empty `camelot_keys`:
   - `matches()` accepts `track.key is None` when the flag is on;
-  - `find_by_filter` SQL: `(camelot_key IN (...) OR camelot_key IS NULL OR TRIM(camelot_key) = '')`;
-  - `_vector_where`: `(camelot_key IN (...) OR camelot_key IS NULL OR camelot_key = '')`.
+  - `find_by_filter` SQL: `(camelot_key IN (...) OR camelot_key IS NULL)`;
+  - `_vector_where`: `(camelot_key IN (...) OR camelot_key IS NULL)`.
+  - Empty-string keys are deliberately not matched: `row_to_track` cannot build a `Track` from `camelot_key = ''` (`CamelotKey('')` raises), and both mappers write `NULL` for a missing key.
   - With an empty `camelot_keys` the flag changes nothing.
 - `GET /api/dig/{track_id}`: new query parameters `max_key_distance` (`int | None`, 0–7) and `include_unknown_key` (`bool`, default `false`). Existing parameters unchanged; a request without the new ones behaves exactly as today.
 

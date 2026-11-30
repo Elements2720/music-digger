@@ -1087,6 +1087,35 @@ async def test_dig_passes_max_key_distance_to_the_key_allow_list() -> None:
     assert {key.notation for key in seen[1].camelot_keys} == {"7A", "8A", "9A", "8B"}
 
 
+async def test_dig_passes_include_unknown_key_to_the_search_filter() -> None:
+    container = make_container()
+    seen = []
+    original = container.track_repository.find_similar
+
+    async def _spy(embedding, search_filter):
+        seen.append(search_filter)
+        return await original(embedding, search_filter)
+
+    container.track_repository.find_similar = _spy  # type: ignore[method-assign]
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        relaxed = await client.get(
+            "/api/dig/itunes:1",
+            params={"harmonic": "true", "include_unknown_key": "true"},
+        )
+        default = await client.get("/api/dig/itunes:1", params={"harmonic": "true"})
+
+    assert relaxed.status_code == 200
+    assert default.status_code == 200
+    assert [search_filter.include_unknown_key for search_filter in seen] == [
+        True,
+        False,
+    ]
+
+
 async def test_dashboard_summary_genres_and_cold_artists_endpoints() -> None:
     container = make_container(
         tracks=[

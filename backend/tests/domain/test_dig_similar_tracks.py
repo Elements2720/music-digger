@@ -506,3 +506,36 @@ async def test_max_key_distance_must_be_an_integer(bad: object) -> None:
             harmonic=True,
             max_key_distance=bad,  # type: ignore[arg-type]
         )
+
+
+async def test_include_unknown_key_reaches_the_filter_when_harmonic_applies() -> None:
+    repository = FakeTrackRepository([make_track("ref", key="8A")])
+    use_case = DigSimilarTracks(track_repository=repository)
+
+    await use_case.execute(
+        "ref", SearchFilter(limit=10), harmonic=True, include_unknown_key=True
+    )
+    _, with_flag = repository.similar_calls[-1]
+    assert with_flag.include_unknown_key is True
+    assert with_flag.camelot_keys != ()
+
+    await use_case.execute("ref", SearchFilter(limit=10), harmonic=True)
+    _, default = repository.similar_calls[-1]
+    assert default.include_unknown_key is False
+
+    await use_case.execute("ref", SearchFilter(limit=10), include_unknown_key=True)
+    _, harmonic_off = repository.similar_calls[-1]
+    assert harmonic_off.include_unknown_key is False
+    assert harmonic_off.camelot_keys == ()
+
+
+async def test_include_unknown_key_must_be_a_boolean() -> None:
+    use_case = make_use_case([make_track("ref")])
+
+    with pytest.raises(TypeError, match="include_unknown_key"):
+        await use_case.execute(
+            "ref",
+            SearchFilter(),
+            harmonic=True,
+            include_unknown_key="yes",  # type: ignore[arg-type]
+        )

@@ -525,7 +525,10 @@ class HybridTrackRepository(ITrackRepository):
             parameters.append(search_filter.bpm_max)
         if search_filter.camelot_keys:
             placeholders = ", ".join("?" for _ in search_filter.camelot_keys)
-            clauses.append(f"camelot_key IN ({placeholders})")
+            key_clause = f"camelot_key IN ({placeholders})"
+            if search_filter.include_unknown_key:
+                key_clause = f"({key_clause} OR camelot_key IS NULL)"
+            clauses.append(key_clause)
             parameters.extend(key.notation for key in search_filter.camelot_keys)
         if search_filter.exclude_heard:
             clauses.append("is_heard = 0")
@@ -2486,7 +2489,10 @@ class HybridTrackRepository(ITrackRepository):
                 "'" + key.notation.replace("'", "''") + "'"
                 for key in search_filter.camelot_keys
             )
-            clauses.append(f"camelot_key IN ({keys})")
+            key_clause = f"camelot_key IN ({keys})"
+            if search_filter.include_unknown_key:
+                key_clause = f"({key_clause} OR camelot_key IS NULL)"
+            clauses.append(key_clause)
         if search_filter.genre_filter is not None:
             genre = search_filter.genre_filter.replace("'", "''")
             clauses.append(f"lower(genre) = lower('{genre}')")
