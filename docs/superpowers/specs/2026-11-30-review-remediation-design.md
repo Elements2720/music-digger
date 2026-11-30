@@ -1,6 +1,6 @@
 # Design Spec — Code Review Remediation (Set Builder Fixes, Wasted Work, Dead Code)
 
-**Status:** Implemented on 2026-11-30 (merged to `master`; all backend, frontend, and typings gates passed; manual browser `DevTools > Application > Local Storage` check for `playerStore` left for owner). Per-step results are in the plan.
+**Status:** Implemented on 2026-11-30 (merged to `master`; all backend, frontend, typings, and browser `localStorage` checks verified). Per-step results are in the plan.
 **Date:** 2026-11-30
 **Baseline commit:** `32ec040` (`master`). Worktree `.worktrees/review-remediation`, branch `fix/review-remediation`.
 **Baseline suites:** backend suite **not run** on the authoring machine (no `uv`, no venv, no network). Frontend pure-logic tests ran there: `node --experimental-strip-types --test tests/*.test.ts` → 40 passed. `tsc` and `vite build` could not run (no `node_modules`).

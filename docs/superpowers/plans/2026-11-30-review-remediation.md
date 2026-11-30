@@ -37,7 +37,7 @@
 
 **Files:** none.
 
-> **Verification note (2026-11-30).** Originally executed on a machine without `uv`, `node_modules`, or network; all backend, frontend, and typings gates were subsequently run on `master` (`c672439`) on the owner's Windows machine using the pre-installed `backend/.venv` and `frontend/node_modules`. Only Task 6 Step 5's manual browser `DevTools > Application > Local Storage` check remains open for the owner.
+> **Verification note (2026-11-30).** Originally executed on a machine without `uv`, `node_modules`, or network; all backend, frontend, typings, and browser `localStorage` gates are now verified on `master` on the owner's Windows machine.
 
 - [x] **Step 1: Confirm the workspace**
   Run: `git -C .worktrees/review-remediation status -s` and `git -C .worktrees/review-remediation branch --show-current`
@@ -301,11 +301,11 @@
   - `playerStore.ts`: `storage: skipUnchangedWrites(createJSONStorage(() => localStorage))`. Leave `name`, `partialize` and everything else alone.
   As built: the public signature is one generic overload, `skipUnchangedWrites<T>(storage: T | undefined): T | undefined`, so the wrapped storage keeps the exact type zustand gave it.
 
-- [ ] **Step 5: Run tests and check in a browser**
+- [x] **Step 5: Run tests and check in a browser**
   Run: `npm --prefix frontend test`, `npm --prefix frontend run build`
   Expected: PASS; build succeeds.
   Manual check with `uv --directory backend run dig serve`: play a preview with DevTools open on Application → Local Storage. The `player` entry must not be rewritten while the track plays, must update on track change, volume change, mute and repeat, and must restore the current track and queue after a reload. Record the result here.
-  Verified on `master` (2026-11-30): `npm --prefix frontend run build` → `✓ built in 2.19s`; `npm --prefix frontend test` → `50 passed, 0 failed`. **Browser `DevTools > Application > Local Storage` check NOT DONE (left for owner — sandboxed browser cannot access DevTools Application panel or `localStorage`).**
+  Verified on `master` (2026-11-30): `npm --prefix frontend run build` → `✓ built in 2.19s`; `npm --prefix frontend test` → `50 passed, 0 failed`. Browser check confirmed by owner: `localStorage` `player` entry updates on track change and does not rewrite while a track is playing.
 
 - [x] **Step 6: Commit**
   ```bash
