@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+from .._validation import normalize_artist_key, normalize_track_key
 from ..entities.search import SearchFilter
 from ..entities.set_plan import (
     BridgeSuggestion,
@@ -29,7 +30,11 @@ def evaluate_transition(
     audio_similarity: float | None = None,
     flow: FlowMode = "steady",
 ) -> TransitionEvaluation:
-    """Evaluate a musical transition between two tracks based on Camelot harmony, BPM flow, and audio similarity."""
+    """Evaluate a musical transition between two tracks based on Camelot harmony, BPM flow, and audio similarity.
+
+    ``audio_similarity`` is a percentage in ``[0, 100]`` (for example
+    ``TrackMatch.similarity_percent``), not a raw cosine in ``[-1, 1]``.
+    """
     # 1. Camelot Harmonic Scoring (0..100)
     k1 = from_track.key
     k2 = to_track.key
@@ -193,16 +198,18 @@ class DJSetHelper:
                 continue
             if local_only and t.source != "local":
                 continue
-            if blocked_artists and t.artist.strip().lower() in blocked_artists:
+            if blocked_artists and normalize_artist_key(t.artist) in blocked_artists:
                 continue
-            norm_track_key = f"{t.artist.strip().lower()}|{t.title.strip().lower()}"
-            if blocked_tracks and norm_track_key in blocked_tracks:
+            if (
+                blocked_tracks
+                and normalize_track_key(t.artist, t.title) in blocked_tracks
+            ):
                 continue
 
             evaluation = evaluate_transition(
                 from_track,
                 t,
-                audio_similarity=m.similarity_score,
+                audio_similarity=m.similarity_percent,
                 flow=flow,
             )
             suggestions.append(NextTrackSuggestion(track=t, evaluation=evaluation))
@@ -267,10 +274,12 @@ class DJSetHelper:
                 continue
             if local_only and c.source != "local":
                 continue
-            if blocked_artists and c.artist.strip().lower() in blocked_artists:
+            if blocked_artists and normalize_artist_key(c.artist) in blocked_artists:
                 continue
-            norm_track_key = f"{c.artist.strip().lower()}|{c.title.strip().lower()}"
-            if blocked_tracks and norm_track_key in blocked_tracks:
+            if (
+                blocked_tracks
+                and normalize_track_key(c.artist, c.title) in blocked_tracks
+            ):
                 continue
 
             eval_a = evaluate_transition(track_a, c, flow="steady")

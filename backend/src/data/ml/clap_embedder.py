@@ -138,11 +138,6 @@ class ClapAudioEmbedder(IAudioEmbedder):
             self._working_window_cap = None
             self._last_proven_windows = None
 
-    @property
-    def window_batch_size(self) -> int | Literal["auto"]:
-        """Alias for ``batch_size`` clarifying 10-second audio window units."""
-        return self._batch_size
-
     def reset_run_stats(self) -> None:
         """Reset per-run OOM cap, Auto tuning counters, and restore preferred device."""
         with self._infer_lock:

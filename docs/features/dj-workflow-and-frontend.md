@@ -45,6 +45,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - Embeds text prompts (e.g., `"dark hypnotic peak-time techno"`) via `IAudioEmbedder.embed_text` (`asyncio.to_thread`) into the shared 512-dim CLAP space and searches LanceDB using absolute `SearchFilter` bounds.
 - **Heard State (`PATCH /api/tracks/{track_id}/heard`, `dig mark-heard`)**:
   - Tracks marked heard update SQLite (`is_heard`) and optimistic Zustand state (`useLikesStore`).
+  - The heard route and the audio stream route check the track with `get_many([id])` (SQLite only); neither loads the embedding vector.
   - Read endpoints (`search_tracks`, `filter_catalog`, `recent_tracks`, `dig`, `vibe_search`, `get_artist_tracks`, `set_detail`, `suggest_next_track`, `find_bridge_tracks`, `get_planned_set`) look up heard flags only for the track IDs on the current page via `get_heard_ids_for(ids)`.
 
 ## 3. Multi-Probe DJ Set Analysis & Matching
@@ -64,8 +65,9 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 - Source: [dj_set_helper.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/dj_set_helper.py), [set_helper.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/routes/set_helper.py), [Builder.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Builder.tsx), [SetCrateDrawer.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/components/SetCrateDrawer.tsx)
 - **Transition Planning Capabilities**:
   - `POST /api/set-helper/evaluate` — transition compatibility evaluation across ordered tracks
-  - `POST /api/set-helper/suggest-next` — next-track suggestions balancing key, BPM, and CLAP similarity
+  - `POST /api/set-helper/suggest-next` — next-track suggestions balancing key, BPM, and CLAP similarity. The composite score is 40% harmony, 30% BPM, 30% audio; `suggest_next` passes `TrackMatch.similarity_percent` (0–100) as the audio term, so a 0.93-cosine candidate in the same key and BPM scores `audio_score 93.0`, `score 97.9`.
   - `POST /api/set-helper/bridge` — intermediate bridge tracks connecting two target tracks
+  - `suggest_next` and `find_bridge` drop blacklisted artists and tracks by comparing `normalize_artist_key` / `normalize_track_key` (`domain/_validation.py`) with the stored blacklist keys — the same functions every blacklist writer uses, so names with accents or punctuation (`Âme`, `M.A.N.D.Y.`) are filtered.
   - `POST /api/set-helper/auto-sequence` — optimizes tracklist ordering via 2-opt search
 - **Saved Planned Sets & M3U8 Export**:
   - CRUD via `GET|POST /api/set-helper/sets` and `GET|PUT|DELETE /api/set-helper/sets/{set_id}` (`SQLitePlannedSetRepository`).
@@ -94,7 +96,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - `/pipeline` (`Pipeline.tsx`) — Job launcher (with Turbo options & parameter forms in `pipelineParams.ts`), live SSE job progress/telemetry, Opt-in Colab Pilot export/import (`pilotImportState.ts`, active/partial export list + `DISCARD`)
   - `/settings` (`Settings.tsx`) — M3U8 export configuration, `artistsPerPage` selector (`25..200`), key notation / default result order / key matching (`03 / DIGGING`), player seek step, API & hardware status
 - **Zustand State Stores (`frontend/src/stores/`)**:
-  - `playerStore.ts` — Audio playback element binding, queue navigation, repeat/mute/volume/seek/nudge
+  - `playerStore.ts` — Audio playback element binding, queue navigation, repeat/mute/volume/seek/nudge. Persists `current`, `queue`, `volume`, `muted` and `repeat` under the `player` key through `skipUnchangedWrites` (`persistGuard.ts`), which forwards a write only when one of those fields (compared with `Object.is`) or the persist version changed, so playback-time ticks do not rewrite `localStorage`.
   - `crateStore.ts` — Set Crate drawer items, move/remove/clear controls, energy curve visualization
   - `digTrailStore.ts` — `sessionStorage`-backed Dig Trail (`MAX_SEEDS = 30`, source `"recent" | "local" | "taste"`)
   - `likesStore.ts` — Optimistic `heardIds` / `pendingIds` synchronized with `/api/tracks/{id}/heard` + rollback on HTTP failure

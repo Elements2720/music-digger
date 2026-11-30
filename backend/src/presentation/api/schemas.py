@@ -295,17 +295,6 @@ def set_summary_payload(dj_set: Any) -> dict[str, Any]:
     }
 
 
-def set_detail_payload(
-    dj_set: Any, *, heard: frozenset[str] = frozenset()
-) -> dict[str, Any]:
-    """Set summary plus its passages in playback order."""
-    payload = set_summary_payload(dj_set)
-    payload["passages"] = [
-        passage_payload(passage, heard=heard) for passage in dj_set.ordered_passages()
-    ]
-    return payload
-
-
 def set_match_payload(
     match: Any, *, heard: frozenset[str] = frozenset()
 ) -> dict[str, Any]:

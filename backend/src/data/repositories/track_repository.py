@@ -595,24 +595,58 @@ class HybridTrackRepository(ITrackRepository):
         return tuple(row_to_track(row) for row in rows)
 
     async def mark_heard(self, track_id: str) -> None:
-        await self._sqlite.execute(
-            """
-            UPDATE tracks
-            SET is_heard = 1, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (track_id,),
-        )
+        await self._write_heard_flag(track_id, 1)
 
     async def set_heard(self, track_id: str, heard: bool) -> None:
-        await self._sqlite.execute(
-            """
-            UPDATE tracks
-            SET is_heard = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (1 if heard else 0, track_id),
-        )
+        await self._write_heard_flag(track_id, 1 if heard else 0)
+
+    async def _write_heard_flag(self, track_id: str, value: int) -> None:
+        """Write ``is_heard`` without discarding the repository caches.
+
+        The ``tracks`` update trigger bumps the catalog revision, which would
+        make the next read drop every cache although none of them holds heard
+        state. The new revision is adopted as already seen only when the caches
+        were current before the write and this write is the only thing that
+        moved the revision; any other case is left for the next read to
+        invalidate.
+        """
+        before: int | None = None
+        after: int | None = None
+        changed = 0
+        async with self._sqlite.transaction() as connection:
+            # Read on the transaction's own connection: the pooled reader
+            # would wait for the client lock this block already holds.
+            before = await self._catalog_revision_on(connection)
+            cursor = await connection.execute(
+                """
+                UPDATE tracks
+                SET is_heard = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (value, track_id),
+            )
+            changed = int(cursor.rowcount or 0)
+            after = await self._catalog_revision_on(connection)
+        if (
+            changed > 0
+            and before is not None
+            and after is not None
+            and self._seen_catalog_revision == before
+            and after == before + changed
+        ):
+            self._seen_catalog_revision = after
+
+    @staticmethod
+    async def _catalog_revision_on(connection: Any) -> int | None:
+        """Return the catalog revision read on ``connection``; ``None`` if unreadable."""
+        try:
+            async with connection.execute(
+                "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+            ) as cursor:
+                row = await cursor.fetchone()
+        except Exception:
+            return None
+        return int(row["revision"]) if row is not None else 0
 
     async def get_heard_ids(self) -> frozenset[str]:
         rows = await self._sqlite.fetchall("SELECT id FROM tracks WHERE is_heard = 1")

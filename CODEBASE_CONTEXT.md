@@ -71,6 +71,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 - **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)):
   - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`).
   - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`), whole-artist `HAVING` / family-aware genre filters (`list_artists_summary`), and 5-min TTL caches guarded by `_cache_epoch` + SQLite `cache_revisions` (`'catalog'`, `'blacklist'`).
+  - `set_heard` / `mark_heard` share `_write_heard_flag`, which adopts the catalog revision its own `UPDATE` produced so heard toggles do not discard the caches (details in `docs/features/database-and-performance.md` §3).
 - Additional SQLite repositories: `seed_repository.py`, `set_repository.py`, `blacklist_repository.py`, `liked_artist_repository.py`, `planned_set_repository.py` (`SQLitePlannedSetRepository`), `staged_review_repository.py` (`SQLiteStagedReviewRepository`), `cleanup_run_repository.py` (`SQLiteCleanupRunRepository`), `write_lock.py` (`CrossProcessCatalogWriteLock`).
 - Mappers: `blacklist_mapper.py`, `seed_mapper.py`, `set_mapper.py`, `track_mapper.py`.
 
@@ -136,7 +137,7 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 - **Shell & Components (`src/components/`)**:
   - `Shell.tsx`, `MobileChrome.tsx`, `PlayerDock.tsx`, `SetCrateDrawer.tsx`, `DigSeedPanel.tsx`, `SeedCard.tsx`, `ArtistCleanupPanel.tsx`, `ErrorBoundary.tsx`, `ui.tsx`; keyboard shortcuts `Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`
 - **Zustand Stores (`src/stores/`)**:
-  - `playerStore.ts`, `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`; key settings `keyNotation`, `showRelativeKey`, `defaultDigSort`, `maxKeyDistance` 0–4, `keyMatchMode`, `includeUnknownKeys`; `migrateSettings` for `persist` version 2)
+  - `playerStore.ts` (persists through `persistGuard.ts` `skipUnchangedWrites`, which drops `localStorage` writes when no persisted field changed), `crateStore.ts`, `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`; key settings `keyNotation`, `showRelativeKey`, `defaultDigSort`, `maxKeyDistance` 0–4, `keyMatchMode`, `includeUnknownKeys`; `migrateSettings` for `persist` version 2)
 - **Utilities & Helpers**:
   - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts` (`camelot.ts`: key colours, `formatKeyLabel`/`musicalKeyName`, `keyDistance`/`pitchDistance`, `sortMatches`), `src/views/{artistPagination,pipelineParams,pilotImportState}.ts`
 
@@ -144,7 +145,7 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 
 ## 8. Configuration & Verification
 
-- **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `LLM_AUDIO_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
+- **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
 - **Tests & Benchmarks**:
   - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_job_manager.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
   - `frontend/tests/` (`pipelineParams.test.ts`, `pilotImportState.test.ts`).

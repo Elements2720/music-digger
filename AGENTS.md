@@ -70,7 +70,7 @@ All core backend, ML, CLI, API, and frontend workspaces listed below are **imple
   - `cli/`: Typer + Rich `dig` CLI (indexing, repair, similarity search, DJ set analysis, download, seed curation, library management, FastAPI server, `dig pilot` subcommands).
   - `api/`: FastAPI REST + SSE server (`JobManager` single-job runner with Turbo overrides), serving the built SPA from `frontend/dist`.
 - **Frontend (`frontend/src/`)**: React 19, TypeScript, Vite 6, Tailwind 4, Zustand 5, React Router 7 ("Octave Editorial" UI) with 7 routes (`/`, `/dig`, `/builder`, `/mix`, `/library`, `/pipeline`, `/settings`), persistent `PlayerDock`, `SetCrateDrawer`, and keyboard shortcuts.
-- **Pending Design Spec (NOT YET IMPLEMENTED)**: `docs/superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md` describes future artist triage/exact cleanup/default electronic fetch filtering that is **not** live in code yet. Read `docs/README.md` before building on or around it.
+- **Artist triage, exact cleanup and fetch guard**: `docs/superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md` is **implemented** (all four phases, `1df1d59`; rollout pending). `docs/README.md` holds the current Implemented vs. Pending matrix; read it before building on or around any spec.
 
 ## Context Pointers (Read Before Modifying Subsystems)
 
@@ -186,7 +186,7 @@ storage/                         # Runtime SQLite, LanceDB, DJ sets, Colab manif
 
 Copy `.env.example` to `.env` at the repository root. Key environment variables include:
 
-- `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `LLM_AUDIO_MODEL`
+- `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`
 - `STORAGE_DIR` (resolved relative to repo root by `container.py`)
 - `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`
 - Downloader/set settings: `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`

@@ -61,6 +61,12 @@ To prevent stale-read races (where an aggregate read started *before* a mutation
 - Every cache invalidation increments `_cache_epoch`.
 - Any cache computation records the epoch at start and skips populating the cache if `_cache_epoch` changed while computing.
 
+**Heard writes keep these caches.** None of the cached aggregates contains heard state, but the `tracks` update trigger still bumps `cache_revisions('catalog')`. `set_heard` / `mark_heard` (`_write_heard_flag`) read the revision before and after their `UPDATE` inside one transaction and adopt the new revision as already seen only when all of these hold: a row changed, the revision before the write was the one this repository had already seen, and the revision moved by exactly the number of rows this write changed. In every other case (another process or connection wrote in between, or the revision could not be read) nothing is adopted and the next read invalidates as usual. Other processes still see the bump.
+
+**Routes that avoid the vector store.** `PATCH /api/tracks/{id}/heard` and `GET /api/catalog/tracks/{id}/audio` look the track up with `get_many([id])`, which reads SQLite only; `get_by_id` would also read the track's vector from LanceDB.
+
+**Staging dismiss.** `SQLiteStagedReviewRepository.dismiss_tracks(blacklist_artist=True)` calls `count_tracks_by_normalized_keys` once for all distinct, unliked artists of the dismissed rows (each call aggregates the whole `tracks` table).
+
 ## 4. Exact vs. Opt-in Approximate Taste Ranking (`approx=true`)
 
 `GET /api/catalog/taste-ranking` computes catalog tracks aligned with the user's liked-artist CLAP taste centroid:
