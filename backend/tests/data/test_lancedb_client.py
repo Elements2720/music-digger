@@ -395,3 +395,160 @@ async def test_ensure_index_rebuilds_when_table_grows_3x(tmp_path: Path) -> None
         await client.close()
         assert client._table is None
         assert client._db is None
+
+
+def test_vector_column_to_numpy_handles_nulls_slices_and_chunks() -> None:
+    import pyarrow as pa
+    from data.datasources.local.lancedb_client import _vector_column_to_numpy
+
+    fsl_type = pa.list_(pa.float16(), 4)
+
+    # (a) Plain array
+    plain = pa.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], type=fsl_type)
+    mat, mask = _vector_column_to_numpy(plain, 4)
+    assert mat.dtype == np.float32
+    assert mask.tolist() == [True, True]
+    assert np.array_equal(
+        mat,
+        np.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=np.float32),
+    )
+
+    # (b) Array with a null entry
+    with_null = pa.array(
+        [[1.0, 0.0, 0.0, 0.0], None, [0.0, 2.0, 0.0, 0.0]], type=fsl_type
+    )
+    mat_n, mask_n = _vector_column_to_numpy(with_null, 4)
+    assert mat_n.dtype == np.float32
+    assert mask_n.tolist() == [True, False, True]
+    assert np.array_equal(
+        mat_n,
+        np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    # (c) Sliced array with non-zero offset
+    sliced = with_null.slice(1, 2)
+    mat_s, mask_s = _vector_column_to_numpy(sliced, 4)
+    assert mat_s.dtype == np.float32
+    assert mask_s.tolist() == [False, True]
+    assert np.array_equal(mat_s, np.array([[0.0, 2.0, 0.0, 0.0]], dtype=np.float32))
+
+    # (d) ChunkedArray of two chunks (with slice and null across chunks)
+    chunked = pa.chunked_array([plain, sliced], type=fsl_type)
+    mat_c, mask_c = _vector_column_to_numpy(chunked, 4)
+    assert mat_c.dtype == np.float32
+    assert mask_c.tolist() == [True, True, False, True]
+    assert np.array_equal(
+        mat_c,
+        np.array(
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [0.0, 2.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        ),
+    )
+
+
+async def test_scan_functions_match_reference_list_conversion(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    dim = 8
+    n_rows = 200
+    client = LanceDBClient(tmp_path / "lancedb", vector_dimension=dim)
+    await client.connect()
+    try:
+        rows = [
+            {
+                "id": f"t:{i}",
+                "vector": rng.normal(size=(dim,)).astype(np.float16).tolist(),
+            }
+            for i in range(n_rows)
+        ]
+        # Include an all-zero vector to exercise zero-norm handling too
+        rows[5]["vector"] = [0.0] * dim
+        await client.upsert_many(rows)
+
+        table = await client._ensure_table()
+        lance_ds = table.to_lance()
+        query = rng.normal(size=(dim,)).astype(np.float32)
+        query /= np.linalg.norm(query)
+        seeds = ["t:0", "t:1", "t:5", "t:10", "t:50"]
+        weights = {"t:0": 2.0, "t:1": 0.5}
+        target_ids = [f"t:{i}" for i in range(0, n_rows, 3)]
+
+        # Reference list-based implementations
+        def ref_taste_vec() -> np.ndarray | None:
+            w_sum = np.zeros(dim, dtype=np.float64)
+            u_sum = np.zeros(dim, dtype=np.float64)
+            t_w = 0.0
+            seen = 0
+            quoted = ", ".join(client._quote(tid) for tid in seeds)
+            st = lance_ds.to_table(filter=f"id IN ({quoted})", columns=["id", "vector"])
+            vecs = []
+            ws = []
+            for tid, vec in zip(st.column("id").to_pylist(), st.column("vector").to_pylist()):
+                if vec is None:
+                    continue
+                vecs.append(vec)
+                ws.append(float(weights.get(str(tid), 1.0)))
+            arr = np.asarray(vecs, dtype=np.float64)
+            bw = np.asarray(ws, dtype=np.float64)
+            u_sum += np.sum(arr, axis=0)
+            w_sum += np.dot(bw, arr)
+            t_w += float(np.sum(bw))
+            seen += len(vecs)
+            mean_v = (w_sum / t_w).astype(np.float32)
+            return mean_v / float(np.linalg.norm(mean_v))
+
+        def ref_scan_sim(q_vec: np.ndarray) -> dict[str, float]:
+            out: dict[str, float] = {}
+            for rb in lance_ds.scanner(columns=["id", "vector"], batch_size=64).to_batches():
+                ids = rb.column("id").to_pylist()
+                raw = rb.column("vector").to_pylist()
+                arr = np.array(raw, dtype=np.float32)
+                norms = np.linalg.norm(arr, axis=1, keepdims=True)
+                norms[norms <= 1e-9] = 1.0
+                dots = np.dot(arr / norms, q_vec)
+                for tid, d in zip(ids, dots):
+                    out[str(tid)] = round(float(max(0.0, min(1.0, d))) * 100.0, 1)
+            return out
+
+        def ref_score_ids(q_vec: np.ndarray) -> dict[str, float]:
+            quoted = ", ".join(client._quote(tid) for tid in target_ids)
+            st = lance_ds.to_table(filter=f"id IN ({quoted})", columns=["id", "vector"])
+            v_ids, v_vecs = [], []
+            for tid, vec in zip(st.column("id").to_pylist(), st.column("vector").to_pylist()):
+                if vec is not None:
+                    v_ids.append(str(tid))
+                    v_vecs.append(vec)
+            arr = np.asarray(v_vecs, dtype=np.float32)
+            norms = np.linalg.norm(arr, axis=1, keepdims=True)
+            nz = norms[:, 0] > 1e-9
+            kept = [tid for tid, k in zip(v_ids, nz) if k]
+            dots = np.dot(arr[nz] / norms[nz], q_vec)
+            return {tid: round(float(max(0.0, min(1.0, d))) * 100.0, 1) for tid, d in zip(kept, dots)}
+
+        def ref_get_vecs() -> dict[str, tuple[float, ...]]:
+            quoted = ", ".join(client._quote(tid) for tid in target_ids)
+            st = lance_ds.to_table(filter=f"id IN ({quoted})", columns=["id", "vector"])
+            return {
+                str(r["id"]): tuple(float(v) for v in r["vector"])
+                for r in st.to_pylist()
+                if r.get("vector") is not None
+            }
+
+        got_taste = await client.compute_taste_vector(seeds, weights=weights)
+        exp_taste = ref_taste_vec()
+        assert got_taste is not None and exp_taste is not None
+        assert np.array_equal(np.asarray(got_taste, dtype=np.float32), exp_taste)
+
+        got_scan = await client.compute_similarity_to_vector(query.tolist(), batch_size=64)
+        assert got_scan == ref_scan_sim(query)
+
+        got_scored = await client.score_track_ids_against_vector(query.tolist(), target_ids)
+        assert got_scored == ref_score_ids(query)
+
+        got_vecs = await client.get_vectors(target_ids)
+        assert got_vecs == ref_get_vecs()
+    finally:
+        await client.close()

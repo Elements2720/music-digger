@@ -24,6 +24,61 @@ LOGGER = logging.getLogger(__name__)
 CLAP_DIMENSION = 512
 INDEX_THRESHOLD = 10_000
 
+
+def _vector_column_to_numpy(
+    column: Any,
+    dimension: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert an Arrow fixed-size-list vector column to ``(float32_matrix, valid_mask)``."""
+    chunks = list(column.chunks) if hasattr(column, "chunks") else [column]
+    if not chunks or len(column) == 0:
+        return np.empty((0, dimension), dtype=np.float32), np.empty((0,), dtype=bool)
+
+    mats: list[np.ndarray] = []
+    masks: list[np.ndarray] = []
+    for chunk in chunks:
+        n = len(chunk)
+        if n == 0:
+            continue
+        if chunk.null_count == n:
+            masks.append(np.zeros(n, dtype=bool))
+            continue
+        flat = chunk.values.slice(chunk.offset * dimension, n * dimension)
+        if chunk.null_count > 0:
+            valid = ~chunk.is_null().to_numpy(zero_copy_only=False)
+            if flat.null_count > 0:
+                flat_valid = np.repeat(valid, dimension)
+                flat_np = flat.filter(pa.array(flat_valid)).to_numpy(
+                    zero_copy_only=False
+                )
+                mat = flat_np.reshape(int(np.count_nonzero(valid)), dimension).astype(
+                    np.float32, copy=False
+                )
+            else:
+                mat = (
+                    flat.to_numpy(zero_copy_only=False)
+                    .reshape(n, dimension)[valid]
+                    .astype(np.float32, copy=False)
+                )
+            masks.append(valid)
+            mats.append(mat)
+        else:
+            mat = (
+                flat.to_numpy(zero_copy_only=False)
+                .reshape(n, dimension)
+                .astype(np.float32, copy=False)
+            )
+            masks.append(np.ones(n, dtype=bool))
+            mats.append(mat)
+
+    valid_mask = np.concatenate(masks) if masks else np.empty((0,), dtype=bool)
+    matrix = (
+        np.concatenate(mats, axis=0)
+        if mats
+        else np.empty((0, dimension), dtype=np.float32)
+    )
+    return matrix, valid_mask
+
 #: Schema for the whole-set similarity table: one L2-normalized mean embedding
 #: per analyzed DJ set, plus the set's tempo range for metadata filtering.
 SET_VECTOR_SCHEMA = pa.schema(
@@ -346,19 +401,16 @@ class LanceDBClient:
                     columns=["id", "vector"],
                 )
                 ids = sub_table.column("id").to_pylist()
-                raw_vectors = sub_table.column("vector").to_pylist()
+                batch_arr, valid_mask = _vector_column_to_numpy(
+                    sub_table.column("vector"), self._vector_dimension
+                )
             except Exception:  # noqa: BLE001, S112
                 continue
-            valid_ids: list[str] = []
-            valid_vecs: list[list[float]] = []
-            for tid, vec in zip(ids, raw_vectors, strict=False):
-                if vec is None:
-                    continue
-                valid_ids.append(str(tid))
-                valid_vecs.append(vec)
-            if not valid_vecs:
+            if batch_arr.shape[0] == 0:
                 continue
-            batch_arr = np.asarray(valid_vecs, dtype=np.float32)
+            valid_ids = [
+                str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
+            ]
             row_norms = np.linalg.norm(batch_arr, axis=1, keepdims=True)
             nonzero = row_norms[:, 0] > 1e-9
             if not np.any(nonzero):
@@ -417,28 +469,25 @@ class LanceDBClient:
                     columns=["id", "vector"],
                 )
                 ids = seed_table.column("id").to_pylist()
-                raw_vectors = seed_table.column("vector").to_pylist()
+                batch_f32, valid_mask = _vector_column_to_numpy(
+                    seed_table.column("vector"), self._vector_dimension
+                )
             except Exception:  # noqa: BLE001, S112
                 continue
 
-            valid_vecs: list[list[float]] = []
-            valid_weights: list[float] = []
-            for tid, vec in zip(ids, raw_vectors, strict=False):
-                if vec is None:
-                    continue
-                valid_vecs.append(vec)
-                tid_str = str(tid)
-                w = float(weights[tid_str]) if (weights and tid_str in weights) else 1.0
-                valid_weights.append(w)
-
-            if not valid_vecs:
+            if batch_f32.shape[0] == 0:
                 continue
-            batch_arr = np.asarray(valid_vecs, dtype=np.float64)
+            valid_weights = [
+                float(weights[str(tid)]) if (weights and str(tid) in weights) else 1.0
+                for tid, ok in zip(ids, valid_mask, strict=False)
+                if ok
+            ]
+            batch_arr = batch_f32.astype(np.float64)
             batch_w = np.asarray(valid_weights, dtype=np.float64)
             unweighted_sum += np.sum(batch_arr, axis=0)
             weighted_sum += np.dot(batch_w, batch_arr)
             total_weight += float(np.sum(batch_w))
-            seen_count += len(valid_vecs)
+            seen_count += batch_arr.shape[0]
 
         if seen_count == 0:
             return None
@@ -476,10 +525,15 @@ class LanceDBClient:
         scanner = lance_ds.scanner(columns=["id", "vector"], batch_size=batch_size)
         for record_batch in scanner.to_batches():
             ids = record_batch.column("id").to_pylist()
-            raw_vectors = record_batch.column("vector").to_pylist()
-            if not ids or not raw_vectors:
+            if not ids:
                 continue
-            batch_arr = np.array(raw_vectors, dtype=np.float32)
+            batch_arr, valid_mask = _vector_column_to_numpy(
+                record_batch.column("vector"), int(taste_vec.shape[0])
+            )
+            if batch_arr.shape[0] == 0:
+                continue
+            if not np.all(valid_mask):
+                ids = [tid for tid, ok in zip(ids, valid_mask, strict=False) if ok]
             row_norms = np.linalg.norm(batch_arr, axis=1, keepdims=True)
             row_norms[row_norms <= 1e-9] = 1.0
             normed_batch = batch_arr / row_norms
@@ -557,10 +611,15 @@ class LanceDBClient:
                 filter=f"id IN ({quoted_chunk})",
                 columns=["id", "vector"],
             )
-            rows = sub_table.to_pylist()
-            for r in rows:
-                if r.get("vector") is not None:
-                    results[str(r["id"])] = tuple(float(v) for v in r["vector"])
+            ids = sub_table.column("id").to_pylist()
+            mat, valid_mask = _vector_column_to_numpy(
+                sub_table.column("vector"), self._vector_dimension
+            )
+            valid_ids = [
+                str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
+            ]
+            for tid, row_vec in zip(valid_ids, mat.tolist(), strict=False):
+                results[tid] = tuple(row_vec)
         return results
 
     async def count(self) -> int:
