@@ -2613,4 +2613,84 @@ async def test_cross_instance_catalog_cache_revisions_sync(tmp_path) -> None:
         await sqlite_b.close()
 
 
+async def test_set_heard_keeps_warm_analytics_cache(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [_track("itunes:1", embedding=_embedding()), _track("itunes:2", title="Two")]
+    )
+    analytics = await repository.get_catalog_analytics()
 
+    await repository.set_heard("itunes:1", True)
+
+    assert await repository.get_cached_catalog_analytics() is analytics
+    assert await repository.count_heard() == 1
+
+    await repository.set_heard("itunes:1", False)
+
+    assert await repository.get_cached_catalog_analytics() is analytics
+    assert await repository.count_heard() == 0
+
+
+async def test_mark_heard_keeps_warm_analytics_cache(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [_track("itunes:1", embedding=_embedding()), _track("itunes:2", title="Two")]
+    )
+    analytics = await repository.get_catalog_analytics()
+
+    await repository.mark_heard("itunes:2")
+    await repository.mark_heard("itunes:2")
+
+    assert await repository.get_cached_catalog_analytics() is analytics
+    assert await repository.get_heard_ids() == frozenset({"itunes:2"})
+
+
+async def test_set_heard_still_invalidates_after_foreign_catalog_write(
+    tmp_path,
+) -> None:
+    sqlite_a = SQLiteClient(tmp_path / "shared.db")
+    sqlite_b = SQLiteClient(tmp_path / "shared.db")
+    vectors_a = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    vectors_b = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite_a.connect()
+    await sqlite_b.connect()
+    await vectors_a.connect()
+    await vectors_b.connect()
+    try:
+        repo_a = HybridTrackRepository(sqlite_a, vectors_a)
+        repo_b = HybridTrackRepository(sqlite_b, vectors_b)
+        await repo_a.upsert_many(
+            [Track(id="t1", title="One", artist="Alpha", genre="Techno")]
+        )
+        warm = await repo_a.get_catalog_analytics()
+        assert warm.total_tracks == 1
+        assert await repo_a.get_cached_catalog_analytics() is warm
+
+        await repo_b.upsert_many(
+            [Track(id="t2", title="Two", artist="Beta", genre="House")]
+        )
+        await repo_a.set_heard("t1", True)
+
+        assert await repo_a.get_cached_catalog_analytics() is None
+        assert (await repo_a.get_catalog_analytics()).total_tracks == 2
+        assert await repo_a.count_heard() == 1
+    finally:
+        await vectors_a.close()
+        await vectors_b.close()
+        await sqlite_a.close()
+        await sqlite_b.close()
+
+
+async def test_set_heard_on_missing_track_changes_nothing(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many([_track("itunes:1", embedding=_embedding())])
+    analytics = await repository.get_catalog_analytics()
+
+    await repository.set_heard("itunes:missing", True)
+    await repository.mark_heard("itunes:missing")
+
+    assert await repository.get_cached_catalog_analytics() is analytics
+    assert await repository.count_heard() == 0

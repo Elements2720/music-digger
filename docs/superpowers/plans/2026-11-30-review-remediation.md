@@ -176,17 +176,18 @@
 - Modify: `backend/src/data/repositories/track_repository.py` (`set_heard`, `mark_heard`, one new private helper)
 - Test: `backend/tests/data/test_track_repository.py`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `test_set_heard_keeps_warm_analytics_cache`: upsert two tracks, call `get_catalog_analytics()`, then `set_heard(id, True)`. Assert `get_cached_catalog_analytics()` returns the same analytics object and `count_heard() == 1`.
   - `test_mark_heard_keeps_warm_analytics_cache`: the same through `mark_heard`.
   - `test_set_heard_still_invalidates_after_foreign_catalog_write`: two repositories on one database file (pattern: `test_cross_instance_catalog_cache_revisions_sync`). A warms analytics; B upserts a new track; A calls `set_heard`. Assert A's `get_cached_catalog_analytics()` is `None` and a fresh `get_catalog_analytics()` counts B's track.
   - `test_set_heard_on_missing_track_changes_nothing`: warm cache stays warm, `count_heard() == 0`, no exception.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/data/test_track_repository.py -k "heard and (warm or foreign or missing)" -v`
   Expected: the two `keeps_warm` tests FAIL (cache is `None` today). The other two pass already and stay as guards.
+  Observed 2026-11-30 (stand-in harness, not `uv`): the two `keeps_warm` tests failed on `get_cached_catalog_analytics() is analytics`; the foreign-write and missing-track tests passed.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   One private writer used by both public methods:
   ```python
   async def _write_heard_flag(self, track_id: str, value: int) -> None:
@@ -211,12 +212,14 @@
   - `_SET_HEARD_SQL` is the current `UPDATE ... SET is_heard = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, unchanged.
   - `set_heard` passes `1 if heard else 0`; `mark_heard` passes `1`.
   - Do not call `_invalidate_taste_cache()` or `_bump_catalog_revision()` here.
+  As built: `_catalog_revision_on` is a `@staticmethod`, and the `UPDATE` text is inline in `_write_heard_flag` instead of a module constant.
 
 - [ ] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/data/test_track_repository.py tests/data/test_colab_pilot.py tests/data/test_cleanup_disposable_proof.py -v`, then `uv --directory backend run pytest -q`
   Expected: PASS, including `test_set_heard_toggles_both_ways`, `test_cross_instance_catalog_cache_revisions_sync` and the two-process cache proofs, all unchanged.
+  **`uv` commands NOT RUN.** Observed 2026-11-30 (stand-in harness: real `SQLiteClient` schema, triggers and repository code; stand-in `aiosqlite`; in-memory `LanceDBClient`): `test_track_repository.py` 54 passed, 18 failed. The same 18 failed before the change (50 passed, 18 failed); all 18 need real LanceDB (`compute_taste_vector`, filtered search, table internals) and none touches heard writes. `test_set_heard_toggles_both_ways`, `test_upsert_preserves_heard_flag` and `test_cross_instance_catalog_cache_revisions_sync` passed. An extra ad-hoc check on a `:memory:` database passed: no deadlock, cache kept, vector handle not refreshed, a direct `UPDATE tracks` still invalidates, an unreadable revision is never adopted. `test_colab_pilot.py`, `test_cleanup_disposable_proof.py` and the two-process cache proofs were **not run**.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/data/repositories/track_repository.py backend/tests/data/test_track_repository.py
   git commit -m "perf(repository): keep warm caches across heard toggles"
