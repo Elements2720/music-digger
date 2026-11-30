@@ -22,6 +22,8 @@ import type {
   RowDensity,
   TasteMode,
 } from "../stores/settingsStore";
+import { formatKeyLabel } from "../lib/camelot";
+import type { KeyNotation } from "../lib/camelot";
 
 /* ------------------------------------------------------------------ bits */
 
@@ -503,9 +505,36 @@ export function SettingsView() {
 
         <Section
           index="03 / DIGGING"
-          title="Harmonic rules"
-          blurb="Defaults for every new Dig search, and how far the harmonic filter reaches."
+          title="Keys & harmonic rules"
+          blurb="How keys are written, the defaults for every new Dig search, and how far the harmonic filter reaches."
         >
+          <Field
+            label="Key notation"
+            hint={`How keys are written across the app. Example: ${formatKeyLabel("8A", {
+              notation: settings.keyNotation,
+              showRelative: settings.showRelativeKey,
+            })}`}
+          >
+            <Chips<KeyNotation>
+              label="Key notation"
+              value={settings.keyNotation}
+              options={[
+                { value: "camelot", label: "Camelot" },
+                { value: "musical", label: "Musical" },
+              ]}
+              onChange={(v) => settings.update({ keyNotation: v })}
+            />
+          </Field>
+          <Field
+            label="Show relative key"
+            hint="Adds the relative major or minor after each track's own key."
+          >
+            <Toggle
+              label="Show relative key"
+              checked={settings.showRelativeKey}
+              onChange={(v) => settings.update({ showRelativeKey: v })}
+            />
+          </Field>
           <Field label="Default BPM tolerance" hint="± BPM applied when a search opens.">
             <Slider
               label="Default BPM tolerance"

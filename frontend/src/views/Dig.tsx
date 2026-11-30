@@ -18,6 +18,7 @@ import { DigSeedPanel } from "../components/DigSeedPanel";
 import { SeedCard } from "../components/SeedCard";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
+import { formatKeyLabel } from "../lib/camelot";
 import { normalizePct } from "../lib/format";
 
 type SubMode = "match" | "foryou" | "vibe";
@@ -71,6 +72,7 @@ export function DigView() {
   const hideHeard = useSettingsStore((s) => s.hideHeard);
   const excludeLocal = useSettingsStore((s) => s.excludeLocal);
   const harmonicMode = useSettingsStore((s) => s.harmonicMode);
+  const keyNotation = useSettingsStore((s) => s.keyNotation);
   const [harmonic, setHarmonic] = useState(() => useSettingsStore.getState().defaultHarmonic);
   const [bpmToleranceInput, setBpmToleranceInput] = useState(() =>
     String(useSettingsStore.getState().defaultBpmTolerance),
@@ -665,17 +667,17 @@ export function DigView() {
             <fieldset className="flex flex-wrap items-end gap-3 border-t border-line pt-3">
               <legend className="eyebrow mb-1">CATALOG FILTERS</legend>
               <label className="filter-field font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-                CAMELOT KEY
+                KEY
                 <select
                   className="input !w-auto font-num"
                   value={filterKey}
                   onChange={(e) => setFilterKey(e.target.value)}
-                  aria-label="Camelot key filter"
+                  aria-label="Key filter"
                 >
                   <option value="">ANY</option>
                   {CAMELOT_KEYS.map((k) => (
                     <option key={k} value={k}>
-                      {k}
+                      {formatKeyLabel(k, { notation: keyNotation, showRelative: false })}
                     </option>
                   ))}
                 </select>

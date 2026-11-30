@@ -34,6 +34,7 @@ import {
 } from "../components/ui";
 import { useCrateStore } from "../stores/crateStore";
 import { useJobsStore } from "../stores/jobsStore";
+import { formatKeyLabel } from "../lib/camelot";
 import { fmtBpm, fmtClock, fmtPercent } from "../lib/format";
 
 const FLOWS = [
@@ -92,6 +93,7 @@ function transitionText(t: TransitionEvaluation | null | undefined): string | nu
 // ------------------------------------------------ progression chart
 
 function ProgressionChart({ tracks }: { tracks: Track[] }) {
+  const keyNotation = useSettingsStore((s) => s.keyNotation);
   const w = 600;
   const h = 96;
   const padX = 34;
@@ -184,7 +186,7 @@ function ProgressionChart({ tracks }: { tracks: Track[] }) {
                   fontSize="9"
                   fontFamily="var(--font-mono)"
                 >
-                  {key}
+                  {formatKeyLabel(key, { notation: keyNotation, showRelative: false })}
                 </text>
               ) : null}
             </g>
@@ -206,6 +208,9 @@ function ProgressionChart({ tracks }: { tracks: Track[] }) {
 // ------------------------------------------------ builder view
 
 export function BuilderView() {
+  const keyNotation = useSettingsStore((s) => s.keyNotation);
+  const keyLabel = (key: string | null | undefined) =>
+    formatKeyLabel(key, { notation: keyNotation, showRelative: false });
   const crate = useCrateStore((s) => s.tracks);
   const replaceAll = useCrateStore((s) => s.replaceAll);
   const clearCrate = useCrateStore((s) => s.clear);
@@ -738,8 +743,8 @@ export function BuilderView() {
                         </span>
                         <span className="font-num min-w-0 truncate text-[10px] text-ink-dim">
                           {transition
-                            ? `${moveLabel(transition.camelot_move)} (${t.key ?? "—"} → ${next.key ?? "—"})`
-                            : `Transition ${t.key ?? "—"} → ${next.key ?? "—"}`}
+                            ? `${moveLabel(transition.camelot_move)} (${keyLabel(t.key)} → ${keyLabel(next.key)})`
+                            : `Transition ${keyLabel(t.key)} → ${keyLabel(next.key)}`}
                           {transition && signedBpm(transition.bpm_delta)
                             ? ` · ${signedBpm(transition.bpm_delta)}`
                             : ""}
