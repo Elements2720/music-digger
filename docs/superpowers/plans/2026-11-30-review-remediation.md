@@ -72,17 +72,17 @@
 - Modify: `backend/src/domain/use_cases/dj_set_helper.py` (`suggest_next`, `evaluate_transition` docstring)
 - Test: `backend/tests/domain/test_dj_set_helper.py`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   Use a fake repository with `get_by_id` (returns a reference track at 124 BPM, key `8A`, with an embedding) and `find_similar` (returns the given `TrackMatch` tuple).
   - `test_suggest_next_scores_audio_similarity_as_percent`: one candidate, same key and BPM, `similarity_score=0.93`. Assert `evaluation.audio_score == 93.0` and `evaluation.score == 97.9`.
   - `test_suggest_next_lets_audio_similarity_outrank_a_weaker_key_match`: candidate A same key, `similarity_score=0.20`; candidate B key `10A`, `similarity_score=0.95`; both 124 BPM. Assert the order is B then A with scores `91.3` and `76.0`.
   - `test_suggest_next_clamps_negative_similarity_to_zero`: `similarity_score=-0.2` gives `audio_score == 0.0`, `score == 70.0`.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py -k "suggest_next" -v`
   Expected: the first two FAIL (today: `audio_score=0.9`, `score=70.3`; order A `70.1` then B `63.1`). The third passes already and stays as a guard.
-
-- [ ] **Step 3: Implement**
+  Observed 2026-11-30 (stdlib runner, not `uv`): 21 passed, 2 failed — the two expected failures; the clamp test passed.
+- [x] **Step 3: Implement**
   - In `suggest_next`, pass `audio_similarity=m.similarity_percent`.
   - In `evaluate_transition`'s docstring, state that `audio_similarity` is a percentage in `[0, 100]`.
   - Change nothing else in the file.
@@ -90,8 +90,8 @@
 - [ ] **Step 4: Run tests**
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py tests/domain/test_domain_purity.py tests/presentation/test_api_routes.py -v`, then `uv --directory backend run pytest -q`
   Expected: PASS. The probe's first line reads `FIXED`.
-
-- [ ] **Step 5: Commit**
+  **`uv` commands NOT RUN.** Observed 2026-11-30 (stdlib runner): `tests/domain/*.py` → 593 passed, 0 failed (`test_dj_set_helper.py` 23, `test_domain_purity.py` 39). Probe line 1 reads `FIXED`. `tests/presentation/test_api_routes.py` was not run; its three suggest-next tests only assert a 200 status and scores within 0–100.
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/domain/use_cases/dj_set_helper.py backend/tests/domain/test_dj_set_helper.py
   git commit -m "fix(set-helper): score audio similarity on the 0-100 scale in suggestions"

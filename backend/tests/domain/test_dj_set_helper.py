@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from domain.entities.dj_set import TrackMatch
 from domain.entities.track import Track
 from domain.use_cases.dj_set_helper import DJSetHelper, evaluate_transition
 from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
@@ -277,3 +278,61 @@ async def test_sequence_methods_skip_unknown_ids_and_keep_duplicates() -> None:
     assert m3u8.count("A - Intro") == 2
     assert m3u8.count("B - Peak") == 1
     assert "missing" not in m3u8
+
+
+class _SuggestionRepo:
+    """Track repository double: one reference track plus canned similarity matches."""
+
+    def __init__(self, reference: Track, matches: tuple[TrackMatch, ...]) -> None:
+        self._tracks = {reference.id: reference}
+        self._matches = matches
+
+    def add(self, track: Track) -> None:
+        self._tracks[track.id] = track
+
+    async def get_by_id(self, tid: str) -> Track | None:
+        return self._tracks.get(tid)
+
+    async def find_similar(self, embedding, *, search_filter=None):  # noqa: ANN001
+        return self._matches
+
+
+def _reference() -> Track:
+    return _make_track("ref", title="Reference", artist="Ref", bpm=124.0, key="8A")
+
+
+async def test_suggest_next_scores_audio_similarity_as_percent() -> None:
+    candidate = _make_track("c1", artist="Other", bpm=124.0, key="8A")
+    repo = _SuggestionRepo(_reference(), (TrackMatch(candidate, 0.93),))
+
+    suggestions = await DJSetHelper(repo).suggest_next("ref")  # type: ignore[arg-type]
+
+    assert [s.track.id for s in suggestions] == ["c1"]
+    assert suggestions[0].evaluation.audio_score == 93.0
+    assert suggestions[0].evaluation.score == 97.9
+
+
+async def test_suggest_next_lets_audio_similarity_outrank_a_weaker_key_match() -> None:
+    same_key_far = _make_track("a", artist="A", bpm=124.0, key="8A")
+    boost_key_close = _make_track("b", artist="B", bpm=124.0, key="10A")
+    repo = _SuggestionRepo(
+        _reference(),
+        (TrackMatch(same_key_far, 0.20), TrackMatch(boost_key_close, 0.95)),
+    )
+
+    suggestions = await DJSetHelper(repo).suggest_next("ref")  # type: ignore[arg-type]
+
+    assert [(s.track.id, s.evaluation.score) for s in suggestions] == [
+        ("b", 91.3),
+        ("a", 76.0),
+    ]
+
+
+async def test_suggest_next_clamps_negative_similarity_to_zero() -> None:
+    candidate = _make_track("c1", artist="Other", bpm=124.0, key="8A")
+    repo = _SuggestionRepo(_reference(), (TrackMatch(candidate, -0.2),))
+
+    suggestions = await DJSetHelper(repo).suggest_next("ref")  # type: ignore[arg-type]
+
+    assert suggestions[0].evaluation.audio_score == 0.0
+    assert suggestions[0].evaluation.score == 70.0

@@ -29,7 +29,11 @@ def evaluate_transition(
     audio_similarity: float | None = None,
     flow: FlowMode = "steady",
 ) -> TransitionEvaluation:
-    """Evaluate a musical transition between two tracks based on Camelot harmony, BPM flow, and audio similarity."""
+    """Evaluate a musical transition between two tracks based on Camelot harmony, BPM flow, and audio similarity.
+
+    ``audio_similarity`` is a percentage in ``[0, 100]`` (for example
+    ``TrackMatch.similarity_percent``), not a raw cosine in ``[-1, 1]``.
+    """
     # 1. Camelot Harmonic Scoring (0..100)
     k1 = from_track.key
     k2 = to_track.key
@@ -202,7 +206,7 @@ class DJSetHelper:
             evaluation = evaluate_transition(
                 from_track,
                 t,
-                audio_similarity=m.similarity_score,
+                audio_similarity=m.similarity_percent,
                 flow=flow,
             )
             suggestions.append(NextTrackSuggestion(track=t, evaluation=evaluation))
