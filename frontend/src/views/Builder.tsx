@@ -54,6 +54,8 @@ const MOVE_LABEL: Record<string, string> = {
   "-2": "Boost -2",
   "+7": "Jump +7",
   "-7": "Jump -7",
+  "diag+1": "Diagonal +1",
+  "diag-1": "Diagonal -1",
   "0": "Same Key",
   unknown: "Unknown key",
 };

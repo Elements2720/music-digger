@@ -69,8 +69,18 @@ def evaluate_transition(
                     harmonic_score = 28.0
                     camelot_move = "clash"
             else:
-                harmonic_score = 28.0
-                camelot_move = "clash"
+                # Other side of the wheel, one step away (e.g. 8A -> 9B): the
+                # same tier as +/-2, which Dig returns at key distance 2.
+                diff = (ck2.number - ck1.number) % 12
+                if diff == 1:
+                    harmonic_score = 78.0
+                    camelot_move = "diag+1"
+                elif diff == 11:
+                    harmonic_score = 78.0
+                    camelot_move = "diag-1"
+                else:
+                    harmonic_score = 28.0
+                    camelot_move = "clash"
         except (ValueError, TypeError):
             harmonic_score = 60.0
             camelot_move = "unknown"

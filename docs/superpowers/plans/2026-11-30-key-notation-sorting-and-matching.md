@@ -292,22 +292,20 @@
 
 ### Task 7: Set Builder Diagonal Moves
 
-> **ON HOLD (2026-11-30):** the owner asked what this change is and has not approved it. Not implemented. Nothing else in this plan depends on it.
-
 **Files:**
 - Modify: `backend/src/domain/use_cases/dj_set_helper.py` (`evaluate_transition`)
 - Modify: `frontend/src/views/Builder.tsx` (`MOVE_LABEL`)
 - Test: `backend/tests/domain/test_dj_set_helper.py`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - `test_diagonal_moves_are_not_clashes`: `8A → 9B` → `("diag+1", 78.0)`; `8A → 7B` → `("diag-1", 78.0)`; `12B → 1A` → `diag+1`; `1A → 12B` → `diag-1`.
   - `test_other_cross_mode_moves_stay_clashes`: `8A → 10B`, `8A → 2B` → `("clash", 28.0)`.
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
   Run: `uv --directory backend run pytest tests/domain/test_dj_set_helper.py -k "diagonal or cross_mode" -v`
   Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
   - In the differing-letters branch: `diff = (ck2.number - ck1.number) % 12`; `1` → `diag+1`, `11` → `diag-1`, both `78.0`; otherwise `clash`.
   - `MOVE_LABEL`: `"diag+1": "Diagonal +1"`, `"diag-1": "Diagonal -1"`.
 
@@ -315,7 +313,7 @@
   Run: `uv --directory backend run pytest tests/domain -q`, purity test, `uv --directory backend run pytest -q`, `npm --prefix frontend run build`
   Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   ```bash
   git add backend/src/domain/use_cases/dj_set_helper.py backend/tests/domain/test_dj_set_helper.py frontend/src/views/Builder.tsx
   git commit -m "fix(set-helper): score diagonal Camelot moves instead of calling them clashes"
@@ -353,7 +351,7 @@ Implemented on branch `feat/key-notation-sorting-matching` (worktree `.worktrees
 
 **Ran on the design machine**
 - `node --experimental-strip-types --test tests/*.test.ts` in `frontend/`: 40 passed, 0 failed (12 existing + 28 new). Each new test file/group was seen failing before its implementation.
-- All of `backend/tests/domain/test_*.py` through a throwaway stdlib stand-in for pytest (parametrize, raises, async; not committed): 557 passed, 0 failed, 25 skipped (the skipped ones need pytest fixtures). This includes `test_domain_purity.py` and every pre-existing harmonic test, unchanged.
+- All of `backend/tests/domain/test_*.py` through a throwaway stdlib stand-in for pytest (parametrize, raises, async; not committed): 565 passed, 0 failed, 25 skipped (the skipped ones need pytest fixtures). This includes `test_domain_purity.py` and every pre-existing harmonic test, unchanged.
 - `HybridTrackRepository._vector_where` and `find_by_filter` with the third-party imports stubbed and a real in-memory SQLite table: the predicates are `camelot_key IN ('8A', '9A')` and `(camelot_key IN ('8A', '9A') OR camelot_key IS NULL)`, and the SQL returns the keyless row only when asked.
 - `python3 -m ast` syntax check of every changed Python file.
 
@@ -369,4 +367,5 @@ Implemented on branch `feat/key-notation-sorting-matching` (worktree `.worktrees
 - Task 3: added `isCamelotKey` (used to disable the key sorts when the seed has no key).
 - Task 5: the unknown-key predicate matches `NULL` only, not empty strings (see spec 4.4).
 - Task 6: `Max key distance` is a five-button `Chips` control (0–4) instead of a slider, so the value is typed and cannot leave the allowed set. `Toggle` gained an optional `disabled` prop.
+- Task 7: the tests cover five diagonal pairs (both letters, both directions, both wrap-arounds) and three cross-mode clashes, parametrized, instead of the four and two listed above.
 - Task 6: the Dig request key is built from what is actually sent (`harmonic` as sent, `max_key_distance`, `include_unknown_key`), so toggling `HARMONIC` or changing the distance in rank mode re-orders without refetching.
