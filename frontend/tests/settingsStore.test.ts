@@ -3,8 +3,10 @@ import { test } from "node:test";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DIG_SORTS,
   KEY_NOTATIONS,
   sanitizeArtistsPerPage,
+  sanitizeDigSort,
   sanitizeKeyNotation,
 } from "../src/stores/settingsHelpers.ts";
 
@@ -31,4 +33,11 @@ test("sanitizeKeyNotation accepts camelot|musical and falls back to camelot", ()
   assert.equal(sanitizeKeyNotation("open-key"), "camelot");
   assert.equal(sanitizeKeyNotation(null), "camelot");
   assert.equal(sanitizeKeyNotation(1), "camelot");
+});
+
+test("sanitizeDigSort accepts the three orders and falls back to similarity", () => {
+  assert.deepEqual([...DIG_SORTS], ["similarity", "fifths", "pitch"]);
+  for (const sort of DIG_SORTS) assert.equal(sanitizeDigSort(sort), sort);
+  assert.equal(sanitizeDigSort("bpm"), "similarity");
+  assert.equal(sanitizeDigSort(undefined), "similarity");
 });

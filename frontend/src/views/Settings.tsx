@@ -23,7 +23,7 @@ import type {
   TasteMode,
 } from "../stores/settingsStore";
 import { formatKeyLabel } from "../lib/camelot";
-import type { KeyNotation } from "../lib/camelot";
+import type { DigSort, KeyNotation } from "../lib/camelot";
 
 /* ------------------------------------------------------------------ bits */
 
@@ -533,6 +533,21 @@ export function SettingsView() {
               label="Show relative key"
               checked={settings.showRelativeKey}
               onChange={(v) => settings.update({ showRelativeKey: v })}
+            />
+          </Field>
+          <Field
+            label="Default result order"
+            hint="How Match a Track results are ordered when a search opens. The key orders compare each result with the seed's key."
+          >
+            <Chips<DigSort>
+              label="Default result order"
+              value={settings.defaultDigSort}
+              options={[
+                { value: "similarity", label: "Audio match" },
+                { value: "fifths", label: "Circle of fifths" },
+                { value: "pitch", label: "Pitch distance" },
+              ]}
+              onChange={(v) => settings.update({ defaultDigSort: v })}
             />
           </Field>
           <Field label="Default BPM tolerance" hint="± BPM applied when a search opens.">

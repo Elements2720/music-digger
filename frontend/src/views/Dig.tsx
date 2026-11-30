@@ -18,7 +18,9 @@ import { DigSeedPanel } from "../components/DigSeedPanel";
 import { SeedCard } from "../components/SeedCard";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
-import { formatKeyLabel } from "../lib/camelot";
+import { formatKeyLabel, isCamelotKey, keySortNote, sortMatches } from "../lib/camelot";
+import type { DigSort } from "../lib/camelot";
+import { sanitizeDigSort } from "../stores/settingsHelpers";
 import { normalizePct } from "../lib/format";
 
 type SubMode = "match" | "foryou" | "vibe";
@@ -74,6 +76,17 @@ export function DigView() {
   const harmonicMode = useSettingsStore((s) => s.harmonicMode);
   const keyNotation = useSettingsStore((s) => s.keyNotation);
   const [harmonic, setHarmonic] = useState(() => useSettingsStore.getState().defaultHarmonic);
+  const [digSort, setDigSort] = useState<DigSort>(
+    () => useSettingsStore.getState().defaultDigSort,
+  );
+  const referenceKey = digResult?.reference.key ?? null;
+  const referenceHasKey = isCamelotKey(referenceKey);
+  // Re-orders what was fetched; changing the sort never triggers a request.
+  const sortedMatches = useMemo(
+    () => sortMatches(digResult?.matches ?? [], referenceKey, digSort),
+    [digResult, referenceKey, digSort],
+  );
+  const sortedQueue = useMemo(() => sortedMatches.map((m) => m.track), [sortedMatches]);
   const [bpmToleranceInput, setBpmToleranceInput] = useState(() =>
     String(useSettingsStore.getState().defaultBpmTolerance),
   );
@@ -508,6 +521,23 @@ export function DigView() {
                 />
                 HARMONIC
               </label>
+              <label className="filter-field font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
+                {digResult && !referenceHasKey ? "SORT · SEED HAS NO KEY" : "SORT"}
+                <select
+                  className="input !min-h-0 !h-10 !w-auto py-1.5 text-xs"
+                  value={digSort}
+                  onChange={(e) => setDigSort(sanitizeDigSort(e.target.value))}
+                  aria-label="Result order"
+                >
+                  <option value="similarity">Audio match</option>
+                  <option value="fifths" disabled={!referenceHasKey}>
+                    Key similarity (circle of fifths)
+                  </option>
+                  <option value="pitch" disabled={!referenceHasKey}>
+                    Pitch distance (chromatic)
+                  </option>
+                </select>
+              </label>
               <label className="flex h-10 items-center gap-1.5 font-mono text-[10px] uppercase text-ink-dim">
                 <input
                   type="checkbox"
@@ -535,12 +565,13 @@ export function DigView() {
                 />
               ) : (
                 <div className="panel overflow-hidden">
-                  {digResult.matches.map((m) => (
+                  {sortedMatches.map((m) => (
                     <TrackRow
                       key={m.track.id}
                       track={m.track}
-                      queue={digResult.matches.map((x) => x.track)}
+                      queue={sortedQueue}
                       showMatch={normalizePct(m.similarity)}
+                      note={keySortNote(referenceKey, m.track.key, digSort)}
                     />
                   ))}
                 </div>

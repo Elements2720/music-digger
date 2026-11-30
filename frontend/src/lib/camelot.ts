@@ -39,6 +39,10 @@ function camelotOf(parsed: ParsedKey): string {
   return `${parsed.number}${parsed.mode}`;
 }
 
+export function isCamelotKey(key: string | null | undefined): boolean {
+  return parseCamelot(key) !== null;
+}
+
 /** `8A` -> `A min`; null for anything that is not a Camelot key. */
 export function musicalKeyName(key: string | null | undefined): string | null {
   const parsed = parseCamelot(key);
@@ -100,6 +104,114 @@ export function camelotColor(key: string | null | undefined): CamelotColor | nul
     border: `color-mix(in srgb, ${color} 45%, transparent)`,
     bg: `color-mix(in srgb, ${color} 14%, transparent)`,
   };
+}
+
+// ---------------------------------------------------------- distances
+//
+// Mirrors CamelotKey.wheel_steps / distance_to in the backend domain
+// (backend/src/domain/value_objects/audio_features.py). Both sides are pinned
+// by the same reference table in their tests.
+
+/** Fifths apart on the wheel, 0..6; null when either key is unknown. */
+export function wheelSteps(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): number | null {
+  const from = parseCamelot(a);
+  const to = parseCamelot(b);
+  if (!from || !to) return null;
+  const d = (to.number - from.number + 12) % 12;
+  return Math.min(d, 12 - d);
+}
+
+/** Harmonic distance, 0..7: wheel steps plus one for a major/minor change. */
+export function keyDistance(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): number | null {
+  const from = parseCamelot(a);
+  const to = parseCamelot(b);
+  if (!from || !to) return null;
+  const d = (to.number - from.number + 12) % 12;
+  return Math.min(d, 12 - d) + (from.mode === to.mode ? 0 : 1);
+}
+
+/** Semitones between the two key signatures, 0..6; relative keys are 0 apart. */
+export function pitchDistance(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): number | null {
+  const from = parseCamelot(a);
+  const to = parseCamelot(b);
+  if (!from || !to) return null;
+  // One wheel step is a fifth, i.e. 7 semitones.
+  const semitones = (7 * ((to.number - from.number + 12) % 12)) % 12;
+  return Math.min(semitones, 12 - semitones);
+}
+
+// ------------------------------------------------------------- sorting
+
+export type DigSort = "similarity" | "fifths" | "pitch";
+
+export interface KeySortable {
+  track: { key: string | null };
+  similarity: number;
+}
+
+/**
+ * Order Dig matches without mutating the input. `similarity` keeps the given
+ * (API) order. The key sorts put unknown keys last and break ties by audio
+ * similarity, then by the given order.
+ */
+export function sortMatches<T extends KeySortable>(
+  matches: readonly T[],
+  referenceKey: string | null | undefined,
+  sort: DigSort,
+): T[] {
+  const reference = parseCamelot(referenceKey);
+  if (sort === "similarity" || !reference) return [...matches];
+
+  const ranked = matches.map((match, index) => {
+    const parsed = parseCamelot(match.track.key);
+    let rank: number[] | null = null;
+    if (parsed) {
+      const primary =
+        sort === "fifths"
+          ? keyDistance(referenceKey, match.track.key)
+          : pitchDistance(referenceKey, match.track.key);
+      const modeChange = sort === "pitch" && parsed.mode !== reference.mode ? 1 : 0;
+      rank = [primary ?? 0, modeChange, -match.similarity];
+    }
+    return { match, index, rank };
+  });
+  ranked.sort((left, right) => {
+    if (left.rank === null || right.rank === null) {
+      if (left.rank === right.rank) return left.index - right.index;
+      return left.rank === null ? 1 : -1;
+    }
+    for (let i = 0; i < left.rank.length; i += 1) {
+      const diff = left.rank[i] - right.rank[i];
+      if (diff !== 0) return diff;
+    }
+    return left.index - right.index;
+  });
+  return ranked.map((entry) => entry.match);
+}
+
+/** Why a row sits where it does under a key sort; null when no note applies. */
+export function keySortNote(
+  referenceKey: string | null | undefined,
+  key: string | null | undefined,
+  sort: DigSort,
+): string | null {
+  if (sort === "similarity" || !parseCamelot(referenceKey)) return null;
+  if (sort === "fifths") {
+    const steps = keyDistance(referenceKey, key);
+    if (steps === null) return "key unknown";
+    return steps === 1 ? "1 step" : `${steps} steps`;
+  }
+  const semitones = pitchDistance(referenceKey, key);
+  return semitones === null ? "key unknown" : `${semitones} st`;
 }
 
 /** The 12 wheel slots, each with its minor (A) and major (B) colour. */

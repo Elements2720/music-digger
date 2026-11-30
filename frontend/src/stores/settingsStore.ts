@@ -1,10 +1,12 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { KeyNotation } from "../lib/camelot";
+import type { DigSort, KeyNotation } from "../lib/camelot";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DEFAULT_DIG_SORT,
   DEFAULT_KEY_NOTATION,
+  DIG_SORTS,
   KEY_NOTATIONS,
   sanitizeArtistsPerPage,
 } from "./settingsHelpers";
@@ -50,6 +52,7 @@ export interface SettingsState {
   harmonicMode: HarmonicMode;
   keyNotation: KeyNotation;
   showRelativeKey: boolean;
+  defaultDigSort: DigSort;
 
   autoSkipIntro: boolean;
   introJumpPercent: number;
@@ -128,6 +131,7 @@ const DEFAULTS = {
   harmonicMode: "strict" as const,
   keyNotation: DEFAULT_KEY_NOTATION,
   showRelativeKey: false,
+  defaultDigSort: DEFAULT_DIG_SORT,
   autoSkipIntro: false,
   introJumpPercent: 8,
   autoMarkHeard: false,
@@ -171,6 +175,7 @@ const ENUM_KEYS: Record<string, readonly string[]> = {
   rowDensity: ["compact", "cozy", "roomy"],
   harmonicMode: ["strict", "energy_boost"],
   keyNotation: KEY_NOTATIONS,
+  defaultDigSort: DIG_SORTS,
   m3u8PathMode: ["file-url", "relative"],
   postDownloadAction: ["nothing", "play", "crate"],
 };
@@ -249,6 +254,7 @@ export const useSettingsStore = create<SettingsState>()(
           harmonicMode: s.harmonicMode,
           keyNotation: s.keyNotation,
           showRelativeKey: s.showRelativeKey,
+          defaultDigSort: s.defaultDigSort,
           autoSkipIntro: s.autoSkipIntro,
           introJumpPercent: s.introJumpPercent,
           autoMarkHeard: s.autoMarkHeard,
