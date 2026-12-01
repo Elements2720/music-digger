@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -235,3 +237,91 @@ async def test_playwright_idle_shutdown_and_close(tmp_path: Path) -> None:
     assert downloader._playwright is None
     mock_context.close.assert_awaited_once()
     mock_playwright.stop.assert_awaited_once()
+
+
+class _GatedContext:
+    """Playwright context stand-in whose close() needs a browser round-trip."""
+
+    def __init__(self, *, gated: bool = False) -> None:
+        self.close_entered = asyncio.Event()
+        self.close_released = asyncio.Event()
+        self.close_finished = False
+        if not gated:
+            self.close_released.set()
+
+    async def close(self) -> None:
+        self.close_entered.set()
+        await asyncio.sleep(0)
+        await self.close_released.wait()
+        self.close_finished = True
+
+
+class _SuspendingPlaywright:
+    def __init__(self) -> None:
+        self.stopped = False
+
+    async def stop(self) -> None:
+        await asyncio.sleep(0)
+        self.stopped = True
+
+
+@pytest.mark.asyncio
+async def test_idle_shutdown_finishes_when_browser_close_suspends(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_idle_timeout=0.01,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    context = _GatedContext()
+    playwright = _SuspendingPlaywright()
+    downloader._context = context  # type: ignore[assignment]
+    downloader._playwright = playwright  # type: ignore[assignment]
+
+    downloader._schedule_idle_shutdown()
+    await asyncio.sleep(0.2)
+
+    assert context.close_finished
+    assert playwright.stopped
+    assert downloader._context is None
+    assert downloader._playwright is None
+
+
+@pytest.mark.asyncio
+async def test_download_during_idle_shutdown_waits_for_a_fresh_browser(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_idle_timeout=0.01,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    closing_context = _GatedContext(gated=True)
+    downloader._context = closing_context  # type: ignore[assignment]
+    downloader._playwright = _SuspendingPlaywright()  # type: ignore[assignment]
+
+    fresh_context = AsyncMock()
+    fresh_playwright = MagicMock()
+    fresh_playwright.chromium.launch_persistent_context = AsyncMock(
+        return_value=fresh_context
+    )
+    fake_playwright_api = SimpleNamespace(
+        async_playwright=lambda: SimpleNamespace(
+            start=AsyncMock(return_value=fresh_playwright)
+        )
+    )
+
+    downloader._schedule_idle_shutdown()
+    await asyncio.wait_for(closing_context.close_entered.wait(), timeout=1.0)
+
+    with patch.dict(sys.modules, {"playwright.async_api": fake_playwright_api}):
+        ensure = asyncio.create_task(downloader._ensure_context())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not ensure.done()
+
+        closing_context.close_released.set()
+        context = await asyncio.wait_for(ensure, timeout=1.0)
+
+    assert closing_context.close_finished
+    assert context is fresh_context
+    await downloader.close()

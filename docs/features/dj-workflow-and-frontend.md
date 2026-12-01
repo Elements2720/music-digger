@@ -79,6 +79,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 - Source: [download_tracks.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py), [config.py](file:///g:/AI/Projects/muisc-digger/backend/src/config.py)
 - **`AmdlHttpTrackDownloader`**:
   - Drives headless Chromium via Playwright (`PLAYWRIGHT_*`, `AMDL_*`) against `am-dl.pages.dev`, closing idle browser processes automatically after 120s.
+  - Browser launch and shutdown are serialized by one lifecycle lock. Once the idle timer fires, the shutdown always runs to completion (a download can cancel it only while the timer is still waiting), and a download that arrives mid-shutdown waits for it and then launches a fresh browser. An interrupted `BrowserContext.close()` must never be reused: the next `page.goto` on it times out.
   - Verifies duration sanity (`>= 65%` of expected length) and remuxes with FFmpeg (`-c copy -movflags +faststart`), writing BPM & `initialKey` metadata into files saved under `DOWNLOAD_DIR`.
 - **Download & Streaming APIs**:
   - Download triggers: `dig download <track_id>` or `POST /api/catalog/tracks/{track_id}/download` (alias `/api/tracks/{track_id}/download`).

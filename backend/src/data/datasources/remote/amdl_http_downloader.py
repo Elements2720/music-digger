@@ -69,9 +69,11 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         self._playwright_idle_timeout = playwright_idle_timeout
 
         self._semaphore = asyncio.Semaphore(1)
+        self._lifecycle_lock = asyncio.Lock()
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._idle_task: asyncio.Task[None] | None = None
+        self._shutdown_tasks: set[asyncio.Task[None]] = set()
 
     def _build_target_url(self, track: Track) -> str:
         """Derive the Apple Music song URL for single-track lookup."""
@@ -89,78 +91,88 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
 
     async def _ensure_context(self) -> BrowserContext:
         """Initialize or reuse persistent Playwright context with route filtering."""
-        if self._idle_task is not None and not self._idle_task.done():
-            self._idle_task.cancel()
-            self._idle_task = None
+        self._cancel_idle_shutdown()
 
-        if self._playwright is None:
-            try:
-                from playwright.async_api import async_playwright
+        async with self._lifecycle_lock:
+            if self._playwright is None:
+                try:
+                    from playwright.async_api import async_playwright
 
-                self._playwright = await async_playwright().start()
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Playwright is required for full-length track downloads. "
-                    "Install with 'uv add playwright' and run 'playwright install chromium'."
-                ) from exc
+                    self._playwright = await async_playwright().start()
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "Playwright is required for full-length track downloads. "
+                        "Install with 'uv add playwright' and run 'playwright install chromium'."
+                    ) from exc
 
-        if self._context is None:
-            self._playwright_storage_dir.mkdir(parents=True, exist_ok=True)
-            self._context = await self._playwright.chromium.launch_persistent_context(
-                user_data_dir=str(self._playwright_storage_dir),
-                headless=True,
-                accept_downloads=True,
-                args=["--disable-dev-shm-usage", "--no-sandbox"],
-            )
-            # Filter non-essential routes (fonts, analytics) to minimize network & CPU
-            await self._context.route(
-                _FONT_PATTERN,
-                lambda route: route.abort(),
-            )
-            await self._context.route(
-                _ANALYTICS_PATTERN,
-                lambda route: route.abort(),
-            )
+            if self._context is None:
+                self._playwright_storage_dir.mkdir(parents=True, exist_ok=True)
+                self._context = (
+                    await self._playwright.chromium.launch_persistent_context(
+                        user_data_dir=str(self._playwright_storage_dir),
+                        headless=True,
+                        accept_downloads=True,
+                        args=["--disable-dev-shm-usage", "--no-sandbox"],
+                    )
+                )
+                # Filter non-essential routes (fonts, analytics) to minimize network & CPU
+                await self._context.route(
+                    _FONT_PATTERN,
+                    lambda route: route.abort(),
+                )
+                await self._context.route(
+                    _ANALYTICS_PATTERN,
+                    lambda route: route.abort(),
+                )
 
-        return self._context
+            return self._context
+
+    def _cancel_idle_shutdown(self) -> None:
+        """Cancel an idle shutdown that is still waiting out its timeout."""
+        idle_task, self._idle_task = self._idle_task, None
+        if idle_task is not None and not idle_task.done():
+            idle_task.cancel()
 
     def _schedule_idle_shutdown(self) -> None:
         """Schedule closing of the background browser after idle timeout."""
-        if self._idle_task is not None and not self._idle_task.done():
-            self._idle_task.cancel()
+        self._cancel_idle_shutdown()
 
         async def _idle_worker() -> None:
-            try:
-                await asyncio.sleep(self._playwright_idle_timeout)
-                LOGGER.info(
-                    "Closing idle Playwright Chromium context after %.0fs of inactivity",
-                    self._playwright_idle_timeout,
-                )
-                await self.close()
-            except asyncio.CancelledError:
-                pass
+            await asyncio.sleep(self._playwright_idle_timeout)
+            # Detach before closing so nothing can cancel the shutdown midway:
+            # Playwright stalls every request on a context whose close() was
+            # started but never finished.
+            self._idle_task = None
+            LOGGER.info(
+                "Closing idle Playwright Chromium context after %.0fs of inactivity",
+                self._playwright_idle_timeout,
+            )
+            await self.close()
 
-        self._idle_task = asyncio.create_task(_idle_worker())
+        idle_task = asyncio.create_task(_idle_worker())
+        self._shutdown_tasks.add(idle_task)
+        idle_task.add_done_callback(self._shutdown_tasks.discard)
+        self._idle_task = idle_task
 
     async def close(self) -> None:
         """Close browser context and stop Playwright cleanly."""
-        if self._idle_task is not None and not self._idle_task.done():
-            self._idle_task.cancel()
-            self._idle_task = None
+        self._cancel_idle_shutdown()
 
-        if self._context is not None:
+        async with self._lifecycle_lock:
+            context, self._context = self._context, None
+            playwright, self._playwright = self._playwright, None
             try:
-                await self._context.close()
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("Error closing browser context: %s", exc)
-            self._context = None
-
-        if self._playwright is not None:
-            try:
-                await self._playwright.stop()
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("Error stopping Playwright: %s", exc)
-            self._playwright = None
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.debug("Error closing browser context: %s", exc)
+            finally:
+                if playwright is not None:
+                    try:
+                        await playwright.stop()
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.debug("Error stopping Playwright: %s", exc)
 
     async def _download_via_browser(
         self,
