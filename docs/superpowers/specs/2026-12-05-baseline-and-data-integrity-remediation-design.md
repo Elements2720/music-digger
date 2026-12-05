@@ -3,7 +3,7 @@
 **Status:** Proposed — awaiting owner review (2026-12-05)
 **Date:** 2026-12-05
 **Baseline commit:** `33292d4` (`master`), clean working tree.
-**Review source:** 30-finding whole-repo review of `33292d4`. This spec covers **Wave 0** (hygiene) and **Wave A** (findings 1–7). Findings 8–24 and 26–30 are explicitly deferred (§2.2).
+**Review source:** 30-finding whole-repo review of `33292d4`. This spec covers **Wave 0** (hygiene) and **Wave A** (findings 1–8, with finding 8's API middleware pulled forward at review request). Findings 9–24 and 26–30 are explicitly deferred (§2.2).
 **Execution:** one worktree off `master`, branch `fix/baseline-data-integrity-remediation`, TDD per task, one commit per task.
 
 ---
@@ -99,6 +99,12 @@ Consequently a network outage, a missing FFmpeg, a model-load failure or a datab
 - `origin/ML-REFACTOR` and `origin/ui-editorial-crate` remain unmerged from 2026-11-24 and predate the React rebuild.
 - The Phase 1/2 live-DB/hardware benchmark archive item in `docs/README.md:53` remains open and cannot be produced from this machine.
 
+### 1.9 The local API trusts any Host and any Origin (finding 8, pulled forward)
+
+No CORS, Host or Origin middleware exists in the backend. `create_app()` (`backend/src/presentation/api/app.py:96`) registers none, and `dig serve` runs uvicorn with no host/proxy allowlist (`backend/src/presentation/cli/commands.py:1749`). Cross-origin JSON POSTs are still stopped by browser preflight, but simple requests are accepted and DNS rebinding makes every endpoint — including local file streaming — same-origin. This is the highest-severity security finding in the review and is included in Wave A as task A8.
+
+The other two parts of finding 8 stay deferred: Vite `host: true`/`allowedHosts: true` (`frontend/vite.config.ts:8-9`) is Wave B, and the AMDL Chromium `--no-sandbox` launch (`backend/src/data/datasources/remote/amdl_http_downloader.py:111`) belongs to the downloader work in Wave C.
+
 ---
 
 ## 2. Goals & Non-Goals
@@ -111,13 +117,16 @@ Consequently a network outage, a missing FFmpeg, a model-load failure or a datab
 - Infrastructure failures abort the run and are not recorded against tracks; only track-specific failures increment `index_failures`.
 - Blacklisted artists are excluded from the candidate query and their unembedded pending tracks are purged on blacklist add.
 - Planned-set saves and multi-row writes are atomic; `execute`/`executemany` roll back on failure.
+- The local API rejects foreign `Host` headers and cross-origin unsafe requests, closing the DNS-rebinding path.
 - Baseline is green and trustworthy: `uv run ruff` runs, `F401`/`F821` are clean, dead code is gone, and the full suites are recorded.
 
 ### 2.2 Non-Goals (deferred, with destination)
 
 | Findings | Theme | Destination |
 |---|---|---|
-| 8, 9, 13, 14, 17, 19 | API security, event-loop blocking, leak-on-failure, 500s, upload caps, SSE | Wave B |
+| 9, 13, 14, 17, 19 | Event-loop blocking, leak-on-failure, 500s, upload caps, SSE | Wave B |
+| 8 (Vite `host`/`allowedHosts` exposure; AMDL `--no-sandbox`) | Dev-server and downloader security | Wave B / Wave C |
+| Heard/like lock exemption or write queue (part of 3) | The 10 s wait is a bound, not a guarantee; a multi-minute index run can still 409. Heard/likes stay under the lock in Wave A. | Wave B debt |
 | 10, 11, 12, 16 | Vector/track store consistency, unbounded heard filter, maintenance threshold, cache eviction | Wave B |
 | 15, 18, 20, 21, 26 | Unused config, CLAP tail weighting, AMDL leftovers, Vite port, `local`/`electronic_only` inconsistency | Wave C |
 | 22, 23, 24, 27, 28, 29, 30 | Layer/interface debt, test-shaped production code, oversized units, broad handlers, browser-test marker, stale docs | Wave D |
@@ -149,6 +158,8 @@ Explicit exclusions for this spec: no SQLite/LanceDB schema change, no embedding
 | **D3** | Artist matching is an **exact key comparison**, implemented with `substr(normalized_key, 1, ?) = ?`; no `LIKE` and therefore no wildcard interpretation. |
 | **D4** | Failures are split into **infrastructure** (abort the run, no per-track counter) and **track-specific** (increment `index_failures`). |
 | **D5** | Blacklisted artists are excluded in the **candidate query and pending count**; adding a blacklist entry **purges that artist's unembedded tracks** (embedded/heard rows are untouched). |
+| **D6** | The local API validates `Host` on every request and rejects foreign `Origin` on unsafe methods, with explicit localhost/Vite/test defaults overridable by env. No CORS is enabled. |
+| **D7** | Multi-statement atomic work uses the connection yielded by `transaction()`; statement helpers are never called inside it (same `asyncio.Lock`, so nesting would deadlock). |
 
 ---
 
@@ -204,7 +215,7 @@ updated_at   = CURRENT_TIMESTAMP
 
 It never writes `itunes_track_id`, `title`, `artist`, `normalized_key`, `preview_url`, `artwork_url`, `store_url`, `source`, `external_id` or `isrc`. `album`/`genre`/`release_year` fill `NULL` only; they never overwrite iTunes values.
 
-In `upsert_many`, choose the statement after resolving the existing row: if the incoming track is `source == "local"` and the existing row has an `itunes_track_id`, use `_LOCAL_UPSERT_SQL`; otherwise keep `_UPSERT_SQL`. New rows (no conflict) still insert every value under either statement.
+In `upsert_many`, choose the statement after resolving the existing row: if the incoming track is `source == "local"` and the existing row has an `itunes_track_id`, use `_LOCAL_UPSERT_SQL`; otherwise keep `_UPSERT_SQL`. Ownership is determined **solely** by `itunes_track_id IS NOT NULL`; `source` is never used as the owner signal. New rows (no conflict) still insert every value under either statement.
 
 **5.3.2 Stable skip identity.** Add `ITrackRepository.get_embedded_local_paths(paths) -> frozenset[str]` with a default empty result (consistent with the interface's existing optional methods), implemented in `HybridTrackRepository` as a chunked `SELECT local_path FROM tracks WHERE local_path IN (...) AND is_embedded = 1`.
 
@@ -226,6 +237,8 @@ Extend the `ICatalogWriteLock` interface and `CrossProcessCatalogWriteLock.acqui
 
 Frontend: `bulkHeard` awaits each `api.setHeard` in order, collecting failures, and preserves the existing aggregate result contract.
 
+**Accepted debt (Wave B):** the bounded wait is a mitigation, not a guarantee. A multi-minute index run can still time out, and heard/likes remain under the exclusive lock. Wave B must decide between exempting single-column heard/like writes or routing all writes through a queue (the option rejected in this wave for scope).
+
 Tests: busy lock + wait succeeds after release; timeout raises and maps to 409; dirty-recovery still fails immediately; job acquisition does not wait; a store test with a `fetch` stub asserts requests are issued sequentially and one failure does not abort the rest.
 
 ### 5.5 Finding 4 — Infrastructure vs track-specific failures
@@ -243,7 +256,13 @@ Tests: busy lock + wait succeeds after release; timeout raises and maps to 409; 
 | anything from the persist stage | infrastructure |
 | anything else | infrastructure |
 
-On an infrastructure error: set `stop_event`, stop accepting candidates, log one error, let the existing cleanup path finish, then raise `IndexRunAbortedError(reason)` from the original exception. No `mark_index_failed` call and no `counters.failed` increment for the affected batch. On a track error: keep today's `record_failure` behavior.
+**Bounded rule for unclassified errors (review request).** An unclassified exception must not abort the whole run on its first occurrence for a single track:
+
+- In a **track-scoped** stage (decode, feature extraction), retry that track once. If the retry fails with the same signature `(exception type, normalized message)` for the same track, classify it as a **track failure** and continue.
+- If the same signature appears for **two different tracks**, classify it as infrastructure and abort; that is the outage signal.
+- In a **batch-scoped** stage (embed, persist), abort as infrastructure. Wave A does not split a batch to isolate one bad member, so the same-signature rule cannot be applied safely there; this limit is documented.
+
+On an infrastructure error (including the two-different-tracks rule): set `stop_event`, stop accepting candidates, log one error, let the existing cleanup path finish, then raise `IndexRunAbortedError(reason)` from the original exception. No `mark_index_failed` call and no `counters.failed` increment for the affected batch. On a track error: keep today's `record_failure` behavior.
 
 **5.5.3 Seeds.** In `FetchCatalogMetadata`, catch `ProviderRateLimitError` separately: stop the loop, do **not** mark the current or remaining seeds `failed`, and return the partial result with a `rate_limited=True` flag. Other exceptions keep marking that one seed `failed`.
 
@@ -253,17 +272,44 @@ Tests (`test_index_catalog.py`, new `test_fetch_catalog_metadata.py`): an inject
 
 - Extend `_build_index_candidates_sql`, `list_unembedded` and `count_indexable_pending` with a blacklist predicate built from `get_blocked_artist_keys()`/`get_blocked_track_keys()`: `substr(normalized_key, 1, ?) != ?` per blocked artist and `normalized_key != ?` per blocked track. This reuses D3's exact-prefix rule.
 - Add `ITrackRepository.delete_unembedded_by_artist(artist_name) -> int` (default no-op) implemented with the D3 match plus `is_embedded = 0` and `local_path IS NULL`; it bumps the catalog revision and invalidates caches. No vectors exist for those rows by definition.
-- `ManageCatalog.add_blacklist_entry` calls it after the blacklist insert and returns the purged count; the route response gains `purged_tracks`.
+- `ManageCatalog.add_blacklist_entry` calls it after the blacklist insert and returns the purged count; the route response gains `purged_tracks`. Removing a blacklist entry does **not** restore purged rows: the artist must be re-fetched, and this is documented in the feature docs.
 
 Tests: a blacklisted artist's pending tracks are absent from candidates and from `count_indexable_pending`; adding a blacklist entry deletes only unembedded non-local rows for that exact artist; embedded/heard rows survive; a limited run advances past a previously blocked head.
 
 ### 5.7 Findings 6 + 7 — Transaction seam and atomic planned-set save
 
-**5.7.1 `execute`/`executemany` rollback.** Wrap both in `try/except BaseException: await self.connection.rollback(); raise` inside the existing lock. If an explicit `transaction()` is active on the same connection, do not commit per statement — but the current design serializes every write through `self._lock`, and `transaction()` holds that lock for its whole body, so a nested `execute` cannot run concurrently. `execute`/`executemany` therefore keep committing only when called outside `transaction()`; the spec's implementation must detect the active transaction depth with a small instance counter set by `transaction()` and skip commit while it is non-zero. Add a test for both orders.
+**5.7.1 `execute`/`executemany` rollback.** Wrap both in `try/except BaseException: await self.connection.rollback(); raise` inside the existing lock. Do **not** add an active-transaction counter: `transaction()` and `execute`/`executemany` share the same `asyncio.Lock` (`sqlite_client.py:521`, `:681`, `:737`), so calling a statement helper from inside a `transaction()` body would wait on a lock its own caller already holds — a deadlock, not a skippable commit. There is no legal concurrent nesting to detect.
 
-**5.7.2 Atomic planned-set save.** Wrap the update/delete/insert block in `async with self._sqlite.transaction():` and read the row after commit. New sets insert the set row inside the same transaction.
+**5.7.2 Use the yielded connection inside `transaction()`.** Multi-statement atomic work must never call `SQLiteClient.execute`, `executemany` or `fetchone` from inside the `transaction()` body. Use the connection the context manager yields:
 
-Tests: an injected failure after the track delete leaves the previous track list and name intact; a failing `executemany` leaves zero rows from that call; a normal save still updates order; `upsert_many` behavior is unchanged.
+```python
+async with self._sqlite.transaction() as conn:
+    await conn.execute("UPDATE planned_sets ...", (...))
+    await conn.execute("DELETE FROM planned_set_tracks WHERE set_id = ?", (set_id,))
+    await conn.executemany("INSERT INTO planned_set_tracks ...", rows)
+    async with conn.execute("SELECT ... WHERE id = ?", (set_id,)) as cursor:
+        row = await cursor.fetchone()
+# transaction() commits on exit; rollback on exception
+```
+
+`transaction()` already holds the write lock and owns commit/rollback; statement helpers must not be used inside it. `HybridTrackRepository.upsert_many` (`track_repository.py:364-417`) is the existing example of this pattern. A dedicated test wraps a transaction body in `asyncio.wait_for(..., timeout=2)` so any future refactor that reintroduces the nested helper call fails as a deadlock instead of hanging the suite.
+
+**5.7.3 Atomic planned-set save.** Wrap the update/delete/insert block in `async with self._sqlite.transaction() as conn:` and issue all statements on `conn`; read the persisted row on that same connection before the context exits. New sets insert the set row inside the same transaction.
+
+Tests: an injected failure after the track delete leaves the previous track list and name intact; a failing `executemany` leaves zero rows from that call; a normal save still updates order; a transaction-body timeout test proves no deadlock; `upsert_many` behavior is unchanged.
+
+### 5.8 Finding 8 — Local API Host and Origin protection
+
+Scope is the API middleware only; Vite dev exposure and AMDL Chromium flags remain Wave B/C.
+
+- **Host validation.** Add Starlette `TrustedHostMiddleware` (or equivalent) with hosts from `LOCAL_API_ALLOWED_HOSTS`; default `127.0.0.1,localhost,[::1],testserver`. Any other `Host` → 400. `testserver` keeps the existing `TestClient` suite working.
+- **Origin validation on unsafe methods.** For `POST`, `PUT`, `PATCH` and `DELETE`, if an `Origin` header is present it must be in `LOCAL_API_ALLOWED_ORIGINS`; otherwise 403. Defaults: `http://127.0.0.1:<serve-port>`, `http://localhost:<serve-port>`, `http://[::1]:<serve-port>`, plus `http://127.0.0.1:5173` and `http://localhost:5173` for the Vite dev proxy. Requests with no `Origin` (CLI, curl, server-to-server) are allowed.
+- **No CORS.** Do not add `CORSMiddleware`; the goal is to reject, not to grant cross-origin access.
+- `dig serve` adds its own port to the defaults and passes the env overrides to `create_app()`.
+
+Tests: hostile `Host` → 400; cross-origin unsafe request → 403; allowed localhost/Vite origin → 200; no-`Origin` POST (CLI) → 200; `GET` without `Origin` unaffected; existing `TestClient` host still works.
+
+Note: a full CSRF token is out of scope; the Origin allowlist plus same-origin serving is the Layer-1 mitigation. A per-session token is Wave B if the owner wants defense in depth.
 
 ---
 
@@ -283,6 +329,8 @@ None. No column, index, trigger or LanceDB schema change. The only new persisten
 | Index job / CLI | An infrastructure failure marks the run failed with a reason and does not increment track failures; CLI exits non-zero. |
 | `fetch-metadata` | A rate limit stops the run without marking seeds failed; `FetchMetadataResult` gains `rate_limited: bool`, surfaced in the CLI/job summary. |
 | Local import | Never clears iTunes metadata; skips matched files already embedded at the same path. |
+| All API routes | A foreign `Host` header → 400. An unsafe request with a foreign `Origin` → 403. Requests without `Origin` are unaffected. |
+| Configuration | New env: `CATALOG_WRITE_LOCK_WAIT_SECONDS`, `LOCAL_API_ALLOWED_HOSTS`, `LOCAL_API_ALLOWED_ORIGINS`. |
 
 ---
 
@@ -293,9 +341,10 @@ None. No column, index, trigger or LanceDB schema change. The only new persisten
 | 1 | `tests/data/test_track_repository.py` | `%`, `_`, `\`, exact-name match, delete-by-artists |
 | 2 | `tests/data/test_track_repository.py`, `tests/domain/test_import_local_library.py` | preserved iTunes columns, local-only insert, second-import no re-embed, `reindex=True` |
 | 3 | `tests/data/test_catalog_write_lock.py`, `tests/presentation/test_api_routes.py`, `frontend/tests/likesStore.test.ts` | wait/success, timeout/409, dirty-recovery fast-fail, sequential bulkHeard |
-| 4 | `tests/domain/test_index_catalog.py`, new `tests/domain/test_fetch_catalog_metadata.py` | infrastructure abort with no counters, track failure counter, three outages keep candidates, rate-limit stop |
+| 4 | `tests/domain/test_index_catalog.py`, new `tests/domain/test_fetch_catalog_metadata.py` | infrastructure abort with no counters, track failure counter, same-track retry → track failure, two different tracks same signature → abort, three outages keep candidates, rate-limit stop |
 | 5 | `tests/data/test_track_repository.py`, `tests/data/test_manage_catalog.py`, `tests/presentation/test_api_routes.py` | candidate exclusion, exact-artist purge, embedded survival, response count |
-| 6+7 | `tests/data/test_sqlite_client.py`, `tests/data/test_sqlite_planned_set_repository.py` | rollback on `execute`/`executemany`, mid-save failure leaves set intact, transaction nesting |
+| 6+7 | `tests/data/test_sqlite_client.py`, `tests/data/test_sqlite_planned_set_repository.py` | rollback on `execute`/`executemany`, mid-save failure leaves set intact, transaction-body `wait_for` timeout (deadlock guard) |
+| 8 | `tests/presentation/test_api_routes.py` | hostile Host 400, cross-origin unsafe 403, allowed localhost/Vite origin, no-Origin CLI allowed, GET unaffected |
 
 No new browser test is added in this wave.
 
@@ -329,17 +378,18 @@ Acceptance: all commands exit 0; `ruff` checks are clean for the selected rules;
 | Lock waiting adds latency | Bounded 10 s, only interactive routes; jobs unchanged | Set env to 0 |
 | Blacklist purge deletes rows | Only `is_embedded=0`, non-local, exact artist; count returned | Re-fetch the artist |
 | Upsert split regresses imports | Column-by-column assertions; keep `_UPSERT_SQL` unchanged for non-local | Revert task 2 |
+| Host/Origin middleware breaks dev or tests | Defaults include Vite origins and `testserver`; env overrides; same-origin `dig serve` unaffected | Revert task 8 |
 
 ---
 
 ## 11. Documentation Updates (required before completion)
 
 - `docs/README.md`: add this spec to the matrix; update the hygiene tracker (ruff, F821, worktrees, origin branches, benchmark debt).
-- `CODEBASE_CONTEXT.md`: upsert ownership, lock wait parameter, failure taxonomy, blacklist candidate filter, new repository methods.
-- `docs/features/streaming-index-pipeline.md`: failure accounting and blacklist exclusion.
-- `docs/features/database-and-performance.md`: transaction/rollback semantics and local upsert ownership.
-- `docs/features/dj-workflow-and-frontend.md`: sequential `bulkHeard` and the 10 s write wait.
-- `.env.example`: `CATALOG_WRITE_LOCK_WAIT_SECONDS`.
+- `CODEBASE_CONTEXT.md`: upsert ownership (based **only** on `itunes_track_id`), lock wait parameter, failure taxonomy and the same-track retry rule, blacklist candidate filter + purge, new repository methods, Host/Origin middleware. Record that un-blacklisting an artist requires a re-fetch because pending rows were purged.
+- `docs/features/streaming-index-pipeline.md`: failure accounting, same-track retry threshold, blacklist exclusion.
+- `docs/features/database-and-performance.md`: transaction/rollback semantics, the "use the yielded connection" rule, and local upsert ownership.
+- `docs/features/dj-workflow-and-frontend.md`: sequential `bulkHeard`, the 10 s write wait, and the explicit Wave B debt for heard/likes under the lock.
+- `.env.example`: `CATALOG_WRITE_LOCK_WAIT_SECONDS`, `LOCAL_API_ALLOWED_HOSTS`, `LOCAL_API_ALLOWED_ORIGINS`.
 - `AGENTS.md`: only if a command/flag or invariant changes (none planned).
 
 ---
@@ -351,3 +401,5 @@ Acceptance: all commands exit 0; `ruff` checks are clean for the selected rules;
 3. **Wider lint backlog** (non-`F401`/`F821`) is recorded, not fixed, so Wave A stays behavior-focused.
 4. **Benchmark archive** remains open; it needs live `storage/` data and the target GPU.
 5. **No schema migration** is needed for any Wave A fix; if implementation discovers otherwise, the task stops and this spec is revised before proceeding.
+6. **Host/Origin defaults** are localhost, `127.0.0.1`, `[::1]`, `testserver`, and the Vite dev origins; deployments that bind another interface must set `LOCAL_API_ALLOWED_HOSTS`/`LOCAL_API_ALLOWED_ORIGINS`. This is documented in the feature docs.
+7. **Transaction rule** is authoritative: statement helpers must not be called inside `transaction()`; the plan includes a deadlock-guard test with an explicit timeout.
