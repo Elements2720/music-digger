@@ -167,15 +167,17 @@ Explicit exclusions for this spec: no SQLite/LanceDB schema change, no embedding
 
 ### 5.1 Wave 0 — Hygiene and baseline (no behavior change)
 
-**T0.1 Add `ruff`.** Add a pinned `ruff` to `[dependency-groups] dev` in `backend/pyproject.toml`; `uv run ruff --version` must succeed. Keep the existing `[tool.ruff]` configuration.
+**T0.0 Isolate the two GPU-only tests.** Add `skipif(not torch.cuda.is_available(), reason=...)` to the two tests diagnosed in section 13.1. No assertion changes. Accept: on a machine without CUDA both report `skipped` with the reason; on the owner's GPU machine they run.
 
-**T0.2 Clear `F401`/`F821`.** Run `uv run ruff check --select F401 --fix src tests`, then fix `F821` manually: import `Any` in `container.py` and in the two tests that annotate with it, and fix the `Path` alias in `test_library_pagination_races.py`. Acceptance: `uv run ruff check --select F401,F821 src tests` exits 0. The remaining rule backlog is recorded as a baseline count in `docs/README.md`, not fixed here.
+**T0.1 Add `ruff`.** Add `ruff==0.17.6` (exact pin; the 51-error baseline was measured with this version) to `[dependency-groups] dev` in `backend/pyproject.toml`; `uv run ruff --version` must succeed. Keep the existing `[tool.ruff]` configuration.
 
-**T0.3 Delete dead code.** Remove `backend/src/config.py` (only `DownloaderSettings`, no callers) and `ITunesProvider._discover_from_tracks` plus the constructor fields/helpers that become unreachable, updating tests that construct the provider.
+**T0.2 Clear `F401`/`F821`.** Run `uv run ruff check --select F401 --fix --exclude '**/__init__.py' src tests` (never autofix `__init__.py`: F401 there can be an intentional re-export; fix those by hand with `__all__` or `# noqa: F401`), then fix `F821` manually: import `Any` in `container.py` and in the two tests that annotate with it, and fix the `Path` alias in `test_library_pagination_races.py`. Acceptance: `uv run ruff check --select F401,F821 src tests` exits 0, using the pinned ruff version. The remaining rule backlog is recorded as a baseline count in `docs/README.md`, not fixed here.
+
+**T0.3 Delete dead code.** (Owner gate: `docs/superpowers/reviews/2026-11-30-review-remediation-impact-check.md:84` earlier dropped `config.py` from a removal list because it "may belong to the downloader plan", which is not in this repository. Confirm with the owner before deleting.) Remove `backend/src/config.py` (only `DownloaderSettings`, no callers) and `ITunesProvider._discover_from_tracks` plus the constructor fields/helpers that become unreachable, updating tests that construct the provider.
 
 **T0.4 Repo hygiene.** Remove the two merged worktrees after confirming `git status` is clean in each. Record in `docs/README.md`: (a) `origin/ML-REFACTOR` and `origin/ui-editorial-crate` are archived, not merge targets; (b) the benchmark archive remains accepted debt with the reason.
 
-**T0.5 Baseline proof.** Before any Wave A edit, record: `uv run pytest`, `uv run pytest tests/domain/test_domain_purity.py -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`, `uv run ruff check --select F401,F821 src tests`.
+**T0.5 Baseline proof (runs first, before T0.1).** Before any edit, including T0.1, record: `uv run pytest`, `uv run pytest tests/domain/test_domain_purity.py -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`, `uv run ruff check --select F401,F821 src tests`.
 
 ### 5.2 Finding 1 — Exact artist matching
 
@@ -235,7 +237,7 @@ Extend the `ICatalogWriteLock` interface and `CrossProcessCatalogWriteLock.acqui
 
 `acquire_catalog_write_lock` in `presentation/api/routes/__init__.py` passes `wait_seconds` from `container.settings.catalog_write_lock_wait_seconds` (fallback 10.0). Add `CATALOG_WRITE_LOCK_WAIT_SECONDS` to `Settings` and `.env.example`. `JobManager` keeps `wait_seconds=0`.
 
-Frontend: `bulkHeard` awaits each `api.setHeard` in order. On the first **409** it stops immediately and returns a partial result (`updated_ids`, `skipped_ids`, `aborted: true`, reason `catalog_busy`) instead of attempting the remaining tracks, each of which could wait up to the full 10 s. Other errors are recorded per track and do not stop the loop. The UI surfaces the skipped count.
+Frontend: `bulkHeard` awaits each `api.setHeard` in order. On the first **409** it stops immediately and returns a partial result (`updated_ids`, `skipped_ids`, `aborted: true`, reason `catalog_busy`) instead of attempting the remaining tracks, each of which could wait up to the full 10 s. Other errors are recorded per track and do not stop the loop. The store's current signature is `bulkHeard(ids, next?) => Promise<boolean>` (`likesStore.ts:11`) and it uses `Promise.allSettled` (parallel). It changes to `Promise<BulkHeardResult>` (`{ updated_ids: string[]; skipped_ids: string[]; aborted: boolean; reason?: "catalog_busy" }`), sequential. `Library.tsx:188` currently ignores the return value; it must read the result and show a notice with the skipped count when `aborted` is true (task 3 includes this edit).
 
 **Accepted debt (Wave B):** the bounded wait is a mitigation, not a guarantee. A multi-minute index run can still time out, and heard/likes remain under the exclusive lock. Wave B must decide between exempting single-column heard/like writes or routing all writes through a queue (the option rejected in this wave for scope).
 
@@ -270,12 +272,12 @@ Tests (`test_index_catalog.py`, new `test_fetch_catalog_metadata.py`): an inject
 
 ### 5.6 Finding 5 — Blacklist excludes and purges pending work
 
-- Extend `_build_index_candidates_sql`, `list_unembedded` and `count_indexable_pending` with a blacklist predicate built from `get_blocked_artist_keys()`/`get_blocked_track_keys()`: `substr(normalized_key, 1, ?) != ?` per blocked artist and `normalized_key != ?` per blocked track. This reuses D3's exact-prefix rule.
+- Extend `_build_index_candidates_sql`, `list_unembedded` and `count_indexable_pending` with a blacklist predicate built from `get_blocked_artist_keys()`/`get_blocked_track_keys()`: `substr(normalized_key, 1, ?) != ?` per blocked artist, with parameters `(len(key) + 1, key + "|")`. Blocked artist keys are stored without the `|` separator (`blacklist_repository.py:83`), while track `normalized_key` is `artist|title`, so the separator must be appended and counted in the length; otherwise a blocked `sol` would also exclude `solomun` and `normalized_key != ?` per blocked track. This reuses D3's exact-prefix rule.
 - **Parameter-limit safety.** Do not emit one condition per key in a single `NOT (...)`. Chunk the keys (default 400 per group) and AND the groups: `AND NOT (artist_1 OR ... OR artist_400) AND NOT (artist_401 OR ...)`. Track keys use the same chunking with one parameter each. A test inserts 1,200 blocked artists and asserts the candidate query still runs (no `too many SQL variables`) and excludes correctly.
-- Add `ITrackRepository.delete_unembedded_by_artist(artist_name) -> int` (default no-op) implemented with the D3 match plus `is_embedded = 0`, `local_path IS NULL` and `is_heard = 0`. `ManageCatalog.add_blacklist_entry` checks its existing `ILikedArtistRepository` first and skips the purge when `is_liked(artist_name)` is true: likes are artist-level in this schema (`liked_artists`), so the whole group is protected. Embedded rows are never touched. It bumps the catalog revision and invalidates caches.
-- `ManageCatalog.add_blacklist_entry` calls it after the blacklist insert and returns the purged count; the route response gains `purged_tracks`. Removing a blacklist entry does **not** restore purged rows: the artist must be re-fetched, and this is documented in the feature docs.
+- Add `ITrackRepository.delete_unembedded_by_artist(artist_name) -> int` (default no-op) implemented with the D3 match plus `is_embedded = 0`, `local_path IS NULL`, `is_heard = 0` and `id NOT IN (SELECT track_id FROM planned_set_tracks)`. The last guard is new: `planned_set_tracks.track_id` has no foreign key (`sqlite_client.py:178-183`), so purging a track that sits in a planned set would leave an orphan row. (The existing delete path already has this property; the guard keeps the new purge from adding to it.) `ManageCatalog.add_blacklist_artist` (`manage_catalog.py:1267`; the spec text elsewhere says `add_blacklist_entry`, which does not exist) checks its existing `ILikedArtistRepository` first and skips the purge when `is_liked(artist_name)` is true: likes are artist-level in this schema (`liked_artists`), so the whole group is protected. Embedded rows are never touched. It bumps the catalog revision and invalidates caches.
+- `ManageCatalog.add_blacklist_artist` calls it after the blacklist insert and returns the purged count; the route response gains `purged_tracks`. Removing a blacklist entry does **not** restore purged rows: the artist must be re-fetched, and this is documented in the feature docs.
 
-Tests: a blacklisted artist's pending tracks are absent from candidates and from `count_indexable_pending`; adding a blacklist entry deletes only unembedded, non-local, non-heard rows for that exact artist; embedded/heard/liked rows survive; 1,200 blocked artists do not exceed SQLite's parameter limit; a limited run advances past a previously blocked head.
+Tests: a blocked artist `Sol` excludes `Sol|x` but does not exclude `Solomun|x`; a blacklisted artist's pending tracks are absent from candidates and from `count_indexable_pending`; adding a blacklist entry deletes only unembedded, non-local, non-heard rows for that exact artist; embedded/heard/liked rows survive; 1,200 blocked artists do not exceed SQLite's parameter limit; a limited run advances past a previously blocked head.
 
 ### 5.7 Findings 6 + 7 — Transaction seam and atomic planned-set save
 
@@ -308,7 +310,7 @@ Scope is the API middleware only; Vite dev exposure and AMDL Chromium flags rema
 - **No CORS.** Do not add `CORSMiddleware`; the goal is to reject, not to grant cross-origin access.
 - `dig serve` adds its own port to the defaults and passes the env overrides to `create_app()`.
 
-Tests: hostile `Host` → 400; cross-origin unsafe request → 403; allowed localhost/Vite origin → 200; no-`Origin` POST (CLI) → 200; `GET` without `Origin` unaffected; existing `TestClient` host still works.
+Tests: hostile `Host` → 400; `Host: [::1]` and `Origin: http://[::1]:<port>` accepted (explicit header test, since `TestClient` uses `testserver`); cross-origin unsafe request → 403; allowed localhost/Vite origin → 200; no-`Origin` POST (CLI) → 200; `GET` without `Origin` unaffected; existing `TestClient` host still works.
 
 Note: a full CSRF token is out of scope; the Origin allowlist plus same-origin serving is the Layer-1 mitigation. A per-session token is Wave B if the owner wants defense in depth.
 
@@ -394,7 +396,7 @@ Acceptance: all commands exit 0; `ruff` checks are clean for the selected rules;
 - `docs/features/dj-workflow-and-frontend.md`: sequential `bulkHeard`, the 10 s write wait, and the explicit Wave B debt for heard/likes under the lock.
 - `.env.example`: `CATALOG_WRITE_LOCK_WAIT_SECONDS`, `LOCAL_API_ALLOWED_HOSTS`, `LOCAL_API_ALLOWED_ORIGINS`, with a commented Tailscale/LAN example and a warning that omitting it returns 400/403.
 - Document that blacklist purge protects heard, liked-artist and embedded rows, and that un-blacklisting requires a re-fetch.
-- `AGENTS.md`: only if a command/flag or invariant changes (none planned).
+- `AGENTS.md`: update the repository layout entry for `config.py` (`AGENTS.md:167`) when T0.3 deletes it; `CODEBASE_CONTEXT.md:34` and `docs/features/dj-workflow-and-frontend.md:79` also reference `config.py` and must be corrected. No other `AGENTS.md` change planned.
 
 ---
 
@@ -405,7 +407,7 @@ Acceptance: all commands exit 0; `ruff` checks are clean for the selected rules;
 3. **Wider lint backlog** (non-`F401`/`F821`) is recorded, not fixed, so Wave A stays behavior-focused.
 4. **Benchmark archive** remains open; it needs live `storage/` data and the target GPU.
 5. **No schema migration** is needed for any Wave A fix; if implementation discovers otherwise, the task stops and this spec is revised before proceeding.
-6. **Host/Origin defaults** are localhost, `127.0.0.1`, `[::1]`, `testserver`, and the Vite dev origins; deployments that bind another interface must set `LOCAL_API_ALLOWED_HOSTS`/`LOCAL_API_ALLOWED_ORIGINS`. This is documented in the feature docs. **Owner answer (2026-12-06):** the owner uses the server from the local console on localhost, so no Tailscale hostname is needed. The allowlist stays localhost-only by default; `.env.example` carries a commented LAN/Tailscale example with placeholder hostnames only (no wildcard enabled).
+6. **Host/Origin defaults** are localhost, `127.0.0.1`, `[::1]`, `testserver`, and the Vite dev origins; deployments that bind another interface must set `LOCAL_API_ALLOWED_HOSTS`/`LOCAL_API_ALLOWED_ORIGINS`. This is documented in the feature docs. **Owner input (2026-12-06):** in a voice note the owner said he opens the app from the local console and that it works for him without adding anything. The assistant reads this as localhost-only, but he has not answered the explicit Tailscale question, so this stays an open confirmation (see the review note). Defaults stay localhost-only; the documented env override covers any tailnet use. `.env.example` carries a commented example with placeholder hostnames only.
 7. **Transaction rule** is authoritative: statement helpers must not be called inside `transaction()`; the plan includes a deadlock-guard test with an explicit timeout.
 8. **Cancellation safety** is part of task 6: `execute`/`executemany` roll back on `BaseException`, and a cancellation test proves the shared connection still works afterwards.
 
@@ -413,22 +415,32 @@ Acceptance: all commands exit 0; `ruff` checks are clean for the selected rules;
 
 ## 13. Baseline Record and Unverified Tests (2026-12-06)
 
-Measured on `master` at `33292d4`, clean tree, on an agent machine (Linux, Python 3.12 via `uv`, Node 22, no GPU). The owner's machine is Windows with the GTX 1660 Super.
+Measured on `master` at `33292d4`, clean tree, on an agent machine (Linux, Python 3.12 via `uv`, Node 22, no NVIDIA driver, no GPU). The owner's machine is Windows with a GTX 1660 Super. Reproduce with the commands in section 9.
 
 | Check | Result on agent machine |
 |---|---|
-| `uv run pytest` | 1076 passed, 1 skipped, 4 failed (before Chromium install) |
-| after `playwright install chromium` | `test_library_pagination_races.py` passes; 2 failures remain |
+| `uv run pytest` | 1076 passed, 1 skipped, 4 failed |
+| same, after `uv run playwright install chromium` | `test_library_pagination_races.py` passes; 2 failures remain |
 | `uv run pytest tests/domain/test_domain_purity.py -q` | 39 passed |
-| `npm --prefix frontend run build` | passes (run `npm ci` inside `frontend/`) |
+| `npm --prefix frontend run build` (after `npm ci` in `frontend/`) | passes |
 | `npm --prefix frontend test` | 50 passed, 0 failed |
-| `uv run ruff check --select F401,F821 src tests` (via `uvx ruff`) | 51 errors (pre-existing; fixed by T0.2) |
+| `ruff 0.17.6 check --select F401,F821 src tests` | 51 errors (30 F401, 21 F821); fixed by T0.2 |
 
-**Known baseline failures that could not be run green here (environment, not code):**
+### 13.1 The two remaining failures: diagnosed
 
-1. `backend/tests/data/test_colab_pilot.py::test_export_worker_import_end_to_end_and_idempotency`
-2. `backend/tests/data/test_colab_pilot.py::test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_import`
+Failing tests (both in `backend/tests/data/test_colab_pilot.py`):
 
-Both fail here with no CUDA GPU (the worker raises "No CUDA GPU assigned" or the fake-ffmpeg path differs). They need a CUDA machine or the owner's environment. They are not touched by any task in this spec (`data/colab_pilot/*` is out of scope).
+1. `test_export_worker_import_end_to_end_and_idempotency`
+2. `test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_import`
 
-**After merge, the owner's local environment must run the full gate (section 9) and the two tests above, plus the Windows-specific lock behavior (`msvcrt` path in `write_lock.py`) that cannot be exercised on Linux.** The agent could not verify: Windows `msvcrt` locking under the new bounded wait, CUDA/CLAP paths, live `storage/` behavior, and the real browser UI (`bulkHeard`, blacklist) against a live catalog.
+Cause (observed by printing the worker result payload): the tests inject `cuda_available=True` and fake model/ffmpeg objects, which is enough for the GPU preflight (`worker.py:691-696`). But with `require_gpu=True` and `cuda_available=True` the worker resolves `device = cuda`, and the embed path then runs real torch CUDA code (`torch.amp.autocast("cuda", ...)`, `worker.py:1028-1029`). Without an NVIDIA driver every track fails with `embedding failed: Found no NVIDIA driver on your system`, so `counts` is `succeeded 0 / failed 4` instead of `3 / 1`. So the injected flag does not remove the CUDA dependency. The earlier statement that these tests only fail for lack of a GPU was right in effect; the claim that the injection makes a GPU unnecessary is wrong for this code path. A real fix would make the embed path device-injectable, which touches `data/colab_pilot/*` and is out of scope for Wave A.
+
+Handling (plan task T0.0): mark both tests `@pytest.mark.skipif(not torch.cuda.is_available(), reason="...needs a real CUDA device: worker embed path runs torch.amp.autocast('cuda')")`. This is a skip with a stated reason, not a weakened assertion; on the owner's GPU machine both tests still run. Until T0.0 is merged these two failures are the known baseline.
+
+### 13.2 What still cannot be verified on an agent machine
+
+- The two tests above (need a real CUDA device).
+- Windows `msvcrt` file locking under the new bounded wait (`write_lock.py`).
+- CLAP/CUDA paths, live `storage/` data, and the real browser UI (`bulkHeard`, blacklist UI) against a live catalog.
+
+The owner's local environment must run the section 9 gate after merge plus these checks, and record results in the plan's execution log.
