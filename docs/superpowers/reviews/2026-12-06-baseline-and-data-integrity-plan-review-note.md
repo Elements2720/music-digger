@@ -13,15 +13,16 @@
 
 ## 2. What the owner said (WhatsApp voice notes, 2026-12-06; transcripts are machine-generated)
 
-- 13:49: about opening the app, he said he does it from the console and it works for him without needing to add it. The assistant reads this as "no Tailscale", but **he has not answered the Tailscale question directly**, so the spec keeps this as an open confirmation.
+- 13:49: about opening the app, he said he does it from the console and it works for him without needing to add it.
+- 21:27 (answer to the Tailscale question): he runs the server on localhost and runs `tailscale serve` on port 8000 (same port) in his Windows terminal; he needs no config change in the project and does not want more Tailscale questions. Recorded as his answer; the default stays localhost-only. Note for the docs: if he ever opens the app through the tailscale URL he must set `LOCAL_API_ALLOWED_HOSTS`/`LOCAL_API_ALLOWED_ORIGINS`. Also from him: the two `test_colab_pilot` tests stay on his machine, and anything the agent cannot run in its own environment is run on his machine.
 - 14:46: for the four tests the assistant could not run, he said to leave them, write them in the plan and the spec so his local agent can read them, run all the tests after the merge, see the status of the merge, and decide what needs to change.
 - 14:47: he told the assistant to write the two files, commit and open a PR.
 
-**What these do not say:** he did not say in these notes that AGENTS.md Gate 2 (no new work on a failing baseline) is waived, nor that the spec and plan are approved. Treat the failing-baseline handling as: documented, with an owner instruction to hand the unrunnable tests to his local agent. Whether that satisfies Gate 2 is the owner's call; this note does not decide it.
+**What these do not say:** he did not say in these notes that AGENTS.md Gate 2 (no new work on a failing baseline) is waived, nor that the spec and plan are approved. Treat the failing-baseline handling as: documented, with an owner instruction to hand the unrunnable tests to his local agent. Whether that satisfies Gate 2 is the owner's call; this note does not decide it. Still open and not decided by the owner: approval of the spec and plan, and deletion of `backend/src/config.py`.
 
 ## 3. Open decisions for the owner
 
-1. Is Tailscale or any non-loopback access still used? (Decides whether `.env.example` needs a real hostname example. Default stays localhost-only either way.)
+1. ~~Tailscale~~ Answered (section 2, 21:27). No further question.
 2. Gate 2: accept the two GPU-only failures as documented baseline plus the T0.0 skip, or require them fixed first?
 3. T0.3: confirm `backend/src/config.py` (`DownloaderSettings`) can be deleted; an earlier review kept it out of a removal list.
 4. Approve the spec and plan (or request changes).
