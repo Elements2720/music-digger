@@ -25,3 +25,7 @@
 2. Gate 2: accept the two GPU-only failures as documented baseline plus the T0.0 skip, or require them fixed first?
 3. T0.3: confirm `backend/src/config.py` (`DownloaderSettings`) can be deleted; an earlier review kept it out of a removal list.
 4. Approve the spec and plan (or request changes).
+
+## 4. Second review (owner's local agent, 2026-12-06 evening)
+
+Four points, all applied to the plan: `_classify` checks `PreviewTransientError` before `PreviewDownloadError`; `create_app()` reads the Host/Origin env through a new `resolve_local_api_policy()` at build time (not through `Settings`, which only exists inside the lifespan), and `dig serve` passes its port; Task 3 verify uses `../frontend` paths from `backend/`; a "Step 0" reconcile section lists the owner's two options for his 3 unpushed local commits (push and rebase, or reset local `master` to `33292d4`). The assistant does not choose between the two options.

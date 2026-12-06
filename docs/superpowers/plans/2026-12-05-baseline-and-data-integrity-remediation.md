@@ -1,6 +1,6 @@
 # Baseline Hygiene + Data-Integrity Remediation Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans, with test-driven-development, inside one isolated worktree off `master`: `.worktrees/baseline-remediation`, branch `fix/baseline-data-integrity-remediation`. Steps use checkbox (`- [ ]`) syntax. One commit per task. All commands run from `backend/` unless a path says otherwise.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans, with test-driven-development, inside one isolated worktree off `master`: `.worktrees/baseline-remediation`, branch `fix/baseline-data-integrity-remediation`. Steps use checkbox (`- [ ]`) syntax. One commit per task. All commands run from `backend/` unless a path says otherwise; from `backend/` the frontend is `../frontend` (use `npm --prefix ../frontend ...`, never `frontend`). T0.5 below is written from the repo root and says so.
 
 **Goal:** Make the baseline trustworthy (Wave 0) and fix findings 1 to 8 (Wave A) as specified.
 
@@ -24,6 +24,17 @@
 
 Pre-existing on `master` (`33292d4`) in an environment without NVIDIA drivers: 2 failures in `tests/data/test_colab_pilot.py` (T0.0 skips them there). They run on the owner's GPU machine. Not verifiable on an agent machine: Windows `msvcrt` locking, CLAP/CUDA, live `storage/`, real browser UI. The owner's local environment runs these after merge.
 
+## Step 0: Reconcile with the owner's 3 unpushed local commits (before approval and before T0.5)
+
+The PR branch is based on `33292d4`. The owner's local `master` has 3 commits that were never pushed; per his reviewer they add the same spec (registered in `docs/README.md` as `...-baseline-and-data-integrity-...`) and the same README row, so merging as is would give an add/add conflict or two copies. This step is the owner's, because only his machine has those commits. He gave two options; the choice is his:
+
+1. **Push and rebase.** `git branch backup/local-docs`, push the 3 commits, rebase this PR branch onto them, resolve conflicts in favor of this PR's version (his reviewer judged it a superset), keep exactly one spec file and one README row.
+2. **Reset and use the PR only.** `git branch backup/local-docs`, then reset local `master` to `33292d4` so this PR is the single source.
+
+- [ ] Owner picks option 1 or 2 and does it (the assistant cannot see or push the local commits).
+- [ ] After either option: `docs/superpowers/specs/` contains one `baseline-and-data-integrity` spec; `docs/README.md` has one matrix row for it; `git status -s` clean.
+- [ ] Do not start T0.5 or any task until this box and the spec/plan approval are both checked.
+
 ## Task Order
 
 T0.5 (proof) first, then T0.0, T0.1, T0.2, T0.3, T0.4, then Tasks 1, 2, 3, 4, 5, 6, 7, 8. Task 6 lands alone and the full suite runs before Task 7.
@@ -33,6 +44,8 @@ T0.5 (proof) first, then T0.0, T0.1, T0.2, T0.3, T0.4, then Tasks 1, 2, 3, 4, 5,
 ## Wave 0
 
 ### T0.5 Baseline proof (first, before any edit)
+
+Run from the repository root (`cd backend` for the `uv` commands).
 
 **Files:** none (record only in Execution Log).
 - [ ] `git status -s` clean; `git worktree list` noted.
@@ -122,9 +135,9 @@ _HAS_CUDA = _cuda_available()  # def _cuda_available() -> bool: try import torch
 - `ICatalogWriteLock.acquire(self, operation: str, *, wait_seconds: float = 0.0) -> AbstractAsyncContextManager[None]`; `CrossProcessCatalogWriteLock.acquire(operation, *, wait_seconds=0.0)`.
 - Frontend: `type BulkHeardResult = { updated_ids: string[]; skipped_ids: string[]; aborted: boolean; reason?: "catalog_busy" }`; `bulkHeard: (ids: string[], next?: boolean) => Promise<BulkHeardResult>` (was `Promise<boolean>`, `likesStore.ts:11`). Sequential `for` loop (was `Promise.allSettled`); first HTTP 409 stops and puts the rest in `skipped_ids`; other errors are rolled back per track and do not stop the loop. The only caller, `Library.tsx:188` (`onClick={() => void bulkHeard(...)}`), must read the result and show a notice with `skipped_ids.length` when `aborted`.
 - Frontend test setup: `frontend/tests/likesStore.test.ts` stubs `globalThis.fetch`; confirm first that `likesStore.ts` imports (zustand, `../api/client`) load under `node --experimental-strip-types --test`. If they do not, extract the sequential loop into a pure helper (`frontend/src/stores/bulkHeard.ts`) and test that; record the choice.
-- [ ] RED: backend tests per spec 5.4 (wait then succeed; timeout then 409; `DirtyCleanupRecoveryError` not retried; `JobManager` acquisition `wait_seconds=0`; nested `depth > 0` unchanged) and the frontend test (sequential order; 409 stops after exactly one request; non-409 recorded, loop continues). Run `uv run pytest tests/data/test_catalog_write_lock.py tests/presentation/test_api_routes.py -q` and `npm --prefix ../frontend test`; new tests fail.
+- [ ] RED: backend tests per spec 5.4 (wait then succeed; timeout then 409; `DirtyCleanupRecoveryError` not retried; `JobManager` acquisition `wait_seconds=0`; nested `depth > 0` unchanged) and the frontend test (sequential order; 409 stops after exactly one request; non-409 recorded, loop continues). Run `uv run pytest tests/data/test_catalog_write_lock.py tests/presentation/test_api_routes.py -q` and `npm --prefix ../frontend test` (from `backend/`); new tests fail.
 - [ ] GREEN: implement. OS-file branch: retry `_try_acquire_os_file_lock` with `await asyncio.sleep(0.05)` until deadline; memory branch: `asyncio.wait_for(mem_lock.acquire(), timeout=remaining)`; both raise `CatalogWriteBusyError` on timeout.
-- [ ] Verify: `uv run pytest -q`; `npm --prefix frontend run build`; `npm --prefix frontend test`. **Not verifiable on an agent machine:** Windows `msvcrt` path under the wait (owner runs it locally).
+- [ ] Verify (from `backend/`): `uv run pytest -q`; `npm --prefix ../frontend run build`; `npm --prefix ../frontend test`. **Not verifiable on an agent machine:** Windows `msvcrt` path under the wait (owner runs it locally).
 - [ ] Docs sync: `.env.example`, `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md` (sequential `bulkHeard`, 10 s wait, Wave B debt for heard/likes under the lock).
 - [ ] Commit: `feat: bounded wait for interactive catalog writes; sequential bulkHeard that stops on 409`
 
@@ -133,10 +146,10 @@ _HAS_CUDA = _cuda_available()  # def _cuda_available() -> bool: try import torch
 **Files:** Create `backend/src/domain/errors.py`; modify `backend/src/data/errors.py` (re-export), `backend/src/data/ml/ffmpeg_decoder.py` (`FFmpegAudioDecoder._download`; confirm the path with `rg "class FFmpegAudioDecoder"`), `backend/src/domain/use_cases/index_catalog.py`, `backend/src/domain/use_cases/fetch_catalog_metadata.py`, CLI/job message handling (`rg IndexRunAbortedError` after adding). Tests: `tests/domain/test_index_catalog.py`, new `tests/domain/test_fetch_catalog_metadata.py`, decoder tests, job/CLI tests.
 **Interface:**
 - `domain/errors.py`: existing hierarchy moved (`DataLayerError`, `LLMError`, `ProviderError`, `ProviderRateLimitError`, `AudioPipelineError`, `FFmpegNotFoundError`, `PreviewDownloadError`, `AudioDecodeError`), plus `PreviewTransientError(PreviewDownloadError)` and `IndexRunAbortedError(Exception)` with `reason: str`. stdlib only (purity test).
-- `IndexCatalog._classify(exc: BaseException) -> Literal["infrastructure", "track"]` per spec 5.5.2 table.
+- `IndexCatalog._classify(exc: BaseException) -> Literal["infrastructure", "track"]` per spec 5.5.2 table. **Check the subclass first:** `PreviewTransientError` subclasses `PreviewDownloadError`, so test `isinstance(exc, (FFmpegNotFoundError, PreviewTransientError))` (infrastructure) before `isinstance(exc, (PreviewDownloadError, AudioDecodeError))` (track). A test asserts a `PreviewTransientError` is classified infrastructure, not track.
 - Same-track retry rule: track-scoped stages retry once; same `(type, normalized message)` on the same track = track failure; same signature on two different tracks = infrastructure abort; embed/persist stages abort.
 - `FetchMetadataResult` gains `rate_limited: bool = False`.
-- [ ] RED: tests per spec 5.5 (including: infrastructure abort leaves `index_failures` unchanged; `AudioDecodeError` increments exactly that track; same-track retry; two tracks same signature abort; three outages keep candidates; rate limit marks no seed failed). Run `uv run pytest tests/domain/test_index_catalog.py tests/domain/test_fetch_catalog_metadata.py -q`; fail.
+- [ ] RED: tests per spec 5.5 (including: a `PreviewTransientError` is infrastructure even though it is a `PreviewDownloadError`; infrastructure abort leaves `index_failures` unchanged; `AudioDecodeError` increments exactly that track; same-track retry; two tracks same signature abort; three outages keep candidates; rate limit marks no seed failed). Run `uv run pytest tests/domain/test_index_catalog.py tests/domain/test_fetch_catalog_metadata.py -q`; fail.
 - [ ] GREEN: implement; on abort set `stop_event`, log once, finish cleanup, raise `IndexRunAbortedError(reason)` from the original; no `mark_index_failed`.
 - [ ] Verify: `uv run pytest -q`; `uv run pytest tests/domain/test_domain_purity.py -q`.
 - [ ] Docs sync: `docs/features/streaming-index-pipeline.md` (failure accounting, retry rule, documented limit that embed/persist batches abort), `CODEBASE_CONTEXT.md`.
@@ -177,9 +190,25 @@ _HAS_CUDA = _cuda_available()  # def _cuda_available() -> bool: try import torch
 
 ### Task 8: Local API Host and Origin protection (finding 8, D6)
 
-**Files:** Modify `backend/src/presentation/api/app.py` (`create_app` at ~63; add middleware), `backend/src/container.py` (`Settings`: `local_api_allowed_hosts`, `local_api_allowed_origins`), `backend/src/presentation/cli/commands.py` (`dig serve` passes its port into the defaults), `.env.example`. Test: `tests/presentation/test_api_routes.py`.
-**Interface:** `create_app(container=None, *, allowed_hosts: Sequence[str] | None = None, allowed_origins: Sequence[str] | None = None) -> FastAPI` (new optional keyword args; existing callers unchanged). Defaults: hosts `127.0.0.1, localhost, [::1], testserver`; origins `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`, `http://127.0.0.1:5173`, `http://localhost:5173`. Unsafe methods (POST, PUT, PATCH, DELETE) with a present, disallowed `Origin` -> 403; foreign `Host` -> 400; no `Origin` allowed. No `CORSMiddleware`. Note `TestClient` sends `Host: testserver`.
-- [ ] RED: hostile Host -> 400; cross-origin unsafe -> 403; allowed localhost and Vite origins -> 200; no-Origin POST -> 200; GET unaffected; explicit `Host: [::1]` and `Origin: http://[::1]:<port>` accepted via headers; env override accepts a configured extra host.
+**Files:** Modify `backend/src/presentation/api/app.py` (`create_app` at ~63; add middleware), `backend/src/presentation/cli/commands.py` (`dig serve` passes a policy built with its port), `.env.example`. Test: `tests/presentation/test_api_routes.py`.
+**Wiring (decided):** `create_app()` runs before the lifespan builds `Container`/`Settings` (`app.py:63-80`), and `dig serve` calls it with no arguments (`commands.py:1749`: `uvicorn.run(create_app(), ...)`). So the policy is **not** read from `Settings`. Instead:
+- New module `backend/src/presentation/api/host_origin_policy.py` (presentation only, stdlib + starlette):
+```python
+@dataclass(frozen=True)
+class LocalApiPolicy:
+    allowed_hosts: tuple[str, ...]
+    allowed_origins: frozenset[str]
+
+def resolve_local_api_policy(env: Mapping[str, str] | None = None, *, serve_port: int | None = None) -> LocalApiPolicy: ...
+```
+  It reads `LOCAL_API_ALLOWED_HOSTS` and `LOCAL_API_ALLOWED_ORIGINS` (comma separated) from `env` (default `os.environ`) and merges them with the defaults. Hosts default: `127.0.0.1, localhost, [::1], testserver`. Origins default: `http://127.0.0.1:5173`, `http://localhost:5173`, plus `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>` when `serve_port` is given.
+- `create_app(container: Any | None = None, *, policy: LocalApiPolicy | None = None) -> FastAPI` (new optional keyword; existing callers unchanged). When `policy is None` it calls `resolve_local_api_policy()` at build time, so the env is read when the app object is created, before the lifespan. The middleware is registered with that policy right after `FastAPI(...)` is constructed.
+- `dig serve` (`commands.py` ~1744-1749) builds `resolve_local_api_policy(serve_port=port)` and passes it: `create_app(policy=policy)`. This is how the serve port reaches the default origins.
+- `Settings` gets no new fields for this task. (Task 3's `catalog_write_lock_wait_seconds` is separate and does read through `Settings`, because it is used after the container exists.)
+- Not verified by this plan: any caller outside this repository that imports `create_app` and relies on the old signature. Keyword-only addition keeps positional use valid.
+
+**Files (amended):** also create `backend/src/presentation/api/host_origin_policy.py`; no `container.py` change for Task 8.
+- [ ] RED: hostile Host -> 400; cross-origin unsafe -> 403; allowed localhost and Vite origins -> 200; no-Origin POST -> 200; GET unaffected; explicit `Host: [::1]` and `Origin: http://[::1]:<port>` accepted via headers; a policy built with `resolve_local_api_policy({"LOCAL_API_ALLOWED_HOSTS": "x.example"})` accepts that host; `create_app()` with `monkeypatch.setenv` picks up the env at build time; `dig serve` passes `serve_port` into the origin defaults (unit test on `resolve_local_api_policy`).
 - [ ] GREEN: implement.
 - [ ] Verify: `uv run pytest -q`. Manual (owner, local): open the SPA via `dig serve` on localhost and confirm normal use; if any non-loopback access is used, set `LOCAL_API_ALLOWED_HOSTS` and `LOCAL_API_ALLOWED_ORIGINS`.
 - [ ] Docs sync: `.env.example` (commented LAN/Tailscale example, placeholder hostnames, warning that omitting it returns 400/403), `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md`.
