@@ -138,7 +138,7 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 - **Shell & Components (`src/components/`)**:
   - `Shell.tsx`, `MobileChrome.tsx`, `PlayerDock.tsx`, `SetCrateDrawer.tsx`, `DigSeedPanel.tsx`, `SeedCard.tsx`, `ArtistCleanupPanel.tsx`, `ErrorBoundary.tsx`, `ui.tsx`; keyboard shortcuts `Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`
 - **Zustand Stores (`src/stores/`)**:
-  - `playerStore.ts` (persists through `persistGuard.ts` `skipUnchangedWrites`, which drops `localStorage` writes when no persisted field changed), `crateStore.ts` (`mergeTracks`), `downloadActivityStore.ts` (same-tab FIFO single-track download queue), `digTrailStore.ts`, `likesStore.ts`, `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`; key settings `keyNotation`, `showRelativeKey`, `defaultDigSort`, `maxKeyDistance` 0–4, `keyMatchMode`, `includeUnknownKeys`; `migrateSettings` for `persist` version 2)
+  - `playerStore.ts` (persists through `persistGuard.ts` `skipUnchangedWrites`, which drops `localStorage` writes when no persisted field changed), `crateStore.ts` (`mergeTracks`), `downloadActivityStore.ts` (same-tab FIFO single-track download queue), `digTrailStore.ts`, `likesStore.ts` + `bulkHeard.ts` (`executeBulkHeard` sequential loop stopping on 409, returning `BulkHeardResult`), `jobsStore.ts`, `settingsStore.ts` (`settingsHelpers.ts` with `artistsPerPage` `25..200`, default `50`; key settings `keyNotation`, `showRelativeKey`, `defaultDigSort`, `maxKeyDistance` 0–4, `keyMatchMode`, `includeUnknownKeys`; `migrateSettings` for `persist` version 2)
 - **Utilities & Helpers**:
   - `src/api/client.ts`, `src/types/apiTypes.ts`, `src/lib/{camelot,format,m3u8}.ts` (`camelot.ts`: key colours, `formatKeyLabel`/`musicalKeyName`, `keyDistance`/`pitchDistance`, `sortMatches`), `src/views/{artistPagination,downloadResultState,pipelineParams,pilotImportState}.ts`
 
@@ -146,9 +146,9 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 
 ## 8. Configuration & Verification
 
-- **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
+- **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `CATALOG_WRITE_LOCK_WAIT_SECONDS=10`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
 - **Tests & Benchmarks**:
   - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_job_manager.py`, `test_server_shutdown.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
-  - `frontend/tests/` (`artistPagination.test.ts`, `downloadResultState.test.ts`, `pipelineParams.test.ts`, `pilotImportState.test.ts`, `settingsStore.test.ts`).
+  - `frontend/tests/` (`artistPagination.test.ts`, `downloadResultState.test.ts`, `likesStore.test.ts`, `pipelineParams.test.ts`, `pilotImportState.test.ts`, `settingsStore.test.ts`).
   - `backend/scripts/bench_index_pipeline.py` — synthetic Phase 2 benchmark script.
   - `backend/scripts/bench_download_pipeline.py` — isolated 10k-row cold/warm/failure download benchmark script.

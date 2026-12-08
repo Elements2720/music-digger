@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import os
 import sys
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -87,7 +88,9 @@ class CrossProcessCatalogWriteLock(ICatalogWriteLock):
         )
 
     @asynccontextmanager
-    async def acquire(self, operation: str) -> AsyncIterator[None]:
+    async def acquire(
+        self, operation: str, *, wait_seconds: float = 0.0
+    ) -> AsyncIterator[None]:
         current_map = _HELD_DEPTH.get()
         depth_map = dict(current_map) if current_map is not None else {}
         depth = depth_map.get(self._lock_key, 0)
@@ -104,21 +107,45 @@ class CrossProcessCatalogWriteLock(ICatalogWriteLock):
         fh: Any = None
         mem_lock: asyncio.Lock | None = None
         owner_id = uuid.uuid4().hex
+        wait_budget = max(0.0, float(wait_seconds))
+        deadline = time.monotonic() + wait_budget if wait_budget > 0.0 else 0.0
 
         if self._lock_path is not None:
-            try:
-                fh = await asyncio.to_thread(_try_acquire_os_file_lock, self._lock_path)
-            except BlockingIOError as exc:
-                raise CatalogWriteBusyError(
-                    f"Catalog write lock is busy ({self._lock_path.name}); cannot start {operation!r}"
-                ) from exc
+            while True:
+                try:
+                    fh = await asyncio.to_thread(_try_acquire_os_file_lock, self._lock_path)
+                    break
+                except BlockingIOError as exc:
+                    if wait_budget <= 0.0:
+                        raise CatalogWriteBusyError(
+                            f"Catalog write lock is busy ({self._lock_path.name}); cannot start {operation!r}"
+                        ) from exc
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise CatalogWriteBusyError(
+                            f"Catalog write lock is busy ({self._lock_path.name}); cannot start {operation!r}"
+                        ) from exc
+                    await asyncio.sleep(min(0.05, remaining))
         else:
             mem_lock = _MEMORY_LOCKS.setdefault(id(self._sqlite), asyncio.Lock())
             if mem_lock.locked():
-                raise CatalogWriteBusyError(
-                    f"Catalog write lock is busy; cannot start {operation!r}"
-                )
-            await mem_lock.acquire()
+                if wait_budget <= 0.0:
+                    raise CatalogWriteBusyError(
+                        f"Catalog write lock is busy; cannot start {operation!r}"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise CatalogWriteBusyError(
+                        f"Catalog write lock is busy; cannot start {operation!r}"
+                    )
+                try:
+                    await asyncio.wait_for(mem_lock.acquire(), timeout=remaining)
+                except TimeoutError as exc:
+                    raise CatalogWriteBusyError(
+                        f"Catalog write lock is busy; cannot start {operation!r}"
+                    ) from exc
+            else:
+                await mem_lock.acquire()
 
         depth_map[self._lock_key] = 1
         token = _HELD_DEPTH.set(depth_map)

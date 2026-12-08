@@ -49,3 +49,102 @@ async def test_reentrancy_busy_conflict_and_dirty_recovery_guard(tmp_path) -> No
             pass
     finally:
         await sqlite.close()
+
+
+async def test_wait_seconds_succeeds_after_lock_release_and_times_out(tmp_path) -> None:
+    import asyncio
+    import time
+
+    sqlite = SQLiteClient(tmp_path / "app.db")
+    await sqlite.connect()
+    try:
+        lock_file = tmp_path / "catalog.write.lock"
+        holder = CrossProcessCatalogWriteLock(sqlite, lock_file)
+        waiter = CrossProcessCatalogWriteLock(sqlite, lock_file)
+
+        # 1. Busy OS lock released before deadline -> waiter succeeds
+        entered = asyncio.Event()
+
+        async def _hold_briefly() -> None:
+            async with holder.acquire("index"):
+                entered.set()
+                await asyncio.sleep(0.12)
+
+        task = asyncio.create_task(_hold_briefly())
+        await entered.wait()
+        async with waiter.acquire("set_heard", wait_seconds=1.5):
+            pass
+        await task
+
+        # 2. Busy OS lock not released within wait_seconds -> raises CatalogWriteBusyError
+        entered2 = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _hold_long() -> None:
+            async with holder.acquire("index"):
+                entered2.set()
+                await release.wait()
+
+        task2 = asyncio.create_task(_hold_long())
+        await entered2.wait()
+        started = time.monotonic()
+        with pytest.raises(CatalogWriteBusyError):
+            async with waiter.acquire("set_heard", wait_seconds=0.12):
+                pass
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.08
+        # wait_seconds=0 fails immediately
+        with pytest.raises(CatalogWriteBusyError):
+            async with waiter.acquire("job:index", wait_seconds=0.0):
+                pass
+        release.set()
+        await task2
+
+        # 3. In-memory branch (`lock_path=None`) also waits then succeeds or times out
+        mem_a = CrossProcessCatalogWriteLock(sqlite, None)
+        mem_b = CrossProcessCatalogWriteLock(sqlite, None)
+        mem_entered = asyncio.Event()
+
+        async def _hold_mem() -> None:
+            async with mem_a.acquire("index"):
+                mem_entered.set()
+                await asyncio.sleep(0.1)
+
+        mem_task = asyncio.create_task(_hold_mem())
+        await mem_entered.wait()
+        async with mem_b.acquire("set_heard", wait_seconds=1.0):
+            pass
+        await mem_task
+
+        mem_entered2 = asyncio.Event()
+        mem_release = asyncio.Event()
+
+        async def _hold_mem_long() -> None:
+            async with mem_a.acquire("index"):
+                mem_entered2.set()
+                await mem_release.wait()
+
+        mem_task2 = asyncio.create_task(_hold_mem_long())
+        await mem_entered2.wait()
+        with pytest.raises(CatalogWriteBusyError):
+            async with mem_b.acquire("set_heard", wait_seconds=0.08):
+                pass
+        mem_release.set()
+        await mem_task2
+
+        # 4. Dirty cleanup recovery never retries/waits
+        await sqlite.execute(
+            """
+            INSERT INTO cleanup_runs (
+                run_id, preview_digest, criteria_json, status, phase, total_tracks, total_artists
+            )
+            VALUES ('run_dirty_fast', 'abc', '{}', 'failed', 'deleting_tracks', 5, 1)
+            """
+        )
+        t0 = time.monotonic()
+        with pytest.raises(DirtyCleanupRecoveryError, match="run_dirty_fast"):
+            async with waiter.acquire("set_heard", wait_seconds=5.0):
+                pass
+        assert time.monotonic() - t0 < 0.5
+    finally:
+        await sqlite.close()

@@ -75,6 +75,7 @@ function ArtistModal({
   const [filter, setFilter] = useState("");
   const [fetchState, setFetchState] = useState<"idle" | "busy" | "done" | "error">("idle");
   const [fetchMessage, setFetchMessage] = useState<string | null>(null);
+  const [bulkBusyMessage, setBulkBusyMessage] = useState<string | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
 
   useModalFocusTrap(true, modalRef, onClose);
@@ -93,6 +94,18 @@ function ArtistModal({
 
   const heardIds = useLikesStore((s) => s.heardIds);
   const bulkHeard = useLikesStore((s) => s.bulkHeard);
+  const handleBulkHeard = async () => {
+    setBulkBusyMessage(null);
+    const res = await bulkHeard(
+      tracks.map((t) => t.id),
+      !allHeard,
+    );
+    if (res.aborted) {
+      setBulkBusyMessage(
+        `Catalog is busy — ${res.skipped_ids.length} track(s) skipped. Try again when indexing finishes.`,
+      );
+    }
+  };
   const tracks = data?.tracks ?? [];
   const needle = filter.trim().toLowerCase();
   const visible = needle
@@ -185,7 +198,7 @@ function ArtistModal({
                 ? `Unmark all ${summary.artist} tracks as heard`
                 : `Mark all ${summary.artist} tracks as heard`
             }
-            onClick={() => void bulkHeard(tracks.map((t) => t.id), !allHeard)}
+            onClick={() => void handleBulkHeard()}
             title={
               allHeard ? "Unmark all tracks as heard" : "Mark all tracks as heard"
             }
@@ -243,6 +256,15 @@ function ArtistModal({
             role="status"
           >
             {fetchMessage}
+          </p>
+        ) : null}
+        {bulkBusyMessage ? (
+          <p
+            className="border-b border-line px-3 py-2 text-[11px]"
+            style={{ color: "var(--color-danger)" }}
+            role="status"
+          >
+            {bulkBusyMessage}
           </p>
         ) : null}
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">

@@ -40,8 +40,10 @@ async def acquire_catalog_write_lock(
     if lock is None:
         yield
         return
+    settings = getattr(container, "settings", None)
+    wait_seconds = float(getattr(settings, "catalog_write_lock_wait_seconds", 10.0))
     try:
-        async with lock.acquire(operation):
+        async with lock.acquire(operation, wait_seconds=wait_seconds):
             yield
     except (CatalogWriteBusyError, DirtyCleanupRecoveryError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

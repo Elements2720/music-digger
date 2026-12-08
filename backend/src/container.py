@@ -104,6 +104,7 @@ class Settings:
     ytdlp_cookies_file: Path | None
     ytdlp_cookies_from_browser: str | None
     track_batch_size: int = 16
+    catalog_write_lock_wait_seconds: float = 10.0
 
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> Settings:
@@ -239,6 +240,9 @@ class Settings:
                 cookies_browser_raw if cookies_browser_raw else None
             ),
             track_batch_size=track_batch_size,
+            catalog_write_lock_wait_seconds=max(
+                0.0, _env_float("CATALOG_WRITE_LOCK_WAIT_SECONDS", 10.0, dotenv_map)
+            ),
         )
 
 

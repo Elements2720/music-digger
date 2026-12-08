@@ -1972,3 +1972,66 @@ async def test_set_detail_tracklist_marks_passage_matches_heard() -> None:
     assert passages[0]["matches"][0]["track"]["is_heard"] is True
 
 
+async def test_interactive_write_route_waits_for_catalog_write_lock_until_deadline(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from api_fakes import make_container
+
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.write_lock import CrossProcessCatalogWriteLock
+
+    sqlite = SQLiteClient(tmp_path / "lock_route.db")
+    await sqlite.connect()
+    try:
+        lock = CrossProcessCatalogWriteLock(sqlite, tmp_path / "catalog.write.lock")
+        holder = CrossProcessCatalogWriteLock(sqlite, tmp_path / "catalog.write.lock")
+        container = make_container()
+        container.catalog_write_lock = lock
+        container.settings = SimpleNamespace(catalog_write_lock_wait_seconds=0.8)
+
+        app = create_app(container=container)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as local_client:
+            # 1. Held briefly (< wait_seconds) -> PATCH /heard waits and returns 200
+            entered = asyncio.Event()
+
+            async def _hold_brief() -> None:
+                async with holder.acquire("index"):
+                    entered.set()
+                    await asyncio.sleep(0.12)
+
+            task = asyncio.create_task(_hold_brief())
+            await entered.wait()
+            resp_ok = await local_client.patch(
+                "/api/tracks/itunes:1/heard", json={"heard": True}
+            )
+            assert resp_ok.status_code == 200
+            await task
+
+            # 2. Held beyond wait_seconds -> returns HTTP 409
+            container.settings = SimpleNamespace(catalog_write_lock_wait_seconds=0.1)
+            entered2 = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _hold_long() -> None:
+                async with holder.acquire("index"):
+                    entered2.set()
+                    await release.wait()
+
+            task2 = asyncio.create_task(_hold_long())
+            await entered2.wait()
+            resp_409 = await local_client.patch(
+                "/api/tracks/itunes:1/heard", json={"heard": False}
+            )
+            assert resp_409.status_code == 409
+            release.set()
+            await task2
+    finally:
+        await sqlite.close()
+
+

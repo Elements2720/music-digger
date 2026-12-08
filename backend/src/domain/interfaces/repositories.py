@@ -887,7 +887,9 @@ class ICatalogWriteLock(ABC):
     """Cross-process exclusive catalog write lock with outer-boundary re-entrancy."""
 
     @abstractmethod
-    def acquire(self, operation: str) -> AbstractAsyncContextManager[None]:
+    def acquire(
+        self, operation: str, *, wait_seconds: float = 0.0
+    ) -> AbstractAsyncContextManager[None]:
         """Acquire exclusive catalog write access for ``operation``."""
 
 
