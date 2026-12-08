@@ -21,10 +21,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .host_origin_policy import (
+    LocalApiPolicy,
+    UNSAFE_HTTP_METHODS,
+    resolve_local_api_policy,
+)
 from .job_manager import JobManager
 from .routes import catalog, hardware, jobs, pilot, set_helper, sets
 
@@ -122,13 +128,18 @@ async def shutdown_runtime(app: FastAPI, *, timeout: float = 2.0) -> None:
         )
 
 
-def create_app(container: Any | None = None) -> FastAPI:
+def create_app(
+    container: Any | None = None,
+    *,
+    policy: LocalApiPolicy | None = None,
+) -> FastAPI:
     """Build the API app.
 
     ``container`` is a test seam: when omitted, the lifespan constructs and
     starts the real composition-root container. When supplied (tests, or an
     embedder that already owns one), the app uses it as-is and never closes it.
     """
+    resolved_policy = policy if policy is not None else resolve_local_api_policy()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -179,6 +190,23 @@ def create_app(container: Any | None = None) -> FastAPI:
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
     )
+
+    @app.middleware("http")
+    async def reject_untrusted_origin(request: Request, call_next: Any) -> Any:
+        if request.method in UNSAFE_HTTP_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None and origin not in resolved_policy.allowed_origins:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Origin not allowed"},
+                )
+        return await call_next(request)
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=list(resolved_policy.allowed_hosts),
+    )
+
     app.state.container = container
     app.state.job_manager = JobManager(lambda: app.state.container)
 

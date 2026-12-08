@@ -15,6 +15,7 @@ import uvicorn
 
 from container import REPOSITORY_ROOT
 from presentation.api import create_app
+from presentation.api.host_origin_policy import resolve_local_api_policy
 
 from api_fakes import make_container, make_track
 
@@ -64,7 +65,10 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
     container = make_container(tracks=_pagination_race_tracks())
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
-    app = create_app(container=container)
+    app = create_app(
+        container=container,
+        policy=resolve_local_api_policy(serve_port=port),
+    )
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -263,11 +267,14 @@ async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
     container.cleanup_run_repository = run_repo
     container.manage_catalog = manage
 
-    app = create_app(container=container)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
+    app = create_app(
+        container=container,
+        policy=resolve_local_api_policy(serve_port=port),
+    )
 
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     serve_task = asyncio.create_task(server.serve())
@@ -412,11 +419,14 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
         container.blacklist_repository = bl
         container.colab_work_tracker = colab
 
-        app = create_app(container=container)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         sock.close()
+        app = create_app(
+            container=container,
+            policy=resolve_local_api_policy(serve_port=port),
+        )
 
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
         serve_task = asyncio.create_task(server.serve())

@@ -99,7 +99,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 
 ## 5. Presentation Layer: FastAPI REST & SSE (`backend/src/presentation/api/`)
 
-Served via `uv run dig serve` ([server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py) `GracefulUvicornServer`). [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py) mounts `/api/*` routers, schedules startup `ensure_vector_index(wait=False)`, enforces a single bounded shutdown deadline via `await_within_deadline` / `shutdown_runtime` (waking SSE streams and stopping Playwright/jobs cleanly on Windows without force-kill timers), installs a Windows proactor `10054` noise handler, and serves `frontend/dist` with SPA fallback.
+Served via `uv run dig serve` ([server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py) `GracefulUvicornServer`, resolving [host_origin_policy.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/host_origin_policy.py) with `serve_port=port`). [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py) enforces `TrustedHostMiddleware` (default `127.0.0.1`, `localhost`, `[::1]`, `testserver` -> 400) and unsafe-method `Origin` validation (default Vite `:5173` + active `serve_port` -> 403, no `CORSMiddleware`; extended from `.env` + `os.environ` via `LOCAL_API_ALLOWED_HOSTS` / `LOCAL_API_ALLOWED_ORIGINS`), mounts `/api/*` routers, schedules startup `ensure_vector_index(wait=False)`, enforces a single bounded shutdown deadline via `await_within_deadline` / `shutdown_runtime` (waking SSE streams and stopping Playwright/jobs cleanly on Windows without force-kill timers), installs a Windows proactor `10054` noise handler, and serves `frontend/dist` with SPA fallback.
 
 [job_manager.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/job_manager.py) runs one background job at a time (9 `JobKind`s + `import-colab`), streams events over SSE (with `close_streams()` / `shutdown()` on server exit), streams coarse `download-tracks` stages + `"success" | "partial" | "failed"` outcomes, and applies job-scoped Turbo overrides (`cpu_workers=8`, `download_concurrency=24`, `track_batch_size=32`, `clap_batch_size="auto"`, queue `128`).
 
@@ -148,9 +148,9 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 
 ## 8. Configuration & Verification
 
-- **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `CATALOG_WRITE_LOCK_WAIT_SECONDS=10`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
+- **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `CATALOG_WRITE_LOCK_WAIT_SECONDS=10`, `LOCAL_API_ALLOWED_HOSTS`, `LOCAL_API_ALLOWED_ORIGINS`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
 - **Tests & Benchmarks**:
-  - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_job_manager.py`, `test_server_shutdown.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
+  - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_host_origin_policy.py`, `test_job_manager.py`, `test_server_shutdown.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
   - `frontend/tests/` (`artistPagination.test.ts`, `downloadResultState.test.ts`, `likesStore.test.ts`, `pipelineParams.test.ts`, `pilotImportState.test.ts`, `settingsStore.test.ts`).
   - `backend/scripts/bench_index_pipeline.py` — synthetic Phase 2 benchmark script.
   - `backend/scripts/bench_download_pipeline.py` — isolated 10k-row cold/warm/failure download benchmark script.

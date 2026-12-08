@@ -1747,13 +1747,15 @@ def serve(
 
     # Imported lazily: the CLI stays fast for users who never open the UI.
     from presentation.api import create_app
+    from presentation.api.host_origin_policy import resolve_local_api_policy
     from presentation.api.server import create_uvicorn_server
 
+    policy = resolve_local_api_policy(serve_port=port)
     console.print(
         f"[green]DigDeeper Local[/] -> [bold]http://{host}:{port}[/] (Ctrl+C to stop)"
     )
     create_uvicorn_server(
-        create_app(),
+        create_app(policy=policy),
         host=host,
         port=port,
         log_level="info",

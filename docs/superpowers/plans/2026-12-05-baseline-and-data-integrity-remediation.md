@@ -186,11 +186,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - Defaults: hosts `127.0.0.1, localhost, [::1], testserver`; origins `http://127.0.0.1:5173`, `http://localhost:5173`, plus `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>` when `serve_port` is provided. Env values extend these defaults after comma splitting and whitespace stripping.
 - `create_app(container: Any | None = None, *, policy: LocalApiPolicy | None = None) -> FastAPI`; if `policy is None`, call `resolve_local_api_policy()` at build time. Register `TrustedHostMiddleware` and the unsafe-method Origin rejection immediately after constructing `FastAPI`. No `CORSMiddleware`.
 - `dig serve`: `policy = resolve_local_api_policy(serve_port=port)`, then `create_uvicorn_server(create_app(policy=policy), host=host, port=port, log_level="info", shutdown_deadline=5.0).run()`.
-- [ ] RED: hostile Host -> 400; cross-origin unsafe -> 403; localhost/Vite origins -> 200; no-Origin POST -> 200; GET unaffected; `[::1]` Host and IPv6 Origin accepted; env-supplied extra host/origin accepted; temporary `.env` is honored and `os.environ` wins on conflict; `dig serve` passes its port into origin defaults. New tests fail.
-- [ ] GREEN: implement.
-- [ ] Verify: `uv run pytest -q`. Owner manually opens the SPA via `dig serve` on localhost during Final Verification.
-- [ ] Docs sync: `.env.example` (commented Tailscale/LAN example, no wildcard, 400/403 warning), `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md`.
-- [ ] Commit: `feat: validate Host and Origin on the local API`.
+- [x] RED: hostile Host -> 400; cross-origin unsafe -> 403; localhost/Vite origins -> 200; no-Origin POST -> 200; GET unaffected; `[::1]` Host and IPv6 Origin accepted; env-supplied extra host/origin accepted; temporary `.env` is honored and `os.environ` wins on conflict; `dig serve` passes its port into origin defaults. New tests fail.
+- [x] GREEN: implement.
+- [x] Verify: `uv run pytest -q` (owner manual SPA pass via `dig serve` stays open in Final Verification).
+- [x] Docs sync: `.env.example` (commented Tailscale/LAN example, no wildcard, 400/403 warning), `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md`.
+- [x] Commit: `feat: validate Host and Origin on the local API`.
 
 ---
 
@@ -273,3 +273,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - **RED (`pytest tests/data/test_sqlite_planned_set_repository.py -q`):** `1 failed, 4 passed` (trigger-injected `ABORT` during `INSERT INTO planned_set_tracks` left `name == 'Partial New Name'` and empty tracks instead of rolling back).
 - **GREEN:** Wrapped `SQLitePlannedSetRepository.save` in `async with self._sqlite.transaction() as conn:`, issuing all `INSERT`/`UPDATE`/`DELETE`/`executemany`/`SELECT` statements strictly on the yielded `conn`.
 - **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; `pytest tests/data/test_sqlite_planned_set_repository.py tests/data/test_track_repository.py -q`: `87 passed in 8.90s`; full `pytest -q`: `1134 passed, 5 warnings in 99.86s`. Synced `docs/features/database-and-performance.md`.
+
+### Task 8: Local API Host and Origin protection (finding 8, D6)
+- **RED (`pytest tests/presentation/test_host_origin_policy.py -q`):** `ModuleNotFoundError: No module named 'presentation.api.host_origin_policy'`.
+- **GREEN:** Created `presentation/api/host_origin_policy.py` (`LocalApiPolicy`, `resolve_local_api_policy` merging `.env` via `dotenv_values` + `os.environ` without mutating `os.environ`); wired `TrustedHostMiddleware` + unsafe-method `Origin` check (403, no `CORSMiddleware`) in `presentation/api/app.py`; wired `resolve_local_api_policy(serve_port=port)` in `presentation/cli/commands.py:serve`; aligned Option A existing test harnesses (`test_api_routes.py` -> `http://testserver`; `test_library_pagination_races.py` -> `policy=resolve_local_api_policy(serve_port=port)`).
+- **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; targeted `pytest tests/presentation/test_host_origin_policy.py tests/presentation/test_api_routes.py tests/presentation/test_library_pagination_races.py tests/domain/test_domain_purity.py -q`: `120 passed in 10.72s`; full `pytest -q`: `1138 passed, 5 warnings in 95.47s`. Synced `.env.example`, `CODEBASE_CONTEXT.md`, and `docs/features/dj-workflow-and-frontend.md`.
