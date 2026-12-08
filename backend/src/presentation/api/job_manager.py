@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from domain.errors import IndexRunAbortedError
 from domain.interfaces.repositories import AmbiguousExportAttributionError
 from domain.use_cases import DEFAULT_TECHNO_TERMS, IndexCatalog
 
@@ -393,17 +394,21 @@ class JobManager:
                     telemetry=telemetry,
                 )
 
-            result = await catalog.execute(
-                limit=limit,
-                batch_size=eff_track_batch,
-                max_failures=_UNLIMITED if config["retry_failed"] else 3,
-                reindex=config["reindex"],
-                min_year=config.get("min_year"),
-                allowed_genres=config.get("allowed_genres"),
-                electronic_only=config.get("electronic_only", False),
-                allow_missing_genre=config.get("allow_missing_genre", True),
-                progress=on_progress,
-            )
+            try:
+                result = await catalog.execute(
+                    limit=limit,
+                    batch_size=eff_track_batch,
+                    max_failures=_UNLIMITED if config["retry_failed"] else 3,
+                    reindex=config["reindex"],
+                    min_year=config.get("min_year"),
+                    allowed_genres=config.get("allowed_genres"),
+                    electronic_only=config.get("electronic_only", False),
+                    allow_missing_genre=config.get("allow_missing_genre", True),
+                    progress=on_progress,
+                )
+            except IndexRunAbortedError:
+                job.stage = "aborted"
+                raise
             elapsed_total = round(
                 float(getattr(result, "elapsed_seconds", 0.0)), 2
             )
@@ -551,7 +556,11 @@ class JobManager:
             "artists_skipped": result.artists_skipped,
             "tracks_found": result.tracks_found,
             "tracks_saved": result.tracks_saved,
+            "rate_limited": bool(getattr(result, "rate_limited", False)),
         }
+        if getattr(result, "rate_limited", False):
+            job.stage = "rate-limited"
+            job.message = "Rate-limited by provider; remaining seeds left pending"
 
     async def _run_fetch_artist(
         self, job: JobState, container: Any, config: dict[str, Any]

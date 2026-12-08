@@ -37,6 +37,11 @@ Single ThreadPoolExecutor(1) GPU/persist stage
 
 - Uses `list_index_candidates_page` keyset pagination on `(created_at, id)` with `limit + 1` lookahead — avoids SQL `OFFSET` scans and never loads the full pending catalog into RAM.
 - Supports `retry_failed` (re-queues previously failed candidates) and `reindex` (re-embeds already embedded tracks).
+- **Infrastructure vs. Track Failures (`_classify` & outage abort)**:
+  - Known infrastructure errors (`FFmpegNotFoundError`, `PreviewTransientError` from `FFmpegAudioDecoder._download` retry exhaustion — checked *before* `PreviewDownloadError` — plus any error in embed/persist stages) abort the run via `IndexRunAbortedError(reason)` without incrementing `index_failures` (`JobManager` sets `status="error"`, `stage="aborted"`; CLI `dig index` exits non-zero).
+  - Known track errors (`PreviewDownloadError` e.g. 404/empty/too-large, `AudioDecodeError`, `ValueError` in CPU extraction) increment only that track's failure counter.
+  - Unclassified errors in track-scoped stages (decode/CPU) retry that track once: failing again on the *same* track with the same normalized signature counts as a single-track failure; hitting the same signature across *two different tracks* aborts the run as infrastructure.
+  - `FetchCatalogMetadata` catches `ProviderRateLimitError` cleanly, stopping the run with `rate_limited=True` and leaving current/remaining seeds pending.
 
 ## 2. Two Distinct Batch Sizes
 

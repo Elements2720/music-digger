@@ -900,3 +900,53 @@ async def test_cancel_does_not_clobber_job_b_started_right_as_job_a_ends() -> No
     await manager.wait()
     snap_b_done = manager.snapshot()
     assert snap_b_done is not None and snap_b_done["status"] == "done"
+
+
+async def test_index_abort_marks_job_error_and_records_reason() -> None:
+    from domain.errors import IndexRunAbortedError
+
+    class AbortingIndexCatalog(FakeIndexCatalog):
+        async def execute(self, **kwargs):  # type: ignore[no-untyped-def]
+            raise IndexRunAbortedError("FFmpeg binary missing on host")
+
+    container = make_container(index_catalog=AbortingIndexCatalog())
+    manager = make_manager(container)
+    await manager.start("index", {"limit": 10})
+    await manager.wait()
+    snap = manager.snapshot()
+    assert snap is not None
+    assert snap["status"] == "error"
+    assert snap["stage"] == "aborted"
+    assert snap["error"] == "FFmpeg binary missing on host"
+
+
+async def test_fetch_metadata_rate_limited_surfaces_in_job_result() -> None:
+    from types import SimpleNamespace
+
+    from domain.use_cases.fetch_catalog_metadata import FetchMetadataResult
+
+    class RateLimitedFetcher:
+        async def execute(self, **kwargs):  # type: ignore[no-untyped-def]
+            return FetchMetadataResult(
+                artists_processed=2,
+                artists_failed=0,
+                artists_skipped=3,
+                tracks_found=40,
+                tracks_saved=35,
+                tracks_staged=0,
+                rate_limited=True,
+            )
+
+    container = make_container()
+    container.fetch_catalog_metadata = SimpleNamespace(
+        execute=RateLimitedFetcher().execute
+    )
+    manager = make_manager(container)
+    await manager.start("fetch-metadata", {"artists_limit": 5})
+    await manager.wait()
+    snap = manager.snapshot()
+    assert snap is not None
+    assert snap["status"] == "done"
+    assert snap["stage"] == "rate-limited"
+    assert snap["result"]["rate_limited"] is True
+    assert snap["result"]["artists_failed"] == 0

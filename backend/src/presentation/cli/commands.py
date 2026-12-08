@@ -26,6 +26,7 @@ from container import Container, Settings
 from data.normalization import normalize_artist_key
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
+from domain.errors import IndexRunAbortedError
 from domain.use_cases import (
     DEFAULT_TECHNO_TERMS,
     SetNotEmbeddedError,
@@ -236,17 +237,21 @@ def index(
                     )
 
                 assert container.catalog_write_lock is not None
-                async with container.catalog_write_lock.acquire("index"):
-                    result = await container.index_catalog.execute(
-                        # `--limit 0` means "no cap": translate to a huge number.
-                        limit=limit or 10**9,
-                        batch_size=container.settings.track_batch_size,
-                        # `--retry-failed` re-queues tracks regardless of how many
-                        # times they have failed before (transient-bug recovery).
-                        max_failures=10**9 if retry_failed else 3,
-                        reindex=reindex,
-                        progress=on_progress,
-                    )
+                try:
+                    async with container.catalog_write_lock.acquire("index"):
+                        result = await container.index_catalog.execute(
+                            # `--limit 0` means "no cap": translate to a huge number.
+                            limit=limit or 10**9,
+                            batch_size=container.settings.track_batch_size,
+                            # `--retry-failed` re-queues tracks regardless of how many
+                            # times they have failed before (transient-bug recovery).
+                            max_failures=10**9 if retry_failed else 3,
+                            reindex=reindex,
+                            progress=on_progress,
+                        )
+                except IndexRunAbortedError as exc:
+                    console.print(f"[red]Index run aborted:[/] {exc}")
+                    raise typer.Exit(code=1) from exc
 
             table = Table(title="Index run")
             table.add_column("Metric")
@@ -1200,6 +1205,8 @@ def fetch_metadata(
             table.add_row("Artists failed", str(result.artists_failed))
             table.add_row("Tracks found", str(result.tracks_found))
             table.add_row("Tracks saved", str(result.tracks_saved))
+            if result.rate_limited:
+                table.add_row("Rate limited", "Yes (remaining seeds left pending)")
             console.print(table)
 
     _run(run())

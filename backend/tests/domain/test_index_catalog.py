@@ -307,8 +307,10 @@ async def test_respects_limit() -> None:
 
 async def test_failed_preview_marks_track_and_continues() -> None:
     tracks = [make_track(i) for i in range(4)]
+    from domain.errors import PreviewDownloadError
+
     decoder = FakeDecoder(
-        failures={"https://example.test/preview-1.m4a": RuntimeError("404")}
+        failures={"https://example.test/preview-1.m4a": PreviewDownloadError("404")}
     )
     repository = FakeTrackRepository(tracks)
     use_case = IndexCatalog(
@@ -334,7 +336,7 @@ async def test_failed_preview_marks_track_and_continues() -> None:
 async def test_extraction_failure_marks_track_failed() -> None:
     class ExplodingExtractor(IFeatureExtractor):
         def extract(self, audio: AudioBuffer) -> AudioFeatures:
-            raise RuntimeError("librosa exploded")
+            raise ValueError("librosa exploded")
 
     repository = FakeTrackRepository([make_track(1), make_track(2)])
     use_case = IndexCatalog(
@@ -368,8 +370,10 @@ async def test_embedder_receives_bounded_batches() -> None:
     assert embedder.batch_sizes == [3, 3, 1]
 
 
-async def test_flush_failure_counts_tracks_as_failed_not_indexed() -> None:
-    """Regression: a persisting failure must not report tracks as indexed."""
+async def test_flush_failure_aborts_without_counting_tracks_as_failed() -> None:
+    """Persist failures abort as infrastructure without poisoning track failure counters."""
+    from domain.errors import IndexRunAbortedError
+
     repository = FailingUpsertRepository([make_track(i) for i in range(5)])
     embedder = FakeEmbedder()
     use_case = IndexCatalog(
@@ -380,16 +384,13 @@ async def test_flush_failure_counts_tracks_as_failed_not_indexed() -> None:
         cpu_executor=InlineExecutor(),
     )
 
-    result = await use_case.execute(batch_size=16)
+    with pytest.raises(IndexRunAbortedError):
+        await use_case.execute(batch_size=16)
 
-    assert result.processed == 0
-    assert result.failed == 5
-    assert result.embedded_total == 0
-    assert sorted(repository.marked_failed) == [f"track-{i}" for i in range(5)]
-    # The embedder still ran (its failure is in persistence, not inference).
+    assert await repository.count_embedded() == 0
+    assert repository.marked_failed == []
     assert embedder.batch_sizes == [5]
-    # Every failure is recorded in the repository's failure counters too.
-    assert repository.failures == {f"track-{i}": 1 for i in range(5)}
+    assert repository.failures == {}
 
 
 async def test_retry_failed_requeues_earlier_failures() -> None:
@@ -1235,3 +1236,158 @@ async def test_index_catalog_backlog_gates_filter_year_and_genre_family() -> Non
     assert res.processed == 1
     embedded = await repo.get_embedded_ids(["track-1", "track-2", "track-3", "track-4"])
     assert embedded == {"track-1"}
+
+
+def test_index_catalog_classify_checks_transient_subclass_before_preview_download() -> None:
+    from domain.errors import (
+        AudioDecodeError,
+        FFmpegNotFoundError,
+        PreviewDownloadError,
+        PreviewTransientError,
+    )
+
+    assert IndexCatalog._classify(PreviewTransientError("503 exhausted")) == "infrastructure"
+    assert IndexCatalog._classify(FFmpegNotFoundError("no ffmpeg")) == "infrastructure"
+    assert IndexCatalog._classify(PreviewDownloadError("404")) == "track"
+    assert IndexCatalog._classify(AudioDecodeError("corrupt")) == "track"
+
+
+@pytest.mark.parametrize("kind", ["ffmpeg", "transient", "embed", "persist"])
+async def test_index_catalog_aborts_on_infrastructure_errors_without_failing_tracks(
+    kind: str,
+) -> None:
+    from domain.errors import (
+        FFmpegNotFoundError,
+        IndexRunAbortedError,
+        PreviewTransientError,
+    )
+
+    class InfraDecoder(FakeDecoder):
+        async def decode_url(self, url: str, **kwargs: Any) -> AudioBuffer:
+            if kind == "ffmpeg":
+                raise FFmpegNotFoundError("ffmpeg missing")
+            if kind == "transient":
+                raise PreviewTransientError("503 service unavailable")
+            return await super().decode_url(url, **kwargs)
+
+    class FailingEmbedder(FakeEmbedder):
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            if kind == "embed":
+                raise RuntimeError("CUDA out of memory")
+            return super().embed_batch(audios)
+
+    class FailingPersistRepo(FakeTrackRepository):
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            if kind == "persist":
+                raise OSError("disk full")
+            return await super().upsert_many(tracks)
+
+    tracks = [make_track(1), make_track(2), make_track(3)]
+    repo = FailingPersistRepo(tracks)
+
+    for _run in range(3):
+        uc = IndexCatalog(
+            track_repository=repo,
+            audio_decoder=InfraDecoder(),
+            feature_extractor=FakeExtractor(),
+            audio_embedder=FailingEmbedder(),
+            cpu_executor=InlineExecutor(),
+            decode_workers=1,
+            cpu_workers=1,
+        )
+        with pytest.raises(IndexRunAbortedError):
+            await uc.execute(batch_size=3, max_failures=3)
+
+    assert repo.failures == {}
+    remaining = await repo.list_unembedded(limit=10, max_failures=3)
+    assert [t.id for t in remaining] == ["track-1", "track-2", "track-3"]
+
+
+async def test_index_catalog_track_errors_increment_single_track_and_continue() -> None:
+    from domain.errors import AudioDecodeError, PreviewDownloadError
+
+    class PerTrackDecoder(FakeDecoder):
+        async def decode_url(self, url: str, **kwargs: Any) -> AudioBuffer:
+            if "1.m4a" in url:
+                raise PreviewDownloadError("404 not found")
+            if "2.m4a" in url:
+                raise AudioDecodeError("bad stream")
+            return await super().decode_url(url, **kwargs)
+
+    class ValueErrExtractor(FakeExtractor):
+        calls = 0
+
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            ValueErrExtractor.calls += 1
+            if ValueErrExtractor.calls == 1:
+                raise ValueError("silent track features")
+            return super().extract(audio)
+
+    repo = FakeTrackRepository([make_track(1), make_track(2), make_track(3), make_track(4)])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=PerTrackDecoder(),
+        feature_extractor=ValueErrExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        decode_workers=1,
+        cpu_workers=1,
+    )
+    res = await uc.execute(batch_size=4)
+    assert res.processed == 1
+    assert res.failed == 3
+    assert repo.failures == {"track-1": 1, "track-2": 1, "track-3": 1}
+
+
+async def test_index_catalog_unclassified_error_retries_once_and_aborts_on_two_tracks() -> None:
+    from domain.errors import IndexRunAbortedError
+
+    class FlakyThenBadDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts: dict[str, int] = {}
+
+        async def decode_url(self, url: str, **kwargs: Any) -> AudioBuffer:
+            self.attempts[url] = self.attempts.get(url, 0) + 1
+            if "preview-1.m4a" in url and self.attempts[url] == 1:
+                raise RuntimeError("glitched socket")
+            if "preview-2.m4a" in url:
+                raise RuntimeError("persistent single track weirdness")
+            return await super().decode_url(url, **kwargs)
+
+    repo1 = FakeTrackRepository([make_track(1), make_track(2), make_track(3)])
+    dec1 = FlakyThenBadDecoder()
+    uc1 = IndexCatalog(
+        track_repository=repo1,
+        audio_decoder=dec1,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        decode_workers=1,
+        cpu_workers=1,
+    )
+    res1 = await uc1.execute(batch_size=3)
+    assert res1.processed == 2
+    assert res1.failed == 1
+    assert repo1.failures == {"track-2": 1}
+    assert dec1.attempts["https://example.test/preview-1.m4a"] == 2
+    assert dec1.attempts["https://example.test/preview-2.m4a"] == 2
+
+    class TwoTrackOutageDecoder(FakeDecoder):
+        async def decode_url(self, url: str, **kwargs: Any) -> AudioBuffer:
+            raise RuntimeError("CDN outage 500")
+
+    repo2 = FakeTrackRepository([make_track(1), make_track(2), make_track(3)])
+    uc2 = IndexCatalog(
+        track_repository=repo2,
+        audio_decoder=TwoTrackOutageDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        decode_workers=1,
+        cpu_workers=1,
+    )
+    with pytest.raises(IndexRunAbortedError, match="CDN outage"):
+        await uc2.execute(batch_size=3)
+    assert "track-2" not in repo2.failures
+    assert "track-3" not in repo2.failures

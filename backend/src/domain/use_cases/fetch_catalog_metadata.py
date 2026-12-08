@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from .._validation import normalize_artist_key
 from ..entities.track import SeedArtist, SeedStatus, Track
+from ..errors import ProviderRateLimitError
 from ..genres import classify_fetched_track, is_trusted_seed_source
 from ..interfaces.catalog import ICatalogProvider
 from ..interfaces.repositories import (
@@ -30,6 +31,7 @@ class FetchMetadataResult:
     tracks_found: int
     tracks_saved: int
     tracks_staged: int = 0
+    rate_limited: bool = False
 
 
 class FetchCatalogMetadata:
@@ -88,6 +90,7 @@ class FetchCatalogMetadata:
         tracks_found = 0
         tracks_saved = 0
         tracks_staged = 0
+        rate_limited = False
 
         for index, seed in enumerate(seeds, start=1):
             if blocked_artists and normalize_artist_key(seed.name) in blocked_artists:
@@ -148,6 +151,14 @@ class FetchCatalogMetadata:
                         seed.name, "filtered_empty"
                     )
                 processed += 1
+            except ProviderRateLimitError:
+                LOGGER.warning(
+                    "Rate-limited by catalog provider while fetching seed %s; "
+                    "leaving current and remaining seeds pending",
+                    seed.name,
+                )
+                rate_limited = True
+                break
             except Exception:
                 LOGGER.exception("Could not fetch metadata for seed %s", seed.name)
                 await self._seed_repository.update_status(seed.name, "failed")
@@ -160,6 +171,7 @@ class FetchCatalogMetadata:
             tracks_found=tracks_found,
             tracks_saved=tracks_saved,
             tracks_staged=tracks_staged,
+            rate_limited=rate_limited,
         )
 
     async def _record_accepted_collaborators(

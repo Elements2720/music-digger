@@ -14,9 +14,16 @@ import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal, NoReturn
 
 from ..entities.track import AudioBuffer, Track
+from ..errors import (
+    AudioDecodeError,
+    FFmpegNotFoundError,
+    IndexRunAbortedError,
+    PreviewDownloadError,
+    PreviewTransientError,
+)
 from ..genres import track_passes_backlog_gate
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
 from ..interfaces.repositories import ITrackRepository
@@ -215,6 +222,16 @@ def _embed_and_release(
         del buffers
 
 
+class _PipelineAbortError(Exception):
+    """Internal control-flow signal waking asyncio.gather on infrastructure abort."""
+
+
+def _error_signature(exc: BaseException) -> tuple[type[BaseException], str]:
+    """Return a normalized (exception class, message) signature for outage detection."""
+    normalized = " ".join(str(exc).strip().lower().split())
+    return (type(exc), normalized)
+
+
 class IndexCatalog:
     """Index pending tracks via overlapped download/decode, CPU features, and embedding."""
 
@@ -258,6 +275,23 @@ class IndexCatalog:
         self._worker_initializer = worker_initializer
         self._clock = clock
 
+    @staticmethod
+    def _classify(
+        exc: BaseException, *, stage: str | None = None
+    ) -> Literal["infrastructure", "track"]:
+        """Classify an indexing exception as infrastructure vs single-track failure.
+
+        Checks ``PreviewTransientError`` before ``PreviewDownloadError`` because
+        the transient error inherits from ``PreviewDownloadError``.
+        """
+        if isinstance(exc, (FFmpegNotFoundError, PreviewTransientError)):
+            return "infrastructure"
+        if isinstance(exc, (PreviewDownloadError, AudioDecodeError)):
+            return "track"
+        if stage == "cpu" and isinstance(exc, ValueError):
+            return "track"
+        return "infrastructure"
+
     async def execute(
         self,
         *,
@@ -294,6 +328,9 @@ class IndexCatalog:
 
         counters = _RunCounters()
         stop_event = threading.Event()
+        abort_reason: str | None = None
+        abort_cause: BaseException | None = None
+        unclassified_tracks_by_sig: dict[tuple[type[BaseException], str], set[str]] = {}
         effective_track_batch_size = int(batch_size)
         num_decode_workers = (
             min(self._decode_workers, max(1, len(track_ids)))
@@ -337,6 +374,48 @@ class IndexCatalog:
             counters.failed += 1
             notify()
 
+        def abort_run(reason: str, cause: BaseException) -> NoReturn:
+            nonlocal abort_reason, abort_cause
+            if abort_reason is None:
+                abort_reason = reason
+                abort_cause = cause
+                LOGGER.error("Index run aborted (%s): %s", type(cause).__name__, reason)
+                stop_event.set()
+            raise _PipelineAbortError(reason) from cause
+
+        def handle_unclassified(
+            *,
+            stage: str,
+            track_id: str,
+            exc: BaseException,
+            attempt: int,
+        ) -> bool:
+            """Return True to retry the track once, False to record a single-track failure."""
+            sig = _error_signature(exc)
+            seen = unclassified_tracks_by_sig.setdefault(sig, set())
+            if len(seen - {track_id}) >= 1:
+                abort_run(
+                    f"Repeated {stage} error across multiple tracks "
+                    f"({type(exc).__name__}: {exc})",
+                    exc,
+                )
+            seen.add(track_id)
+            if attempt == 0:
+                LOGGER.warning(
+                    "Transient %s error for %s (%s); retrying track once",
+                    stage,
+                    track_id,
+                    exc,
+                )
+                return True
+            if len(seen) >= 2:
+                abort_run(
+                    f"Repeated {stage} error across multiple tracks "
+                    f"({type(exc).__name__}: {exc})",
+                    exc,
+                )
+            return False
+
         owns_executor = self._cpu_executor is None
         executor: Executor | None = self._cpu_executor
         embed_executor = ThreadPoolExecutor(
@@ -372,16 +451,41 @@ class IndexCatalog:
                 del item
                 assert isinstance(track, Track)
                 assert track.preview_url is not None
-                try:
-                    buffer = await self._audio_decoder.decode_url(track.preview_url)
-                except asyncio.CancelledError:
-                    del track
-                    raise
-                except Exception as exc:
-                    LOGGER.warning("Preview decode failed for %s: %s", track.id, exc)
-                    tid = track.id
-                    del track
-                    await record_failure(tid)
+                tid = track.id
+                preview_url = track.preview_url
+                buffer: AudioBuffer | None = None
+                for attempt in range(2):
+                    if stop_event.is_set():
+                        del track
+                        return
+                    try:
+                        buffer = await self._audio_decoder.decode_url(preview_url)
+                        break
+                    except asyncio.CancelledError:
+                        del track
+                        raise
+                    except Exception as exc:
+                        if isinstance(exc, (FFmpegNotFoundError, PreviewTransientError)):
+                            del track
+                            abort_run(
+                                f"Preview decode infrastructure failure: {exc}", exc
+                            )
+                        if self._classify(exc, stage="decode") == "track":
+                            LOGGER.warning("Preview decode failed for %s: %s", tid, exc)
+                            del track
+                            await record_failure(tid)
+                            buffer = None
+                            break
+                        if handle_unclassified(
+                            stage="decode", track_id=tid, exc=exc, attempt=attempt
+                        ):
+                            continue
+                        LOGGER.warning("Preview decode failed for %s: %s", tid, exc)
+                        del track
+                        await record_failure(tid)
+                        buffer = None
+                        break
+                if buffer is None:
                     continue
                 if stop_event.is_set():
                     del track, buffer
@@ -413,18 +517,43 @@ class IndexCatalog:
                     return
                 track, buffer = item  # type: ignore[misc]
                 del item
-                try:
-                    features = await loop.run_in_executor(
-                        pool, self._feature_extractor.extract, buffer
-                    )
-                except asyncio.CancelledError:
-                    del track, buffer
-                    raise
-                except Exception as exc:
-                    LOGGER.warning("CPU extraction failed for %s: %s", track.id, exc)
-                    tid = track.id
-                    del track, buffer
-                    await record_failure(tid)
+                tid = track.id
+                features = None
+                for attempt in range(2):
+                    if stop_event.is_set():
+                        del track, buffer
+                        return
+                    try:
+                        features = await loop.run_in_executor(
+                            pool, self._feature_extractor.extract, buffer
+                        )
+                        break
+                    except asyncio.CancelledError:
+                        del track, buffer
+                        raise
+                    except Exception as exc:
+                        if isinstance(exc, (FFmpegNotFoundError, PreviewTransientError)):
+                            del track, buffer
+                            abort_run(
+                                f"CPU feature extraction infrastructure failure: {exc}",
+                                exc,
+                            )
+                        if self._classify(exc, stage="cpu") == "track":
+                            LOGGER.warning("CPU extraction failed for %s: %s", tid, exc)
+                            del track, buffer
+                            await record_failure(tid)
+                            features = None
+                            break
+                        if handle_unclassified(
+                            stage="cpu", track_id=tid, exc=exc, attempt=attempt
+                        ):
+                            continue
+                        LOGGER.warning("CPU extraction failed for %s: %s", tid, exc)
+                        del track, buffer
+                        await record_failure(tid)
+                        features = None
+                        break
+                if features is None:
                     continue
                 if stop_event.is_set():
                     del track, buffer
@@ -528,11 +657,8 @@ class IndexCatalog:
                     embed_future.cancel()
                     raise
                 except Exception as exc:
-                    LOGGER.warning("Audio embedding batch failed: %s", exc)
-                    await mark_batch_failed(tracks)
-                    if saw_sentinel:
-                        break
-                    continue
+                    tracks.clear()
+                    abort_run(f"Audio embedding batch failed: {exc}", exc)
                 finally:
                     del wrapped_embed
                     del embed_future
@@ -557,16 +683,13 @@ class IndexCatalog:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    LOGGER.warning(
-                        "Failed persisting batch of %d indexed tracks: %s",
-                        len(hydrated),
+                    counters.persist_seconds += max(0.0, clock() - t_db0)
+                    tracks.clear()
+                    hydrated.clear()
+                    abort_run(
+                        f"Failed persisting indexed batch: {exc}",
                         exc,
                     )
-                    counters.persist_seconds += max(0.0, clock() - t_db0)
-                    await mark_batch_failed(tracks)
-                    if saw_sentinel:
-                        break
-                    continue
                 finally:
                     if persist_task.done():
                         active_persist_task = None
@@ -601,6 +724,8 @@ class IndexCatalog:
                 run_embed_persist_stage(), name="index-embed-persist"
             )
             await asyncio.gather(feeder_task, decode_task, cpu_task, embed_stage_task)
+        except _PipelineAbortError:
+            stop_event.set()
         except asyncio.CancelledError:
             cancelled = True
             stop_event.set()
@@ -639,6 +764,9 @@ class IndexCatalog:
             cleanup_exc = cleanup_task.exception()
             if cleanup_exc is not None:
                 raise cleanup_exc
+
+        if abort_reason is not None and not cancelled:
+            raise IndexRunAbortedError(abort_reason) from abort_cause
 
         if counters.processed > 0 and not cancelled:
             await self._track_repository.ensure_vector_index(wait=False)

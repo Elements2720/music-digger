@@ -20,7 +20,7 @@ from domain.entities.track import AudioBuffer
 from domain.interfaces.audio_engine import IAudioDecoder
 from domain.value_objects.audio_features import TimeRange
 
-from ..errors import AudioDecodeError, FFmpegNotFoundError, PreviewDownloadError
+from ..errors import AudioDecodeError, FFmpegNotFoundError, PreviewDownloadError, PreviewTransientError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -224,10 +224,13 @@ class FFmpegAudioDecoder(IAudioDecoder):
                     exc.response.status_code >= 500 or exc.response.status_code == 429
                 )
                 if not transient or attempt >= self._max_retries:
-                    raise PreviewDownloadError(
+                    message = (
                         f"preview download failed after {attempt + 1} attempt(s): "
                         f"{url} ({exc})"
-                    ) from exc
+                    )
+                    if transient:
+                        raise PreviewTransientError(message) from exc
+                    raise PreviewDownloadError(message) from exc
                 attempt += 1
                 backoff = min(2.0**attempt, 8.0)
                 LOGGER.warning(

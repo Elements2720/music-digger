@@ -389,3 +389,31 @@ async def test_ffmpeg_decoder_threads_flag_before_input(tmp_path) -> None:
         i_idx = args.index("-i")
         assert args[t_idx + 1] == "1"
         assert t_idx < i_idx
+
+
+async def test_decode_url_raises_preview_transient_error_after_retry_exhaustion() -> None:
+    from data.errors import PreviewTransientError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "404" in str(request.url):
+            return httpx.Response(404)
+        return httpx.Response(503)
+
+    async def _fast_sleep(_seconds: float) -> None:
+        return None
+
+    run, _ = fake_runner()
+    decoder = FFmpegAudioDecoder(
+        http_client=make_client(httpx.MockTransport(handler)),
+        process_runner=run,  # type: ignore[arg-type]
+        max_retries=1,
+        sleep=_fast_sleep,
+    )
+
+    with pytest.raises(PreviewTransientError, match="2 attempt") as exc_info:
+        await decoder.decode_url("https://example.test/503.m4a")
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    with pytest.raises(PreviewDownloadError, match="404") as err_404:
+        await decoder.decode_url("https://example.test/404.m4a")
+    assert not isinstance(err_404.value, PreviewTransientError)
