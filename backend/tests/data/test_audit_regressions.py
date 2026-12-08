@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import zipfile
@@ -33,7 +32,6 @@ from data.repositories.track_repository import HybridTrackRepository
 from data.repositories.write_lock import CrossProcessCatalogWriteLock
 from domain.entities.track import Track
 from domain.interfaces.repositories import (
-    AmbiguousExportAttributionError,
     CleanupDriftError,
     CleanupProtectedError,
     ColabProtectionUnavailableError,

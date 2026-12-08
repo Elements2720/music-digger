@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import io
 import json
-import threading
 import time
 import zipfile
 from collections import deque

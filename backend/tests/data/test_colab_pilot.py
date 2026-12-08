@@ -74,7 +74,6 @@ from data.repositories.track_repository import HybridTrackRepository
 from domain.entities.track import AudioBuffer, Track
 from domain.interfaces.audio_engine import (
     IAudioDecoder,
-    IAudioEmbedder,
     IFeatureExtractor,
 )
 from domain.use_cases.index_catalog import IndexCatalog
@@ -1745,7 +1744,6 @@ async def test_colab_durable_lifecycle_ambiguity_pre_upgrade_and_discard(
         DEFAULT_NOTEBOOK_PATH,
         extract_bundled_worker_source,
     )
-    from data.colab_pilot.worker import DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION, load_upload_bundle
     from domain.interfaces.repositories import (
         AmbiguousExportAttributionError,
         ColabProtectionUnavailableError,

@@ -191,13 +191,8 @@ async def test_non_turbo_uses_the_shared_index_catalog() -> None:
 
 async def test_index_honors_custom_cpu_workers_large_batch_and_blocks_overlap_during_cancel() -> None:
     """Custom overrides >= 48/6 are honored, and second job cannot start until cancel finishes."""
-    import concurrent.futures
     import threading
-    import time
 
-    from domain.entities.track import Track
-    from domain.use_cases.index_catalog import IndexCatalog
-    from domain.value_objects.audio_features import BPM, AudioFeatures, CamelotKey, EmbeddingVector
 
     container = make_container()
     FakeIndexCatalog.instances.clear()

@@ -863,7 +863,6 @@ async def test_cancel_and_restart_leaves_event_loop_responsive_and_isolated(
     """Cancelling at any active stage settles off-loop without overlap or late writes."""
     import concurrent.futures
     import threading
-    import time
 
     entered = asyncio.Event()
     release_sync = threading.Event()

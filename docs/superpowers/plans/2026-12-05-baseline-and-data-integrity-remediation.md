@@ -65,12 +65,12 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 ### T0.2 Clear F401 and F821
 
 **Files:** the files reported by the pinned ruff run. Expected areas: `backend/src/container.py`, presentation/data/domain tests that use unimported `Any` or `Path`, and `src/data/colab_pilot/{worker,search_verify,bundle}.py` for unused imports. Re-run `uv run ruff check --select F401,F821 --output-format concise src tests` for the authoritative list.
-- [ ] RED: `uv run ruff check --select F401,F821 src tests` exits non-zero; record the count.
-- [ ] GREEN part 1: `uv run ruff check --select F401 --fix --exclude '**/__init__.py' src tests`. Never autofix `__init__.py`; fix any re-export there by adding `__all__` or `# noqa: F401` by hand.
-- [ ] GREEN part 2: fix `F821` manually: import `Any` in `container.py` and affected tests; fix the `Path` alias in `test_library_pagination_races.py`. Do not delete a symbol merely to silence a real undefined-name bug; stop and diagnose if it is not a missing import/alias.
-- [ ] Verify: `uv run ruff check --select F401,F821 src tests` exits 0; `uv run pytest` pass count does not decrease versus T0.5 (T0.0 skips excepted); `uv run pytest tests/domain/test_domain_purity.py -q` passes.
-- [ ] Record the remaining all-rules backlog count (`uv run ruff check --statistics src tests`) in `docs/README.md` with measured values.
-- [ ] Commit: `chore: clear F401 and F821 findings; record remaining ruff backlog`.
+- [x] RED: `uv run ruff check --select F401,F821 src tests` exits non-zero; record the count.
+- [x] GREEN part 1: `uv run ruff check --select F401 --fix --exclude '**/__init__.py' src tests`. Never autofix `__init__.py`; fix any re-export there by adding `__all__` or `# noqa: F401` by hand.
+- [x] GREEN part 2: fix `F821` manually: import `Any` in `container.py` and affected tests; fix the `Path` alias in `test_library_pagination_races.py`. Do not delete a symbol merely to silence a real undefined-name bug; stop and diagnose if it is not a missing import/alias.
+- [x] Verify: `uv run ruff check --select F401,F821 src tests` exits 0; `uv run pytest` pass count does not decrease versus T0.5 (T0.0 skips excepted); `uv run pytest tests/domain/test_domain_purity.py -q` passes.
+- [x] Record the remaining all-rules backlog count (`uv run ruff check --statistics src tests`) in `docs/README.md` with measured values.
+- [x] Commit: `chore: clear F401 and F821 findings; record remaining ruff backlog`.
 
 ### T0.3 Delete dead code
 
@@ -221,3 +221,10 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - Added `ruff==0.17.6` to `backend/pyproject.toml` `[dependency-groups] dev` and updated `backend/uv.lock`.
 - `ruff --version`: `ruff 0.17.6`.
 - `ruff check --select F401,F821 --statistics src tests`: `31 F401`, `21 F821` (total `52`, matches T0.5).
+
+### T0.2 Clear F401 and F821
+- Removed 32 `F401` unused imports (plus regenerated `notebooks/digdeeper_colab_index_pilot.ipynb` after `worker.py` `import sys` removal so bundled worker parity holds) and fixed all 21 `F821` (`Any` imports in `container.py`, `test_track_repository.py`, `test_api_routes.py`; `Path` import in `test_library_pagination_races.py`).
+- `ruff check --select F401,F821 src tests`: `All checks passed!` (exit `0`).
+- `ruff check --statistics src tests`: `Found 105 errors` remaining all-rules backlog recorded in `docs/README.md`.
+- `pytest tests/domain/test_domain_purity.py -q`: `39 passed in 0.18s`.
+- Full `pytest`: `1102 passed, 5 warnings in 99.02s` (`test_colab_pilot.py`: `15 passed in 14.84s`).

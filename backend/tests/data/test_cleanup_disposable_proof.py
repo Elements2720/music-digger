@@ -7,7 +7,6 @@ Colab ZIPs, and spawned Python subprocesses) and never touch live storage.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
 import os
@@ -16,10 +15,8 @@ import sys
 import time
 import tracemalloc
 import zipfile
-from dataclasses import replace
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from data.colab_pilot.bundle import (
@@ -45,7 +42,7 @@ from data.repositories.staged_review_repository import SQLiteStagedReviewReposit
 from data.repositories.track_repository import HybridTrackRepository
 from data.repositories.write_lock import CrossProcessCatalogWriteLock
 from domain.entities.set_plan import PlannedSet
-from domain.entities.track import SeedArtist, Track
+from domain.entities.track import Track
 from domain.interfaces.repositories import (
     AmbiguousExportAttributionError,
     CatalogWriteBusyError,
@@ -56,7 +53,6 @@ from domain.interfaces.repositories import (
     DirtyCleanupRecoveryError,
 )
 from domain.use_cases.crawl_itunes_seeds import CrawlITunesSeeds
-from domain.use_cases.fetch_artist_tracks import FetchArtistTracks
 from domain.use_cases.manage_catalog import BulkCleanupCriteria, ManageCatalog
 from domain.value_objects.audio_features import EmbeddingVector
 

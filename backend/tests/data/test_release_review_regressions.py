@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import io
 import json
-import sqlite3
 import zipfile
 from pathlib import Path
 
@@ -29,7 +28,6 @@ from data.repositories.seed_repository import SQLiteSeedRepository
 from data.repositories.track_repository import HybridTrackRepository
 from domain.entities.track import EmbeddingVector, SeedArtist, Track
 from domain.interfaces.repositories import (
-    CatalogWriteBusyError,
     CleanupStateError,
     ColabProtectionUnavailableError,
 )

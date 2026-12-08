@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from pathlib import Path
 import socket
 import threading
 import time
@@ -188,10 +189,7 @@ async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
 ) -> None:
     """Integrated browser gate against a disposable SQLite+LanceDB catalog."""
     import socket
-    import threading
-    import time
     import uvicorn
-    from pathlib import Path as _Path
     from playwright.async_api import async_playwright
 
     from data.datasources.local.lancedb_client import LanceDBClient

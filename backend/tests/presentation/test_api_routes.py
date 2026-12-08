@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -1737,7 +1738,6 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
 
 async def test_purge_malformed_seeds_and_comma_safe_fetch_artist_job() -> None:
     from types import SimpleNamespace
-    from typing import Any
 
     from api_fakes import make_container
     from domain.entities.track import SeedArtist

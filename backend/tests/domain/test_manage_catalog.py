@@ -34,7 +34,6 @@ from domain.interfaces.repositories import (
 from domain.use_cases.manage_catalog import (
     BulkCleanupCriteria,
     ManageCatalog,
-    compute_preview_digest,
 )
 from domain.value_objects.audio_features import EmbeddingVector
 
