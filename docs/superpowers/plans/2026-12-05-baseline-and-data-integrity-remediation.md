@@ -1,0 +1,209 @@
+# Baseline Hygiene + Data-Integrity Remediation Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use `subagent-driven-development` (recommended) or `executing-plans`, with `test-driven-development`, inside one isolated worktree off `master`: `.worktrees/baseline-remediation`, branch `fix/baseline-data-integrity-remediation`. Steps use checkbox (`- [ ]`) syntax. One commit per task. All commands run from `backend/` unless a step says otherwise; from `backend/`, frontend commands use `npm --prefix ../frontend ...`.
+
+**Goal:** Make the baseline trustworthy (Wave 0) and fix findings 1 to 8 (Wave A) as specified.
+
+**Spec (authoritative for design, behavior, tests and docs):** [../specs/2026-12-05-baseline-and-data-integrity-remediation-design.md](../specs/2026-12-05-baseline-and-data-integrity-remediation-design.md)
+
+**Status:** Proposed. Nothing here is implemented. Do not start until the owner approves both documents. This local plan supersedes PR #1; do not merge that PR.
+
+## Global Constraints
+
+- `backend/src/domain/` imports only the standard library; `tests/domain/test_domain_purity.py` passes unmodified.
+- `presentation/` gains no import of a concrete `data/` class; wiring only in `backend/src/container.py`, except Task 8's standalone policy resolver, which uses `pathlib`, `os` and the existing `python-dotenv` dependency without importing `Container`.
+- No schema, index, trigger or LanceDB change. No new runtime dependency (`ruff` is dev only).
+- Existing tests are never weakened or deleted. T0.0 adds a narrow `skipif` without changing assertions; any other broken existing test is stop-and-report.
+- Never write to live `storage/` from tests.
+- Do not touch `src/data/colab_pilot/*` except the F401 fixes allowed in T0.2.
+- Each task: RED (failing test observed), GREEN, docs sync per spec section 11, verify command, one commit. Check a box only with command output pasted into the Execution Log.
+- Update `docs/README.md` matrix status to **Implemented** only after the final verification, including the owner's Windows/GPU checks.
+
+## Task Order
+
+T0.5 (baseline proof) first, then T0.0, T0.1, T0.2, T0.3, T0.4, then Tasks 1, 2, 3, 4, 5, 6, 7, 8. Task 6 lands alone and the full suite runs before Task 7.
+
+---
+
+## Wave 0
+
+### T0.5 Baseline proof (first, before any edit)
+
+Run `uv` commands from `backend/` and `npm` commands from the repository root.
+
+**Files:** none; record only in the Execution Log.
+- [ ] `git status -s` clean; `git worktree list` recorded.
+- [ ] Run and record exact output: `uv sync`; `uv run pytest`; `uv run pytest tests/domain/test_domain_purity.py -q`; `uvx ruff@0.17.6 check --select F401,F821 src tests`; from repo root `npm --prefix frontend ci`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
+- [ ] Record the actual pass/fail/skip and ruff counts. Do not import counts from another machine or from PR #1. On a machine without an NVIDIA driver, expect the two colab failures described in spec 13.1; on the owner's GPU machine they must pass.
+- [ ] If any failure is not explained by spec 13.1 or the documented browser/environment setup, stop and diagnose before Wave A.
+- [ ] Commit: none for a transient log; if the baseline proof is committed into this plan, use `docs: record baseline proof for baseline remediation`.
+
+### T0.0 Isolate GPU-only tests
+
+**Files:** Modify `backend/tests/data/test_colab_pilot.py` only.
+**Interface:** use the module's existing `torch` import and add a module constant such as `_HAS_CUDA = bool(torch.cuda.is_available())`; decorate exactly the two tests named in spec 13.1 with:
+
+```python
+@pytest.mark.skipif(
+    not _HAS_CUDA,
+    reason="needs a real CUDA device: worker moves input tensors to cuda (worker.py:1027)",
+)
+```
+
+- [ ] RED: n/a (test-infrastructure change). Record the current failure output of both tests on a no-driver machine, or record their passing output on the owner's GPU machine.
+- [ ] GREEN: add only the constant and two decorators; `git diff` shows no assertion changes.
+- [ ] Verify: `uv run pytest tests/data/test_colab_pilot.py -q`; on a no-CUDA machine exactly two tests show skipped with the reason and all others pass. On the owner's GPU machine both run and pass.
+- [ ] Commit: `test: skip two CUDA-only colab pilot tests when no CUDA device`.
+
+### T0.1 Add ruff
+
+**Files:** Modify `backend/pyproject.toml` (`[dependency-groups] dev`) and `backend/uv.lock` through `uv lock`.
+- [ ] Add `ruff==0.17.6`; keep the existing `[tool.ruff]` configuration.
+- [ ] Verify: `uv run ruff --version` prints `ruff 0.17.6`; `uv run ruff check --select F401,F821 --statistics src tests` records the actual F401/F821 counts and reconciles them with T0.5 before T0.2.
+- [ ] Commit: `build: add pinned ruff dev dependency`.
+
+### T0.2 Clear F401 and F821
+
+**Files:** the files reported by the pinned ruff run. Expected areas: `backend/src/container.py`, presentation/data/domain tests that use unimported `Any` or `Path`, and `src/data/colab_pilot/{worker,search_verify,bundle}.py` for unused imports. Re-run `uv run ruff check --select F401,F821 --output-format concise src tests` for the authoritative list.
+- [ ] RED: `uv run ruff check --select F401,F821 src tests` exits non-zero; record the count.
+- [ ] GREEN part 1: `uv run ruff check --select F401 --fix --exclude '**/__init__.py' src tests`. Never autofix `__init__.py`; fix any re-export there by adding `__all__` or `# noqa: F401` by hand.
+- [ ] GREEN part 2: fix `F821` manually: import `Any` in `container.py` and affected tests; fix the `Path` alias in `test_library_pagination_races.py`. Do not delete a symbol merely to silence a real undefined-name bug; stop and diagnose if it is not a missing import/alias.
+- [ ] Verify: `uv run ruff check --select F401,F821 src tests` exits 0; `uv run pytest` pass count does not decrease versus T0.5 (T0.0 skips excepted); `uv run pytest tests/domain/test_domain_purity.py -q` passes.
+- [ ] Record the remaining all-rules backlog count (`uv run ruff check --statistics src tests`) in `docs/README.md` with measured values.
+- [ ] Commit: `chore: clear F401 and F821 findings; record remaining ruff backlog`.
+
+### T0.3 Delete dead code
+
+**Files:** Delete `backend/src/config.py`; modify `backend/src/data/datasources/remote/itunes_provider.py` (`ITunesProvider._discover_from_tracks`, now-unreachable constructor fields/helpers including `_is_electronic_genre`) and tests that construct the provider. Docs: `AGENTS.md` (layout entry around line 167), `CODEBASE_CONTEXT.md` (line 34), `docs/features/dj-workflow-and-frontend.md` (line 79).
+- [ ] RED: `rg -n "DownloaderSettings|from config|import config|_discover_from_tracks|_is_electronic_genre" backend` shows only definitions and provider tests that must change. Record output. If a production caller appears, stop instead of deleting it.
+- [ ] GREEN: delete the file/method/helpers and fix affected tests; no behavior change.
+- [ ] Docs sync: remove the three `config.py` references.
+- [ ] Verify: `uv run pytest`; `uv run ruff check --select F401,F821 src tests`; domain purity test.
+- [ ] Commit: `chore: remove unused DownloaderSettings and ITunesProvider discovery path`.
+
+### T0.4 Repo hygiene
+
+**Files:** `docs/README.md` only, plus worktree removal outside the tracked tree.
+- [ ] For each merged worktree in `git worktree list`: confirm `git -C <path> status -s` is empty before `git worktree remove <path>`. Never use `--force`.
+- [ ] Record in `docs/README.md`: `origin/ML-REFACTOR` and `origin/ui-editorial-crate` are archived, not merge targets (no remote deletion); the benchmark archive stays accepted debt because it requires live `storage/` and the target GPU.
+- [ ] Commit: `docs: record repo hygiene decisions`.
+
+---
+
+## Wave A
+
+### Task 1: Exact artist matching (finding 1, D3)
+
+**Files:** Modify `backend/src/data/repositories/track_repository.py` (`delete_by_artist` ~1157, `delete_by_artists` ~1171, `list_by_artist` ~1207). Test `backend/tests/data/test_track_repository.py`.
+**Interface (produces):** `HybridTrackRepository._artist_match(self, artist_name: str) -> tuple[str, tuple[object, ...]]`, exactly as spec 5.2. Consumes `normalize_text`.
+- [ ] RED: add `test_delete_by_artist_percent_matches_nothing_else`, `test_artist_underscore_is_literal`, `test_artist_backslash_is_literal`, `test_exact_artist_still_matches`, `test_delete_by_artists_applies_exact_rule`. Run `uv run pytest tests/data/test_track_repository.py -k "artist" -q`; the `%` and `_` tests fail on current code.
+- [ ] GREEN: add the helper and replace all three `LIKE` constructions.
+- [ ] Verify: new tests pass; `uv run pytest tests/data tests/presentation/test_api_routes.py -q`.
+- [ ] Docs sync: `CODEBASE_CONTEXT.md` and `docs/features/database-and-performance.md`.
+- [ ] Commit: `fix: match artists by exact key prefix, not SQL LIKE`.
+
+### Task 2: Field-level ownership and stable re-embed skip (finding 2, D2)
+
+**Files:** Modify `track_repository.py` (keep `_UPSERT_SQL`; add `_LOCAL_UPSERT_SQL`; `upsert_many` ~360-420; `_find_existing_id` ~2472), `backend/src/domain/interfaces/repositories.py` (`ITrackRepository`), `backend/src/domain/use_cases/import_local_library.py` (~125-131). Tests: `tests/data/test_track_repository.py`, `tests/domain/test_import_local_library.py`.
+**Interface changes:**
+- Replace `_find_existing_id(connection, row) -> str | None` with `_find_existing(connection, row) -> tuple[str, bool] | None`, returning `(id, owned_by_itunes)` using `SELECT id, itunes_track_id FROM tracks WHERE ...`; `owned_by_itunes = itunes_track_id IS NOT NULL`. Keep a thin legacy wrapper only if another caller is found.
+- Add `ITrackRepository.get_embedded_local_paths(self, paths: Collection[str]) -> frozenset[str]`, default `frozenset()`; `HybridTrackRepository` implements it as chunked `WHERE local_path IN (...) AND is_embedded = 1`, chunk size 400.
+- `upsert_many`: use `_LOCAL_UPSERT_SQL` iff `track.source == "local"` and the existing row is iTunes-owned; else `_UPSERT_SQL`. New rows still insert every value.
+- `ImportLocalLibrary`: process a scanned track only if `track.id not in embedded_ids and track.local_path not in embedded_paths`.
+- [ ] RED: tests per spec 5.3 (column-by-column preservation, local-only insert, second import zero embeds, `reindex=True` re-embeds). Run both test files; the new tests fail.
+- [ ] GREEN: implement the split exactly as spec 5.3.1; `_UPSERT_SQL` text is unchanged for non-local rows.
+- [ ] Verify: both test files, then `uv run pytest -q`.
+- [ ] Docs sync: `CODEBASE_CONTEXT.md`, `docs/features/database-and-performance.md`, and `docs/features/dj-workflow-and-frontend.md` if local import behavior is described there.
+- [ ] Commit: `fix: stop local import overwriting iTunes metadata and re-embedding matched files`.
+
+### Task 3: Bounded wait for interactive writes (finding 3, D1)
+
+**Files:** Modify `backend/src/data/repositories/write_lock.py`, `backend/src/domain/interfaces/repositories.py` (`ICatalogWriteLock.acquire`), `backend/src/presentation/api/routes/__init__.py`, `backend/src/container.py` (`Settings.catalog_write_lock_wait_seconds: float = 10.0` plus `Settings.from_env` reading `CATALOG_WRITE_LOCK_WAIT_SECONDS`), `.env.example`, `frontend/src/stores/likesStore.ts`, `frontend/src/views/Library.tsx`. Tests: `tests/data/test_catalog_write_lock.py`, `tests/presentation/test_api_routes.py`, new `frontend/tests/likesStore.test.ts`.
+**Interface:**
+- `ICatalogWriteLock.acquire(self, operation: str, *, wait_seconds: float = 0.0) -> AbstractAsyncContextManager[None]`; same signature on `CrossProcessCatalogWriteLock`.
+- Frontend: `type BulkHeardResult = { updated_ids: string[]; skipped_ids: string[]; aborted: boolean; reason?: "catalog_busy" }`; `bulkHeard: (ids: string[], next?: boolean) => Promise<BulkHeardResult>`. Sequential loop; stop on `ApiError.status === 409`; other errors recorded per track without stopping. `Library.tsx:188` shows a notice with `skipped_ids.length` when `aborted`.
+- Frontend test setup: stub `globalThis.fetch`; confirm `likesStore.ts` and `../api/client` load under `node --experimental-strip-types --test`. If they do not, extract the sequential loop to a pure helper `frontend/src/stores/bulkHeard.ts` and test that; record the choice.
+- [ ] RED: backend tests per spec 5.4 (wait then succeed, timeout then 409, dirty-recovery not retried, job acquisition `wait_seconds=0`, nested acquisition unchanged) and frontend tests (sequential order, 409 stops after one request, non-409 continues). Run `uv run pytest tests/data/test_catalog_write_lock.py tests/presentation/test_api_routes.py -q` and `npm --prefix ../frontend test`; new tests fail.
+- [ ] GREEN: implement. OS-file branch retries with `await asyncio.sleep(0.05)` until deadline; memory branch uses `asyncio.wait_for(mem_lock.acquire(), timeout=remaining)`; both raise `CatalogWriteBusyError` on timeout.
+- [ ] Verify from `backend/`: `uv run pytest -q`; `npm --prefix ../frontend run build`; `npm --prefix ../frontend test`. Windows `msvcrt` behavior is separately verified by the owner in Final Verification.
+- [ ] Docs sync: `.env.example`, `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md` (sequential `bulkHeard`, 10 s wait, Wave B debt).
+- [ ] Commit: `feat: bounded wait for interactive catalog writes; sequential bulkHeard that stops on 409`.
+
+### Task 4: Infrastructure vs track failures (finding 4, D4)
+
+**Files:** Create `backend/src/domain/errors.py`; modify `backend/src/data/errors.py` (explicit re-export of the complete existing hierarchy), `backend/src/data/ml/ffmpeg_decoder.py` (`FFmpegAudioDecoder._download`), `backend/src/domain/use_cases/index_catalog.py`, `backend/src/domain/use_cases/fetch_catalog_metadata.py`, and CLI/job handling for the new abort. Tests: `tests/domain/test_index_catalog.py`, new `tests/domain/test_fetch_catalog_metadata.py`, decoder tests, job/CLI tests.
+**Interface:**
+- `domain/errors.py` contains all existing error classes from `data/errors.py`, plus `PreviewTransientError(PreviewDownloadError)` and `IndexRunAbortedError(Exception)` with `reason: str`. Stdlib only.
+- `IndexCatalog._classify(exc: BaseException) -> Literal["infrastructure", "track"]` per spec 5.5.2. **Subclass first:** test `isinstance(exc, (FFmpegNotFoundError, PreviewTransientError))` before `isinstance(exc, (PreviewDownloadError, AudioDecodeError))`.
+- Track-scoped stages retry an unclassified error once; same signature on same track after retry = track failure; same signature on two different tracks = infrastructure abort; embed/persist abort immediately.
+- `FetchMetadataResult` gains `rate_limited: bool = False`.
+- [ ] RED: tests per spec 5.5, including `PreviewTransientError` classified infrastructure despite subclassing `PreviewDownloadError`; infrastructure abort leaves `index_failures` unchanged; `AudioDecodeError` increments exactly one track; same-track retry; two-track same-signature abort; three outages keep candidates; rate limit marks no seed failed. Run `uv run pytest tests/domain/test_index_catalog.py tests/domain/test_fetch_catalog_metadata.py -q`; new tests fail.
+- [ ] GREEN: implement; on infrastructure abort set `stop_event`, log once, finish existing cleanup, raise `IndexRunAbortedError(reason)` from the original; do not call `mark_index_failed` for the affected batch.
+- [ ] Verify: `uv run pytest -q`; domain purity test.
+- [ ] Docs sync: `docs/features/streaming-index-pipeline.md` and `CODEBASE_CONTEXT.md`.
+- [ ] Commit: `fix: abort index runs on infrastructure errors instead of failing tracks`.
+
+### Task 5: Blacklist excludes and purges (finding 5, D5)
+
+**Files:** Modify `track_repository.py` (`_build_index_candidates_sql`, `list_unembedded`, `count_indexable_pending`), `domain/interfaces/repositories.py`, `domain/use_cases/manage_catalog.py` (`add_blacklist_artist`), `presentation/api/routes/catalog.py` and its response schema. Tests: `tests/data/test_track_repository.py`, `tests/data/test_manage_catalog.py`, `tests/presentation/test_api_routes.py`.
+**Interface:**
+- Per blocked artist key `k`: `substr(normalized_key, 1, ?) != ?` with `(len(k) + 1, k + "|")`; per blocked track key: `normalized_key != ?`. Chunk 400 keys per group, AND groups.
+- `ITrackRepository.delete_unembedded_by_artist(self, artist_name: str) -> int` (default 0): D3 match plus `is_embedded = 0 AND local_path IS NULL AND is_heard = 0 AND id NOT IN (SELECT track_id FROM planned_set_tracks)`.
+- `add_blacklist_artist`: after insert, skip purge if the artist is liked; else purge, bump catalog revision, invalidate caches, return count. API response gains `purged_tracks: int`.
+- [ ] RED: tests: blocked `Sol` excludes `Sol|x` but not `Solomun|x`; pending tracks absent from candidates/count; 1,200 blocked artists do not hit the parameter limit; purge preserves embedded, heard, liked and planned-set rows; a limited run advances past a blocked head; response includes `purged_tracks`. Run the three test files; new tests fail.
+- [ ] GREEN: implement.
+- [ ] Verify: `uv run pytest -q`.
+- [ ] Docs sync: `CODEBASE_CONTEXT.md` (including "un-blacklist requires re-fetch") and `docs/features/streaming-index-pipeline.md`.
+- [ ] Commit: `feat: exclude and purge blacklisted artists' pending tracks`.
+
+### Task 6: `execute`/`executemany` rollback (finding 7) — lands alone
+
+**Files:** Modify `backend/src/data/datasources/local/sqlite_client.py` (`execute`, `executemany`). Test `tests/data/test_sqlite_client.py`.
+**Interface:** inside `async with self._lock:`, wrap statement + commit with `try/except BaseException`. On failure, roll back and re-raise the original. If `rollback()` itself raises an `Exception`, suppress that secondary error so it cannot mask the original. No active-transaction counter.
+- [ ] RED: a failing `executemany` leaves zero rows from that call; a task cancelled mid-`executemany` leaves no partial rows and the same client still answers a query; add a rollback-failure test proving the original exception is preserved.
+- [ ] GREEN: implement.
+- [ ] Verify: `uv run pytest tests/data/test_sqlite_client.py -q`, then the **full** `uv run pytest -q` before starting Task 7.
+- [ ] Docs sync: `docs/features/database-and-performance.md`.
+- [ ] Commit: `fix: roll back on failure or cancellation in SQLiteClient.execute and executemany`.
+
+### Task 7: Transaction seam and atomic planned-set save (finding 6, D7)
+
+**Files:** Modify `backend/src/data/repositories/planned_set_repository.py`. Test `tests/data/test_sqlite_planned_set_repository.py`.
+**Interface:** the save path uses `async with self._sqlite.transaction() as conn:` and only `conn.execute` / `conn.executemany` inside; read the persisted row on `conn` before leaving the block; new sets insert the set row in the same transaction. Never call `SQLiteClient.execute`, `executemany` or `fetchone` inside the body.
+- [ ] RED: failure injected after track delete leaves previous tracks and name intact; normal save still updates order; deadlock guard `await asyncio.wait_for(save(...), timeout=2)`; `upsert_many` remains covered by existing tests.
+- [ ] GREEN: implement.
+- [ ] Verify: `uv run pytest -q`.
+- [ ] Docs sync: `docs/features/database-and-performance.md` ("use the yielded connection" rule).
+- [ ] Commit: `fix: make planned-set save atomic with the transaction connection`.
+
+### Task 8: Local API Host and Origin protection (finding 8, D6)
+
+**Files:** Create `backend/src/presentation/api/host_origin_policy.py`; modify `backend/src/presentation/api/app.py`, `backend/src/presentation/cli/commands.py` (`dig serve`), `.env.example`. Tests: new `tests/presentation/test_host_origin_policy.py` and `tests/presentation/test_api_routes.py`.
+**Interface:**
+- `LocalApiPolicy` frozen dataclass: `allowed_hosts: tuple[str, ...]`, `allowed_origins: frozenset[str]`.
+- `resolve_local_api_policy(env: Mapping[str, str] | None = None, *, serve_port: int | None = None, repo_root: Path | None = None) -> LocalApiPolicy`.
+- When `env is None`, build an env map using the repo's existing precedence: non-null values from `dotenv_values((repo_root or Path(__file__).resolve().parents[4]) / ".env")`, then overlay `os.environ`. **Do not read `os.environ` alone**: `Settings.from_env` loads `.env` without mutating it (`container.py:110-116`). Do not import `Container` or concrete `data/` classes.
+- Defaults: hosts `127.0.0.1, localhost, [::1], testserver`; origins `http://127.0.0.1:5173`, `http://localhost:5173`, plus `http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>` when `serve_port` is provided. Env values extend these defaults after comma splitting and whitespace stripping.
+- `create_app(container: Any | None = None, *, policy: LocalApiPolicy | None = None) -> FastAPI`; if `policy is None`, call `resolve_local_api_policy()` at build time. Register `TrustedHostMiddleware` and the unsafe-method Origin rejection immediately after constructing `FastAPI`. No `CORSMiddleware`.
+- `dig serve`: `policy = resolve_local_api_policy(serve_port=port)`, then `create_uvicorn_server(create_app(policy=policy), host=host, port=port, log_level="info", shutdown_deadline=5.0).run()`.
+- [ ] RED: hostile Host -> 400; cross-origin unsafe -> 403; localhost/Vite origins -> 200; no-Origin POST -> 200; GET unaffected; `[::1]` Host and IPv6 Origin accepted; env-supplied extra host/origin accepted; temporary `.env` is honored and `os.environ` wins on conflict; `dig serve` passes its port into origin defaults. New tests fail.
+- [ ] GREEN: implement.
+- [ ] Verify: `uv run pytest -q`. Owner manually opens the SPA via `dig serve` on localhost during Final Verification.
+- [ ] Docs sync: `.env.example` (commented Tailscale/LAN example, no wildcard, 400/403 warning), `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md`.
+- [ ] Commit: `feat: validate Host and Origin on the local API`.
+
+---
+
+## Final Verification
+
+- [ ] Spec section 9 gate on the branch; all exit 0; only the two documented CUDA tests may be skipped on a no-GPU machine; test count does not decrease versus T0.5.
+- [ ] Focused before/after reproduction for findings 1 and 2 recorded in the Execution Log.
+- [ ] Independent branch review recorded under `docs/superpowers/reviews/`.
+- [ ] Docs updated per spec 11; `docs/README.md` has one current row for this spec/plan and a measured hygiene tracker.
+- [ ] Owner's Windows/GPU environment runs the full gate, both CUDA tests, the `msvcrt` bounded-wait checks, and a real-browser pass of `bulkHeard` and blacklist. Record exact results; do not mark Implemented without them.
+- [ ] `docs/README.md` row moved to **Implemented** only after all checks above.
+- [ ] `finishing-a-development-branch`: no orphaned worktrees or uncommitted files.
+
+## Execution Log
+
+_Empty. Per task: command, exact output, commit hash._
