@@ -84,9 +84,9 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 ### T0.4 Repo hygiene
 
 **Files:** `docs/README.md` only, plus worktree removal outside the tracked tree.
-- [ ] For each merged worktree in `git worktree list`: confirm `git -C <path> status -s` is empty before `git worktree remove <path>`. Never use `--force`.
-- [ ] Record in `docs/README.md`: `origin/ML-REFACTOR` and `origin/ui-editorial-crate` are archived, not merge targets (no remote deletion); the benchmark archive stays accepted debt because it requires live `storage/` and the target GPU.
-- [ ] Commit: `docs: record repo hygiene decisions`.
+- [x] For each merged worktree in `git worktree list`: confirm `git -C <path> status -s` is empty before `git worktree remove <path>`. Never use `--force`.
+- [x] Record in `docs/README.md`: `origin/ML-REFACTOR` and `origin/ui-editorial-crate` are archived, not merge targets (no remote deletion); the benchmark archive stays accepted debt because it requires live `storage/` and the target GPU.
+- [x] Commit: `docs: record repo hygiene decisions`.
 
 ---
 
@@ -234,3 +234,7 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - `ruff check --select F401,F821 src tests`: `All checks passed!`.
 - `pytest tests/data/test_itunes_provider.py tests/domain/test_domain_purity.py -q`: `53 passed in 0.29s`.
 - Full `pytest`: `1102 passed, 5 warnings in 116.24s`.
+
+### T0.4 Repo hygiene
+- Verified `muisc-digger-artist-triage` clean and `feat/artist-triage-cleanup-fetch-guard` (`1df1d59`) merged into `master`; removed worktree `G:/AI/Projects/muisc-digger-artist-triage` and deleted branch `feat/artist-triage-cleanup-fetch-guard`.
+- Updated `docs/README.md` hygiene tracker to record `origin/ML-REFACTOR` / `origin/ui-editorial-crate` as archived and live-DB/GPU benchmark archiving as accepted debt.
