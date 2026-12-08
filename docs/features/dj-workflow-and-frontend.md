@@ -74,16 +74,24 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - `DJSetHelper.auto_sequence`, `evaluate_sequence`, `export_m3u8`, and `GET /api/set-helper/sets/{set_id}` load track metadata in one SQLite-only batch via `get_many(track_ids)` instead of per-track `get_by_id` vector reads.
   - Export via `GET /api/set-helper/sets/{set_id}/export.m3u8` or client-side `.m3u8` export in `SetCrateDrawer` (honoring `m3u8PathMode`, `m3u8PathPrefix`, and `m3u8IncludeMetadata` settings).
 
-## 5. Track Downloader & Range Audio Streaming
+## 5. Track Downloader, Clean Server Shutdown & Range Audio Streaming
 
-- Source: [download_tracks.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py), [config.py](file:///g:/AI/Projects/muisc-digger/backend/src/config.py)
+- Source: [download_tracks.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py), [server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py), [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py), [config.py](file:///g:/AI/Projects/muisc-digger/backend/src/config.py)
 - **`AmdlHttpTrackDownloader`**:
-  - Drives headless Chromium via Playwright (`PLAYWRIGHT_*`, `AMDL_*`) against `am-dl.pages.dev`, closing idle browser processes automatically after 120s.
-  - Browser launch and shutdown are serialized by one lifecycle lock. Once the idle timer fires, the shutdown always runs to completion (a download can cancel it only while the timer is still waiting), and a download that arrives mid-shutdown waits for it and then launches a fresh browser. An interrupted `BrowserContext.close()` must never be reused: the next `page.goto` on it times out.
-  - Verifies duration sanity (`>= 65%` of expected length) and remuxes with FFmpeg (`-c copy -movflags +faststart`), writing BPM & `initialKey` metadata into files saved under `DOWNLOAD_DIR`.
-- **Download & Streaming APIs**:
-  - Download triggers: `dig download <track_id>` or `POST /api/catalog/tracks/{track_id}/download` (alias `/api/tracks/{track_id}/download`).
+  - Drives headless Chromium via Playwright (`PLAYWRIGHT_*`, `AMDL_*`) against `am-dl.pages.dev`, with generation-guarded 120s idle close (closing only idle browser handles when `shutting_down=False`, never killing active FFmpeg jobs), `TargetClosedError` single-retry recovery, startup-race rejection/cleanup (`_startup_tasks`), and gated warm page reuse (`_page`) after clean success.
+  - Browser launch/close and active page usage stay serialized, and an interrupted or half-closed browser context is never reused.
+  - Remuxes into an out-dir `.staging_*.m4a` temp file (`os.close(fd)` immediately before FFmpeg), verifies duration sanity (`>= 65%` of expected length) and FFmpeg decode check, then swaps onto destination via `os.replace` (killing `_active_procs` synchronously + awaiting reap on cancel/shutdown so pre-existing files remain intact).
+  - Emits coarse `on_stage` callbacks (`launching_browser`, `waiting_on_provider`, `remuxing`, `verifying`), logs real per-track stages/failures, and maps both Python `TimeoutError` and `playwright.async_api.TimeoutError` to stage-specific errors.
+- **Clean Deadline-Bounded `dig serve` Shutdown**:
+  - `GracefulUvicornServer` holds the original `FastAPI` `app` explicitly (avoiding Uvicorn's `ProxyHeadersMiddleware` wrapper) and enforces a single 5.0s deadline across `shutdown_runtime()`, `JobManager.shutdown()`, Uvicorn drain, and `lifespan` teardown via non-blocking `await_within_deadline` (`asyncio.wait`, never `asyncio.wait_for`), exiting cleanly on Windows without force-kill timers.
+- **Zero Per-Track LanceDB Access & Benchmark (`bench_download_pipeline.py`)**:
+  - Single, batch, HTTP (`download_track`, `get_track_audio`, `POST /api/catalog/tracks/lookup`), and CLI `dig download` paths use `ITrackRepository.get_metadata_by_id()` / `get_many()` and `set_local_path()` (SQLite-only, relying on `trg_tracks_rev_upd`, zero per-track LanceDB reads/writes/refresh even when `_seen_catalog_revision` is stale).
+  - Isolated 10k-row benchmark (`backend/scripts/bench_download_pipeline.py`): `lancedb_calls_under_stale_revision` dropped from `{refresh: 5, get_vector: 5, get_vectors: 4, upsert_many: 4}` to all `0`; warm 3-track wall time dropped from `2.5234s` (`0.8411s/track`) to `0.6303s` (`0.2101s/track`, `goto_s`: `1.5496s -> 0.0000s`).
+- **Download & Streaming APIs / UI Queue**:
+  - Single/batch triggers: `dig download <track_id>`, `POST /api/catalog/tracks/{track_id}/download`, and `POST /api/jobs` (`download-tracks` streaming coarse stages + `"success" | "partial" | "failed"` outcomes).
   - Audio playback: `GET /api/catalog/tracks/{track_id}/audio` (alias `/api/tracks/{track_id}/audio`) streams local audio files with HTTP `206` byte-range support; `PlayerDock` plays local files when downloaded or remote preview streams otherwise.
+  - `downloadActivityStore.ts` + `SingleDownloadBanner` (`App.tsx`) + `DownloadButton` (`ui.tsx`) provide a **same-tab FIFO single-track queue** (`concurrency = 1`, duplicate-click dedup, visible `"Downloading Artist — Title"` + `"Queued"` + failure reasons, continue-on-failure, preserving `acquire_catalog_write_lock`; does not coordinate across browser tabs or unblock unrelated writes during a batch job).
+  - `Builder.tsx` refreshes live crate items via chunked `POST /api/catalog/tracks/lookup` + `crateStore.mergeTracks()` without overwriting concurrent crate edits; `Pipeline.tsx` displays `LAST RESULT` counts and `data-testid="job-errors"` even when `job.status === "error"`.
 
 ## 6. Octave Editorial React Frontend (`frontend/src/`)
 

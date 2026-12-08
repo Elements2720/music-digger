@@ -1704,7 +1704,7 @@ def download(
 
     async def run() -> None:
         async with Container() as container:
-            track = await container.track_repository.get_by_id(track_id)
+            track = await container.track_repository.get_metadata_by_id(track_id)
             if track is None:
                 console.print(f"[red]Track not found:[/] {track_id}")
                 raise typer.Exit(1)
@@ -1739,14 +1739,19 @@ def serve(
     """Launch the local Mission Control web UI (FastAPI + SSE)."""
 
     # Imported lazily: the CLI stays fast for users who never open the UI.
-    import uvicorn
-
     from presentation.api import create_app
+    from presentation.api.server import create_uvicorn_server
 
     console.print(
         f"[green]DigDeeper Local[/] -> [bold]http://{host}:{port}[/] (Ctrl+C to stop)"
     )
-    uvicorn.run(create_app(), host=host, port=port, log_level="info")
+    create_uvicorn_server(
+        create_app(),
+        host=host,
+        port=port,
+        log_level="info",
+        shutdown_deadline=5.0,
+    ).run()
 
 
 def _pilot_guard(fn: Any) -> Any:

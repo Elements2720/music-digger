@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { Track } from "../types/apiTypes";
+import { mergeCrateTracks } from "../views/downloadResultState";
 
 /** The Set Crate: the working, ordered track list shared by every workspace. */
 interface CrateState {
@@ -13,6 +14,7 @@ interface CrateState {
   move: (id: string, toIndex: number) => void;
   clear: () => void;
   replaceAll: (tracks: Track[], name?: string) => void;
+  mergeTracks: (updated: Track[]) => void;
   has: (id: string) => boolean;
 }
 
@@ -41,6 +43,8 @@ export const useCrateStore = create<CrateState>()(
         }),
       clear: () => set({ tracks: [] }),
       replaceAll: (tracks) => set({ tracks }),
+      mergeTracks: (updated) =>
+        set((s) => ({ tracks: mergeCrateTracks(s.tracks, updated) })),
       has: (id) => get().tracks.some((t) => t.id === id),
     }),
     {

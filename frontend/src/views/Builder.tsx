@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useSettingsStore } from "../stores/settingsStore";
+import { chunkTrackIds, deriveDownloadOutcome } from "./downloadResultState";
 import { buildM3u8, downloadPlaylist, remapM3u8 } from "../lib/m3u8";
 import type {
   BridgeSuggestion,
@@ -217,7 +218,10 @@ export function BuilderView() {
   const replaceAll = useCrateStore((s) => s.replaceAll);
   const clearCrate = useCrateStore((s) => s.clear);
   const addToCrate = useCrateStore((s) => s.add);
+  const mergeCrate = useCrateStore((s) => s.mergeTracks);
+  const job = useJobsStore((s) => s.job);
   const startJob = useJobsStore((s) => s.start);
+  const lastSettledDownloadKeyRef = useRef<string | null>(null);
   const [flow, setFlow] = useState<Flow>("ramp_up");
   const [evaluation, setEvaluation] = useState<EvaluateSequenceResponse | null>(null);
   const [saved, setSaved] = useState<PlannedSet[]>([]);
@@ -253,6 +257,42 @@ export function BuilderView() {
   };
 
   useEffect(refreshSaved, []);
+
+  useEffect(() => {
+    if (!job || job.kind !== "download-tracks") return;
+    if (job.status !== "done" && job.status !== "error" && job.status !== "cancelled") return;
+    const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
+    if (lastSettledDownloadKeyRef.current === key) return;
+    lastSettledDownloadKeyRef.current = key;
+
+    const liveIds = useCrateStore.getState().tracks.map((t) => t.id);
+    const chunks = chunkTrackIds(liveIds, 500);
+    if (chunks.length > 0) {
+      void (async () => {
+        const fetched: Track[] = [];
+        for (const slice of chunks) {
+          const res = await api.lookupTracks(slice);
+          fetched.push(...res.tracks);
+        }
+        mergeCrate(fetched);
+      })().catch(() => undefined);
+    }
+
+    if (loadedSetId != null) {
+      refreshSaved();
+    }
+
+    const parsed = deriveDownloadOutcome(job);
+    if (job.status === "error") {
+      setError(parsed.errors[0] ?? parsed.statusLabel ?? "Batch download failed");
+    } else if (parsed.outcome === "partial") {
+      setStatus(
+        `Batch download finished with partial failures (${parsed.errors.length} failed)`,
+      );
+    } else if (job.status === "done") {
+      setStatus("Batch download finished — crate refreshed");
+    }
+  }, [job, loadedSetId, mergeCrate]);
 
   useEffect(() => {
     if (hash === "#saved") {
@@ -635,7 +675,7 @@ export function BuilderView() {
           className="btn"
           onClick={() => void downloadMissing()}
           disabled={missingLocal.length === 0}
-          title="Download previews for tracks that have no local file"
+          title="Download full tracks for crate items that have no local file"
         >
           <Download size={14} /> DOWNLOAD MISSING
           {missingLocal.length ? ` (${missingLocal.length})` : ""}

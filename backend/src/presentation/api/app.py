@@ -11,9 +11,12 @@ the composition root inside the lifespan.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import sys
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -60,6 +63,65 @@ def _install_windows_loop_exception_handler(loop: asyncio.AbstractEventLoop) -> 
     loop.set_exception_handler(handler)
 
 
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
+async def await_within_deadline(
+    awaitable: Awaitable[Any],
+    timeout: float,
+    *,
+    label: str,
+) -> bool:
+    """Await ``awaitable`` up to ``timeout`` without blocking on delayed cancellation."""
+    task = asyncio.ensure_future(awaitable)
+    done, pending = await asyncio.wait({task}, timeout=max(0.0, timeout))
+    if task in pending:
+        LOGGER.warning("%s exceeded %.2fs deadline; cancelling", label, timeout)
+        task.cancel()
+        task.add_done_callback(_consume_task_exception)
+        return False
+    if task in done and not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            LOGGER.warning("%s raised during shutdown: %s", label, exc)
+    return True
+
+
+async def shutdown_runtime(app: FastAPI, *, timeout: float = 2.0) -> None:
+    """Wake SSE streams and concurrently abort active downloads and jobs."""
+    manager = getattr(app.state, "job_manager", None)
+    container = getattr(app.state, "container", None)
+
+    if manager is not None:
+        manager.close_streams()
+
+    tasks: list[Awaitable[Any]] = []
+    downloader = getattr(container, "track_downloader", None) if container is not None else None
+    if downloader is not None:
+        close_fn = getattr(downloader, "close", None)
+        if close_fn is not None:
+            sig = inspect.signature(close_fn)
+            if "shutting_down" in sig.parameters and "timeout" in sig.parameters:
+                tasks.append(close_fn(shutting_down=True, timeout=timeout))
+            elif "shutting_down" in sig.parameters:
+                tasks.append(close_fn(shutting_down=True))
+            else:
+                tasks.append(close_fn())
+
+    if manager is not None and manager.active:
+        tasks.append(manager.shutdown(drain_timeout=timeout))
+
+    if tasks:
+        await await_within_deadline(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=timeout,
+            label="shutdown_runtime",
+        )
+
+
 def create_app(container: Any | None = None) -> FastAPI:
     """Build the API app.
 
@@ -86,12 +148,29 @@ def create_app(container: Any | None = None) -> FastAPI:
         try:
             yield
         finally:
+            deadline = getattr(app.state, "_shutdown_deadline", None)
+
+            def _remaining(default: float = 2.0) -> float:
+                if deadline is None:
+                    return default
+                return max(0.0, float(deadline) - time.monotonic())
+
             manager = app.state.job_manager
-            if manager is not None and manager.active:
-                await manager.cancel()
-                await manager.wait()
-            if owns_container:
-                await app.state.container.close()
+            if manager is not None:
+                manager.close_streams()
+                if manager.active:
+                    budget = _remaining()
+                    await await_within_deadline(
+                        manager.shutdown(drain_timeout=budget),
+                        timeout=budget,
+                        label="lifespan.job_manager",
+                    )
+            if owns_container and app.state.container is not None:
+                await await_within_deadline(
+                    app.state.container.close(),
+                    timeout=_remaining(default=5.0),
+                    label="lifespan.container.close",
+                )
 
     app = FastAPI(
         title="DigDeeper Local",
@@ -147,4 +226,10 @@ def create_app(container: Any | None = None) -> FastAPI:
     return app
 
 
-__all__ = ["FRONTEND_DIR", "REPOSITORY_ROOT", "create_app"]
+__all__ = [
+    "FRONTEND_DIR",
+    "REPOSITORY_ROOT",
+    "await_within_deadline",
+    "create_app",
+    "shutdown_runtime",
+]

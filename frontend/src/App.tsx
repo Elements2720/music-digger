@@ -16,7 +16,74 @@ import { SettingsView } from "./views/Settings";
 import { useJobsStore } from "./stores/jobsStore";
 import { usePlayerStore } from "./stores/playerStore";
 import { useCrateStore } from "./stores/crateStore";
+import { useDownloadActivityStore } from "./stores/downloadActivityStore";
 import { useSettingsStore } from "./stores/settingsStore";
+
+function SingleDownloadBanner() {
+  const active = useDownloadActivityStore((s) => s.active);
+  const queued = useDownloadActivityStore((s) => s.queued);
+  const failures = useDownloadActivityStore((s) => s.failures);
+  const dismissFailure = useDownloadActivityStore((s) => s.dismissFailure);
+
+  if (!active && queued.length === 0 && failures.length === 0) return null;
+
+  return (
+    <div
+      className="mx-auto mt-2 flex w-full max-w-[1440px] flex-col gap-1.5 px-4 sm:px-6"
+      data-testid="single-download-banner"
+    >
+      {active || queued.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-console border border-line bg-panel px-3 py-2 text-xs text-ink"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {active ? (
+              <span className="font-mono text-[11px] font-semibold text-accent">
+                Downloading {active.label}
+              </span>
+            ) : null}
+            {queued.length > 0 ? (
+              <span
+                className="font-mono text-[11px] text-ink-dim"
+                data-testid="single-download-queue"
+              >
+                Queued ({queued.length}): {queued.map((q) => q.label).join(", ")}
+              </span>
+            ) : null}
+          </div>
+          <span className="font-mono text-[10px] text-ink-faint">
+            Same-tab queue · 1 active transfer
+          </span>
+        </div>
+      ) : null}
+      {failures.length > 0 ? (
+        <div
+          className="flex flex-col gap-1 rounded-console border border-err/40 bg-err/10 px-3 py-2 text-xs text-err"
+          role="alert"
+          data-testid="single-download-errors"
+        >
+          {failures.map((f) => (
+            <div key={f.trackId} className="flex items-center justify-between gap-2">
+              <span className="min-w-0 break-words font-mono text-[11px]">
+                Failed: {f.label} — {f.error}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost !min-h-0 shrink-0 px-2 py-0.5 font-mono text-[10px] text-err"
+                onClick={() => dismissFailure(f.trackId)}
+                aria-label={`Dismiss download error for ${f.label}`}
+              >
+                DISMISS
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function isTypingTarget(el: EventTarget | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
@@ -111,6 +178,7 @@ export function App() {
       <MobileChrome />
       <div className="flex min-h-full flex-col">
         <UtilityStrip />
+        <SingleDownloadBanner />
         <main className="mx-auto w-full max-w-[1440px] px-4 pb-[164px] pt-20 sm:px-6 lg:pb-32 lg:pt-5">
           <ErrorBoundary>
             <Routes>

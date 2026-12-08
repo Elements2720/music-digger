@@ -69,6 +69,19 @@ class ITrackRepository(ABC):
     async def get_by_id(self, track_id: str) -> Track | None:
         """Return a track by local id, or ``None`` when absent."""
 
+    async def get_metadata_by_id(self, track_id: str) -> Track | None:
+        """Return metadata-only track record by id without loading embedding vectors."""
+        return await self.get_by_id(track_id)
+
+    async def set_local_path(self, track_id: str, local_path: str) -> None:
+        """Persist ``local_path`` for ``track_id`` without rewriting vector embeddings."""
+        cleaned = local_path.strip()
+        if not cleaned:
+            raise ValueError("local_path must be a non-empty string")
+        track = await self.get_by_id(track_id)
+        if track is not None:
+            await self.upsert_many([track.with_local_path(cleaned)])
+
     @abstractmethod
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
         """Return a track by provider id for deduplication."""

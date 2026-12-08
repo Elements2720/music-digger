@@ -280,8 +280,8 @@ export const JOBS: JobSpec[] = [
   },
   {
     kind: "download-tracks",
-    label: "download-tracks — fetch previews for track ids",
-    desc: "Download 30s previews for a list of track IDs.",
+    label: "download-tracks — download full tracks for track ids",
+    desc: "Download full-length tracks for a list of track IDs.",
     fields: [
       {
         key: "track_ids",

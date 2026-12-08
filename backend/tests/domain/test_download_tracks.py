@@ -201,6 +201,62 @@ async def test_download_many_batch_with_skips_and_errors() -> None:
     assert "Simulated network error" in result.errors[0]
 
     # Verify progress events were emitted
-    assert len(progress_events) == 3
-    assert progress_events[-1].processed == 3
-    assert progress_events[-1].failed == 1
+    completed = [p for p in progress_events if getattr(p, "phase", "completed") == "completed"]
+    assert len(completed) == 3
+    assert completed[-1].processed == 3
+    assert completed[-1].failed == 1
+
+
+@pytest.mark.asyncio
+async def test_download_many_emits_starting_and_coarse_stages_with_injected_clock() -> None:
+    t1 = _make_track("t1", title="Midnight", artist="Solomun")
+    repo = InMemoryTrackRepository({"t1": t1})
+
+    class StageDownloader(ITrackDownloader):
+        async def download_track(
+            self,
+            track: Track,
+            output_dir: str,
+            *,
+            on_stage=None,
+        ) -> TrackDownloadResult:
+            assert on_stage is not None
+            for stage in (
+                "launching_browser",
+                "waiting_on_provider",
+                "remuxing",
+                "verifying",
+            ):
+                on_stage(stage)
+            return TrackDownloadResult(
+                track_id=track.id,
+                file_path=f"{output_dir}/t1.m4a",
+                format="m4a",
+                timings=(("amdl_download_s", 1.25), ("remux_s", 0.4)),
+            )
+
+    ticks = iter([10.0, 10.1, 12.0, 12.2])
+    use_case = DownloadTracks(
+        repo,
+        StageDownloader(),
+        output_dir="storage/downloads",
+        clock=lambda: next(ticks),
+    )
+
+    events: list[BatchDownloadProgress] = []
+    res = await use_case.download_many(["t1"], progress=events.append)
+
+    assert [(e.phase, e.stage, e.processed, e.current_track) for e in events] == [
+        ("starting", "starting", 0, "Solomun - Midnight"),
+        ("stage", "launching_browser", 0, "Solomun - Midnight"),
+        ("stage", "waiting_on_provider", 0, "Solomun - Midnight"),
+        ("stage", "remuxing", 0, "Solomun - Midnight"),
+        ("stage", "verifying", 0, "Solomun - Midnight"),
+        ("stage", "saving", 0, "Solomun - Midnight"),
+        ("completed", "downloading", 1, "Solomun - Midnight"),
+    ]
+    timing_map = dict(res.timings)
+    assert timing_map["amdl_download_s"] == pytest.approx(1.25)
+    assert timing_map["remux_s"] == pytest.approx(0.4)
+    assert timing_map["repo_read_s"] == pytest.approx(0.1)
+    assert timing_map["repo_write_s"] == pytest.approx(0.2)

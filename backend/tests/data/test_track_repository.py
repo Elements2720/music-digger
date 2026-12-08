@@ -2613,6 +2613,91 @@ async def test_cross_instance_catalog_cache_revisions_sync(tmp_path) -> None:
         await sqlite_b.close()
 
 
+@pytest.mark.asyncio
+async def test_download_paths_make_zero_lancedb_calls_even_with_stale_revision(
+    tmp_path,
+) -> None:
+    from domain.interfaces.downloader import ITrackDownloader, TrackDownloadResult
+    from domain.use_cases.download_tracks import DownloadTracks
+    from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
+
+    sqlite = SQLiteClient(tmp_path / "dl.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=4)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        vec = EmbeddingVector(values=(0.5, 0.5, 0.5, 0.5), dimension=4)
+        await repo.upsert_many(
+            [
+                Track(
+                    id="itunes:10",
+                    title="One",
+                    artist="Alpha",
+                    genre="Techno",
+                    bpm=BPM(128.0),
+                    key=CamelotKey("8A"),
+                    embedding=vec,
+                ),
+                Track(
+                    id="itunes:20",
+                    title="Two",
+                    artist="Beta",
+                    genre="House",
+                    bpm=BPM(124.0),
+                    key=CamelotKey("7A"),
+                    embedding=vec,
+                ),
+            ]
+        )
+
+        # Force stale catalog revision & bump SQLite cache_revisions externally
+        repo._seen_catalog_revision = -1
+        rev_before_row = await sqlite.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+        )
+        rev_before = int(rev_before_row["revision"]) if rev_before_row else 0
+
+        def fail_lancedb(*args, **kwargs):
+            pytest.fail("LanceDB must NOT be invoked on download paths")
+
+        vectors.refresh = fail_lancedb  # type: ignore[method-assign]
+        vectors.get_vector = fail_lancedb  # type: ignore[method-assign]
+        vectors.get_vectors = fail_lancedb  # type: ignore[method-assign]
+        vectors.upsert_many = fail_lancedb  # type: ignore[method-assign]
+
+        class StubDL(ITrackDownloader):
+            async def download_track(self, track: Track, output_dir: str) -> TrackDownloadResult:
+                return TrackDownloadResult(
+                    track_id=track.id,
+                    file_path=str(tmp_path / f"{track.id}.m4a"),
+                )
+
+        use_case = DownloadTracks(repo, StubDL(), output_dir=str(tmp_path))
+        await use_case.download_one("itunes:10")
+        res = await use_case.download_many(["itunes:20"])
+        assert res.downloaded == 1
+
+        # SQLite persisted local_path, bumped revision via trigger, and kept BPM/key/embedded
+        row1 = await sqlite.fetchone("SELECT * FROM tracks WHERE id = 'itunes:10'")
+        row2 = await sqlite.fetchone("SELECT * FROM tracks WHERE id = 'itunes:20'")
+        assert row1 is not None and row1["local_path"] == str(tmp_path / "itunes:10.m4a")
+        assert row2 is not None and row2["local_path"] == str(tmp_path / "itunes:20.m4a")
+        assert row1["bpm"] == 128.0 and row1["camelot_key"] == "8A"
+        assert row1["is_embedded"] == 1
+
+        rev_after_row = await sqlite.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+        )
+        assert rev_after_row is not None and int(rev_after_row["revision"]) > rev_before
+
+        with pytest.raises(ValueError, match="non-empty"):
+            await repo.set_local_path("itunes:10", "   ")
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
 async def test_set_heard_keeps_warm_analytics_cache(
     repository: HybridTrackRepository,
 ) -> None:

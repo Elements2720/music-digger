@@ -106,6 +106,17 @@ class FakeTrackRepository(ITrackRepository):
     async def get_by_id(self, track_id: str) -> Track | None:
         return self.tracks.get(track_id)
 
+    async def get_metadata_by_id(self, track_id: str) -> Track | None:
+        return self.tracks.get(track_id)
+
+    async def set_local_path(self, track_id: str, local_path: str) -> None:
+        cleaned = local_path.strip()
+        if not cleaned:
+            raise ValueError("local_path must be a non-empty string")
+        track = self.tracks.get(track_id)
+        if track is not None:
+            self.tracks[track_id] = track.with_local_path(cleaned)
+
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
         return None
 

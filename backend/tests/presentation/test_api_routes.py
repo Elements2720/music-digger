@@ -859,6 +859,84 @@ async def test_taste_ranking_ranks_embedded_catalog_with_taste_percent(
     assert body["total"] == len(body["matches"])
 
 
+async def test_lookup_tracks_returns_metadata_and_local_status() -> None:
+    container = make_container()
+    await container.track_repository.mark_heard("itunes:1")
+    updated = container.track_repository.tracks["itunes:2"].with_local_path(
+        "storage/downloads/t2.m4a"
+    )
+    container.track_repository.tracks["itunes:2"] = updated
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as local_client:
+        resp = await local_client.post(
+            "/api/catalog/tracks/lookup",
+            json={"track_ids": ["itunes:2", "missing:99", "itunes:1", "itunes:2"]},
+        )
+        assert resp.status_code == 200
+        payload = resp.json()
+        tracks = payload["tracks"]
+        assert [t["id"] for t in tracks] == ["itunes:2", "itunes:1"]
+        assert tracks[0]["has_local_file"] is True
+        assert tracks[0]["is_heard"] is False
+        assert tracks[1]["has_local_file"] is False
+        assert tracks[1]["is_heard"] is True
+
+        empty_resp = await local_client.post(
+            "/api/catalog/tracks/lookup", json={"track_ids": []}
+        )
+        assert empty_resp.status_code == 422
+
+        too_many_resp = await local_client.post(
+            "/api/catalog/tracks/lookup",
+            json={"track_ids": [f"itunes:{i}" for i in range(501)]},
+        )
+        assert too_many_resp.status_code == 422
+
+
+async def test_download_track_and_audio_use_metadata_only_repo_methods(
+    tmp_path: Path,
+) -> None:
+    container = make_container()
+    audio_file = tmp_path / "track1.m4a"
+    audio_file.write_bytes(b"M4A")
+    t1 = container.track_repository.tracks["itunes:1"].with_local_path(str(audio_file))
+    container.track_repository.tracks["itunes:1"] = t1
+
+    get_meta_calls: list[str] = []
+    get_heard_for_calls: list[list[str]] = []
+
+    async def spy_get_meta(tid: str):
+        get_meta_calls.append(tid)
+        return container.track_repository.tracks.get(tid)
+
+    async def spy_get_heard_for(tids):
+        get_heard_for_calls.append(list(tids))
+        return frozenset()
+
+    def forbid(*args, **kwargs):
+        pytest.fail("Full vector get_by_id / full get_heard_ids should not be called")
+
+    container.track_repository.get_metadata_by_id = spy_get_meta
+    container.track_repository.get_heard_ids_for = spy_get_heard_for
+    container.track_repository.get_by_id = forbid
+    container.track_repository.get_heard_ids = forbid
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as local_client:
+        dl_resp = await local_client.post("/api/catalog/tracks/itunes:1/download")
+        assert dl_resp.status_code == 200
+        audio_resp = await local_client.get("/api/catalog/tracks/itunes:1/audio")
+        assert audio_resp.status_code == 200
+
+    assert get_meta_calls == ["itunes:1", "itunes:1", "itunes:1"]
+    assert get_heard_for_calls == [["itunes:1"]]
+
+
 async def test_taste_ranking_respects_limit_and_mode_filter(
     client: httpx.AsyncClient,
 ) -> None:

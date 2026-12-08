@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import sys
+import logging
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -288,40 +287,742 @@ async def test_idle_shutdown_finishes_when_browser_close_suspends(
 
 
 @pytest.mark.asyncio
-async def test_download_during_idle_shutdown_waits_for_a_fresh_browser(
+async def test_idle_shutdown_with_yielding_close_clears_context_and_playwright(
     tmp_path: Path,
 ) -> None:
     downloader = AmdlHttpTrackDownloader(
-        playwright_idle_timeout=0.01,
+        playwright_idle_timeout=0.02,
         playwright_storage_dir=tmp_path / "pw_storage",
     )
-    closing_context = _GatedContext(gated=True)
-    downloader._context = closing_context  # type: ignore[assignment]
-    downloader._playwright = _SuspendingPlaywright()  # type: ignore[assignment]
 
-    fresh_context = AsyncMock()
-    fresh_playwright = MagicMock()
-    fresh_playwright.chromium.launch_persistent_context = AsyncMock(
-        return_value=fresh_context
-    )
-    fake_playwright_api = SimpleNamespace(
-        async_playwright=lambda: SimpleNamespace(
-            start=AsyncMock(return_value=fresh_playwright)
-        )
-    )
+    closed = {"context": False, "playwright": False}
+
+    class YieldingContext:
+        async def close(self) -> None:
+            await asyncio.sleep(0)
+            closed["context"] = True
+
+    class YieldingPlaywright:
+        async def stop(self) -> None:
+            await asyncio.sleep(0)
+            closed["playwright"] = True
+
+    downloader._context = YieldingContext()  # type: ignore[assignment]
+    downloader._playwright = YieldingPlaywright()  # type: ignore[assignment]
 
     downloader._schedule_idle_shutdown()
-    await asyncio.wait_for(closing_context.close_entered.wait(), timeout=1.0)
+    await asyncio.sleep(0.08)
 
-    with patch.dict(sys.modules, {"playwright.async_api": fake_playwright_api}):
-        ensure = asyncio.create_task(downloader._ensure_context())
-        for _ in range(5):
+    assert closed["context"] is True
+    assert closed["playwright"] is True
+    assert downloader._context is None
+    assert downloader._playwright is None
+
+
+@pytest.mark.asyncio
+async def test_idle_shutdown_when_context_none_does_not_poison_playwright(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_idle_timeout=0.02,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    stopped = {"count": 0}
+    restarted = {"count": 0}
+
+    class YieldingPlaywright:
+        async def stop(self) -> None:
             await asyncio.sleep(0)
-        assert not ensure.done()
+            stopped["count"] += 1
 
-        closing_context.close_released.set()
-        context = await asyncio.wait_for(ensure, timeout=1.0)
+    class FreshContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
 
-    assert closing_context.close_finished
-    assert context is fresh_context
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class FreshPlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = AsyncMock(
+                return_value=FreshContext()
+            )
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            restarted["count"] += 1
+            return FreshPlaywright()
+
+    downloader._context = None
+    downloader._playwright = YieldingPlaywright()  # type: ignore[assignment]
+    downloader._schedule_idle_shutdown()
+    await asyncio.sleep(0.08)
+
+    assert stopped["count"] == 1
+    assert downloader._playwright is None
+
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        ctx = await downloader._ensure_context()
+    assert restarted["count"] == 1
+    assert ctx is downloader._context
+    await downloader.close()
+
+
+@pytest.mark.asyncio
+async def test_ensure_context_and_download_recover_from_target_closed_error(
+    tmp_path: Path,
+) -> None:
+    from playwright._impl._errors import TargetClosedError
+
+    downloader = AmdlHttpTrackDownloader(
+        playwright_idle_timeout=10.0,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+
+    launch_calls = {"count": 0}
+    new_page_calls = {"count": 0}
+
+    class FakeDownload:
+        async def save_as(self, path: str) -> None:
+            Path(path).write_bytes(b"RECOVERED_RAW_AUDIO")
+
+    class FakeExpectDownload:
+        def __init__(self) -> None:
+            self.value = asyncio.Future()
+            self.value.set_result(FakeDownload())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class GoodPage:
+        async def goto(self, *args, **kwargs) -> None:
+            return None
+
+        async def wait_for_selector(self, *args, **kwargs) -> None:
+            return None
+
+        async def fill(self, *args, **kwargs) -> None:
+            return None
+
+        def expect_download(self, *args, **kwargs):
+            return FakeExpectDownload()
+
+        async def click(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def is_closed(self) -> bool:
+            return False
+
+    class RecoveringContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def new_page(self):
+            new_page_calls["count"] += 1
+            if new_page_calls["count"] == 1:
+                raise TargetClosedError("Target page, context or browser has been closed")
+            return GoodPage()
+
+        async def close(self) -> None:
+            return None
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = AsyncMock(
+                side_effect=self._launch
+            )
+
+        async def _launch(self, **kwargs):
+            launch_calls["count"] += 1
+            if launch_calls["count"] == 1:
+                raise TargetClosedError("Target page, context or browser has been closed")
+            return RecoveringContext()
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    out_path = tmp_path / "out.m4a"
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        await downloader._download_via_browser(
+            "https://music.apple.com/us/song/123", out_path
+        )
+
+    assert out_path.read_bytes() == b"RECOVERED_RAW_AUDIO"
+    assert launch_calls["count"] >= 2
+    assert new_page_calls["count"] >= 2
+
+    # Shutdown must remain monotonic and prevent retries after close(shutting_down=True)
+    await downloader.close(shutting_down=True)
+    await downloader.close(shutting_down=False)
+    assert downloader._shutting_down is True
+
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await downloader._download_via_browser(
+            "https://music.apple.com/us/song/123", out_path
+        )
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_ffmpeg_remux_preserves_existing_file_and_kills_process(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    track = _make_track()
+    dest_file = tmp_path / "DJ Alpha - Deep Space.m4a"
+    dest_file.write_bytes(b"ORIGINAL_AUDIO")
+
+    async def fake_browser_download(url: str, output_path: Path) -> None:
+        output_path.write_bytes(b"NEW_RAW_M4A")
+
+    downloader._download_via_browser = fake_browser_download  # type: ignore[assignment]
+
+    started = asyncio.Event()
+    killed = {"count": 0, "waited": 0}
+
+    class BlockingProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self._wait_future: asyncio.Future[int] = asyncio.Future()
+
+        def kill(self) -> None:
+            killed["count"] += 1
+            self.returncode = -9
+            if not self._wait_future.done():
+                self._wait_future.set_result(-9)
+
+        async def communicate(self):
+            started.set()
+            await self._wait_future
+            return (b"", b"killed")
+
+        async def wait(self) -> int:
+            killed["waited"] += 1
+            return await self._wait_future
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        return BlockingProc()
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_create_subprocess_exec
+    ):
+        task = asyncio.create_task(
+            downloader.download_track(track, str(tmp_path))
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert dest_file.read_bytes() == b"ORIGINAL_AUDIO"
+    assert killed["count"] == 1
+    assert killed["waited"] >= 1
+    leftover_staging = list(tmp_path.glob(".staging_*"))
+    assert leftover_staging == []
+
+
+@pytest.mark.asyncio
+async def test_stage_callbacks_timeout_messages_and_timings(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from playwright.async_api import TimeoutError as PwTimeoutError
+
+    downloader = AmdlHttpTrackDownloader(
+        timeout_seconds=12.0,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    track = _make_track()
+
+    class FakeDownload:
+        async def save_as(self, path: str) -> None:
+            Path(path).write_bytes(b"RAW_BYTES")
+
+    class FakeExpectDownload:
+        def __init__(self) -> None:
+            self.value = asyncio.Future()
+            self.value.set_result(FakeDownload())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakePage:
+        async def goto(self, *args, **kwargs) -> None:
+            return None
+
+        async def wait_for_selector(self, *args, **kwargs) -> None:
+            return None
+
+        async def fill(self, *args, **kwargs) -> None:
+            return None
+
+        def expect_download(self, *args, **kwargs):
+            return FakeExpectDownload()
+
+        async def click(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def is_closed(self) -> bool:
+            return False
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def new_page(self):
+            return FakePage()
+
+        async def close(self) -> None:
+            return None
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = AsyncMock(
+                return_value=FakeContext()
+            )
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock(return_value=0)
+        if args[0] == downloader._ffprobe_binary:
+            proc.communicate.return_value = (b"384.0\n", b"")
+        else:
+            dest = args[-1]
+            if dest.endswith(".m4a"):
+                Path(dest).write_bytes(b"FINAL_M4A")
+            proc.communicate.return_value = (b"", b"")
+        return proc
+
+    stages: list[str] = []
+    with (
+        caplog.at_level(logging.INFO),
+        patch(
+            "playwright.async_api.async_playwright",
+            return_value=FakeAsyncPlaywrightCM(),
+        ),
+        patch(
+            "asyncio.create_subprocess_exec",
+            side_effect=fake_create_subprocess_exec,
+        ),
+    ):
+        res = await downloader.download_track(
+            track, str(tmp_path), on_stage=stages.append
+        )
+
+    assert stages == [
+        "launching_browser",
+        "waiting_on_provider",
+        "remuxing",
+        "verifying",
+    ]
+    timing_keys = dict(res.timings)
+    assert set(timing_keys) >= {
+        "browser_ensure_s",
+        "goto_s",
+        "selector_s",
+        "amdl_download_s",
+        "remux_s",
+        "verify_s",
+    }
+    assert any("waiting_on_provider" in rec.message for rec in caplog.records)
+
+    # Playwright TimeoutError (not subclass of builtin TimeoutError) must map to stage-named RuntimeError
+    class TimeoutPage(FakePage):
+        async def goto(self, *args, **kwargs) -> None:
+            raise PwTimeoutError("Navigation timeout 12000ms exceeded")
+
+    class TimeoutContext(FakeContext):
+        async def new_page(self):
+            return TimeoutPage()
+
+    downloader._context = TimeoutContext()  # type: ignore[assignment]
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(RuntimeError, match=r"goto.*12"),
+    ):
+        await downloader.download_track(track, str(tmp_path))
+    assert any("goto" in rec.message for rec in caplog.records)
+    await downloader.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_while_browser_and_ffmpeg_are_starting_rejects_and_closes_late_resources(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    track = _make_track()
+
+    launch_entered = asyncio.Event()
+    launch_release = asyncio.Event()
+    late_ctx_closed = {"count": 0}
+
+    class LateContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            late_ctx_closed["count"] += 1
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = self._launch
+
+        async def _launch(self, **kwargs):
+            launch_entered.set()
+            await launch_release.wait()
+            return LateContext()
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        dl_task = asyncio.create_task(downloader.download_track(track, str(tmp_path)))
+        await launch_entered.wait()
+        close_task = asyncio.create_task(downloader.close(shutting_down=True))
+        await asyncio.sleep(0)
+        launch_release.set()
+        await close_task
+        with pytest.raises((RuntimeError, asyncio.CancelledError)):
+            await dl_task
+
+    assert downloader._context is None
+    assert downloader._shutting_down is True
+    assert late_ctx_closed["count"] == 1
+
+    # Subprocess startup race: shutdown while create_subprocess_exec is suspended
+    downloader2 = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage2",
+    )
+
+    async def fake_browser_download(url: str, output_path: Path) -> None:
+        output_path.write_bytes(b"RAW")
+
+    downloader2._download_via_browser = fake_browser_download  # type: ignore[assignment]
+
+    spawn_entered = asyncio.Event()
+    spawn_release = asyncio.Event()
+    late_proc_killed = {"count": 0}
+
+    class LateProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+
+        def kill(self) -> None:
+            late_proc_killed["count"] += 1
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return -9
+
+        async def communicate(self):
+            return (b"", b"")
+
+    async def slow_create_subprocess(*args, **kwargs):
+        spawn_entered.set()
+        await spawn_release.wait()
+        return LateProc()
+
+    with patch("asyncio.create_subprocess_exec", side_effect=slow_create_subprocess):
+        dl_task2 = asyncio.create_task(downloader2.download_track(track, str(tmp_path)))
+        await spawn_entered.wait()
+        close_task2 = asyncio.create_task(downloader2.close(shutting_down=True))
+        await asyncio.sleep(0)
+        spawn_release.set()
+        await close_task2
+        with pytest.raises((RuntimeError, asyncio.CancelledError)):
+            await dl_task2
+
+    assert late_proc_killed["count"] == 1
+    assert len(downloader2._active_procs) == 0
+
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await downloader2.download_track(track, str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_idle_browser_cleanup_does_not_kill_active_ffmpeg_job(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_idle_timeout=0.02,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    track = _make_track()
+
+    ctx_closed = {"count": 0}
+    pw_stopped = {"count": 0}
+    proc_killed = {"count": 0}
+
+    class FakeDownload:
+        async def save_as(self, path: str) -> None:
+            Path(path).write_bytes(b"RAW_AUDIO")
+
+    class FakeExpectDownload:
+        def __init__(self) -> None:
+            self.value = asyncio.Future()
+            self.value.set_result(FakeDownload())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakePage:
+        async def goto(self, *args, **kwargs) -> None:
+            return None
+
+        async def wait_for_selector(self, *args, **kwargs) -> None:
+            return None
+
+        async def fill(self, *args, **kwargs) -> None:
+            return None
+
+        def expect_download(self, *args, **kwargs):
+            return FakeExpectDownload()
+
+        async def click(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def is_closed(self) -> bool:
+            return False
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def new_page(self):
+            return FakePage()
+
+        async def close(self) -> None:
+            ctx_closed["count"] += 1
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = AsyncMock(
+                return_value=FakeContext()
+            )
+
+        async def stop(self) -> None:
+            pw_stopped["count"] += 1
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        proc = AsyncMock()
+        proc.returncode = 0
+
+        def _kill():
+            proc_killed["count"] += 1
+
+        proc.kill = _kill
+        proc.wait = AsyncMock(return_value=0)
+        if args[0] == downloader._ffprobe_binary:
+            proc.communicate = AsyncMock(return_value=(b"384.0\n", b""))
+        else:
+            dest = args[-1]
+
+            async def _slow_remux():
+                # Stay in FFmpeg long enough for 0.02s idle timer to fire
+                await asyncio.sleep(0.08)
+                if dest.endswith(".m4a"):
+                    Path(dest).write_bytes(b"FINAL_M4A")
+                return (b"", b"")
+
+            proc.communicate = _slow_remux
+        return proc
+
+    with (
+        patch(
+            "playwright.async_api.async_playwright",
+            return_value=FakeAsyncPlaywrightCM(),
+        ),
+        patch(
+            "asyncio.create_subprocess_exec",
+            side_effect=fake_create_subprocess_exec,
+        ),
+    ):
+        res = await downloader.download_track(track, str(tmp_path))
+
+    assert Path(res.file_path).read_bytes() == b"FINAL_M4A"
+    assert proc_killed["count"] == 0
+    assert ctx_closed["count"] == 1
+    assert pw_stopped["count"] == 1
+    assert downloader._context is None
+    assert downloader._playwright is None
+
+
+@pytest.mark.asyncio
+async def test_warm_page_reuse_skips_goto_after_clean_success_and_falls_back_on_error(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        base_url="https://am-dl.pages.dev",
+        playwright_idle_timeout=10.0,
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+
+    goto_calls = {"count": 0}
+    new_page_calls = {"count": 0}
+
+    class FakeDownload:
+        async def save_as(self, path: str) -> None:
+            Path(path).write_bytes(b"RAW")
+
+    class FakeExpectDownload:
+        def __init__(self) -> None:
+            self.value = asyncio.Future()
+            self.value.set_result(FakeDownload())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class WarmPage:
+        def __init__(self) -> None:
+            self.url = "https://am-dl.pages.dev/"
+            self._closed = False
+
+        async def goto(self, *args, **kwargs) -> None:
+            goto_calls["count"] += 1
+
+        async def wait_for_selector(self, *args, **kwargs) -> None:
+            return None
+
+        async def fill(self, *args, **kwargs) -> None:
+            return None
+
+        def expect_download(self, *args, **kwargs):
+            return FakeExpectDownload()
+
+        async def click(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            self._closed = True
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    class WarmContext:
+        def __init__(self) -> None:
+            self.browser = MagicMock(is_connected=MagicMock(return_value=True))
+            self.pages: list[WarmPage] = []
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def new_page(self):
+            new_page_calls["count"] += 1
+            p = WarmPage()
+            self.pages.append(p)
+            return p
+
+        async def close(self) -> None:
+            return None
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+            self.chromium.launch_persistent_context = AsyncMock(
+                return_value=WarmContext()
+            )
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    out1 = tmp_path / "1.m4a"
+    out2 = tmp_path / "2.m4a"
+    out3 = tmp_path / "3.m4a"
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        await downloader._download_via_browser("https://music.apple.com/us/song/1", out1)
+        await downloader._download_via_browser("https://music.apple.com/us/song/2", out2)
+        assert goto_calls["count"] == 1
+        assert new_page_calls["count"] == 1
+
+        # Simulate closed warm page -> must fall back cleanly to fresh page + goto
+        assert downloader._page is not None
+        downloader._page._closed = True
+        await downloader._download_via_browser("https://music.apple.com/us/song/3", out3)
+        assert goto_calls["count"] == 2
+        assert new_page_calls["count"] == 2
+
     await downloader.close()

@@ -439,6 +439,34 @@ class HybridTrackRepository(ITrackRepository):
                 track = track.with_embedding(EmbeddingVector(values=vector))
         return track
 
+    async def get_metadata_by_id(self, track_id: str) -> Track | None:
+        """Return SQLite track metadata only without vector loads or revision sync."""
+        row = await self._sqlite.fetchone(
+            "SELECT * FROM tracks WHERE id = ?",
+            (track_id,),
+        )
+        return row_to_track(row) if row is not None else None
+
+    async def set_local_path(self, track_id: str, local_path: str) -> None:
+        """Persist ``local_path`` via SQLite-only update without touching LanceDB."""
+        cleaned_id = track_id.strip()
+        if not cleaned_id:
+            raise ValueError("track_id must be a non-empty string")
+        cleaned_path = local_path.strip()
+        if not cleaned_path:
+            raise ValueError("local_path must be a non-empty string")
+        await self._sqlite.execute(
+            """
+            UPDATE tracks
+            SET local_path = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (cleaned_path, cleaned_id),
+        )
+        # SQLite trigger trg_tracks_rev_upd advances cache_revisions('catalog');
+        # only invalidate local taste cache without triggering vectors.refresh().
+        self._invalidate_taste_cache()
+
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
         row = await self._sqlite.fetchone(
             """
