@@ -110,11 +110,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - Add `ITrackRepository.get_embedded_local_paths(self, paths: Collection[str]) -> frozenset[str]`, default `frozenset()`; `HybridTrackRepository` implements it as chunked `WHERE local_path IN (...) AND is_embedded = 1`, chunk size 400.
 - `upsert_many`: use `_LOCAL_UPSERT_SQL` iff `track.source == "local"` and the existing row is iTunes-owned; else `_UPSERT_SQL`. New rows still insert every value.
 - `ImportLocalLibrary`: process a scanned track only if `track.id not in embedded_ids and track.local_path not in embedded_paths`.
-- [ ] RED: tests per spec 5.3 (column-by-column preservation, local-only insert, second import zero embeds, `reindex=True` re-embeds). Run both test files; the new tests fail.
-- [ ] GREEN: implement the split exactly as spec 5.3.1; `_UPSERT_SQL` text is unchanged for non-local rows.
-- [ ] Verify: both test files, then `uv run pytest -q`.
-- [ ] Docs sync: `CODEBASE_CONTEXT.md`, `docs/features/database-and-performance.md`, and `docs/features/dj-workflow-and-frontend.md` if local import behavior is described there.
-- [ ] Commit: `fix: stop local import overwriting iTunes metadata and re-embedding matched files`.
+- [x] RED: tests per spec 5.3 (column-by-column preservation, local-only insert, second import zero embeds, `reindex=True` re-embeds). Run both test files; the new tests fail.
+- [x] GREEN: implement the split exactly as spec 5.3.1; `_UPSERT_SQL` text is unchanged for non-local rows.
+- [x] Verify: both test files, then `uv run pytest -q`.
+- [x] Docs sync: `CODEBASE_CONTEXT.md`, `docs/features/database-and-performance.md`, and `docs/features/dj-workflow-and-frontend.md` if local import behavior is described there.
+- [x] Commit: `fix: stop local import overwriting iTunes metadata and re-embedding matched files`.
 
 ### Task 3: Bounded wait for interactive writes (finding 3, D1)
 
@@ -243,3 +243,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - **RED (`pytest tests/data/test_track_repository.py -k "artist" -q`):** `4 failed, 12 passed` (`delete_by_artist("%")` deleted 3 tracks including `Solomun` and `Ame`; `list_by_artist("A_B")` matched `AxB` and `A B`; `list_by_artist(r"\%")` matched `\`; `delete_by_artists(["%", "X_Y"])` deleted 5 tracks).
 - **GREEN:** Added `HybridTrackRepository._artist_match` (`substr(normalized_key, 1, len + 1) = norm + "|"`) and replaced all three `LIKE` queries (`delete_by_artist`, `delete_by_artists`, `list_by_artist`).
 - **Verify:** `pytest tests/data/test_track_repository.py -k "artist" -q`: `16 passed`; `ruff check --select F401,F821 src tests`: `All checks passed!`; `pytest tests/data tests/presentation/test_api_routes.py -q`: `458 passed, 5 warnings in 78.94s`.
+
+### Task 2: Field-level ownership and stable re-embed skip (finding 2, D2)
+- **RED:** `test_local_upsert_over_itunes_track_preserves_itunes_metadata` failed (`itunes_track_id` overwritten with `None`); `test_import_local_library_skips_matched_file_embedded_at_same_path` failed (`result.embedded == 1` instead of `0`).
+- **GREEN:** Kept `_UPSERT_SQL` intact for non-local rows; added `_LOCAL_UPSERT_SQL`, `_find_existing(connection, row) -> (id, owned_by_itunes)`, `ITrackRepository.get_embedded_local_paths` + chunked SQLite implementation (chunk 400), consistent `genre`/`bpm`/`camelot_key` preservation across `_commit_vectors_atomically`, and path-based skip in `ImportLocalLibrary.execute`.
+- **Verify:** `pytest tests/data/test_track_repository.py tests/domain/test_import_local_library.py tests/domain/test_domain_purity.py -q`: `124 passed in 10.20s`; `ruff check --select F401,F821 src tests`: `All checks passed!`; full `pytest -q`: `1110 passed, 5 warnings in 86.77s`.

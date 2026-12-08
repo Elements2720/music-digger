@@ -2884,3 +2884,160 @@ async def test_delete_by_artists_applies_exact_rule(
     assert [t.id for t in await repository.list_by_artist("X Y")] == ["space"]
     assert [t.id for t in await repository.list_by_artist("XzY")] == ["mid"]
     assert [t.id for t in await repository.list_by_artist("Keep Me")] == ["keep"]
+
+
+async def test_local_upsert_over_itunes_track_preserves_itunes_metadata(
+    repository: HybridTrackRepository,
+) -> None:
+    itunes_full = Track(
+        id="itunes:101",
+        title="Fade Into You",
+        artist="Solomun",
+        album="Original Album",
+        genre="Melodic Techno",
+        duration_seconds=240.0,
+        release_year=2023,
+        preview_url="https://audio.itunes/101.m4a",
+        artwork_url="https://img.itunes/101.jpg",
+        store_url="https://music.apple.com/101",
+        bpm=BPM(122.0),
+        key=CamelotKey("8A"),
+        source="itunes",
+        external_id="101",
+        isrc="DE1234567890",
+        embedding=_embedding(0.1),
+    )
+    itunes_sparse = Track(
+        id="itunes:102",
+        title="Sparse Song",
+        artist="Solomun",
+        album=None,
+        genre=None,
+        duration_seconds=210.0,
+        release_year=None,
+        preview_url="https://audio.itunes/102.m4a",
+        artwork_url="https://img.itunes/102.jpg",
+        store_url="https://music.apple.com/102",
+        source="itunes",
+        external_id="102",
+        isrc="DE9999999999",
+    )
+    await repository.upsert_many([itunes_full, itunes_sparse])
+
+    local_match_full = Track(
+        id="local:abc1",
+        title="Fade Into You",
+        artist="Solomun",
+        album="ID3 Tag Album",
+        genre="Minimal",
+        duration_seconds=245.0,
+        release_year=2024,
+        preview_url=None,
+        artwork_url=None,
+        store_url=None,
+        bpm=BPM(123.0),
+        key=CamelotKey("9A"),
+        source="local",
+        external_id=None,
+        isrc=None,
+        local_path="/music/fade.mp3",
+        embedding=_embedding(0.2),
+    )
+    local_match_sparse = Track(
+        id="local:abc2",
+        title="Sparse Song",
+        artist="Solomun",
+        album="ID3 Sparse Album",
+        genre="Deep House",
+        duration_seconds=215.0,
+        release_year=2022,
+        bpm=BPM(120.0),
+        key=CamelotKey("7A"),
+        source="local",
+        local_path="/music/sparse.mp3",
+        embedding=_embedding(0.3),
+    )
+    written = await repository.upsert_many([local_match_full, local_match_sparse])
+    assert written == 2
+
+    saved_full = await repository.get_by_id("itunes:101")
+    assert saved_full is not None
+    raw_full = await repository._sqlite.fetchone(
+        "SELECT itunes_track_id FROM tracks WHERE id = ?", ("itunes:101",)
+    )
+    assert raw_full is not None and raw_full["itunes_track_id"] == "101"
+    assert saved_full.source == "itunes"
+    assert saved_full.external_id == "101"
+    assert saved_full.preview_url == "https://audio.itunes/101.m4a"
+    assert saved_full.artwork_url == "https://img.itunes/101.jpg"
+    assert saved_full.store_url == "https://music.apple.com/101"
+    assert saved_full.isrc == "DE1234567890"
+    assert saved_full.album == "Original Album"
+    assert saved_full.genre == "Melodic Techno"
+    assert saved_full.release_year == 2023
+    assert saved_full.local_path == "/music/fade.mp3"
+    assert saved_full.duration_seconds == 245.0
+    assert saved_full.bpm == BPM(123.0)
+    assert saved_full.key == CamelotKey("9A")
+    assert saved_full.embedding is not None
+
+    saved_sparse = await repository.get_by_id("itunes:102")
+    assert saved_sparse is not None
+    raw_sparse = await repository._sqlite.fetchone(
+        "SELECT itunes_track_id FROM tracks WHERE id = ?", ("itunes:102",)
+    )
+    assert raw_sparse is not None and raw_sparse["itunes_track_id"] == "102"
+    assert saved_sparse.source == "itunes"
+    assert saved_sparse.album == "ID3 Sparse Album"
+    assert saved_sparse.genre == "Deep House"
+    assert saved_sparse.release_year == 2022
+    assert saved_sparse.local_path == "/music/sparse.mp3"
+
+    many_paths = ["/music/fade.mp3", "/music/missing.mp3"] + [
+        f"/music/pad_{i}.mp3" for i in range(450)
+    ]
+    embedded_paths = await repository.get_embedded_local_paths(many_paths)
+    assert embedded_paths == frozenset({"/music/fade.mp3"})
+
+
+async def test_local_upsert_on_local_only_track_stores_local_tags(
+    repository: HybridTrackRepository,
+) -> None:
+    local_only = Track(
+        id="local:only1",
+        title="Original Local",
+        artist="Unknown Artist",
+        album="Tape 1",
+        genre="House",
+        duration_seconds=300.0,
+        release_year=2020,
+        source="local",
+        local_path="/music/only1.flac",
+        embedding=_embedding(0.4),
+    )
+    await repository.upsert_many([local_only])
+
+    updated_local = Track(
+        id="local:only1",
+        title="Original Local",
+        artist="Unknown Artist",
+        album="Tape 2 Updated",
+        genre="Techno",
+        duration_seconds=301.0,
+        release_year=2021,
+        source="local",
+        local_path="/music/only1.flac",
+        embedding=_embedding(0.4),
+    )
+    await repository.upsert_many([updated_local])
+
+    loaded = await repository.get_by_id("local:only1")
+    assert loaded is not None
+    assert loaded.source == "local"
+    raw_only = await repository._sqlite.fetchone(
+        "SELECT itunes_track_id FROM tracks WHERE id = ?", ("local:only1",)
+    )
+    assert raw_only is not None and raw_only["itunes_track_id"] is None
+    assert loaded.album == "Tape 2 Updated"
+    assert loaded.genre == "Techno"
+    assert loaded.release_year == 2021

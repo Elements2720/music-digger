@@ -22,7 +22,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - Pulls preview URLs and catalog metadata into SQLite. `dig fetch-artist <name> --index-now` immediately invokes `IndexCatalog` for that artist.
 - **Local Library Import (`ImportLocalLibrary`, `dig import-local`)**:
   - Source: [import_local_library.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/import_local_library.py), [local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)
-  - Scans local folders (`recursive=True`, `min_duration=60.0` .. `max_duration=900.0`), decodes core audio windows (`TimeRange`), extracts BPM/key in `ProcessPoolExecutor` (`cpu_workers=4` default in `ImportLocalLibrary`), embeds with CLAP, optionally parses/seeds artists, and schedules LanceDB index maintenance.
+  - Scans local folders (`recursive=True`, `min_duration=60.0` .. `max_duration=900.0`), decodes core audio windows (`TimeRange`), extracts BPM/key in `ProcessPoolExecutor` (`cpu_workers=4` default in `ImportLocalLibrary`), skips tracks already embedded by ID or `local_path` (`get_embedded_ids` + `get_embedded_local_paths`) when `reindex=False`, preserves existing iTunes metadata on conflict (`_LOCAL_UPSERT_SQL`), embeds with CLAP, optionally parses/seeds artists, and schedules LanceDB index maintenance.
 
 ### Curation, Blacklist & Taste Profile
 - **Catalog Management (`ManageCatalog`, `/api/catalog/*`, [Library.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Library.tsx))**:

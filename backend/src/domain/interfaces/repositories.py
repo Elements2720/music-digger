@@ -11,7 +11,7 @@ from __future__ import annotations
 import base64
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Literal
@@ -138,6 +138,10 @@ class ITrackRepository(ABC):
         """Return the subset of ``track_ids`` that have stored embeddings."""
         tracks = await self.get_many(track_ids)
         return frozenset(t.id for t in tracks if t.embedding is not None)
+
+    async def get_embedded_local_paths(self, paths: Collection[str]) -> frozenset[str]:
+        """Return the subset of ``paths`` that already belong to embedded tracks."""
+        return frozenset()
 
     @abstractmethod
     async def list_unembedded(

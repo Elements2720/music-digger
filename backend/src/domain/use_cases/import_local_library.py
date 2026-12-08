@@ -126,8 +126,14 @@ class ImportLocalLibrary:
                 embedded_ids = await self._track_repository.get_embedded_ids(
                     [track.id for track in scanned_tracks]
                 )
+                embedded_paths = await self._track_repository.get_embedded_local_paths(
+                    [track.local_path for track in scanned_tracks if track.local_path]
+                )
                 tracks_to_process = [
-                    track for track in scanned_tracks if track.id not in embedded_ids
+                    track
+                    for track in scanned_tracks
+                    if track.id not in embedded_ids
+                    and (track.local_path is None or track.local_path not in embedded_paths)
                 ]
             else:
                 tracks_to_process = list(scanned_tracks)

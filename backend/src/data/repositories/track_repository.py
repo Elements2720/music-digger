@@ -9,7 +9,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -70,6 +70,26 @@ ON CONFLICT(id) DO UPDATE SET
     isrc = excluded.isrc,
     local_path = COALESCE(excluded.local_path, tracks.local_path),
     updated_at = CURRENT_TIMESTAMP
+"""
+
+_LOCAL_UPSERT_SQL = """
+INSERT INTO tracks (
+    id, itunes_track_id, title, artist, normalized_key, album, genre,
+    duration_sec, release_year, preview_url, artwork_url, store_url, bpm,
+    camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    local_path   = COALESCE(excluded.local_path, tracks.local_path),
+    duration_sec = COALESCE(excluded.duration_sec, tracks.duration_sec),
+    album        = COALESCE(tracks.album, excluded.album),
+    genre        = COALESCE(tracks.genre, excluded.genre),
+    release_year = COALESCE(tracks.release_year, excluded.release_year),
+    bpm          = COALESCE(excluded.bpm, NULLIF(tracks.bpm, '')),
+    camelot_key  = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
+    is_embedded  = MAX(tracks.is_embedded, excluded.is_embedded),
+    is_heard     = MAX(tracks.is_heard, excluded.is_heard),
+    updated_at   = CURRENT_TIMESTAMP
 """
 
 
@@ -364,7 +384,11 @@ class HybridTrackRepository(ITrackRepository):
         async with self._sqlite.transaction() as connection:
             for track in tracks:
                 row = track_to_row(track)
-                existing_id = await self._find_existing_id(connection, row)
+                existing = await self._find_existing(connection, row)
+                existing_id = existing[0] if existing is not None else None
+                owned_by_itunes = existing[1] if existing is not None else False
+                use_local_sql = track.source == "local" and owned_by_itunes
+                upsert_sql = _LOCAL_UPSERT_SQL if use_local_sql else _UPSERT_SQL
                 canon_id = existing_id if existing_id is not None else str(row["id"])
                 if existing_id is not None and existing_id != row["id"]:
                     row["id"] = existing_id
@@ -375,11 +399,13 @@ class HybridTrackRepository(ITrackRepository):
                 committed_ids.add(canon_id)
 
                 if resolved_track.embedding is None:
-                    await connection.execute(_UPSERT_SQL, self._upsert_parameters(row))
+                    await connection.execute(upsert_sql, self._upsert_parameters(row))
                     continue
 
+                final_row = dict(row)
                 if canon_id in vector_entries_by_id:
-                    prior_meta = vector_entries_by_id[canon_id][2]
+                    prior_entry = vector_entries_by_id[canon_id]
+                    prior_meta = prior_entry[2]
                     was_embedded = prior_meta is not None
                     staged_row = dict(row)
                     staged_row["is_embedded"] = 1 if was_embedded else 0
@@ -387,6 +413,9 @@ class HybridTrackRepository(ITrackRepository):
                         staged_row["bpm"] = prior_meta["bpm"]
                         staged_row["camelot_key"] = prior_meta["camelot_key"]
                         staged_row["genre"] = prior_meta["genre"]
+                    if use_local_sql and prior_entry[1].get("genre") is not None:
+                        final_row["genre"] = prior_entry[1]["genre"]
+                        resolved_track = replace(resolved_track, genre=final_row["genre"])
                 else:
                     async with connection.execute(
                         "SELECT is_embedded, bpm, camelot_key, genre FROM tracks WHERE id = ?",
@@ -411,10 +440,24 @@ class HybridTrackRepository(ITrackRepository):
                         staged_row["bpm"] = existing_row["bpm"]
                         staged_row["camelot_key"] = existing_row["camelot_key"]
                         staged_row["genre"] = existing_row["genre"]
+                    if use_local_sql and existing_row is not None:
+                        if existing_row["genre"] is not None:
+                            final_row["genre"] = existing_row["genre"]
+                            resolved_track = replace(
+                                resolved_track, genre=existing_row["genre"]
+                            )
+                        if final_row["bpm"] is None and existing_row["bpm"] not in (None, ""):
+                            final_row["bpm"] = existing_row["bpm"]
+                        if (
+                            final_row["camelot_key"] is None
+                            and isinstance(existing_row["camelot_key"], str)
+                            and existing_row["camelot_key"].strip()
+                        ):
+                            final_row["camelot_key"] = existing_row["camelot_key"]
                 await connection.execute(
-                    _UPSERT_SQL, self._upsert_parameters(staged_row)
+                    upsert_sql, self._upsert_parameters(staged_row)
                 )
-                vector_entries_by_id[canon_id] = (resolved_track, row, prior_meta)
+                vector_entries_by_id[canon_id] = (resolved_track, final_row, prior_meta)
 
         vector_entries = list(vector_entries_by_id.values())
         if vector_entries:
@@ -741,6 +784,25 @@ class HybridTrackRepository(ITrackRepository):
                 tuple(chunk),
             )
             embedded.update(str(row["id"]) for row in rows)
+        return frozenset(embedded)
+
+    async def get_embedded_local_paths(self, paths: Collection[str]) -> frozenset[str]:
+        if not paths:
+            return frozenset()
+        unique_paths = list(dict.fromkeys(p for p in paths if p))
+        if not unique_paths:
+            return frozenset()
+        embedded: set[str] = set()
+        for start in range(0, len(unique_paths), 400):
+            chunk = unique_paths[start : start + 400]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT local_path FROM tracks WHERE local_path IN ({placeholders}) AND is_embedded = 1",
+                tuple(chunk),
+            )
+            embedded.update(
+                str(row["local_path"]) for row in rows if row["local_path"] is not None
+            )
         return frozenset(embedded)
 
     @staticmethod
@@ -2505,20 +2567,26 @@ class HybridTrackRepository(ITrackRepository):
         return analytics
 
     @staticmethod
-    async def _find_existing_id(connection: Any, row: dict[str, Any]) -> str | None:
+    async def _find_existing(
+        connection: Any, row: dict[str, Any]
+    ) -> tuple[str, bool] | None:
         itunes_id = row["itunes_track_id"]
         if itunes_id is not None:
             query = (
-                "SELECT id FROM tracks "
+                "SELECT id, itunes_track_id FROM tracks "
                 "WHERE normalized_key = ? OR itunes_track_id = ? LIMIT 1"
             )
             parameters = (row["normalized_key"], itunes_id)
         else:
-            query = "SELECT id FROM tracks WHERE normalized_key = ? LIMIT 1"
+            query = (
+                "SELECT id, itunes_track_id FROM tracks WHERE normalized_key = ? LIMIT 1"
+            )
             parameters = (row["normalized_key"],)
         async with connection.execute(query, parameters) as cursor:
             existing = await cursor.fetchone()
-        return str(existing["id"]) if existing is not None else None
+        if existing is None:
+            return None
+        return str(existing["id"]), existing["itunes_track_id"] is not None
 
     @staticmethod
     def _upsert_parameters(row: dict[str, Any]) -> tuple[Any, ...]:

@@ -69,7 +69,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 
 ### Repositories & Mappers (`repositories/`, `mappers/`)
 - **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)):
-  - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`).
+  - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`, and uses `_LOCAL_UPSERT_SQL` when `track.source == "local"` conflicts with an iTunes-owned row (`itunes_track_id IS NOT NULL`) so iTunes metadata and identity stay intact while filling NULL tags; exposes `get_embedded_local_paths` so `ImportLocalLibrary` skips re-embedding already-embedded paths).
   - Matches artist queries/deletions (`delete_by_artist`, `delete_by_artists`, `list_by_artist`) via `_artist_match` (`artist = ? COLLATE NOCASE OR substr(normalized_key, 1, len + 1) = normalized + "|"`), avoiding SQL `LIKE` wildcard matching (`%`, `_`).
   - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`), whole-artist `HAVING` / family-aware genre filters (`list_artists_summary`), and 5-min TTL caches guarded by `_cache_epoch` + SQLite `cache_revisions` (`'catalog'`, `'blacklist'`).
   - `set_heard` / `mark_heard` share `_write_heard_flag`, which adopts the catalog revision its own `UPDATE` produced so heard toggles do not discard the caches (details in `docs/features/database-and-performance.md` §3).

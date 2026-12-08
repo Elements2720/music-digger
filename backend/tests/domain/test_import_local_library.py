@@ -401,3 +401,53 @@ async def test_import_local_library_triggers_vector_maintenance_when_embedded() 
     res_skip = await uc_skip.execute("/music", seed_artists=False, reindex=False)
     assert res_skip.embedded == 0
     assert repo_skip.index_calls == []
+
+
+@pytest.mark.asyncio
+async def test_import_local_library_skips_matched_file_embedded_at_same_path() -> None:
+    class PathTrackingRepo(FakeTrackRepo):
+        def __init__(self, embedded_paths: frozenset[str]) -> None:
+            super().__init__()
+            self._embedded_paths = embedded_paths
+
+        async def get_embedded_local_paths(
+            self, paths: Sequence[str]
+        ) -> frozenset[str]:
+            return frozenset(p for p in paths if p in self._embedded_paths)
+
+    class CountingEmbedder(FakeEmbedder):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            self.calls += 1
+            return super().embed_batch(audios)
+
+    matched_track = Track(
+        id="local:sha_mismatch",
+        title="Fade Into You",
+        artist="Solomun",
+        duration_seconds=240.0,
+        source="local",
+        local_path="/music/fade.mp3",
+    )
+    repo = PathTrackingRepo(embedded_paths=frozenset({"/music/fade.mp3"}))
+    embedder = CountingEmbedder()
+    use_case = ImportLocalLibrary(
+        scanner=FakeScanner([matched_track]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=embedder,
+        track_repository=repo,
+        seed_repository=FakeSeedRepo(),
+    )
+
+    result = await use_case.execute("/music", seed_artists=False, reindex=False)
+    assert result.scanned == 1
+    assert result.embedded == 0
+    assert embedder.calls == 0
+
+    reindexed = await use_case.execute("/music", seed_artists=False, reindex=True)
+    assert reindexed.scanned == 1
+    assert reindexed.embedded == 1
+    assert embedder.calls == 1
