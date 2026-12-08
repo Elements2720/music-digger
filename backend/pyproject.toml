@@ -30,6 +30,7 @@ dig = "presentation.cli.commands:main"
 dev = [
     "pytest>=8.0,<9",
     "pytest-asyncio>=1.5.0",
+    "ruff==0.17.6",
 ]
 
 [build-system]

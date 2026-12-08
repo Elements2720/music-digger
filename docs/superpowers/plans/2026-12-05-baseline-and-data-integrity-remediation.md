@@ -58,9 +58,9 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 ### T0.1 Add ruff
 
 **Files:** Modify `backend/pyproject.toml` (`[dependency-groups] dev`) and `backend/uv.lock` through `uv lock`.
-- [ ] Add `ruff==0.17.6`; keep the existing `[tool.ruff]` configuration.
-- [ ] Verify: `uv run ruff --version` prints `ruff 0.17.6`; `uv run ruff check --select F401,F821 --statistics src tests` records the actual F401/F821 counts and reconciles them with T0.5 before T0.2.
-- [ ] Commit: `build: add pinned ruff dev dependency`.
+- [x] Add `ruff==0.17.6`; keep the existing `[tool.ruff]` configuration.
+- [x] Verify: `uv run ruff --version` prints `ruff 0.17.6`; `uv run ruff check --select F401,F821 --statistics src tests` records the actual F401/F821 counts and reconciles them with T0.5 before T0.2.
+- [x] Commit: `build: add pinned ruff dev dependency`.
 
 ### T0.2 Clear F401 and F821
 
@@ -216,3 +216,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 ### T0.0 Isolate GPU-only tests
 - `pytest tests/data/test_colab_pilot.py -q` (`cuda: True`): `15 passed in 15.09s` (both decorated tests run and pass on local CUDA; zero assertion edits).
+
+### T0.1 Add pinned ruff
+- Added `ruff==0.17.6` to `backend/pyproject.toml` `[dependency-groups] dev` and updated `backend/uv.lock`.
+- `ruff --version`: `ruff 0.17.6`.
+- `ruff check --select F401,F821 --statistics src tests`: `31 F401`, `21 F821` (total `52`, matches T0.5).
