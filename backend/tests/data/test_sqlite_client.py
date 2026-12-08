@@ -170,3 +170,117 @@ async def test_memory_fallback_and_lifecycle_error_handling(
             await failing_client.close()
     finally:
         await failing_client.close()
+
+
+async def test_executemany_rolls_back_on_failure_before_subsequent_write(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    client = SQLiteClient(tmp_path / "rollback.db")
+    await client.connect()
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            await client.executemany(
+                "INSERT INTO tracks (id, title, artist, normalized_key) VALUES (?, ?, ?, ?)",
+                [
+                    ("ok_1", "Song 1", "Artist", "artist|song 1"),
+                    ("ok_1", "Duplicate PK", "Artist", "artist|dup"),
+                ],
+            )
+
+        # Unrelated later write must not commit the earlier failed executemany row.
+        await client.execute(
+            "INSERT INTO tracks (id, title, artist, normalized_key) "
+            "VALUES ('unrelated', 'Song U', 'Artist', 'artist|song u')"
+        )
+        rows = await client.fetchall("SELECT id FROM tracks ORDER BY id")
+        assert [str(r["id"]) for r in rows] == ["unrelated"]
+    finally:
+        await client.close()
+
+
+async def test_executemany_cancellation_rolls_back_and_keeps_client_usable(
+    tmp_path: Path,
+) -> None:
+    client = SQLiteClient(tmp_path / "cancel_rollback.db")
+    await client.connect()
+    try:
+        real_conn = client.connection
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        class _CancellableConnProxy:
+            def __getattr__(self, name: str):
+                return getattr(real_conn, name)
+
+            async def executemany(self, sql: str, params):
+                await real_conn.executemany(sql, [params[0]])
+                started.set()
+                await gate.wait()
+
+        client._connection = _CancellableConnProxy()  # type: ignore[assignment]
+        task = asyncio.create_task(
+            client.executemany(
+                "INSERT INTO tracks (id, title, artist, normalized_key) VALUES (?, ?, ?, ?)",
+                [
+                    ("partial_1", "Partial", "Artist", "artist|partial"),
+                    ("partial_2", "Partial 2", "Artist", "artist|partial 2"),
+                ],
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        client._connection = real_conn
+        await client.execute(
+            "INSERT INTO tracks (id, title, artist, normalized_key) "
+            "VALUES ('after_cancel', 'Clean', 'Artist', 'artist|clean')"
+        )
+        rows = await client.fetchall("SELECT id FROM tracks ORDER BY id")
+        assert [str(r["id"]) for r in rows] == ["after_cancel"]
+    finally:
+        await client.close()
+
+
+async def test_execute_and_executemany_preserve_original_error_when_rollback_fails(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    client = SQLiteClient(tmp_path / "rollback_fails.db")
+    await client.connect()
+    try:
+        real_conn = client.connection
+        rollback_calls = 0
+
+        class _BrokenRollbackProxy:
+            def __getattr__(self, name: str):
+                return getattr(real_conn, name)
+
+            async def rollback(self) -> None:
+                nonlocal rollback_calls
+                rollback_calls += 1
+                raise RuntimeError("rollback boom")
+
+        client._connection = _BrokenRollbackProxy()  # type: ignore[assignment]
+
+        with pytest.raises(sqlite3.IntegrityError):
+            await client.execute(
+                "INSERT INTO tracks (id, title, artist, normalized_key) VALUES ('bad_1', NULL, 'Art', 'art|bad')"
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            await client.executemany(
+                "INSERT INTO tracks (id, title, artist, normalized_key) VALUES (?, ?, ?, ?)",
+                [
+                    ("ok_1", "Song 1", "Art", "art|song 1"),
+                    ("ok_1", "Duplicate PK", "Art", "art|dup"),
+                ],
+            )
+        assert rollback_calls == 2
+    finally:
+        client._connection = real_conn
+        await client.close()

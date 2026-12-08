@@ -8,7 +8,8 @@ without ever loading the catalog into memory.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+import contextlib
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -670,18 +671,44 @@ class SQLiteClient:
         finally:
             pool.put_nowait(reader)
 
+    async def _execute_committed(
+        self,
+        operation: Callable[[aiosqlite.Connection], Awaitable[aiosqlite.Cursor]],
+    ) -> aiosqlite.Cursor:
+        """Run a write operation and commit atomically, rolling back on any failure."""
+        if self._read_only:
+            raise RuntimeError("SQLiteClient is opened in read-only mode")
+        async with self._lock:
+            connection = self.connection
+            try:
+                cursor = await operation(connection)
+                await connection.commit()
+                return cursor
+            except BaseException:
+                rollback_task = asyncio.ensure_future(connection.rollback())
+                try:
+                    while not rollback_task.done():
+                        try:
+                            await asyncio.shield(rollback_task)
+                        except asyncio.CancelledError:
+                            pass
+                except Exception:
+                    pass
+                finally:
+                    if rollback_task.done() and not rollback_task.cancelled():
+                        # Retrieve secondary rollback exception so Python doesn't log unretrieved task errors.
+                        with contextlib.suppress(Exception):
+                            rollback_task.exception()
+                raise
+
     async def execute(
         self,
         sql: str,
         parameters: Sequence[Any] = (),
     ) -> aiosqlite.Cursor:
         """Execute one statement and commit."""
-        if self._read_only:
-            raise RuntimeError("SQLiteClient is opened in read-only mode")
-        async with self._lock:
-            cursor = await self.connection.execute(sql, tuple(parameters))
-            await self.connection.commit()
-            return cursor
+        params = tuple(parameters)
+        return await self._execute_committed(lambda conn: conn.execute(sql, params))
 
     async def executemany(
         self,
@@ -689,12 +716,9 @@ class SQLiteClient:
         parameters: Sequence[Sequence[Any]],
     ) -> aiosqlite.Cursor:
         """Execute one statement for many parameter rows and commit."""
-        if self._read_only:
-            raise RuntimeError("SQLiteClient is opened in read-only mode")
-        async with self._lock:
-            cursor = await self.connection.executemany(sql, parameters)
-            await self.connection.commit()
-            return cursor
+        return await self._execute_committed(
+            lambda conn: conn.executemany(sql, parameters)
+        )
 
     async def fetchone(
         self,

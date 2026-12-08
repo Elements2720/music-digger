@@ -160,11 +160,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 **Files:** Modify `backend/src/data/datasources/local/sqlite_client.py` (`execute`, `executemany`). Test `tests/data/test_sqlite_client.py`.
 **Interface:** inside `async with self._lock:`, wrap statement + commit with `try/except BaseException`. On failure, roll back and re-raise the original. If `rollback()` itself raises an `Exception`, suppress that secondary error so it cannot mask the original. No active-transaction counter.
-- [ ] RED: a failing `executemany` leaves zero rows from that call; a task cancelled mid-`executemany` leaves no partial rows and the same client still answers a query; add a rollback-failure test proving the original exception is preserved.
-- [ ] GREEN: implement.
-- [ ] Verify: `uv run pytest tests/data/test_sqlite_client.py -q`, then the **full** `uv run pytest -q` before starting Task 7.
-- [ ] Docs sync: `docs/features/database-and-performance.md`.
-- [ ] Commit: `fix: roll back on failure or cancellation in SQLiteClient.execute and executemany`.
+- [x] RED: a failing `executemany` leaves zero rows from that call; a task cancelled mid-`executemany` leaves no partial rows and the same client still answers a query; add a rollback-failure test proving the original exception is preserved.
+- [x] GREEN: implement.
+- [x] Verify: `uv run pytest tests/data/test_sqlite_client.py -q`, then the **full** `uv run pytest -q` before starting Task 7.
+- [x] Docs sync: `docs/features/database-and-performance.md`.
+- [x] Commit: `fix: roll back on failure or cancellation in SQLiteClient.execute and executemany`.
 
 ### Task 7: Transaction seam and atomic planned-set save (finding 6, D7)
 
@@ -263,3 +263,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - **RED:** Added tests across `test_track_repository.py`, `test_manage_catalog.py`, and `test_api_routes.py`; observed failures on `count_indexable_pending() == 5 != 2` and missing `purged_tracks` on `POST /api/catalog/blacklist`.
 - **GREEN:** Added chunked (400-key) `"<key>|"` artist prefix & track blacklist exclusion to `HybridTrackRepository` candidate queries (`_build_index_candidates_sql`, `list_index_candidates_page`, `list_unembedded`, `count_indexable_pending`), added `ITrackRepository.delete_unembedded_by_artist` protecting embedded/local/heard/planned-set rows + bumping catalog revision, wired `ManageCatalog.add_blacklist_artist` to skip purge for liked artists and return `BlacklistEntry.purged_tracks`, and exposed `purged_tracks` on `POST /api/catalog/blacklist`.
 - **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; targeted `pytest tests/data/test_track_repository.py tests/domain/test_manage_catalog.py tests/presentation/test_api_routes.py tests/domain/test_domain_purity.py -q`: `213 passed in 12.78s`; full `pytest -q`: `1129 passed, 5 warnings in 87.64s`. Also synced missed Task 4 + Task 5 updates in `CODEBASE_CONTEXT.md` and `docs/features/streaming-index-pipeline.md`.
+
+### Task 6: `execute`/`executemany` rollback (finding 7)
+- **RED (`pytest tests/data/test_sqlite_client.py -q`):** `3 failed, 4 passed` (`executemany` constraint failure committed `ok_1` on the next write; mid-`executemany` `CancelledError` leaked `partial_1`; rollback was never invoked).
+- **GREEN:** Added shared `SQLiteClient._execute_committed` wrapping `execute` and `executemany` inside `self._lock` with `try/except BaseException` shielded `rollback()` (suppressing secondary rollback `Exception`s so original errors are preserved) and no active-transaction counter.
+- **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; `pytest tests/data/test_sqlite_client.py -q`: `7 passed in 1.28s`; full `pytest -q`: `1132 passed, 5 warnings in 99.12s`. Synced `docs/features/database-and-performance.md`.
