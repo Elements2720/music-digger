@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
 from .._validation import (
@@ -270,6 +270,7 @@ class BlacklistEntry:
     track_title: str | None = None
     reason: str | None = None
     created_at: str | None = None
+    purged_tracks: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         if self.id is not None:
@@ -293,6 +294,10 @@ class BlacklistEntry:
         object.__setattr__(
             self, "created_at", optional_str(self.created_at, "created_at")
         )
+        purged = require_int(self.purged_tracks, "purged_tracks")
+        if purged < 0:
+            raise ValueError("purged_tracks must be >= 0")
+        object.__setattr__(self, "purged_tracks", purged)
 
 
 @dataclass(frozen=True, slots=True)

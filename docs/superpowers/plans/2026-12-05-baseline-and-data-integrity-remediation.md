@@ -150,11 +150,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - Per blocked artist key `k`: `substr(normalized_key, 1, ?) != ?` with `(len(k) + 1, k + "|")`; per blocked track key: `normalized_key != ?`. Chunk 400 keys per group, AND groups.
 - `ITrackRepository.delete_unembedded_by_artist(self, artist_name: str) -> int` (default 0): D3 match plus `is_embedded = 0 AND local_path IS NULL AND is_heard = 0 AND id NOT IN (SELECT track_id FROM planned_set_tracks)`.
 - `add_blacklist_artist`: after insert, skip purge if the artist is liked; else purge, bump catalog revision, invalidate caches, return count. API response gains `purged_tracks: int`.
-- [ ] RED: tests: blocked `Sol` excludes `Sol|x` but not `Solomun|x`; pending tracks absent from candidates/count; 1,200 blocked artists do not hit the parameter limit; purge preserves embedded, heard, liked and planned-set rows; a limited run advances past a blocked head; response includes `purged_tracks`. Run the three test files; new tests fail.
-- [ ] GREEN: implement.
-- [ ] Verify: `uv run pytest -q`.
-- [ ] Docs sync: `CODEBASE_CONTEXT.md` (including "un-blacklist requires re-fetch") and `docs/features/streaming-index-pipeline.md`.
-- [ ] Commit: `feat: exclude and purge blacklisted artists' pending tracks`.
+- [x] RED: tests: blocked `Sol` excludes `Sol|x` but not `Solomun|x`; pending tracks absent from candidates/count; 1,200 blocked artists do not hit the parameter limit; purge preserves embedded, heard, liked and planned-set rows; a limited run advances past a blocked head; response includes `purged_tracks`. Run the three test files; new tests fail.
+- [x] GREEN: implement.
+- [x] Verify: `uv run pytest -q`.
+- [x] Docs sync: `CODEBASE_CONTEXT.md` (including "un-blacklist requires re-fetch") and `docs/features/streaming-index-pipeline.md`.
+- [x] Commit: `feat: exclude and purge blacklisted artists' pending tracks`.
 
 ### Task 6: `execute`/`executemany` rollback (finding 7) — lands alone
 
@@ -258,3 +258,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - **RED:** Added tests to `test_index_catalog.py`, `test_fetch_catalog_metadata.py`, `test_ffmpeg_decoder.py`, and `test_job_manager.py`; failed on missing `domain.errors` / `PreviewTransientError` / `IndexRunAbortedError` (`test_ffmpeg_decoder.py` ImportError, `test_fetch_catalog_metadata.py` ModuleNotFoundError, `test_index_catalog.py` ModuleNotFoundError).
 - **GREEN:** Created stdlib `domain/errors.py` (re-exported by `data/errors.py`), raised `PreviewTransientError` on exhausted transient preview downloads in `FFmpegAudioDecoder._download`, implemented subclass-first `IndexCatalog._classify`, single-track retry + 2-track same-signature abort + immediate batch abort (`IndexRunAbortedError`) without poisoning `index_failures`, and stopped `FetchCatalogMetadata` cleanly on `ProviderRateLimitError` with `rate_limited=True` (surfaced in `JobManager` and `dig` CLI). Note: updated the 3 pre-Task-4 `test_index_catalog.py` tests (`310-393`) whose old mocks/assertions encoded pre-Task-4 behavior after planning hand-back approval.
 - **Verify:** `pytest tests/domain/test_index_catalog.py tests/domain/test_fetch_catalog_metadata.py tests/data/test_ffmpeg_decoder.py tests/presentation/test_job_manager.py tests/domain/test_domain_purity.py -q`: `125 passed in 4.63s`; `ruff check --select F401,F821 src tests`: `All checks passed!`; full `pytest -q`: `1125 passed, 5 warnings in 87.27s`.
+
+### Task 5: Blacklist excludes and purges (finding 5, D5)
+- **RED:** Added tests across `test_track_repository.py`, `test_manage_catalog.py`, and `test_api_routes.py`; observed failures on `count_indexable_pending() == 5 != 2` and missing `purged_tracks` on `POST /api/catalog/blacklist`.
+- **GREEN:** Added chunked (400-key) `"<key>|"` artist prefix & track blacklist exclusion to `HybridTrackRepository` candidate queries (`_build_index_candidates_sql`, `list_index_candidates_page`, `list_unembedded`, `count_indexable_pending`), added `ITrackRepository.delete_unembedded_by_artist` protecting embedded/local/heard/planned-set rows + bumping catalog revision, wired `ManageCatalog.add_blacklist_artist` to skip purge for liked artists and return `BlacklistEntry.purged_tracks`, and exposed `purged_tracks` on `POST /api/catalog/blacklist`.
+- **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; targeted `pytest tests/data/test_track_repository.py tests/domain/test_manage_catalog.py tests/presentation/test_api_routes.py tests/domain/test_domain_purity.py -q`: `213 passed in 12.78s`; full `pytest -q`: `1129 passed, 5 warnings in 87.64s`. Also synced missed Task 4 + Task 5 updates in `CODEBASE_CONTEXT.md` and `docs/features/streaming-index-pipeline.md`.

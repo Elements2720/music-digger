@@ -37,6 +37,9 @@ Single ThreadPoolExecutor(1) GPU/persist stage
 
 - Uses `list_index_candidates_page` keyset pagination on `(created_at, id)` with `limit + 1` lookahead — avoids SQL `OFFSET` scans and never loads the full pending catalog into RAM.
 - Supports `retry_failed` (re-queues previously failed candidates) and `reindex` (re-embeds already embedded tracks).
+- **Blacklist exclusion & pending purge**:
+  - `count_indexable_pending`, `list_unembedded`, and `list_index_candidates_page` exclude blocked artists (`substr(normalized_key, 1, len + 1) != normalized + "|"` — so blocking `Sol` excludes `Sol|x` without hiding `Solomun|x`) and blocked track keys, chunked into groups of 400 parameters to stay well within SQLite's variable limit.
+  - `ManageCatalog.add_blacklist_artist` calls `ITrackRepository.delete_unembedded_by_artist` after inserting the blacklist entry (unless `ILikedArtistRepository.is_liked` is true), purging only unembedded, non-local, non-heard, non-planned-set rows for that exact artist and surfacing `purged_tracks` on `POST /api/catalog/blacklist`. Removing a blacklist entry does **not** restore purged pending rows; the artist must be re-fetched to re-queue them.
 - **Infrastructure vs. Track Failures (`_classify` & outage abort)**:
   - Known infrastructure errors (`FFmpegNotFoundError`, `PreviewTransientError` from `FFmpegAudioDecoder._download` retry exhaustion — checked *before* `PreviewDownloadError` — plus any error in embed/persist stages) abort the run via `IndexRunAbortedError(reason)` without incrementing `index_failures` (`JobManager` sets `status="error"`, `stage="aborted"`; CLI `dig index` exits non-zero).
   - Known track errors (`PreviewDownloadError` e.g. 404/empty/too-large, `AudioDecodeError`, `ValueError` in CPU extraction) increment only that track's failure counter.

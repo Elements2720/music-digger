@@ -1040,7 +1040,9 @@ async def add_blacklist(
             entry = await container.manage_catalog.add_blacklist_artist(
                 payload.name, reason=payload.reason
             )
-    return blacklist_entry_payload(entry)
+    result = blacklist_entry_payload(entry)
+    result["purged_tracks"] = int(getattr(entry, "purged_tracks", 0))
+    return result
 
 
 @router.delete("/catalog/blacklist/{entry_id}")

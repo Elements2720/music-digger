@@ -2035,3 +2035,25 @@ async def test_interactive_write_route_waits_for_catalog_write_lock_until_deadli
         await sqlite.close()
 
 
+async def test_add_blacklist_artist_response_includes_purged_tracks() -> None:
+    from api_fakes import make_container
+
+    c = make_container()
+
+    async def _fake_purge(artist_name: str) -> int:
+        return 4 if artist_name == "Spam DJ" else 0
+
+    c.track_repository.delete_unembedded_by_artist = _fake_purge  # type: ignore[method-assign]
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as local_client:
+        res = await local_client.post(
+            "/api/catalog/blacklist",
+            json={"kind": "artist", "name": "Spam DJ", "reason": "noise"},
+        )
+        assert res.status_code == 200
+        assert res.json()["purged_tracks"] == 4
+
+

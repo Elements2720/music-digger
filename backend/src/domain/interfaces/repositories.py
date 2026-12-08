@@ -143,6 +143,10 @@ class ITrackRepository(ABC):
         """Return the subset of ``paths`` that already belong to embedded tracks."""
         return frozenset()
 
+    async def delete_unembedded_by_artist(self, artist_name: str) -> int:
+        """Delete unembedded, non-local, unheard, non-planned-set tracks for an artist."""
+        return 0
+
     @abstractmethod
     async def list_unembedded(
         self,

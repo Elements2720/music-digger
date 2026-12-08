@@ -9,7 +9,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -756,18 +756,23 @@ class HybridTrackRepository(ITrackRepository):
         return int(row["total"]) if row is not None else 0
 
     async def count_indexable_pending(self, *, max_failures: int = 3) -> int:
+        blocked_artists, blocked_tracks = await self._blocked_keys()
+        bl_clauses, bl_params = self._blacklist_exclusion_sql(
+            blocked_artists, blocked_tracks
+        )
+        clauses = [
+            "is_embedded = 0",
+            "index_failures < ?",
+            "preview_url IS NOT NULL",
+            "TRIM(preview_url) != ''",
+            "source != 'local'",
+            "(local_path IS NULL OR TRIM(local_path) = '')",
+            *bl_clauses,
+        ]
+        params: list[Any] = [max_failures, *bl_params]
         row = await self._sqlite.fetchone(
-            """
-            SELECT COUNT(*) AS total
-            FROM tracks
-            WHERE is_embedded = 0
-              AND index_failures < ?
-              AND preview_url IS NOT NULL
-              AND TRIM(preview_url) != ''
-              AND source != 'local'
-              AND (local_path IS NULL OR TRIM(local_path) = '')
-            """,
-            (max_failures,),
+            f"SELECT COUNT(*) AS total FROM tracks WHERE {' AND '.join(clauses)}",
+            tuple(params),
         )
         return int(row["total"]) if row is not None else 0
 
@@ -828,6 +833,40 @@ class HybridTrackRepository(ITrackRepository):
             raise ValueError("Invalid keyset index cursor")
         return (decoded[0], decoded[1])
 
+    async def _blocked_keys(self) -> tuple[frozenset[str], frozenset[str]]:
+        if self._blacklist is None:
+            return (frozenset(), frozenset())
+        blocked_artists = await self._blacklist.get_blocked_artist_keys()
+        blocked_tracks = await self._blacklist.get_blocked_track_keys()
+        return blocked_artists, blocked_tracks
+
+    @staticmethod
+    def _blacklist_exclusion_sql(
+        blocked_artists: Iterable[str],
+        blocked_tracks: Iterable[str],
+        *,
+        chunk_size: int = 400,
+    ) -> tuple[list[str], list[Any]]:
+        """Build chunked SQL exclusion predicates that stay well below SQLite variable limits."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        artist_keys = sorted({k for k in blocked_artists if k})
+        for i in range(0, len(artist_keys), chunk_size):
+            chunk = artist_keys[i : i + chunk_size]
+            artist_ors = []
+            for key in chunk:
+                artist_ors.append("substr(normalized_key, 1, ?) = ?")
+                params.extend((len(key) + 1, f"{key}|"))
+            clauses.append(f"NOT ({' OR '.join(artist_ors)})")
+
+        track_keys = sorted({k for k in blocked_tracks if k})
+        for i in range(0, len(track_keys), chunk_size):
+            chunk = track_keys[i : i + chunk_size]
+            placeholders = ", ".join("?" for _ in chunk)
+            clauses.append(f"normalized_key NOT IN ({placeholders})")
+            params.extend(chunk)
+        return clauses, params
+
     @staticmethod
     def _build_index_candidates_sql(
         *,
@@ -836,6 +875,8 @@ class HybridTrackRepository(ITrackRepository):
         max_failures: int,
         fetch_limit: int,
         cursor_values: tuple[str, str] | None = None,
+        blocked_artists: Iterable[str] = (),
+        blocked_tracks: Iterable[str] = (),
     ) -> tuple[str, tuple[Any, ...]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -844,6 +885,11 @@ class HybridTrackRepository(ITrackRepository):
         clauses.append("preview_url IS NOT NULL")
         clauses.append("index_failures < ?")
         params.append(max_failures)
+        bl_clauses, bl_params = HybridTrackRepository._blacklist_exclusion_sql(
+            blocked_artists, blocked_tracks
+        )
+        clauses.extend(bl_clauses)
+        params.extend(bl_params)
         if has_cursor:
             cur_created_at, cur_id = cursor_values or ("", "")
             clauses.append("(created_at, id) > (?, ?)")
@@ -885,12 +931,15 @@ class HybridTrackRepository(ITrackRepository):
         cursor_values = (
             self._decode_index_cursor(cursor) if cursor is not None else None
         )
+        blocked_artists, blocked_tracks = await self._blocked_keys()
         sql, params = self._build_index_candidates_sql(
             has_cursor=cursor_values is not None,
             reindex=reindex,
             max_failures=max_failures,
             fetch_limit=limit + 1,
             cursor_values=cursor_values,
+            blocked_artists=blocked_artists,
+            blocked_tracks=blocked_tracks,
         )
         rows = await self._sqlite.fetchall(sql, params)
         if len(rows) <= limit:
@@ -911,16 +960,24 @@ class HybridTrackRepository(ITrackRepository):
     ) -> Sequence[Track]:
         if limit <= 0:
             return ()
+        blocked_artists, blocked_tracks = await self._blocked_keys()
+        bl_clauses, bl_params = self._blacklist_exclusion_sql(
+            blocked_artists, blocked_tracks
+        )
+        clauses = [
+            "is_embedded = 0",
+            "preview_url IS NOT NULL",
+            "index_failures < ?",
+            *bl_clauses,
+        ]
         rows = await self._sqlite.fetchall(
-            """
+            f"""
             SELECT * FROM tracks
-            WHERE is_embedded = 0
-              AND preview_url IS NOT NULL
-              AND index_failures < ?
+            WHERE {' AND '.join(clauses)}
             ORDER BY created_at, id
             LIMIT ?
             """,
-            (max_failures, limit),
+            (max_failures, *bl_params, limit),
         )
         return tuple(row_to_track(row) for row in rows)
 
@@ -1267,6 +1324,24 @@ class HybridTrackRepository(ITrackRepository):
         track_ids = tuple(str(row["id"]) for row in rows)
         count = await self.delete_by_ids(track_ids)
         return (count, track_ids)
+
+    async def delete_unembedded_by_artist(self, artist_name: str) -> int:
+        """Delete unembedded, non-local, unheard, non-planned-set tracks for an artist."""
+        clause, params = self._artist_match(artist_name)
+        sql = (
+            f"DELETE FROM tracks WHERE {clause} "
+            "AND is_embedded = 0 "
+            "AND (local_path IS NULL OR TRIM(local_path) = '') "
+            "AND is_heard = 0 "
+            "AND id NOT IN (SELECT track_id FROM planned_set_tracks)"
+        )
+        async with self._sqlite.transaction() as connection:
+            cursor = await connection.execute(sql, params)
+            deleted = int(cursor.rowcount or 0)
+        if deleted > 0:
+            self._invalidate_taste_cache()
+            await self._bump_catalog_revision()
+        return deleted
 
     async def delete_by_artists(
         self, artist_names: Sequence[str]

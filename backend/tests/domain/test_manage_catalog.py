@@ -1226,3 +1226,32 @@ async def test_retry_cleanup_run_rejects_previewed_and_resumes_failed() -> None:
     assert resumed.resumed is True
     assert resumed.tracks_deleted == 1
     assert await repo.get_by_id("t1") is None
+
+
+@pytest.mark.asyncio
+async def test_add_blacklist_artist_purges_unembedded_unless_artist_is_liked() -> None:
+    class TrackingPurgeRepo(FakeTrackRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.purged_artists: list[str] = []
+
+        async def delete_unembedded_by_artist(self, artist_name: str) -> int:
+            self.purged_artists.append(artist_name)
+            return 3
+
+    repo = TrackingPurgeRepo()
+    liked_repo = FakeLikedArtistRepository(liked_names=("Beloved DJ",))
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        liked_artist_repository=liked_repo,
+    )
+
+    blocked = await manage.add_blacklist_artist("Spam DJ", reason="noise")
+    assert blocked.purged_tracks == 3
+    assert repo.purged_artists == ["Spam DJ"]
+
+    liked_blocked = await manage.add_blacklist_artist("Beloved DJ", reason="test")
+    assert liked_blocked.purged_tracks == 0
+    assert repo.purged_artists == ["Spam DJ"]

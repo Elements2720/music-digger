@@ -3041,3 +3041,132 @@ async def test_local_upsert_on_local_only_track_stores_local_tags(
     assert loaded.album == "Tape 2 Updated"
     assert loaded.genre == "Techno"
     assert loaded.release_year == 2021
+
+
+async def test_blacklist_excludes_pending_candidates_and_handles_1200_artists(
+    tmp_path,
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from domain.entities.track import BlacklistEntry
+
+    sqlite = SQLiteClient(tmp_path / "bl_candidates.db")
+    vectors = LanceDBClient(tmp_path / "bl_lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        await repo.upsert_many(
+            [
+                _track("sol_1", title="Head One", artist="Sol"),
+                _track("sol_2", title="Head Two", artist="Sol"),
+                _track("blk_trk", title="Bad Song", artist="CleanArtist"),
+                _track("solomun_1", title="Keep One", artist="Solomun"),
+                _track("clean_1", title="Keep Two", artist="CleanArtist"),
+            ]
+        )
+
+        await bl.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key="sol",
+                display_name="Sol",
+                artist_name="Sol",
+            )
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET created_at = '2025-01-01 00:00:01' WHERE id IN ('sol_1', 'sol_2')"
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET created_at = '2025-01-01 00:00:02' WHERE id IN ('blk_trk', 'solomun_1', 'clean_1')"
+        )
+        await bl.add(
+            BlacklistEntry(
+                id=None,
+                kind="track",
+                normalized_key="cleanartist|bad song",
+                display_name="CleanArtist - Bad Song",
+                artist_name="CleanArtist",
+                track_title="Bad Song",
+            )
+        )
+
+        assert await repo.count_indexable_pending() == 2
+        unembedded = await repo.list_unembedded(limit=10)
+        assert [t.id for t in unembedded] == ["clean_1", "solomun_1"]
+        page, next_cursor = await repo.list_index_candidates_page(limit=2)
+        assert [t.id for t in page] == ["clean_1", "solomun_1"]
+        assert next_cursor is None
+
+        # Insert 1,200 blocked artists to verify chunking stays below SQLite parameter limits
+        for i in range(1200):
+            await bl.add(
+                BlacklistEntry(
+                    id=None,
+                    kind="artist",
+                    normalized_key=f"spammer {i:04d}",
+                    display_name=f"Spammer {i:04d}",
+                    artist_name=f"Spammer {i:04d}",
+                )
+            )
+
+        assert await repo.count_indexable_pending() == 2
+        unembedded_1200 = await repo.list_unembedded(limit=10)
+        assert [t.id for t in unembedded_1200] == ["clean_1", "solomun_1"]
+        page_1200, _ = await repo.list_index_candidates_page(limit=2)
+        assert [t.id for t in page_1200] == ["clean_1", "solomun_1"]
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+async def test_delete_unembedded_by_artist_protects_embedded_heard_local_and_planned_set(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("sol_pending", title="Pending", artist="Sol"),
+            _track(
+                "sol_embedded",
+                title="Embedded",
+                artist="Sol",
+                embedding=_embedding(0.2),
+            ),
+            _track(
+                "sol_local",
+                title="Local",
+                artist="Sol",
+                local_path="/music/sol_local.mp3",
+            ),
+            _track("sol_heard", title="Heard", artist="Sol"),
+            _track("sol_planned", title="Planned", artist="Sol"),
+            _track("solomun_pending", title="Other Artist", artist="Solomun"),
+        ]
+    )
+    await repository.set_heard("sol_heard", True)
+    await repository._sqlite.execute(
+        "INSERT INTO planned_sets (id, name) VALUES (1, 'My Set')"
+    )
+    await repository._sqlite.execute(
+        "INSERT INTO planned_set_tracks (set_id, position, track_id) VALUES (1, 0, 'sol_planned')"
+    )
+
+    rev_before_row = await repository._sqlite.fetchone(
+        "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+    )
+    rev_before = int(rev_before_row["revision"]) if rev_before_row is not None else 0
+    purged = await repository.delete_unembedded_by_artist("Sol")
+
+    assert purged == 1
+    assert await repository.get_by_id("sol_pending") is None
+    assert await repository.get_by_id("sol_embedded") is not None
+    assert await repository.get_by_id("sol_local") is not None
+    assert await repository.get_by_id("sol_heard") is not None
+    assert await repository.get_by_id("sol_planned") is not None
+    assert await repository.get_by_id("solomun_pending") is not None
+    rev_after_row = await repository._sqlite.fetchone(
+        "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+    )
+    assert rev_after_row is not None
+    assert int(rev_after_row["revision"]) > rev_before

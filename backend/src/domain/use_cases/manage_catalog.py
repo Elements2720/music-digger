@@ -11,7 +11,7 @@ import contextlib
 import hashlib
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from .._validation import (
@@ -1281,7 +1281,18 @@ class ManageCatalog:
             artist_name=clean_artist,
             reason=reason,
         )
-        return await self._blacklist_repository.add(entry)
+        saved = await self._blacklist_repository.add(entry)
+        purged = 0
+        is_liked = (
+            await self._liked_artist_repository.is_liked(clean_artist)
+            if self._liked_artist_repository is not None
+            else False
+        )
+        if not is_liked:
+            purged = await self._track_repository.delete_unembedded_by_artist(
+                clean_artist
+            )
+        return replace(saved, purged_tracks=purged)
 
     async def add_blacklist_track(
         self,
