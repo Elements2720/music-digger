@@ -92,5 +92,6 @@ To eliminate monolithic first-paint hangs when navigating to `/` or `/library`:
 
 - `Container` instantiates `IndexCatalog` before `FetchArtistTracks` so `dig fetch-artist ... --index-now` and API artist fetches receive a live `IndexCatalog` use case rather than `None`.
 - `CrossProcessCatalogWriteLock` (`data/repositories/write_lock.py`) coordinates exclusive writes across processes via an OS file lock (`<storage_dir>/catalog.write.lock`, `msvcrt.locking`/`fcntl.flock`) with per-instance re-entrancy (`ContextVar`) and dirty `cleanup_runs` recovery checks.
+- **Exact artist key prefix matching (`_artist_match`)**: `HybridTrackRepository.delete_by_artist`, `delete_by_artists`, and `list_by_artist` match `(artist = ? COLLATE NOCASE OR substr(normalized_key, 1, len(norm) + 1) = norm || "|")` instead of SQL `LIKE`, preventing `%`, `_`, or `\` in artist names from matching unrelated artists.
 - `cache_revisions` (`'catalog'`, `'blacklist'`) + SQLite triggers invalidate warm RAM caches in `HybridTrackRepository` and `SQLiteBlacklistRepository` across processes whenever another process commits changes.
 - `SQLiteCleanupRunRepository` (`cleanup_runs`, `cleanup_run_tracks`) persists chunked exact-track previews and cursor-resumable deletion state (`deleting_vectors` -> `deleting_tracks` -> `updating_seeds` -> `completed`).

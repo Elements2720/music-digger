@@ -2780,3 +2780,107 @@ async def test_set_heard_on_missing_track_changes_nothing(
 
     assert await repository.get_cached_catalog_analytics() is analytics
     assert await repository.count_heard() == 0
+
+
+async def test_delete_by_artist_percent_matches_nothing_else(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("pct", title="One", artist="%"),
+            _track("sol", title="Two", artist="Solomun"),
+            _track("amo", title="Three", artist="Ame"),
+        ]
+    )
+
+    deleted_count, deleted_ids = await repository.delete_by_artist("%")
+
+    assert deleted_count == 1
+    assert deleted_ids == ("pct",)
+    assert await repository.list_by_artist("%") == ()
+    assert len(await repository.list_by_artist("Solomun")) == 1
+    assert len(await repository.list_by_artist("Ame")) == 1
+
+
+async def test_artist_underscore_is_literal(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("ab_lit", title="One", artist="A_B"),
+            _track("ab_spc", title="Two", artist="A B"),
+            _track("ab_x", title="Three", artist="AxB"),
+        ]
+    )
+
+    listed = await repository.list_by_artist("A_B")
+    assert [t.id for t in listed] == ["ab_lit"]
+
+    deleted_count, deleted_ids = await repository.delete_by_artist("A_B")
+    assert deleted_count == 1
+    assert deleted_ids == ("ab_lit",)
+    assert [t.id for t in await repository.list_by_artist("A B")] == ["ab_spc"]
+    assert [t.id for t in await repository.list_by_artist("AxB")] == ["ab_x"]
+
+
+async def test_artist_backslash_is_literal(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("bs_lit", title="One", artist="\\"),
+            _track("bs_pct", title="Two", artist=r"\%"),
+            _track("bs_other", title="Three", artist="Other"),
+        ]
+    )
+
+    assert [t.id for t in await repository.list_by_artist("\\")] == ["bs_lit"]
+    assert [t.id for t in await repository.list_by_artist(r"\%")] == ["bs_pct"]
+
+    deleted_count, deleted_ids = await repository.delete_by_artist(r"\%")
+    assert deleted_count == 1
+    assert deleted_ids == ("bs_pct",)
+    assert [t.id for t in await repository.list_by_artist("\\")] == ["bs_lit"]
+    assert [t.id for t in await repository.list_by_artist("Other")] == ["bs_other"]
+
+
+async def test_exact_artist_still_matches(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("t1", title="Track 1", artist="A B"),
+            _track("t2", title="Track 2", artist="A B"),
+            _track("t3", title="Track 3", artist="Other"),
+        ]
+    )
+
+    listed = await repository.list_by_artist("a b")
+    assert {t.id for t in listed} == {"t1", "t2"}
+
+    deleted_count, deleted_ids = await repository.delete_by_artist("A B")
+    assert deleted_count == 2
+    assert set(deleted_ids) == {"t1", "t2"}
+    assert [t.id for t in await repository.list_by_artist("Other")] == ["t3"]
+
+
+async def test_delete_by_artists_applies_exact_rule(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("pct", title="One", artist="%"),
+            _track("under", title="Two", artist="X_Y"),
+            _track("space", title="Three", artist="X Y"),
+            _track("mid", title="Four", artist="XzY"),
+            _track("keep", title="Five", artist="Keep Me"),
+        ]
+    )
+
+    deleted_count, deleted_ids = await repository.delete_by_artists(["%", "X_Y"])
+
+    assert deleted_count == 2
+    assert set(deleted_ids) == {"pct", "under"}
+    assert [t.id for t in await repository.list_by_artist("X Y")] == ["space"]
+    assert [t.id for t in await repository.list_by_artist("XzY")] == ["mid"]
+    assert [t.id for t in await repository.list_by_artist("Keep Me")] == ["keep"]

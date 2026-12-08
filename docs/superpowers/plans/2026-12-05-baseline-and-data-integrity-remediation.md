@@ -96,11 +96,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 **Files:** Modify `backend/src/data/repositories/track_repository.py` (`delete_by_artist` ~1157, `delete_by_artists` ~1171, `list_by_artist` ~1207). Test `backend/tests/data/test_track_repository.py`.
 **Interface (produces):** `HybridTrackRepository._artist_match(self, artist_name: str) -> tuple[str, tuple[object, ...]]`, exactly as spec 5.2. Consumes `normalize_text`.
-- [ ] RED: add `test_delete_by_artist_percent_matches_nothing_else`, `test_artist_underscore_is_literal`, `test_artist_backslash_is_literal`, `test_exact_artist_still_matches`, `test_delete_by_artists_applies_exact_rule`. Run `uv run pytest tests/data/test_track_repository.py -k "artist" -q`; the `%` and `_` tests fail on current code.
-- [ ] GREEN: add the helper and replace all three `LIKE` constructions.
-- [ ] Verify: new tests pass; `uv run pytest tests/data tests/presentation/test_api_routes.py -q`.
-- [ ] Docs sync: `CODEBASE_CONTEXT.md` and `docs/features/database-and-performance.md`.
-- [ ] Commit: `fix: match artists by exact key prefix, not SQL LIKE`.
+- [x] RED: add `test_delete_by_artist_percent_matches_nothing_else`, `test_artist_underscore_is_literal`, `test_artist_backslash_is_literal`, `test_exact_artist_still_matches`, `test_delete_by_artists_applies_exact_rule`. Run `uv run pytest tests/data/test_track_repository.py -k "artist" -q`; the `%` and `_` tests fail on current code.
+- [x] GREEN: add the helper and replace all three `LIKE` constructions.
+- [x] Verify: new tests pass; `uv run pytest tests/data tests/presentation/test_api_routes.py -q`.
+- [x] Docs sync: `CODEBASE_CONTEXT.md` and `docs/features/database-and-performance.md`.
+- [x] Commit: `fix: match artists by exact key prefix, not SQL LIKE`.
 
 ### Task 2: Field-level ownership and stable re-embed skip (finding 2, D2)
 
@@ -238,3 +238,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 ### T0.4 Repo hygiene
 - Verified `muisc-digger-artist-triage` clean and `feat/artist-triage-cleanup-fetch-guard` (`1df1d59`) merged into `master`; removed worktree `G:/AI/Projects/muisc-digger-artist-triage` and deleted branch `feat/artist-triage-cleanup-fetch-guard`.
 - Updated `docs/README.md` hygiene tracker to record `origin/ML-REFACTOR` / `origin/ui-editorial-crate` as archived and live-DB/GPU benchmark archiving as accepted debt.
+
+### Task 1: Exact artist matching (finding 1, D3)
+- **RED (`pytest tests/data/test_track_repository.py -k "artist" -q`):** `4 failed, 12 passed` (`delete_by_artist("%")` deleted 3 tracks including `Solomun` and `Ame`; `list_by_artist("A_B")` matched `AxB` and `A B`; `list_by_artist(r"\%")` matched `\`; `delete_by_artists(["%", "X_Y"])` deleted 5 tracks).
+- **GREEN:** Added `HybridTrackRepository._artist_match` (`substr(normalized_key, 1, len + 1) = norm + "|"`) and replaced all three `LIKE` queries (`delete_by_artist`, `delete_by_artists`, `list_by_artist`).
+- **Verify:** `pytest tests/data/test_track_repository.py -k "artist" -q`: `16 passed`; `ruff check --select F401,F821 src tests`: `All checks passed!`; `pytest tests/data tests/presentation/test_api_routes.py -q`: `458 passed, 5 warnings in 78.94s`.

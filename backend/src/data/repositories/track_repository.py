@@ -1182,13 +1182,23 @@ class HybridTrackRepository(ITrackRepository):
         await self._bump_catalog_revision()
         return total_deleted
 
+    @staticmethod
+    def _artist_match(artist_name: str) -> tuple[str, tuple[object, ...]]:
+        """Build an exact case-insensitive/key-prefix SQL predicate without LIKE wildcards."""
+        normalized = normalize_text(artist_name)
+        if not normalized:
+            return "(artist = ? COLLATE NOCASE)", (artist_name,)
+        return (
+            "(artist = ? COLLATE NOCASE OR substr(normalized_key, 1, ?) = ?)",
+            (artist_name, len(normalized) + 1, f"{normalized}|"),
+        )
+
     async def delete_by_artist(self, artist_name: str) -> tuple[int, tuple[str, ...]]:
         """Delete all tracks by artist name, returning (count_deleted, deleted_ids)."""
-        norm_artist = normalize_text(artist_name)
-        pattern = f"{norm_artist}|%"
+        clause, params = self._artist_match(artist_name)
         rows = await self._sqlite.fetchall(
-            "SELECT id FROM tracks WHERE artist = ? COLLATE NOCASE OR normalized_key LIKE ?",
-            (artist_name, pattern),
+            f"SELECT id FROM tracks WHERE {clause}",
+            params,
         )
         if not rows:
             return (0, ())
@@ -1207,12 +1217,11 @@ class HybridTrackRepository(ITrackRepository):
         for i in range(0, len(artist_names), chunk_size):
             chunk = artist_names[i : i + chunk_size]
             clauses: list[str] = []
-            params: list[str] = []
+            params: list[object] = []
             for name in chunk:
-                norm_artist = normalize_text(name)
-                pattern = f"{norm_artist}|%"
-                clauses.append("(artist = ? COLLATE NOCASE OR normalized_key LIKE ?)")
-                params.extend([name, pattern])
+                clause, clause_params = self._artist_match(name)
+                clauses.append(clause)
+                params.extend(clause_params)
             sql = f"SELECT id FROM tracks WHERE {' OR '.join(clauses)}"
             rows = await self._sqlite.fetchall(sql, tuple(params))
             for row in rows:
@@ -1238,16 +1247,15 @@ class HybridTrackRepository(ITrackRepository):
         """List tracks by artist name."""
         if limit <= 0:
             return ()
-        norm_artist = normalize_text(artist_name)
-        pattern = f"{norm_artist}|%"
+        clause, clause_params = self._artist_match(artist_name)
         rows = await self._sqlite.fetchall(
-            """
+            f"""
             SELECT * FROM tracks
-            WHERE artist = ? COLLATE NOCASE OR normalized_key LIKE ?
+            WHERE {clause}
             ORDER BY release_year DESC, title COLLATE NOCASE
             LIMIT ? OFFSET ?
             """,
-            (artist_name, pattern, limit, offset),
+            (*clause_params, limit, offset),
         )
         return tuple(row_to_track(row) for row in rows)
 
