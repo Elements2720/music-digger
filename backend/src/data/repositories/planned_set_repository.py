@@ -17,38 +17,43 @@ class SQLitePlannedSetRepository(IPlannedSetRepository):
         self._sqlite = sqlite
 
     async def save(self, planned_set: PlannedSet) -> PlannedSet:
-        """Save a new planned set or update an existing one, preserving track order."""
-        if planned_set.id is None:
-            cursor = await self._sqlite.execute(
-                "INSERT INTO planned_sets (name, created_at, updated_at) "
-                "VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                (planned_set.name.strip() or "Untitled Set",),
-            )
-            set_id = int(cursor.lastrowid)
-        else:
-            set_id = planned_set.id
-            await self._sqlite.execute(
-                "UPDATE planned_sets SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (planned_set.name.strip() or "Untitled Set", set_id),
-            )
-            await self._sqlite.execute(
-                "DELETE FROM planned_set_tracks WHERE set_id = ?", (set_id,)
-            )
+        """Save a new planned set or update an existing one atomically, preserving track order."""
+        normalized_name = planned_set.name.strip() or "Untitled Set"
+        async with self._sqlite.transaction() as conn:
+            if planned_set.id is None:
+                cursor = await conn.execute(
+                    "INSERT INTO planned_sets (name, created_at, updated_at) "
+                    "VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    (normalized_name,),
+                )
+                assert cursor.lastrowid is not None
+                set_id = int(cursor.lastrowid)
+            else:
+                set_id = planned_set.id
+                await conn.execute(
+                    "UPDATE planned_sets SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (normalized_name, set_id),
+                )
+                await conn.execute(
+                    "DELETE FROM planned_set_tracks WHERE set_id = ?", (set_id,)
+                )
 
-        # Insert tracks in order
-        if planned_set.track_ids:
-            track_rows = [
-                (set_id, pos, tid) for pos, tid in enumerate(planned_set.track_ids)
-            ]
-            await self._sqlite.executemany(
-                "INSERT INTO planned_set_tracks (set_id, position, track_id) VALUES (?, ?, ?)",
-                track_rows,
-            )
+            if planned_set.track_ids:
+                track_rows = [
+                    (set_id, pos, tid)
+                    for pos, tid in enumerate(planned_set.track_ids)
+                ]
+                await conn.executemany(
+                    "INSERT INTO planned_set_tracks (set_id, position, track_id) VALUES (?, ?, ?)",
+                    track_rows,
+                )
 
-        row = await self._sqlite.fetchone(
-            "SELECT id, name, created_at, updated_at FROM planned_sets WHERE id = ?",
-            (set_id,),
-        )
+            async with conn.execute(
+                "SELECT id, name, created_at, updated_at FROM planned_sets WHERE id = ?",
+                (set_id,),
+            ) as row_cursor:
+                row = await row_cursor.fetchone()
+
         if row is None:
             return PlannedSet(
                 id=set_id,

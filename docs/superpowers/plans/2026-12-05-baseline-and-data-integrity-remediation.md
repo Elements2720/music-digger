@@ -170,11 +170,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 **Files:** Modify `backend/src/data/repositories/planned_set_repository.py`. Test `tests/data/test_sqlite_planned_set_repository.py`.
 **Interface:** the save path uses `async with self._sqlite.transaction() as conn:` and only `conn.execute` / `conn.executemany` inside; read the persisted row on `conn` before leaving the block; new sets insert the set row in the same transaction. Never call `SQLiteClient.execute`, `executemany` or `fetchone` inside the body.
-- [ ] RED: failure injected after track delete leaves previous tracks and name intact; normal save still updates order; deadlock guard `await asyncio.wait_for(save(...), timeout=2)`; `upsert_many` remains covered by existing tests.
-- [ ] GREEN: implement.
-- [ ] Verify: `uv run pytest -q`.
-- [ ] Docs sync: `docs/features/database-and-performance.md` ("use the yielded connection" rule).
-- [ ] Commit: `fix: make planned-set save atomic with the transaction connection`.
+- [x] RED: failure injected after track delete leaves previous tracks and name intact; normal save still updates order; deadlock guard `await asyncio.wait_for(save(...), timeout=2)`; `upsert_many` remains covered by existing tests.
+- [x] GREEN: implement.
+- [x] Verify: `uv run pytest -q`.
+- [x] Docs sync: `docs/features/database-and-performance.md` ("use the yielded connection" rule).
+- [x] Commit: `fix: make planned-set save atomic with the transaction connection`.
 
 ### Task 8: Local API Host and Origin protection (finding 8, D6)
 
@@ -268,3 +268,8 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - **RED (`pytest tests/data/test_sqlite_client.py -q`):** `3 failed, 4 passed` (`executemany` constraint failure committed `ok_1` on the next write; mid-`executemany` `CancelledError` leaked `partial_1`; rollback was never invoked).
 - **GREEN:** Added shared `SQLiteClient._execute_committed` wrapping `execute` and `executemany` inside `self._lock` with `try/except BaseException` shielded `rollback()` (suppressing secondary rollback `Exception`s so original errors are preserved) and no active-transaction counter.
 - **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; `pytest tests/data/test_sqlite_client.py -q`: `7 passed in 1.28s`; full `pytest -q`: `1132 passed, 5 warnings in 99.12s`. Synced `docs/features/database-and-performance.md`.
+
+### Task 7: Transaction seam and atomic planned-set save (finding 6, D7)
+- **RED (`pytest tests/data/test_sqlite_planned_set_repository.py -q`):** `1 failed, 4 passed` (trigger-injected `ABORT` during `INSERT INTO planned_set_tracks` left `name == 'Partial New Name'` and empty tracks instead of rolling back).
+- **GREEN:** Wrapped `SQLitePlannedSetRepository.save` in `async with self._sqlite.transaction() as conn:`, issuing all `INSERT`/`UPDATE`/`DELETE`/`executemany`/`SELECT` statements strictly on the yielded `conn`.
+- **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; `pytest tests/data/test_sqlite_planned_set_repository.py tests/data/test_track_repository.py -q`: `87 passed in 8.90s`; full `pytest -q`: `1134 passed, 5 warnings in 99.86s`. Synced `docs/features/database-and-performance.md`.
