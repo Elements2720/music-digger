@@ -89,6 +89,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         http_client: httpx.AsyncClient | None = None,
         playwright_storage_dir: Path | str | None = None,
         playwright_idle_timeout: float = 120.0,
+        playwright_no_sandbox: bool = False,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
@@ -101,6 +102,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             else Path("storage/playwright_amdl").resolve()
         )
         self._playwright_idle_timeout = playwright_idle_timeout
+        self._playwright_no_sandbox = playwright_no_sandbox
 
         self._semaphore = asyncio.Semaphore(1)
         self._playwright: Playwright | None = None
@@ -112,6 +114,12 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         self._active_procs: set[asyncio.subprocess.Process] = set()
         self._startup_tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down: bool = False
+
+    def _chromium_args(self) -> list[str]:
+        args = ["--disable-dev-shm-usage"]
+        if self._playwright_no_sandbox:
+            args.append("--no-sandbox")
+        return args
 
     def _check_not_shutting_down(self) -> None:
         if self._shutting_down:
@@ -208,7 +216,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                         user_data_dir=str(self._playwright_storage_dir),
                         headless=True,
                         accept_downloads=True,
-                        args=["--disable-dev-shm-usage", "--no-sandbox"],
+                        args=self._chromium_args(),
                     )
                 )
             except Exception as exc:
@@ -231,7 +239,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                             user_data_dir=str(self._playwright_storage_dir),
                             headless=True,
                             accept_downloads=True,
-                            args=["--disable-dev-shm-usage", "--no-sandbox"],
+                            args=self._chromium_args(),
                         )
                     )
                 else:

@@ -9,11 +9,11 @@
 ## Phases & Checklists
 
 ### Phase B1 — Vite Dev Defaults & AMDL Chromium Sandbox (Findings #8-remainder, #21)
-- [ ] RED: add tests in `backend/tests/data/test_amdl_downloader.py` asserting `"--no-sandbox"` is excluded by default and included only when `PLAYWRIGHT_NO_SANDBOX=1`.
-- [ ] GREEN: update `frontend/vite.config.ts` (`host: process.env.VITE_HOST || "127.0.0.1"`, remove `allowedHosts: true`, `VITE_ALLOWED_HOSTS` opt-in, `/api` proxy `process.env.VITE_API_TARGET || "http://127.0.0.1:8000"`) and `amdl_http_downloader.py` / `container.py` (`playwright_no_sandbox`).
-- [ ] Verify: `npm --prefix frontend run build`, `npm --prefix frontend test`, `ruff check --select F401,F821 src tests`, `pytest tests/data/test_amdl_downloader.py -q`.
-- [ ] Docs sync: `.env.example`, `docs/features/dj-workflow-and-frontend.md`.
-- [ ] Commit: `fix(wave-b1): tighten Vite dev defaults, API proxy port, and Chromium sandbox`.
+- [x] RED: add tests in `backend/tests/data/test_amdl_downloader.py` asserting `"--no-sandbox"` is excluded by default and included only when `PLAYWRIGHT_NO_SANDBOX=1`.
+- [x] GREEN: update `frontend/vite.config.ts` (`host: process.env.VITE_HOST || "127.0.0.1"`, remove `allowedHosts: true`, `VITE_ALLOWED_HOSTS` opt-in, `/api` proxy `process.env.VITE_API_TARGET || "http://127.0.0.1:8000"`) and `amdl_http_downloader.py` / `container.py` (`playwright_no_sandbox`).
+- [x] Verify: `npm --prefix frontend run build`, `npm --prefix frontend test`, `ruff check --select F401,F821 src tests`, `pytest tests/data/test_amdl_downloader.py -q`.
+- [x] Docs sync: `.env.example`, `docs/features/dj-workflow-and-frontend.md`.
+- [x] Commit: `fix(wave-b1): tighten Vite dev defaults, API proxy port, and Chromium sandbox`.
 
 ### Phase B2 — Non-Blocking Local Scan, LanceDB Clear/Compaction, Bounded Heard Filter & Container Lifecycle (#9–#13)
 - [ ] RED: add tests in `test_local_library_scanner.py` (concurrent task progresses during slow probe), `test_lancedb_client.py` (clear_all drops unopened table & propagates errors; small table compacts fragments without 10k rows), `test_track_repository.py` (`reset_embeddings` preserves SQLite `is_embedded=1` on vector clear failure; >300 `heard_ids` omits inline `id NOT IN` while excluding heard results), and `test_container.py` (partial `start()` failure closes opened handles; `close()` isolates per-handle errors).
@@ -49,4 +49,7 @@
 ---
 
 ## Execution Log
-- *(Populated per phase as tests run.)*
+### Phase B1 (Findings #8-remainder, #21)
+- **RED:** `pytest tests/data/test_amdl_downloader.py -q` -> `1 failed, 15 passed` (`--no-sandbox` present in default launch args).
+- **GREEN:** Tightened `frontend/vite.config.ts` via Vite `loadEnv(mode, ".", "VITE_")` (`host: 127.0.0.1`, removed `allowedHosts: true`, `/api` -> `http://127.0.0.1:8000`, env-overridable via `VITE_HOST`/`VITE_ALLOWED_HOSTS`/`VITE_API_TARGET`), removed `--no-sandbox` by default in `AmdlHttpTrackDownloader._chromium_args()` with opt-in `PLAYWRIGHT_NO_SANDBOX`.
+- **Verify:** `ruff check --select F401,F821 src tests` (`All checks passed!`), `pytest tests/data/test_amdl_downloader.py tests/domain/test_domain_purity.py -q` (`56 passed in 1.28s`), `npm --prefix frontend run build` (`vite v6.4.6 built in 2.40s`), `npm --prefix frontend test` (`57 passed, 0 failed`).

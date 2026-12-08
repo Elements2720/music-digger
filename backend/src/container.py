@@ -105,6 +105,7 @@ class Settings:
     ytdlp_cookies_from_browser: str | None
     track_batch_size: int = 16
     catalog_write_lock_wait_seconds: float = 10.0
+    playwright_no_sandbox: bool = False
 
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> Settings:
@@ -242,6 +243,12 @@ class Settings:
             track_batch_size=track_batch_size,
             catalog_write_lock_wait_seconds=max(
                 0.0, _env_float("CATALOG_WRITE_LOCK_WAIT_SECONDS", 10.0, dotenv_map)
+            ),
+            playwright_no_sandbox=(
+                (_read_env("PLAYWRIGHT_NO_SANDBOX", dotenv_map, "") or "")
+                .strip()
+                .lower()
+                in {"1", "true", "yes", "on"}
             ),
         )
 
@@ -577,6 +584,7 @@ class Container:
             http_client=http_client,
             playwright_storage_dir=settings.playwright_storage_dir,
             playwright_idle_timeout=settings.playwright_idle_timeout_seconds,
+            playwright_no_sandbox=settings.playwright_no_sandbox,
         )
         download_tracks = DownloadTracks(
             track_repository=track_repository,

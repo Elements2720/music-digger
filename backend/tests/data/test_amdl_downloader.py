@@ -1026,3 +1026,66 @@ async def test_warm_page_reuse_skips_goto_after_clean_success_and_falls_back_on_
         assert new_page_calls["count"] == 2
 
     await downloader.close()
+
+
+@pytest.mark.asyncio
+async def test_chromium_launch_excludes_no_sandbox_by_default_and_honors_opt_in(
+    tmp_path: Path,
+) -> None:
+    recorded_args: list[list[str]] = []
+
+    class DummyContext:
+        browser = MagicMock(is_connected=MagicMock(return_value=True))
+
+        async def route(self, *args, **kwargs) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = MagicMock()
+
+            async def _launch(**kwargs):
+                recorded_args.append(list(kwargs.get("args", [])))
+                if len(recorded_args) == 1:
+                    raise RuntimeError("Target page, context or browser has been closed")
+                return DummyContext()
+
+            self.chromium.launch_persistent_context = _launch
+
+        async def stop(self) -> None:
+            return None
+
+    class FakeAsyncPlaywrightCM:
+        async def start(self):
+            return FakePlaywright()
+
+    default_dl = AmdlHttpTrackDownloader(playwright_storage_dir=tmp_path / "pw_default")
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        await default_dl._ensure_context()
+    await default_dl.close()
+
+    assert len(recorded_args) == 2
+    for call_args in recorded_args:
+        assert "--disable-dev-shm-usage" in call_args
+        assert "--no-sandbox" not in call_args
+
+    recorded_args.clear()
+    opt_in_dl = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_optin",
+        playwright_no_sandbox=True,
+    )
+    with patch(
+        "playwright.async_api.async_playwright",
+        return_value=FakeAsyncPlaywrightCM(),
+    ):
+        await opt_in_dl._ensure_context()
+    await opt_in_dl.close()
+
+    assert len(recorded_args) >= 1
+    assert "--no-sandbox" in recorded_args[0]
