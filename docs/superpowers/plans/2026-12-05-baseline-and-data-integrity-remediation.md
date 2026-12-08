@@ -50,10 +50,10 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 )
 ```
 
-- [ ] RED: n/a (test-infrastructure change). Record the current failure output of both tests on a no-driver machine, or record their passing output on the owner's GPU machine.
-- [ ] GREEN: add only the constant and two decorators; `git diff` shows no assertion changes.
-- [ ] Verify: `uv run pytest tests/data/test_colab_pilot.py -q`; on a no-CUDA machine exactly two tests show skipped with the reason and all others pass. On the owner's GPU machine both run and pass.
-- [ ] Commit: `test: skip two CUDA-only colab pilot tests when no CUDA device`.
+- [x] RED: n/a (test-infrastructure change). Record the current failure output of both tests on a no-driver machine, or record their passing output on the owner's GPU machine.
+- [x] GREEN: add only the constant and two decorators; `git diff` shows no assertion changes.
+- [x] Verify: `uv run pytest tests/data/test_colab_pilot.py -q`; on a no-CUDA machine exactly two tests show skipped with the reason and all others pass. On the owner's GPU machine both run and pass.
+- [x] Commit: `test: skip two CUDA-only colab pilot tests when no CUDA device`.
 
 ### T0.1 Add ruff
 
@@ -213,3 +213,6 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
   - `pytest tests/domain/test_domain_purity.py -q`: `39 passed in 0.32s`
   - Full `pytest`: `1102 passed, 5 warnings in 135.61s` (all colab GPU tests pass on local CUDA)
   - `uvx ruff@0.17.6 check --select F401,F821 --statistics src tests`: `31 F401 unused-import`, `21 F821 undefined-name`, `Found 52 errors.` (exit `1`)
+
+### T0.0 Isolate GPU-only tests
+- `pytest tests/data/test_colab_pilot.py -q` (`cuda: True`): `15 passed in 15.09s` (both decorated tests run and pass on local CUDA; zero assertion edits).

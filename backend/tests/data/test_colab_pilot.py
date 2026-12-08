@@ -28,6 +28,8 @@ import httpx
 import pytest
 import torch
 
+_HAS_CUDA = bool(torch.cuda.is_available())
+
 from container import Settings
 from data.colab_pilot.benchmark import (
     ManualTimings,
@@ -289,6 +291,10 @@ def test_worker_matches_local_ml_parity() -> None:
     assert cos >= 0.99999
 
 
+@pytest.mark.skipif(
+    not _HAS_CUDA,
+    reason="needs a real CUDA device: worker moves input tensors to cuda (worker.py:1027)",
+)
 async def test_export_worker_import_end_to_end_and_idempotency(tmp_path: Path) -> None:
     snapshot_dir = tmp_path / "snapshot"
     await _seed_synthetic_snapshot(snapshot_dir)
@@ -948,6 +954,10 @@ async def test_resumable_batches_retry_failed_transfer_and_offline_search_verifi
     assert not no_fail_out.exists()
 
 
+@pytest.mark.skipif(
+    not _HAS_CUDA,
+    reason="needs a real CUDA device: worker moves input tensors to cuda (worker.py:1027)",
+)
 async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_import(
     tmp_path: Path,
 ) -> None:
