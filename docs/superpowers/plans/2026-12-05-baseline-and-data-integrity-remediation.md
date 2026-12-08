@@ -196,10 +196,10 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 ## Final Verification
 
-- [ ] Spec section 9 gate on the branch; all exit 0; only the two documented CUDA tests may be skipped on a no-GPU machine; test count does not decrease versus T0.5.
-- [ ] Focused before/after reproduction for findings 1 and 2 recorded in the Execution Log.
-- [ ] Independent branch review recorded under `docs/superpowers/reviews/`.
-- [ ] Docs updated per spec 11; `docs/README.md` has one current row for this spec/plan and a measured hygiene tracker.
+- [x] Spec section 9 gate on the branch; all exit 0; only the two documented CUDA tests may be skipped on a no-GPU machine; test count does not decrease versus T0.5.
+- [x] Focused before/after reproduction for findings 1 and 2 recorded in the Execution Log.
+- [x] Independent branch review recorded under `docs/superpowers/reviews/`.
+- [x] Docs updated per spec 11; `docs/README.md` has one current row for this spec/plan and a measured hygiene tracker.
 - [ ] Owner's Windows/GPU environment runs the full gate, both CUDA tests, the `msvcrt` bounded-wait checks, and a real-browser pass of `bulkHeard` and blacklist. Record exact results; do not mark Implemented without them.
 - [ ] `docs/README.md` row moved to **Implemented** only after all checks above.
 - [ ] `finishing-a-development-branch`: no orphaned worktrees or uncommitted files.
@@ -278,3 +278,16 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - **RED (`pytest tests/presentation/test_host_origin_policy.py -q`):** `ModuleNotFoundError: No module named 'presentation.api.host_origin_policy'`.
 - **GREEN:** Created `presentation/api/host_origin_policy.py` (`LocalApiPolicy`, `resolve_local_api_policy` merging `.env` via `dotenv_values` + `os.environ` without mutating `os.environ`); wired `TrustedHostMiddleware` + unsafe-method `Origin` check (403, no `CORSMiddleware`) in `presentation/api/app.py`; wired `resolve_local_api_policy(serve_port=port)` in `presentation/cli/commands.py:serve`; aligned Option A existing test harnesses (`test_api_routes.py` -> `http://testserver`; `test_library_pagination_races.py` -> `policy=resolve_local_api_policy(serve_port=port)`).
 - **Verify:** `ruff check --select F401,F821 src tests`: `All checks passed!`; targeted `pytest tests/presentation/test_host_origin_policy.py tests/presentation/test_api_routes.py tests/presentation/test_library_pagination_races.py tests/domain/test_domain_purity.py -q`: `120 passed in 10.72s`; full `pytest -q`: `1138 passed, 5 warnings in 95.47s`. Synced `.env.example`, `CODEBASE_CONTEXT.md`, and `docs/features/dj-workflow-and-frontend.md`.
+
+### Final Verification & Independent Branch Review (`cdbe729`)
+- **Focused before/after reproduction (Findings 1 & 2):**
+  - *Finding 1 before (Task 1 RED):* `delete_by_artist("%")` deleted 3 unrelated tracks; `list_by_artist("A_B")` matched `"AxB"`/`"A B"`; `list_by_artist(r"\%")` matched `"\"`; `delete_by_artists(["%", "X_Y"])` deleted 5 tracks (`4 failed, 12 passed`). *After (`cdbe729`):* `pytest tests/data/test_track_repository.py -k "artist or local_upsert" -q`: `20 passed, 62 deselected in 5.63s`.
+  - *Finding 2 before (Task 2 RED):* Local upsert overwrote `itunes_track_id` with `None` and `ImportLocalLibrary` re-embedded matched local path (`result.embedded == 1`). *After (`cdbe729`):* `pytest tests/domain/test_import_local_library.py tests/data/test_colab_pilot.py -q`: `20 passed in 16.46s` (with `test_local_upsert_over_itunes_track_preserves_itunes_metadata` passing in the focused repo run above).
+- **Full Spec §9 Gate (`cdbe729`, Windows local GPU):**
+  - `ruff check --select F401,F821 backend/src backend/tests`: `All checks passed!` (exit `0`; full `ruff check --statistics src tests` backlog `112` non-`F401`/`F821` items recorded in `docs/README.md`).
+  - `pytest tests/domain/test_domain_purity.py -q`: `40 passed in 0.18s`.
+  - Full `pytest -q`: `1138 passed, 5 warnings in 90.41s` (up from `1102` at T0.5; both CUDA tests run & pass on local CUDA GPU).
+  - `npm --prefix frontend run build`: `tsc --noEmit && vite build` clean (`dist/assets/index-BPjNQfGK.js 537.86 kB`, built in `2.43s`).
+  - `npm --prefix frontend test`: `57 passed, 0 failed` (`223.59ms`).
+- **Independent Branch Review:** Recorded in `docs/superpowers/reviews/2026-12-08-baseline-and-data-integrity-remediation-review.md` (`0` Critical, `0` Important, `4` Minor; Minor #3 synced in `CODEBASE_CONTEXT.md`).
+- **Pending Owner Checks:** Manual live-environment pass of cross-process `msvcrt` lock wait + live browser UI (`dig serve`, `bulkHeard`, blacklist) before moving `docs/README.md` status to **Implemented** and running `finishing-a-development-branch`.
