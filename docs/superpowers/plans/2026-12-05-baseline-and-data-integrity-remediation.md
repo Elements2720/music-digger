@@ -32,11 +32,11 @@ T0.5 (baseline proof) first, then T0.0, T0.1, T0.2, T0.3, T0.4, then Tasks 1, 2,
 Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 **Files:** none; record only in the Execution Log.
-- [ ] `git status -s` clean; `git worktree list` recorded.
-- [ ] Run and record exact output: `uv sync`; `uv run pytest`; `uv run pytest tests/domain/test_domain_purity.py -q`; `uvx ruff@0.17.6 check --select F401,F821 src tests`; from repo root `npm --prefix frontend ci`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
-- [ ] Record the actual pass/fail/skip and ruff counts. Do not import counts from another machine or from PR #1. On a machine without an NVIDIA driver, expect the two colab failures described in spec 13.1; on the owner's GPU machine they must pass.
-- [ ] If any failure is not explained by spec 13.1 or the documented browser/environment setup, stop and diagnose before Wave A.
-- [ ] Commit: none for a transient log; if the baseline proof is committed into this plan, use `docs: record baseline proof for baseline remediation`.
+- [x] `git status -s` clean; `git worktree list` recorded.
+- [x] Run and record exact output: `uv sync`; `uv run pytest`; `uv run pytest tests/domain/test_domain_purity.py -q`; `uvx ruff@0.17.6 check --select F401,F821 src tests`; from repo root `npm --prefix frontend ci`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
+- [x] Record the actual pass/fail/skip and ruff counts. Do not import counts from another machine or from PR #1. On a machine without an NVIDIA driver, expect the two colab failures described in spec 13.1; on the owner's GPU machine they must pass.
+- [x] If any failure is not explained by spec 13.1 or the documented browser/environment setup, stop and diagnose before Wave A.
+- [x] Commit: none for a transient log; if the baseline proof is committed into this plan, use `docs: record baseline proof for baseline remediation`.
 
 ### T0.0 Isolate GPU-only tests
 
@@ -206,4 +206,10 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 
 ## Execution Log
 
-_Empty. Per task: command, exact output, commit hash._
+### T0.5 Baseline Proof (`master` / `94ba226` in `G:/AI/Projects/muisc-digger-baseline-remediation`)
+- `git worktree list`: `muisc-digger` (`94ba226 [master]`), `muisc-digger-artist-triage` (`1df1d59 [feat/artist-triage-cleanup-fetch-guard]`), `muisc-digger-baseline-remediation` (`94ba226 [fix/baseline-data-integrity-remediation]`); `git status -s` clean.
+- Frontend (`npm --prefix frontend ci`, `npm --prefix frontend run build`, `npm --prefix frontend test`): `tsc --noEmit && vite build` clean (`dist/assets/index-DlhbehTu.js 536.48 kB`), `54 passed, 0 failed`.
+- Backend (using main `G:\AI\Projects\muisc-digger\backend\.venv` with `PYTHONPATH=G:\AI\Projects\muisc-digger-baseline-remediation\backend\src`, `cuda: True`):
+  - `pytest tests/domain/test_domain_purity.py -q`: `39 passed in 0.32s`
+  - Full `pytest`: `1102 passed, 5 warnings in 135.61s` (all colab GPU tests pass on local CUDA)
+  - `uvx ruff@0.17.6 check --select F401,F821 --statistics src tests`: `31 F401 unused-import`, `21 F821 undefined-name`, `Found 52 errors.` (exit `1`)
