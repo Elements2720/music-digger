@@ -5,8 +5,7 @@ Hard constraints enforced here:
 * at most 18 metadata requests per minute, serialized through a token bucket;
 * one search request per artist with ``limit=200`` and ``attribute=artistTerm``;
 * strict preview/duration/genre filters before anything is persisted;
-* deduplication by iTunes id and normalized ``artist + title``;
-* collaborator/remixer snowballing into ``seed_artists``.
+* deduplication by iTunes id and normalized ``artist + title``.
 """
 
 from __future__ import annotations
@@ -20,13 +19,11 @@ from typing import Any
 
 import httpx
 
-from domain.entities.track import SeedArtist, Track
+from domain.entities.track import Track
 from domain.interfaces.catalog import ICatalogProvider
-from domain.interfaces.repositories import ISeedRepository
 
 from ...errors import ProviderError, ProviderRateLimitError
 from ...normalization import normalize_artist_title
-from .artist_parser import parse_collaborators
 from .rate_limiter import (
     AsyncTokenBucket,
     Clock,
@@ -56,32 +53,6 @@ NON_MUSIC_GENRES = frozenset(
     }
 )
 
-ELECTRONIC_GENRE_HINTS = frozenset(
-    {
-        "afro house",
-        "bass",
-        "dance",
-        "deep house",
-        "disco",
-        "drum & bass",
-        "drum and bass",
-        "dubstep",
-        "electro",
-        "electronic",
-        "hardstyle",
-        "house",
-        "indie dance",
-        "melodic techno",
-        "minimal",
-        "nu disco",
-        "progressive house",
-        "psytrance",
-        "tech house",
-        "techno",
-        "trance",
-    }
-)
-
 _YEAR_PATTERN = re.compile(r"^(?P<year>\d{4})")
 
 
@@ -92,7 +63,6 @@ class ITunesProvider(ICatalogProvider):
         self,
         *,
         http_client: httpx.AsyncClient | None = None,
-        seed_repository: ISeedRepository | None = None,
         country: str = "US",
         rate_limit_per_minute: int = 18,
         timeout_seconds: float = 30.0,
@@ -102,28 +72,23 @@ class ITunesProvider(ICatalogProvider):
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
         cache_ttl_seconds: float = 3600.0,
-        discovery_limit: int = 100,
     ) -> None:
         if rate_limit_per_minute <= 0:
             raise ValueError("rate_limit_per_minute must be positive")
         if max_retries < 0:
             raise ValueError("max_retries must not be negative")
-        if discovery_limit < 0:
-            raise ValueError("discovery_limit must not be negative")
 
         self._client = http_client or httpx.AsyncClient(
             timeout=timeout_seconds,
             headers={"User-Agent": "DigDeeperLocal/0.1 (local catalog fetcher)"},
         )
         self._owns_client = http_client is None
-        self._seed_repository = seed_repository
         self._country = country.upper()
         self._base_url = base_url.rstrip("/")
         self._max_retries = max_retries
         self._clock = clock
         self._sleep = sleep
         self._cache_ttl_seconds = cache_ttl_seconds
-        self._discovery_limit = discovery_limit
         self._rate_limiter = rate_limiter or AsyncTokenBucket(
             rate_limit_per_minute / 60.0,
             capacity=1.0,
@@ -414,52 +379,6 @@ class ITunesProvider(ICatalogProvider):
         except (TypeError, ValueError):
             return None
 
-    async def _discover_from_tracks(
-        self,
-        tracks: Sequence[Track],
-        *,
-        seed_name: str | None,
-    ) -> None:
-        if self._seed_repository is None or self._discovery_limit == 0:
-            return
-        seed_key = seed_name.casefold().strip() if seed_name else None
-        counts: dict[str, list[Any]] = {}
-        for track in tracks:
-            for name in parse_collaborators(track.artist, track.title):
-                key = name.casefold()
-                if seed_key is not None and key == seed_key:
-                    continue
-                if key not in counts:
-                    counts[key] = [name, 0, track.genre]
-                counts[key][1] += 1
-
-        discovered: list[SeedArtist] = []
-        for name, count, genre in counts.values():
-            if len(discovered) >= self._discovery_limit:
-                break
-            category = "electronic" if _is_electronic_genre(genre) else "general"
-            base = 0.55 if category == "electronic" else 0.35
-            priority = min(0.9, base + 0.05 * max(0, int(count) - 1))
-            discovered.append(
-                SeedArtist(
-                    name=str(name),
-                    priority_score=priority,
-                    category=category,
-                    status="pending",
-                    source="itunes-snowball",
-                )
-            )
-        if not discovered:
-            return
-        try:
-            await self._seed_repository.record_discovery(discovered)
-        except Exception:
-            # Snowballing is a side effect; never fail the metadata fetch because
-            # the seed table is temporarily unavailable.
-            LOGGER.warning(
-                "Could not persist iTunes snowball discoveries", exc_info=True
-            )
-
     async def _request_json(
         self,
         url: str,
@@ -553,10 +472,3 @@ def _release_year(value: object) -> int | None:
         return None
     year = int(match.group("year"))
     return year if 1900 <= year <= 2100 else None
-
-
-def _is_electronic_genre(genre: object) -> bool:
-    if not isinstance(genre, str):
-        return False
-    normalized = genre.casefold()
-    return any(hint in normalized for hint in ELECTRONIC_GENRE_HINTS)

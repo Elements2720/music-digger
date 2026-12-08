@@ -56,13 +56,11 @@ def _make_provider(
     handler: httpx.MockTransport,
     *,
     fake_clock: FakeClock,
-    seed_repository: InMemorySeedRepository | None = None,
     rate_limiter: AsyncTokenBucket | None = None,
 ) -> ITunesProvider:
     client = httpx.AsyncClient(transport=handler, timeout=5.0)
     return ITunesProvider(
         http_client=client,
-        seed_repository=seed_repository,
         rate_limiter=rate_limiter or _fast_limiter(fake_clock),
         clock=fake_clock,
         sleep=fake_clock.sleep,
@@ -103,7 +101,6 @@ async def test_search_filters_duration_preview_and_genre(
     provider = _make_provider(
         _ok_handler(results, requests),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.search_tracks("Artist", limit=25)
@@ -132,7 +129,6 @@ async def test_search_dedups_by_track_id_and_normalized_key(
     provider = _make_provider(
         _ok_handler(results, []),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.search_tracks("Artist")
@@ -158,9 +154,9 @@ async def test_search_lookup_and_crawl_are_side_effect_free_on_seed_repo(
     provider = _make_provider(
         _ok_handler(results, []),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
+        assert not hasattr(provider, "_discover_from_tracks")
         await provider.search_tracks("Solomun")
         await provider.list_artist_tracks("Solomun")
         await provider.lookup_track("1")
@@ -184,7 +180,6 @@ async def test_metadata_requests_are_serialized_to_18_per_minute(
     provider = _make_provider(
         _ok_handler([_track_item(1)], []),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
         rate_limiter=limiter,
     )
     try:
@@ -211,7 +206,6 @@ async def test_provider_backs_off_on_429_and_retries(
     provider = _make_provider(
         httpx.MockTransport(handler),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.search_tracks("Artist")
@@ -233,7 +227,6 @@ async def test_provider_raises_after_repeated_rate_limits(
     provider = _make_provider(
         httpx.MockTransport(handler),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         with pytest.raises(ProviderRateLimitError):
@@ -250,7 +243,6 @@ async def test_lookup_track_returns_filtered_track(
     provider = _make_provider(
         _ok_handler([_track_item(42)], requests),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         track = await provider.lookup_track("42")
@@ -280,7 +272,6 @@ async def test_fetch_preview_downloads_bytes(
     provider = _make_provider(
         httpx.MockTransport(handler),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.search_tracks("Artist")
@@ -300,7 +291,6 @@ async def test_search_requires_non_empty_query(
     provider = _make_provider(
         _ok_handler([], []),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         with pytest.raises(ValueError, match="query"):
@@ -318,7 +308,6 @@ async def test_crawl_keyword_sends_no_attribute_param(
     provider = _make_provider(
         _ok_handler(results, requests),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.crawl_keyword("Drumcode", limit=50)
@@ -391,7 +380,6 @@ async def test_crawl_keyword_va_compilation_expansion(
     provider = _make_provider(
         httpx.MockTransport(handler),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.crawl_keyword(
@@ -421,7 +409,6 @@ async def test_crawl_keyword_filters_preview_duration_and_genre(
     provider = _make_provider(
         _ok_handler(results, requests),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         tracks = await provider.crawl_keyword(
@@ -463,7 +450,6 @@ async def test_crawl_keyword_serializes_through_rate_limiter(
     provider = _make_provider(
         httpx.MockTransport(handler),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
         rate_limiter=bucket,
     )
     try:
@@ -484,7 +470,6 @@ async def test_crawl_keyword_validates_inputs(
     provider = _make_provider(
         _ok_handler([], []),
         fake_clock=fake_clock,
-        seed_repository=seed_repository,
     )
     try:
         with pytest.raises(TypeError, match="keyword must be a string"):

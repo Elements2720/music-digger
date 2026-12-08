@@ -435,7 +435,6 @@ class Container:
         )
         itunes_provider = ITunesProvider(
             http_client=http_client,
-            seed_repository=seed_repository,
             country=settings.itunes_country,
             rate_limit_per_minute=settings.itunes_rate_limit_per_minute,
             timeout_seconds=settings.itunes_timeout_seconds,

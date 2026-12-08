@@ -164,7 +164,6 @@ backend/
   pyproject.toml                 # uv project config (pytorch-cu124 CUDA index, ruff, pytest)
   scripts/bench_index_pipeline.py    # Synthetic benchmark harness for IndexCatalog
   src/
-    config.py                    # DownloaderSettings
     container.py                 # Composition Root + maintenance/pilot seams
     domain/                      # Pure stdlib entities, value objects, interfaces, use cases
     data/                        # SQLite, LanceDB, remote providers, LLM, ML, colab_pilot, mappers, repos

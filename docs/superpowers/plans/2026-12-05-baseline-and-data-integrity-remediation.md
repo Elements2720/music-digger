@@ -75,11 +75,11 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 ### T0.3 Delete dead code
 
 **Files:** Delete `backend/src/config.py`; modify `backend/src/data/datasources/remote/itunes_provider.py` (`ITunesProvider._discover_from_tracks`, now-unreachable constructor fields/helpers including `_is_electronic_genre`) and tests that construct the provider. Docs: `AGENTS.md` (layout entry around line 167), `CODEBASE_CONTEXT.md` (line 34), `docs/features/dj-workflow-and-frontend.md` (line 79).
-- [ ] RED: `rg -n "DownloaderSettings|from config|import config|_discover_from_tracks|_is_electronic_genre" backend` shows only definitions and provider tests that must change. Record output. If a production caller appears, stop instead of deleting it.
-- [ ] GREEN: delete the file/method/helpers and fix affected tests; no behavior change.
-- [ ] Docs sync: remove the three `config.py` references.
-- [ ] Verify: `uv run pytest`; `uv run ruff check --select F401,F821 src tests`; domain purity test.
-- [ ] Commit: `chore: remove unused DownloaderSettings and ITunesProvider discovery path`.
+- [x] RED: `rg -n "DownloaderSettings|from config|import config|_discover_from_tracks|_is_electronic_genre" backend` shows only definitions and provider tests that must change. Record output. If a production caller appears, stop instead of deleting it.
+- [x] GREEN: delete the file/method/helpers and fix affected tests; no behavior change.
+- [x] Docs sync: remove the three `config.py` references.
+- [x] Verify: `uv run pytest`; `uv run ruff check --select F401,F821 src tests`; domain purity test.
+- [x] Commit: `chore: remove unused DownloaderSettings and ITunesProvider discovery path`.
 
 ### T0.4 Repo hygiene
 
@@ -228,3 +228,9 @@ Run `uv` commands from `backend/` and `npm` commands from the repository root.
 - `ruff check --statistics src tests`: `Found 105 errors` remaining all-rules backlog recorded in `docs/README.md`.
 - `pytest tests/domain/test_domain_purity.py -q`: `39 passed in 0.18s`.
 - Full `pytest`: `1102 passed, 5 warnings in 99.02s` (`test_colab_pilot.py`: `15 passed in 14.84s`).
+
+### T0.3 Delete dead code
+- Deleted `backend/src/config.py`; removed `ITunesProvider._discover_from_tracks`, `_is_electronic_genre`, `ELECTRONIC_GENRE_HINTS`, `seed_repository`, and `discovery_limit` from `itunes_provider.py` + `container.py:438` + `test_itunes_provider.py`; removed the three `config.py` doc references (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/features/dj-workflow-and-frontend.md`).
+- `ruff check --select F401,F821 src tests`: `All checks passed!`.
+- `pytest tests/data/test_itunes_provider.py tests/domain/test_domain_purity.py -q`: `53 passed in 0.29s`.
+- Full `pytest`: `1102 passed, 5 warnings in 116.24s`.

@@ -76,7 +76,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 
 ## 5. Track Downloader, Clean Server Shutdown & Range Audio Streaming
 
-- Source: [download_tracks.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py), [server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py), [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py), [config.py](file:///g:/AI/Projects/muisc-digger/backend/src/config.py)
+- Source: [download_tracks.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py), [server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py), [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py)
 - **`AmdlHttpTrackDownloader`**:
   - Drives headless Chromium via Playwright (`PLAYWRIGHT_*`, `AMDL_*`) against `am-dl.pages.dev`, with generation-guarded 120s idle close (closing only idle browser handles when `shutting_down=False`, never killing active FFmpeg jobs), `TargetClosedError` single-retry recovery, startup-race rejection/cleanup (`_startup_tasks`), and gated warm page reuse (`_page`) after clean success.
   - Browser launch/close and active page usage stay serialized, and an interrupted or half-closed browser context is never reused.

@@ -31,7 +31,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 ```
 
 - Enforced by AST check: [test_domain_purity.py](file:///g:/AI/Projects/muisc-digger/backend/tests/domain/test_domain_purity.py) (`uv run pytest tests/domain/test_domain_purity.py -q`).
-- `backend/src/container.py` (`Settings`, `Container`) and [config.py](file:///g:/AI/Projects/muisc-digger/backend/src/config.py) (`DownloaderSettings`) wire concrete implementations, instantiate `IndexCatalog` before `FetchArtistTracks`, expose `Container.open_track_repository(settings, read_only=...)` maintenance seams, and host `pilot_*` static facades.
+- `backend/src/container.py` (`Settings`, `Container`) wires concrete implementations, instantiates `IndexCatalog` before `FetchArtistTracks`, exposes `Container.open_track_repository(settings, read_only=...)` maintenance seams, and hosts `pilot_*` static facades.
 
 ---
 
