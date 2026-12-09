@@ -17,7 +17,12 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .._validation import require_int
-from ..entities.analytics import ArtistSummary, CatalogAnalytics, GenreStat, SeedBreakdown
+from ..entities.analytics import (
+    ArtistSummary,
+    CatalogAnalytics,
+    GenreStat,
+    SeedBreakdown,
+)
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.set_plan import PlannedSet
@@ -468,7 +473,7 @@ class ITrackAnalyticsStore(ABC):
 
     def invalidate_all_caches(self) -> None:
         """Clear all repository in-memory caches."""
-        return None
+        return
 
 
 class ITrackCleanupStore(ABC):
@@ -744,7 +749,7 @@ class IBlacklistRepository(ABC):
 
     def invalidate_cache(self) -> None:
         """Clear any in-memory blacklist cache after mutations."""
-        return None
+        return
 
 
 class ILikedArtistRepository(ABC):

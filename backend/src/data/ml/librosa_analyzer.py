@@ -61,7 +61,7 @@ def configure_analysis_worker_process() -> None:
         if _THREADPOOL_LIMITER is not None:
             _THREADPOOL_LIMITER.unregister()
         _THREADPOOL_LIMITER = threadpoolctl.ThreadpoolController().limit(limits=1)
-    except Exception:  # noqa: BLE001
+    except Exception:
         LOGGER.debug("threadpoolctl thread limit setup failed", exc_info=True)
 
 

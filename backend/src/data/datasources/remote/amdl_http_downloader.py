@@ -573,7 +573,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     proc.communicate(),
                     timeout=timeout,
                 )
-            except (TimeoutError, asyncio.TimeoutError) as exc:
+            except TimeoutError as exc:
                 if proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()

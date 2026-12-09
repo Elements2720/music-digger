@@ -135,7 +135,7 @@ def _record_count_calls(
     calls: list[list[str]] = []
     real_count = tracks.count_tracks_by_normalized_keys
 
-    async def recording_count(norm_keys):  # noqa: ANN001, ANN202
+    async def recording_count(norm_keys):
         calls.append(list(norm_keys))
         return await real_count(norm_keys)
 

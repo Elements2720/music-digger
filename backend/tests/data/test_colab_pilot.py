@@ -63,6 +63,8 @@ from data.colab_pilot.search_verify import verify_catalog_search
 from data.colab_pilot.storage_guard import build_isolated_settings
 from data.colab_pilot.worker import (
     analyze_pcm as worker_analyze_pcm,
+)
+from data.colab_pilot.worker import (
     run_bundle,
     run_worker,
 )
@@ -77,7 +79,12 @@ from domain.interfaces.audio_engine import (
     IFeatureExtractor,
 )
 from domain.use_cases.index_catalog import IndexCatalog
-from domain.value_objects.audio_features import AudioFeatures, BPM, CamelotKey, EmbeddingVector
+from domain.value_objects.audio_features import (
+    BPM,
+    AudioFeatures,
+    CamelotKey,
+    EmbeddingVector,
+)
 
 SAMPLE_RATE = 48_000
 
@@ -595,7 +602,7 @@ async def test_matched_benchmark_offline(tmp_path: Path) -> None:
             )
             return self
 
-        async def __aexit__(self, *exc_info: Any) -> None:
+        async def __aexit__(self, *exc_info: object) -> None:
             self._pool.shutdown(wait=True)
             if self._vectors is not None:
                 await self._vectors.close()

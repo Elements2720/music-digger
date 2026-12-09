@@ -64,6 +64,9 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "browser: Playwright end-to-end browser tests (require built frontend/dist and Chromium)",
+]
 
 # typer's Option/Argument factories return fresh, immutable info objects, so
 # they are safe in parameter defaults; without this, B008 fires on every

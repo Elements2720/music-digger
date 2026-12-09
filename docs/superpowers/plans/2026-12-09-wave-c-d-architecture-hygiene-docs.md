@@ -23,18 +23,18 @@
 - [x] Commit: `fix(wave-c2): align electronic_only and candidate queue filters, narrow silent catches`.
 
 ### Phase C3 — Modular Decomposition of Oversized Units (#24)
-- [ ] RED / Contract Guard: verify `ITrackRepository` MRO inherits segregated parent ABCs (`ITrackReadStore`, `ITrackWriteStore`, `ITrackAnalyticsStore`, `ITrackCleanupStore`) in `tests/domain/test_interfaces.py`, and existing CLI registration tests cover all subcommands on `presentation.cli.commands.app`.
-- [ ] GREEN: compose `ITrackRepository` from segregated sub-ABCs; extract CLI command modules (`pipeline_commands.py`, `curation_commands.py`, `pilot_commands.py`) cleanly preserving all `dig` CLI signatures; extract cohesive analytics/triage helpers from `track_repository.py` (`track_analytics_queries.py`).
-- [ ] Verify: `ruff check --select F401,F821 src tests`, `pytest tests/domain/test_interfaces.py tests/domain/test_domain_purity.py tests/data/test_track_repository.py tests/presentation/test_cli_pilot.py tests/presentation/test_cli_repair.py -q`.
-- [ ] Docs sync: `CODEBASE_CONTEXT.md`, `AGENTS.md` (if new files listed).
-- [ ] Commit: `refactor(wave-c3): split CLI modules, segregate ITrackRepository ABCs, and modularize track analytics queries`.
+- [x] RED / Contract Guard: verify `ITrackRepository` MRO inherits segregated parent ABCs (`ITrackReadStore`, `ITrackWriteStore`, `ITrackAnalyticsStore`, `ITrackCleanupStore`) in `tests/domain/test_interfaces.py`, and existing CLI registration tests cover all subcommands on `presentation.cli.commands.app`.
+- [x] GREEN: compose `ITrackRepository` from segregated sub-ABCs; extract CLI command modules (`pipeline_commands.py`, `curation_commands.py`, `pilot_commands.py`) cleanly preserving all `dig` CLI signatures; extract cohesive analytics/triage helpers from `track_repository.py` (`track_analytics_queries.py`).
+- [x] Verify: `ruff check --select F401,F821 src tests`, `pytest tests/domain/test_interfaces.py tests/domain/test_domain_purity.py tests/data/test_track_repository.py tests/presentation/test_cli_pilot.py tests/presentation/test_cli_repair.py -q`.
+- [x] Docs sync: `CODEBASE_CONTEXT.md`, `AGENTS.md` (if new files listed).
+- [x] Commit: `refactor(wave-c3): split CLI modules, segregate ITrackRepository ABCs, and modularize track analytics queries`.
 
 ### Phase C4 — Lint Hygiene & Browser Pytest Marker (#25-remainder, #28)
-- [ ] Fix `F811` duplicate `purge_malformed_seeds` in `tests/presentation/api_fakes.py` and `B023` loop-variable closures in `src/`.
-- [ ] Apply safe auto-fixes via `ruff check --fix src tests`, audit remaining rules, clean the 3 stale `eslint-disable-next-line` comments in `frontend/src/`, and register `browser` marker in `backend/pyproject.toml` + `tests/presentation/test_library_pagination_races.py`.
-- [ ] Verify: `ruff check --select F401,F821 src tests`, `ruff check --statistics src tests` (record exact remaining count), `pytest -m "not browser" -q`, `pytest -m browser -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
-- [ ] Docs sync: `docs/README.md` (measured lint count & browser marker note), `AGENTS.md`.
-- [ ] Commit: `chore(wave-c4): fix F811/B023/auto-fixable ruff lint, clean dead eslint comments, and mark browser tests`.
+- [x] Fix `F811` duplicate `purge_malformed_seeds` in `tests/presentation/api_fakes.py` and `B023` loop-variable closures in `src/`.
+- [x] Apply safe auto-fixes via `ruff check --fix src tests`, audit remaining rules, clean the 3 stale `eslint-disable-next-line` comments in `frontend/src/`, and register `browser` marker in `backend/pyproject.toml` + `tests/presentation/test_library_pagination_races.py`.
+- [x] Verify: `ruff check --select F401,F821 src tests`, `ruff check --statistics src tests` (record exact remaining count), `pytest -m "not browser" -q`, `pytest -m browser -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
+- [x] Docs sync: `docs/README.md` (measured lint count & browser marker note), `AGENTS.md`.
+- [x] Commit: `chore(wave-c4): fix F811/B023/auto-fixable ruff lint, clean dead eslint comments, and mark browser tests`.
 
 ### Phase D1 — Documentation Accuracy, Portable Relative Links & Final Review (#29, #30)
 - [ ] Fix stale CLI flags (`seed-itunes --terms --tracks-per-term`, `fetch-artist --tracks --auto-index`, `index --electronic-only`), symbol names (`AsyncTokenBucket`, `IFeatureExtractor`), and test counts/lists in `AGENTS.md`, `CODEBASE_CONTEXT.md`, and `docs/features/*.md`.
@@ -48,4 +48,6 @@
 
 ## Execution Log
 - **Phase C1 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/domain/test_domain_purity.py tests/domain/test_manage_catalog.py tests/domain/test_analyze_dj_set.py tests/data/test_staged_review_repository.py tests/presentation/test_api_routes.py tests/presentation/test_cli_pilot.py -q` -> `162 passed in 7.32s` (`test_interfaces.py` `22 passed`). Commit `9f78a43`.
-- **Phase C2 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/presentation/test_job_manager.py tests/data/test_track_repository.py tests/data/test_blacklist_repository.py tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -q` -> `151 passed in 24.89s`; `npm --prefix frontend run build` clean (`2.47s`).
+- **Phase C2 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/presentation/test_job_manager.py tests/data/test_track_repository.py tests/data/test_blacklist_repository.py tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -q` -> `151 passed in 24.89s`; `npm --prefix frontend run build` clean (`2.47s`). Commit `aac83b5`.
+- **Phase C3 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `python -m presentation.cli --help` clean; `pytest tests/domain/test_interfaces.py tests/domain/test_domain_purity.py tests/data/test_track_repository.py tests/presentation/test_cli_pilot.py tests/presentation/test_cli_repair.py tests/presentation/test_host_origin_policy.py -q` -> `165 passed in 12.28s`. Commit `aed5f27`.
+- **Phase C4 (2026-12-09):** `ruff check --select F401,F821,F811,B023 src tests` clean (`0` errors; full `ruff check --statistics src tests` -> `64` remaining items after 42 safe auto-fixes); `npm --prefix frontend run build` clean (`2.43s`); `npm --prefix frontend test` -> `57 passed`; `pytest -m browser -q` -> `3 passed, 1168 deselected in 8.94s`; `pytest -m "not browser" -q` -> `1168 passed, 3 deselected, 5 warnings in 85.32s`.

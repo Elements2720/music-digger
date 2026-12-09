@@ -198,7 +198,7 @@ export function ArtistCleanupPanel({
     if (isSelection && explicitArtists && explicitArtists.length > 0) {
       void runPreview(excludedArtists);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Intentionally keyed by explicitSelectionKey + isSelection.
   }, [explicitSelectionKey, isSelection]);
 
   const keepArtist = (artistName: string) => {

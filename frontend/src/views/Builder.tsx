@@ -348,7 +348,7 @@ export function BuilderView() {
       alive = false;
       window.clearTimeout(timer);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Intentionally debounced on crateKey + flow.
   }, [crateKey, flow]);
 
   const autoSequence = async (selectedFlow: Flow = flow) => {

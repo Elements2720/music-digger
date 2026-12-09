@@ -592,6 +592,7 @@ async def test_download_tracks_streams_starting_track_and_coarse_stages(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import logging
+
     from domain.interfaces.downloader import TrackDownloadResult
     from domain.use_cases.download_tracks import DownloadTracks
 
@@ -644,6 +645,7 @@ async def test_download_tracks_partial_and_total_failure_semantics(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import logging
+
     from domain.interfaces.downloader import TrackDownloadResult
     from domain.use_cases.download_tracks import DownloadTracks
 

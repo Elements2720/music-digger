@@ -196,7 +196,9 @@ Copy `.env.example` to `.env` at the repository root. Key environment variables 
 
 ```bash
 uv sync                                        # Create .venv with CUDA PyTorch + dev deps
-uv run pytest                                  # Run domain, data, and presentation tests
+uv run pytest                                  # Run all tests (incl. @pytest.mark.browser Chromium tests)
+uv run pytest -m "not browser" -q              # Fast suite without Playwright/built SPA browser tests
+uv run pytest -m browser -q                    # Playwright browser race tests (require Chromium + frontend/dist)
 uv run pytest tests/domain/test_domain_purity.py -q
 uv run dig --help                              # CLI help
 uv run dig serve                               # Start FastAPI + React SPA server
@@ -235,4 +237,4 @@ npm run dev                                    # Vite dev server
 - Never weaken `backend/tests/domain/test_domain_purity.py`.
 - Keep domain tests free of network, GPU, FFmpeg, or DB access.
 - ML adapter tests use injected fakes (fake ffmpeg runners, tiny fake CLAP models, synthetic sine/click PCM) — never download HuggingFace weights in tests. Remote HTTP tests use `httpx.MockTransport`.
-- **Update docs & pass completion gates before finishing**: follow `verification-before-completion` + `finishing-a-development-branch`, keep `docs/README.md` / `CODEBASE_CONTEXT.md` / `AGENTS.md` / `docs/features/*.md` synchronized, and verify `frontend/dist` is rebuilt when testing `test_library_pagination_races.py`.
+- **Update docs & pass completion gates before finishing**: follow `verification-before-completion` + `finishing-a-development-branch`, keep `docs/README.md` / `CODEBASE_CONTEXT.md` / `AGENTS.md` / `docs/features/*.md` synchronized, and verify `frontend/dist` is rebuilt when running `pytest -m browser` (`test_library_pagination_races.py`).

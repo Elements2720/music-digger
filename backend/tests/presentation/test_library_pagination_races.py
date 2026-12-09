@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
-from pathlib import Path
 import socket
 import threading
 import time
+from dataclasses import replace
+from pathlib import Path
 
 import httpx
 import pytest
 import uvicorn
+from api_fakes import make_container, make_track
 
 from container import REPOSITORY_ROOT
 from presentation.api import create_app
 from presentation.api.host_origin_policy import resolve_local_api_policy
 
-from api_fakes import make_container, make_track
+pytestmark = pytest.mark.browser
 
 
 def _free_port() -> int:
@@ -193,6 +194,7 @@ async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
 ) -> None:
     """Integrated browser gate against a disposable SQLite+LanceDB catalog."""
     import socket
+
     import uvicorn
     from playwright.async_api import async_playwright
 
@@ -225,6 +227,7 @@ async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
         blacklist_repository=bl_repo,
         liked_artist_repository=liked_repo,
         cleanup_run_repository=run_repo,
+        staged_review_repository=staged_repo,
     )
 
     class _FakeCrawl:
@@ -335,10 +338,14 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
     import json
     import socket
     import zipfile
+
     import uvicorn
     from playwright.async_api import async_playwright
 
-    from data.colab_pilot.bundle import ColabExportLedgerStore, export_upload_bundle_from_repo
+    from data.colab_pilot.bundle import (
+        ColabExportLedgerStore,
+        export_upload_bundle_from_repo,
+    )
     from data.colab_pilot.results_format import (
         EXPECTED_DTYPE,
         EXPECTED_EMBEDDING_DIMENSION,

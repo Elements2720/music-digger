@@ -10,7 +10,12 @@ from typing import Any
 
 from data.datasources.local.sqlite_client import SQLiteClient
 
-from .manifest import ManifestRow, is_public_https_preview_url, read_manifest, write_manifest
+from .manifest import (
+    ManifestRow,
+    is_public_https_preview_url,
+    read_manifest,
+    write_manifest,
+)
 from .results_format import validate_results_payload
 from .storage_guard import (
     refuse_existing_or_protected_output,

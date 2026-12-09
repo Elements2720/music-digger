@@ -572,7 +572,7 @@ class PreviewDecoder:
             try:
                 response = await self._http.get(url, follow_redirects=True)
                 if response.status_code == 404:
-                    raise RuntimeError(f"preview not found (404)")
+                    raise RuntimeError("preview not found (404)")
                 response.raise_for_status()
                 payload = response.content
                 if not payload:
@@ -1644,14 +1644,23 @@ async def run_bundle(
                 cumulative_skip += sum(len(rem_items) for _, rem_items, _ in batches[b_idx - 1 :])
                 break
 
-            def _on_batch_progress(done_in_batch: int, ok_in_batch: int, err_in_batch: int) -> None:
+            def _on_batch_progress(
+                done_in_batch: int,
+                ok_in_batch: int,
+                err_in_batch: int,
+                *,
+                _base_ok: int = cumulative_ok,
+                _base_err: int = cumulative_err,
+                _base_skip: int = cumulative_skip,
+                _batch_idx: int = b_idx,
+            ) -> None:
                 if progress_callback is None:
                     return
                 now = clk()
                 elapsed = max(1e-6, now - proc_t0)
-                cur_ok = cumulative_ok + ok_in_batch
-                cur_err = cumulative_err + err_in_batch
-                cur_done = cumulative_ok + cumulative_err + cumulative_skip + done_in_batch
+                cur_ok = _base_ok + ok_in_batch
+                cur_err = _base_err + err_in_batch
+                cur_done = _base_ok + _base_err + _base_skip + done_in_batch
                 ok_tpm = cur_ok / (elapsed / 60.0)
                 rem_tracks = max(0, total_tracks - cur_done)
                 eta_work_s = (rem_tracks / (ok_tpm / 60.0)) if ok_tpm > 0 else None
@@ -1662,7 +1671,7 @@ async def run_bundle(
                 )
                 progress_callback(
                     {
-                        "batch_index": b_idx,
+                        "batch_index": _batch_idx,
                         "batch_count": len(batches),
                         "done": cur_done,
                         "total_tracks": total_tracks,

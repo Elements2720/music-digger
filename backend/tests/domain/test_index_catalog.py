@@ -1073,6 +1073,7 @@ async def test_cancel_before_queued_embed_starts_does_not_deadlock(
 ) -> None:
     """Cancelling while an embed callable is still queued unstarted must exit promptly."""
     import threading
+
     import domain.use_cases.index_catalog as index_catalog_mod
 
     blocker_started = threading.Event()

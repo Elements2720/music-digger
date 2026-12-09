@@ -19,7 +19,10 @@ from data.colab_pilot.bundle import (
 )
 from data.colab_pilot.importer import import_results_to_catalog
 from data.colab_pilot.manifest import ManifestRow, write_manifest
-from data.colab_pilot.results_format import EXPECTED_PREPROCESSING, RESULT_FORMAT_VERSION
+from data.colab_pilot.results_format import (
+    EXPECTED_PREPROCESSING,
+    RESULT_FORMAT_VERSION,
+)
 from data.datasources.local.lancedb_client import LanceDBClient
 from data.datasources.local.sqlite_client import SQLiteClient
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository

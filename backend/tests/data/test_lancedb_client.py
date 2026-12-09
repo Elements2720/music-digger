@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from pathlib import Path
-import time
 from unittest.mock import patch
 
 import numpy as np
@@ -399,6 +399,7 @@ async def test_ensure_index_rebuilds_when_table_grows_3x(tmp_path: Path) -> None
 
 def test_vector_column_to_numpy_handles_nulls_slices_and_chunks() -> None:
     import pyarrow as pa
+
     from data.datasources.local.lancedb_client import _vector_column_to_numpy
 
     fsl_type = pa.list_(pa.float16(), 4)
@@ -576,6 +577,7 @@ def test_rerank_orders_candidates_by_exact_cosine() -> None:
 
 def test_rerank_skips_null_and_non_finite_rows() -> None:
     import pyarrow as pa
+
     from data.datasources.local.lancedb_client import (
         _rerank_candidates,
         _vector_column_to_numpy,
@@ -711,9 +713,8 @@ async def test_clear_all_drops_unopened_table_and_propagates_errors(
         assert client2._table is None
         with patch.object(
             client2._db, "drop_table", side_effect=OSError("locked on disk")
-        ):
-            with pytest.raises(OSError, match="locked on disk"):
-                await client2.clear_all()
+        ), pytest.raises(OSError, match="locked on disk"):
+            await client2.clear_all()
 
         # Without failure, clear_all drops the unopened on-disk table.
         await client2.clear_all()

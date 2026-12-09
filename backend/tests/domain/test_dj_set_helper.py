@@ -294,7 +294,7 @@ class _SuggestionRepo:
     async def get_by_id(self, tid: str) -> Track | None:
         return self._tracks.get(tid)
 
-    async def find_similar(self, embedding, *, search_filter=None):  # noqa: ANN001
+    async def find_similar(self, embedding, *, search_filter=None):
         return self._matches
 
 

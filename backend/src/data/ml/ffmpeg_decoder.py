@@ -20,7 +20,12 @@ from domain.entities.track import AudioBuffer
 from domain.interfaces.audio_engine import IAudioDecoder
 from domain.value_objects.audio_features import TimeRange
 
-from ..errors import AudioDecodeError, FFmpegNotFoundError, PreviewDownloadError, PreviewTransientError
+from ..errors import (
+    AudioDecodeError,
+    FFmpegNotFoundError,
+    PreviewDownloadError,
+    PreviewTransientError,
+)
 
 LOGGER = logging.getLogger(__name__)
 

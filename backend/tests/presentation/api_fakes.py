@@ -941,18 +941,6 @@ class FakeSeedRepository:
         ]
         return before - len(self.seeds)
 
-    async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
-        before = len(self.seeds)
-        self.seeds = [
-            s
-            for s in self.seeds
-            if not (
-                (status is None or s.status == status)
-                and any(ch in s.name for ch in ("(", ")", "[", "]"))
-            )
-        ]
-        return before - len(self.seeds)
-
     async def record_discovery(
         self,
         seeds: Sequence[SeedArtist],

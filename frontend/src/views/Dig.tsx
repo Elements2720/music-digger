@@ -295,7 +295,7 @@ export function DigView() {
     return () => {
       alive = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Intentionally triggered only on route mode + seedParam changes.
   }, [mode, seedParam]);
 
   const runVibe = async () => {

@@ -89,7 +89,7 @@ def resolve_local_api_policy(
 __all__ = [
     "DEFAULT_ALLOWED_HOSTS",
     "DEFAULT_VITE_ORIGINS",
-    "LocalApiPolicy",
     "UNSAFE_HTTP_METHODS",
+    "LocalApiPolicy",
     "resolve_local_api_policy",
 ]

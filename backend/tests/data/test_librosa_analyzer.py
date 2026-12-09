@@ -238,6 +238,7 @@ def test_worker_initializer_pins_blas_and_omp_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import os
+
     from data.ml.librosa_analyzer import configure_analysis_worker_process
 
     for var in (

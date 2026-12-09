@@ -9,10 +9,10 @@ from rich.table import Table
 
 from container import Container
 
-from .shared import _run, app, console
 from . import curation_commands as _curation_commands  # noqa: F401
 from . import pilot_commands as _pilot_commands  # noqa: F401
 from . import pipeline_commands as _pipeline_commands  # noqa: F401
+from .shared import _run, app, console
 
 
 def main() -> None:

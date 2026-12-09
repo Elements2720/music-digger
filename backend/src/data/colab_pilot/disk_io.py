@@ -31,7 +31,7 @@ def _read_windows_drive_bytes_written(target: Path | None) -> int | None:
         return None
     try:
         import ctypes
-        import ctypes.wintypes as wintypes
+        from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -128,7 +128,7 @@ def _read_windows_process_write_bytes() -> int | None:
         return None
     try:
         import ctypes
-        import ctypes.wintypes as wintypes
+        from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 

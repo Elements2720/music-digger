@@ -27,8 +27,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .host_origin_policy import (
-    LocalApiPolicy,
     UNSAFE_HTTP_METHODS,
+    LocalApiPolicy,
     resolve_local_api_policy,
 )
 from .job_manager import JobManager

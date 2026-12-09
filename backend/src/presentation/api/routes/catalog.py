@@ -10,7 +10,6 @@ from typing import Any, Final, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from domain.normalization import normalize_artist_key
 from domain.entities.analytics import SimilarArtistMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
@@ -23,6 +22,7 @@ from domain.interfaces.repositories import (
     ColabProtectionUnavailableError,
     DirtyCleanupRecoveryError,
 )
+from domain.normalization import normalize_artist_key
 from domain.use_cases import (
     BulkCleanupCriteria,
     TrackNotEmbeddedError,

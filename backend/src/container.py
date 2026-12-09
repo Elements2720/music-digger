@@ -19,6 +19,7 @@ from typing import Any, Literal, Self
 import httpx
 from dotenv import dotenv_values
 
+from data.colab_pilot.bundle import ColabExportLedgerStore
 from data.datasources.local.lancedb_client import SET_VECTOR_SCHEMA, LanceDBClient
 from data.datasources.local.local_library_scanner import LocalLibraryScanner
 from data.datasources.local.sqlite_client import SQLiteClient
@@ -46,7 +47,6 @@ from data.repositories.set_repository import HybridSetRepository
 from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
 from data.repositories.track_repository import HybridTrackRepository
 from data.repositories.write_lock import CrossProcessCatalogWriteLock
-from data.colab_pilot.bundle import ColabExportLedgerStore
 from domain.use_cases import (
     AnalyzeDJSet,
     BuildSeedList,

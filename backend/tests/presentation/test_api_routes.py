@@ -1740,6 +1740,7 @@ async def test_purge_malformed_seeds_and_comma_safe_fetch_artist_job() -> None:
     from types import SimpleNamespace
 
     from api_fakes import make_container
+
     from domain.entities.track import SeedArtist
 
     c = make_container()
@@ -1785,6 +1786,7 @@ async def test_purge_malformed_seeds_and_comma_safe_fetch_artist_job() -> None:
 
 async def test_planned_set_detail_loads_tracks_with_get_many() -> None:
     from api_fakes import make_container
+
     from domain.entities.set_plan import PlannedSet
 
     c = make_container()
@@ -1874,6 +1876,7 @@ async def test_list_routes_never_fetch_all_heard_ids(
     extractor,
 ) -> None:
     from api_fakes import make_container, make_track
+
     from domain.entities.set_plan import PlannedSet
 
     c = make_container(
@@ -2059,6 +2062,7 @@ async def test_add_blacklist_artist_response_includes_purged_tracks() -> None:
 
 async def test_dig_and_sets_return_422_on_invalid_filter_inputs() -> None:
     from api_fakes import make_container, make_track
+
     from domain.entities.dj_set import DJSet
 
     track = make_track("itunes:1", title="One", artist="Artist")
@@ -2128,6 +2132,7 @@ async def test_dig_and_sets_return_422_on_invalid_filter_inputs() -> None:
 
 async def test_export_m3u8_supports_non_ascii_set_names() -> None:
     from api_fakes import make_container
+
     from domain.entities.set_plan import PlannedSet
 
     container = make_container()
@@ -2150,6 +2155,7 @@ async def test_export_m3u8_supports_non_ascii_set_names() -> None:
 
 async def test_blacklist_total_matches_search_query() -> None:
     from api_fakes import make_container
+
     from domain.entities.track import BlacklistEntry
 
     container = make_container()
@@ -2179,8 +2185,9 @@ async def test_blacklist_total_matches_search_query() -> None:
 async def test_pilot_import_streams_and_rejects_oversized_upload_early(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import presentation.api.routes.pilot as pilot_route
     from api_fakes import make_container
+
+    import presentation.api.routes.pilot as pilot_route
 
     monkeypatch.setattr(pilot_route, "_MAX_UPLOAD_BYTES", 64)
     chunks_yielded = 0

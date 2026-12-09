@@ -7,10 +7,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+from api_fakes import make_container, make_track
 from starlette.middleware.cors import CORSMiddleware
 from typer.testing import CliRunner
 
-from api_fakes import make_container, make_track
 from presentation.api import create_app
 from presentation.api.host_origin_policy import (
     LocalApiPolicy,

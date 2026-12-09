@@ -800,7 +800,7 @@ class ManageCatalog:
                 while True:
                     self._preview_seq += 1
                     candidate_id = hashlib.sha256(
-                        f"{criteria.to_canonical_dict()}:{self._preview_seq}".encode("utf-8")
+                        f"{criteria.to_canonical_dict()}:{self._preview_seq}".encode()
                     ).hexdigest()[:32]
                     if await repo.get_run(candidate_id) is None:
                         run_id = candidate_id

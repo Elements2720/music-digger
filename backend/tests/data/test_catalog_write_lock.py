@@ -21,12 +21,11 @@ async def test_reentrancy_busy_conflict_and_dirty_recovery_guard(tmp_path) -> No
         lock_b = CrossProcessCatalogWriteLock(sqlite, lock_file)
 
         # 1. Outer-boundary re-entrancy (FetchArtistTracks -> IndexCatalog) does not deadlock
-        async with lock_a.acquire("fetch_artist"):
-            async with lock_a.acquire("index"):
-                # Independent lock instance sees OS lock held -> CatalogWriteBusyError
-                with pytest.raises(CatalogWriteBusyError):
-                    async with lock_b.acquire("cleanup_execute"):
-                        pass
+        async with lock_a.acquire("fetch_artist"), lock_a.acquire("index"):
+            # Independent lock instance sees OS lock held -> CatalogWriteBusyError
+            with pytest.raises(CatalogWriteBusyError):
+                async with lock_b.acquire("cleanup_execute"):
+                    pass
 
         # Lock released cleanly -> lock_b succeeds
         async with lock_b.acquire("pilot_export"):
