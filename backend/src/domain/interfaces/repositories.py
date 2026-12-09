@@ -54,16 +54,8 @@ class TrackFeatureRepairResult:
             object.__setattr__(self, field_name, value)
 
 
-class ITrackRepository(ABC):
-    """Metadata plus vector search over the local track catalog."""
-
-    @abstractmethod
-    async def upsert_many(self, tracks: Sequence[Track]) -> int:
-        """Insert or update tracks, returning the number written.
-
-        Metadata is persisted even when a track has no embedding yet. Tracks
-        carrying an ``EmbeddingVector`` also update the disk-backed vector index.
-        """
+class ITrackReadStore(ABC):
+    """Read, search, vector lookup, and queue pagination over the local track catalog."""
 
     @abstractmethod
     async def get_by_id(self, track_id: str) -> Track | None:
@@ -72,15 +64,6 @@ class ITrackRepository(ABC):
     async def get_metadata_by_id(self, track_id: str) -> Track | None:
         """Return metadata-only track record by id without loading embedding vectors."""
         return await self.get_by_id(track_id)
-
-    async def set_local_path(self, track_id: str, local_path: str) -> None:
-        """Persist ``local_path`` for ``track_id`` without rewriting vector embeddings."""
-        cleaned = local_path.strip()
-        if not cleaned:
-            raise ValueError("local_path must be a non-empty string")
-        track = await self.get_by_id(track_id)
-        if track is not None:
-            await self.upsert_many([track.with_local_path(cleaned)])
 
     @abstractmethod
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
@@ -111,16 +94,19 @@ class ITrackRepository(ABC):
         """
 
     @abstractmethod
-    async def mark_heard(self, track_id: str) -> None:
-        """Record that a track has already been played or surfaced to the user."""
-
-    @abstractmethod
-    async def set_heard(self, track_id: str, heard: bool) -> None:
-        """Set the heard flag in either direction (toggle support)."""
-
-    @abstractmethod
     async def get_heard_ids(self) -> frozenset[str]:
         """Return all track ids recorded as heard."""
+
+    async def get_heard_ids_for(self, track_ids: Sequence[str]) -> frozenset[str]:
+        """Return the subset of ``track_ids`` marked as heard."""
+        if not track_ids:
+            return frozenset()
+        heard = await self.get_heard_ids()
+        return frozenset(tid for tid in track_ids if tid in heard)
+
+    async def count_heard(self) -> int:
+        """Return the number of tracks marked as heard."""
+        return len(await self.get_heard_ids())
 
     @abstractmethod
     async def count(self) -> int:
@@ -151,9 +137,15 @@ class ITrackRepository(ABC):
         """Return the subset of ``paths`` that already belong to embedded tracks."""
         return frozenset()
 
-    async def delete_unembedded_by_artist(self, artist_name: str) -> int:
-        """Delete unembedded, non-local, unheard, non-planned-set tracks for an artist."""
-        return 0
+    async def get_artists_with_local_tracks(self) -> frozenset[str]:
+        """Return normalized artist keys for artists who have local tracks."""
+        return frozenset()
+
+    async def list_by_artist(
+        self, artist_name: str, *, limit: int = 200, offset: int = 0
+    ) -> Sequence[Track]:
+        """List tracks by artist name."""
+        return ()
 
     @abstractmethod
     async def list_unembedded(
@@ -177,15 +169,6 @@ class ITrackRepository(ABC):
 
         With ``features_first=True`` embedded tracks whose BPM/key have not
         been extracted yet sort after fully analysed ones.
-        """
-
-    @abstractmethod
-    async def mark_index_failed(self, track_id: str) -> None:
-        """Record one failed indexing attempt for a track.
-
-        Repeated failures accumulate; once a track exceeds the caller's
-        ``max_failures`` threshold it disappears from
-        :meth:`list_unembedded` until the counter is reset manually.
         """
 
     @abstractmethod
@@ -252,6 +235,50 @@ class ITrackRepository(ABC):
         ).decode("ascii")
         return (page, f"fallback:{encoded}")
 
+    async def get_embeddings_map(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, EmbeddingVector]:
+        """Return mapping of track_id to EmbeddingVector for specified IDs."""
+        return {}
+
+
+class ITrackWriteStore(ABC):
+    """Persistence mutations and index maintenance over the local track catalog."""
+
+    @abstractmethod
+    async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        """Insert or update tracks, returning the number written.
+
+        Metadata is persisted even when a track has no embedding yet. Tracks
+        carrying an ``EmbeddingVector`` also update the disk-backed vector index.
+        """
+
+    async def set_local_path(self, track_id: str, local_path: str) -> None:
+        """Persist ``local_path`` for ``track_id`` without rewriting vector embeddings."""
+        cleaned = local_path.strip()
+        if not cleaned:
+            raise ValueError("local_path must be a non-empty string")
+        track = await self.get_by_id(track_id)  # type: ignore[attr-defined]
+        if track is not None:
+            await self.upsert_many([track.with_local_path(cleaned)])
+
+    @abstractmethod
+    async def mark_heard(self, track_id: str) -> None:
+        """Record that a track has already been played or surfaced to the user."""
+
+    @abstractmethod
+    async def set_heard(self, track_id: str, heard: bool) -> None:
+        """Set the heard flag in either direction (toggle support)."""
+
+    @abstractmethod
+    async def mark_index_failed(self, track_id: str) -> None:
+        """Record one failed indexing attempt for a track.
+
+        Repeated failures accumulate; once a track exceeds the caller's
+        ``max_failures`` threshold it disappears from
+        :meth:`list_unembedded` until the counter is reset manually.
+        """
+
     @abstractmethod
     async def reset_embeddings(self) -> int:
         """Drop every stored embedding, keeping track metadata.
@@ -261,29 +288,30 @@ class ITrackRepository(ABC):
         the number of tracks that had embeddings.
         """
 
-    async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
-        """Delete tracks by their IDs, returning the count removed."""
-        return 0
+    async def ensure_vector_index(self, *, wait: bool = False) -> bool:
+        """Ensure disk-backed vector index maintenance is scheduled or complete."""
+        return False
 
-    async def delete_by_artist(self, artist_name: str) -> tuple[int, tuple[str, ...]]:
-        """Delete all tracks by artist name, returning (count_deleted, deleted_ids)."""
-        return (0, ())
+    async def repair_missing_audio_features(
+        self,
+        *,
+        apply: bool = False,
+        batch_size: int = 500,
+    ) -> TrackFeatureRepairResult:
+        """Backfill missing SQLite BPM/key on indexed tracks from vector metadata."""
+        return TrackFeatureRepairResult(
+            dry_run=not apply,
+            scanned=0,
+            repaired=0,
+            bpm_filled=0,
+            key_filled=0,
+            skipped_unrecoverable=0,
+            batches=0,
+        )
 
-    async def delete_by_artists(
-        self, artist_names: Sequence[str]
-    ) -> tuple[int, tuple[str, ...]]:
-        """Delete all tracks by artist names, returning (count_deleted, deleted_ids)."""
-        return (0, ())
 
-    async def get_artists_with_local_tracks(self) -> frozenset[str]:
-        """Return normalized artist keys for artists who have local tracks."""
-        return frozenset()
-
-    async def list_by_artist(
-        self, artist_name: str, *, limit: int = 200, offset: int = 0
-    ) -> Sequence[Track]:
-        """List tracks by artist name."""
-        return ()
+class ITrackAnalyticsStore(ABC):
+    """Artist summaries, taste scoring, catalog analytics, and cache invalidation."""
 
     async def list_artists_summary(
         self,
@@ -348,44 +376,6 @@ class ITrackRepository(ABC):
             mode=mode, liked_artist_keys=liked_artist_keys
         )
         return ({k: (v, 1) for k, v in scores.items()}, total)
-
-    async def get_artists_with_planned_set_tracks(self) -> frozenset[str]:
-        """Return normalized artist keys that have any track in ``planned_set_tracks``."""
-        return frozenset()
-
-    async def get_planned_set_track_ids(self) -> frozenset[str]:
-        """Return all track IDs referenced in ``planned_set_tracks``."""
-        return frozenset()
-
-    async def count_tracks_by_normalized_keys(
-        self, norm_keys: Sequence[str]
-    ) -> dict[str, int]:
-        """Return remaining track count per normalized artist key."""
-        return {}
-
-    async def count_tracks_by_artists(
-        self, artists: Sequence[str]
-    ) -> dict[str, int]:
-        """Return exact track count per display artist name."""
-        return {}
-
-    async def list_cleanup_track_refs_page(
-        self,
-        artists: Sequence[str],
-        *,
-        limit: int = 1000,
-        offset: int = 0,
-    ) -> Sequence[CleanupTrackRef]:
-        """Stream lightweight track refs for cleanup preview without full Track hydration."""
-        return ()
-
-    async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
-        """Delete vectors from LanceDB only (used by resumable cleanup)."""
-        return 0
-
-    def invalidate_all_caches(self) -> None:
-        """Clear all repository in-memory caches."""
-        return None
 
     async def get_artist_taste_scores_for_artists(
         self,
@@ -462,27 +452,6 @@ class ITrackRepository(ABC):
         """Return cached catalog analytics if already warm, else ``None``."""
         return None
 
-    async def get_heard_ids_for(self, track_ids: Sequence[str]) -> frozenset[str]:
-        """Return the subset of ``track_ids`` marked as heard."""
-        if not track_ids:
-            return frozenset()
-        heard = await self.get_heard_ids()
-        return frozenset(tid for tid in track_ids if tid in heard)
-
-    async def count_heard(self) -> int:
-        """Return the number of tracks marked as heard."""
-        return len(await self.get_heard_ids())
-
-    async def ensure_vector_index(self, *, wait: bool = False) -> bool:
-        """Ensure disk-backed vector index maintenance is scheduled or complete."""
-        return False
-
-    async def get_embeddings_map(
-        self, track_ids: Sequence[str]
-    ) -> dict[str, EmbeddingVector]:
-        """Return mapping of track_id to EmbeddingVector for specified IDs."""
-        return {}
-
     async def get_catalog_analytics(self) -> CatalogAnalytics:
         """Return high-level analytics and distributions across the catalog."""
         return CatalogAnalytics(
@@ -497,22 +466,74 @@ class ITrackRepository(ABC):
             top_keys=(),
         )
 
-    async def repair_missing_audio_features(
+    def invalidate_all_caches(self) -> None:
+        """Clear all repository in-memory caches."""
+        return None
+
+
+class ITrackCleanupStore(ABC):
+    """Selective deletion, protection checks, and cleanup preview streaming."""
+
+    async def delete_unembedded_by_artist(self, artist_name: str) -> int:
+        """Delete unembedded, non-local, unheard, non-planned-set tracks for an artist."""
+        return 0
+
+    async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
+        """Delete tracks by their IDs, returning the count removed."""
+        return 0
+
+    async def delete_by_artist(self, artist_name: str) -> tuple[int, tuple[str, ...]]:
+        """Delete all tracks by artist name, returning (count_deleted, deleted_ids)."""
+        return (0, ())
+
+    async def delete_by_artists(
+        self, artist_names: Sequence[str]
+    ) -> tuple[int, tuple[str, ...]]:
+        """Delete all tracks by artist names, returning (count_deleted, deleted_ids)."""
+        return (0, ())
+
+    async def get_artists_with_planned_set_tracks(self) -> frozenset[str]:
+        """Return normalized artist keys that have any track in ``planned_set_tracks``."""
+        return frozenset()
+
+    async def get_planned_set_track_ids(self) -> frozenset[str]:
+        """Return all track IDs referenced in ``planned_set_tracks``."""
+        return frozenset()
+
+    async def count_tracks_by_normalized_keys(
+        self, norm_keys: Sequence[str]
+    ) -> dict[str, int]:
+        """Return remaining track count per normalized artist key."""
+        return {}
+
+    async def count_tracks_by_artists(
+        self, artists: Sequence[str]
+    ) -> dict[str, int]:
+        """Return exact track count per display artist name."""
+        return {}
+
+    async def list_cleanup_track_refs_page(
         self,
+        artists: Sequence[str],
         *,
-        apply: bool = False,
-        batch_size: int = 500,
-    ) -> TrackFeatureRepairResult:
-        """Backfill missing SQLite BPM/key on indexed tracks from vector metadata."""
-        return TrackFeatureRepairResult(
-            dry_run=not apply,
-            scanned=0,
-            repaired=0,
-            bpm_filled=0,
-            key_filled=0,
-            skipped_unrecoverable=0,
-            batches=0,
-        )
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> Sequence[CleanupTrackRef]:
+        """Stream lightweight track refs for cleanup preview without full Track hydration."""
+        return ()
+
+    async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
+        """Delete vectors from LanceDB only (used by resumable cleanup)."""
+        return 0
+
+
+class ITrackRepository(
+    ITrackReadStore,
+    ITrackWriteStore,
+    ITrackAnalyticsStore,
+    ITrackCleanupStore,
+):
+    """Composite catalog repository port over SQLite metadata and LanceDB vectors."""
 
 
 class ISetRepository(ABC):

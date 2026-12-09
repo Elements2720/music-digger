@@ -173,4 +173,24 @@ def test_track_repository_exposes_phase1_default_contracts() -> None:
     assert "include_artwork" in sig_by_names.parameters
 
     assert hasattr(ISeedRepository, "get_dashboard_counts")
+
+
+def test_track_repository_inherits_segregated_parent_abcs() -> None:
+    from domain.interfaces import (
+        ITrackAnalyticsStore,
+        ITrackCleanupStore,
+        ITrackReadStore,
+        ITrackRepository,
+        ITrackWriteStore,
+    )
+
+    assert issubclass(ITrackRepository, ITrackReadStore)
+    assert issubclass(ITrackRepository, ITrackWriteStore)
+    assert issubclass(ITrackRepository, ITrackAnalyticsStore)
+    assert issubclass(ITrackRepository, ITrackCleanupStore)
+    # Every segregated role ABC must own at least one domain contract method.
+    assert "get_by_id" in ITrackReadStore.__abstractmethods__
+    assert "upsert_many" in ITrackWriteStore.__abstractmethods__
+    assert hasattr(ITrackAnalyticsStore, "find_taste_matches")
+    assert hasattr(ITrackCleanupStore, "delete_by_artists")
     assert "get_dashboard_counts" not in ISeedRepository.__abstractmethods__

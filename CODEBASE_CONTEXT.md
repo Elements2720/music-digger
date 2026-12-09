@@ -50,7 +50,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 | `entities/analytics.py` | Catalog analytics snapshot entities |
 | `value_objects/audio_features.py` | `BPM` (`BPM_MIN`, `BPM_MAX`), `CamelotKey` (`wheel_steps`, `distance_to` = wheel steps + 1 for a major/minor change, `is_harmonic_compatible` = distance ≤ 1, `12↔1` wrap-around), `TimeRange`, `EmbeddingVector` |
 | `value_objects/hardware.py` | `HardwareInfo` (`torch_version`, `cuda_available`, `gpu_name`, VRAM/RAM/FFmpeg snapshot) |
-| `interfaces/` | Pure ABCs across `audio_engine.py` (`IAudioDecoder`, `IAudioEmbedder`, `IFeatureExtractor`, `IFingerprinter`, `ISetDownloader` with `cleanup_file`), `catalog.py` (`ISeedCrawler`, `ISeedDiscovery`), `downloader.py`, `hardware.py` (`IHardwareProbe`), `llm.py` (`ILLMService`), `local_library.py` (`ILocalLibraryScanner`), `repositories.py` (`ITrackRepository` incl. `get_embedded_local_paths` & `delete_unembedded_by_artist`, `ICatalogWriteLock.acquire(..., wait_seconds=0.0)`, `IBlacklistRepository` incl. `invalidate_cache`, `IStagedReviewRepository` incl. `get_by_ids`/`delete_by_ids`, `ISeedRepository`, `ISetRepository`, etc.) |
+| `interfaces/` | Pure ABCs across `audio_engine.py` (`IAudioDecoder`, `IAudioEmbedder`, `IFeatureExtractor`, `IFingerprinter`, `ISetDownloader` with `cleanup_file`), `catalog.py` (`ISeedCrawler`, `ISeedDiscovery`), `downloader.py`, `hardware.py` (`IHardwareProbe`), `llm.py` (`ILLMService`), `local_library.py` (`ILocalLibraryScanner`), `repositories.py` (`ITrackRepository` composed from `ITrackReadStore`, `ITrackWriteStore`, `ITrackAnalyticsStore`, `ITrackCleanupStore`; `ICatalogWriteLock.acquire(..., wait_seconds=0.0)`, `IBlacklistRepository` incl. `invalidate_cache`, `IStagedReviewRepository` incl. `get_by_ids`/`delete_by_ids`, `ISeedRepository`, `ISetRepository`, etc.) |
 | `use_cases/` | `IndexCatalog` (`IndexResult`, subclass-first `_classify`, single-track retry + two-track `IndexRunAbortedError` outage abort), `DigSimilarTracks`, `VibeSearch`, `AnalyzeDJSet`, `FindSimilarForSet` (`SetDigResult`), `DJSetHelper`, `DownloadTracks`, `ManageCatalog` (`add_blacklist_artist` purge, `approve_staged_tracks`, `dismiss_staged_tracks`), `FetchArtistTracks`, `FetchCatalogMetadata` (`rate_limited=True` stop on `ProviderRateLimitError`), `BuildSeedList` (`CrawlProgress`), `CrawlITunesSeeds`, `ImportLocalLibrary` (`ImportLocalProgress`, `ImportLocalResult`) |
 
 ---
@@ -70,7 +70,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 - **`LocalLibraryScanner`** ([local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)): Scans local audio directories for `ImportLocalLibrary`, offloading traversal and `ffprobe` calls via `asyncio.to_thread`.
 
 ### Repositories & Mappers (`repositories/`, `mappers/`)
-- **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)):
+- **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py), analytics/cleanup summary queries in `track_analytics_queries.py` via `TrackAnalyticsQueriesMixin`):
   - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`, and uses `_LOCAL_UPSERT_SQL` when `track.source == "local"` conflicts with an iTunes-owned row (`itunes_track_id IS NOT NULL`) so iTunes metadata and identity stay intact while filling NULL tags; exposes `get_embedded_local_paths` so `ImportLocalLibrary` skips re-embedding already-embedded paths).
   - Matches artist queries/deletions (`delete_by_artist`, `delete_by_artists`, `list_by_artist`) via `_artist_match` (`artist = ? COLLATE NOCASE OR substr(normalized_key, 1, len + 1) = normalized + "|"`), avoiding SQL `LIKE` wildcard matching (`%`, `_`).
   - Excludes blacklisted artists/tracks from candidate queues (`_build_index_candidates_sql`, `list_unembedded`, `count_indexable_pending`) via chunked (400-key) `"<key>|"` / `normalized_key` predicates, aligns non-reindex candidates with `count_indexable_pending` (`TRIM(preview_url) != ''`, `source != 'local'`, empty `local_path`), widens `find_taste_matches(approx=True)` `candidate_limit` up to `3000` when `len(heard_ids) > _MAX_INLINE_HEARD_IDS`, and exposes `delete_unembedded_by_artist` to purge unembedded, non-local, non-heard, non-planned-set rows when blacklisting (skipped for liked artists; un-blacklisting does not restore purged rows, so the artist must be re-fetched).
@@ -121,7 +121,7 @@ Served via `uv run dig serve` ([server.py](file:///g:/AI/Projects/muisc-digger/b
 
 ---
 
-## 6. Presentation Layer: Typer CLI (`backend/src/presentation/cli/commands.py`)
+## 6. Presentation Layer: Typer CLI (`backend/src/presentation/cli/`: `commands.py`, `shared.py`, `pipeline_commands.py`, `curation_commands.py`, `pilot_commands.py`)
 
 Run from `backend/` via `uv run dig <command>`:
 
