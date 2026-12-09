@@ -44,7 +44,7 @@
 - [x] Commit: `fix(wave-b5): duration-weight CLAP tail windows, guarantee SSE terminal events, and filter index job totals`.
 
 ### Wave B Review
-- [ ] Independent `research` branch review recorded at `docs/superpowers/reviews/2026-12-08-wave-b-review.md` and committed cleanly before Wave C.
+- [x] Independent `research` branch review recorded at `docs/superpowers/reviews/2026-12-08-wave-b-review.md` and committed cleanly before Wave C.
 
 ---
 
