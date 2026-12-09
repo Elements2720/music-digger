@@ -16,11 +16,11 @@
 - [x] Commit: `fix(wave-b1): tighten Vite dev defaults, API proxy port, and Chromium sandbox`.
 
 ### Phase B2 — Non-Blocking Local Scan, LanceDB Clear/Compaction, Bounded Heard Filter & Container Lifecycle (#9–#13)
-- [ ] RED: add tests in `test_local_library_scanner.py` (concurrent task progresses during slow probe), `test_lancedb_client.py` (clear_all drops unopened table & propagates errors; small table compacts fragments without 10k rows), `test_track_repository.py` (`reset_embeddings` preserves SQLite `is_embedded=1` on vector clear failure; >300 `heard_ids` omits inline `id NOT IN` while excluding heard results), and `test_container.py` (partial `start()` failure closes opened handles; `close()` isolates per-handle errors).
-- [ ] GREEN: implement fixes in `local_library_scanner.py`, `lancedb_client.py`, `track_repository.py`, and `container.py`.
-- [ ] Verify: `ruff check --select F401,F821 src tests`, targeted pytest on the 5 test files + `test_domain_purity.py`.
-- [ ] Docs sync: `docs/features/database-and-performance.md`, `CODEBASE_CONTEXT.md`.
-- [ ] Commit: `fix(wave-b2): non-blocking local scan, LanceDB clear/compaction, bounded heard filter, and container cleanup`.
+- [x] RED: add tests in `test_local_library_scanner.py` (concurrent task progresses during slow probe), `test_lancedb_client.py` (clear_all drops unopened table & propagates errors; small table compacts fragments without 10k rows), `test_track_repository.py` (`reset_embeddings` preserves SQLite `is_embedded=1` on vector clear failure; >300 `heard_ids` omits inline `id NOT IN` while excluding heard results), and `test_container.py` (partial `start()` failure closes opened handles; `close()` isolates per-handle errors).
+- [x] GREEN: implement fixes in `local_library_scanner.py`, `lancedb_client.py`, `track_repository.py`, and `container.py`.
+- [x] Verify: `ruff check --select F401,F821 src tests`, targeted pytest on the 5 test files + `test_domain_purity.py`.
+- [x] Docs sync: `docs/features/database-and-performance.md`, `CODEBASE_CONTEXT.md`.
+- [x] Commit: `fix(wave-b2): non-blocking local scan, LanceDB clear/compaction, bounded heard filter, and container cleanup`.
 
 ### Phase B3 — API 422 Input Validation, RFC 5987 `.m3u8` Headers, Filtered Blacklist Count & Dead Env Vars (#14, #15)
 - [ ] RED: add tests in `test_api_routes.py` (`GET /api/dig/{id}` and `GET /api/sets/{id}` with `min_year > max_year`, blank `genre`, non-overlapping BPM -> 422; `.m3u8` export with Arabic/CJK/emoji name succeeds with RFC 5987 `Content-Disposition`; `GET /api/catalog/blacklist?q=...` `total` matches filtered count), `test_ffmpeg_decoder.py` (`_http.get` receives `timeout=timeout_seconds`), `test_container.py` (`seed_crawl_max_depth` wired; `catalog_electronic_ratio` removed), `test_job_manager.py` / `test_manage_catalog.py`.
@@ -53,3 +53,8 @@
 - **RED:** `pytest tests/data/test_amdl_downloader.py -q` -> `1 failed, 15 passed` (`--no-sandbox` present in default launch args).
 - **GREEN:** Tightened `frontend/vite.config.ts` via Vite `loadEnv(mode, ".", "VITE_")` (`host: 127.0.0.1`, removed `allowedHosts: true`, `/api` -> `http://127.0.0.1:8000`, env-overridable via `VITE_HOST`/`VITE_ALLOWED_HOSTS`/`VITE_API_TARGET`), removed `--no-sandbox` by default in `AmdlHttpTrackDownloader._chromium_args()` with opt-in `PLAYWRIGHT_NO_SANDBOX`.
 - **Verify:** `ruff check --select F401,F821 src tests` (`All checks passed!`), `pytest tests/data/test_amdl_downloader.py tests/domain/test_domain_purity.py -q` (`56 passed in 1.28s`), `npm --prefix frontend run build` (`vite v6.4.6 built in 2.40s`), `npm --prefix frontend test` (`57 passed, 0 failed`).
+
+### Phase B2 (Findings #9–#13)
+- **RED:** Observed 6 failures (`test_scan_does_not_block_event_loop`, `test_clear_all_drops_unopened_table_and_propagates_errors`, `test_small_table_compacts_accumulated_fragments_without_ivf_threshold`, `test_exclude_heard_over_threshold_omits_inline_filter_and_still_excludes_heard`, `test_container_start_failure_closes_opened_handles`, `test_container_close_isolates_resource_errors_and_clears_state`). Also updated `test_reset_embeddings_keeps_sqlite_embedded_when_vector_clear_fails` to fail at `drop_table`.
+- **GREEN:** Offloaded `LocalLibraryScanner.scan` traversal & `ffprobe` to `asyncio.to_thread`; updated `LanceDBClient.clear_all` to inspect `_list_tables()` and propagate `drop_table` failures; added `_maybe_compact_fragments` (`FRAGMENT_COMPACT_THRESHOLD=20`) for tables `<= 10_000` rows; capped `_vector_where` inline `id NOT IN` at `_MAX_INLINE_HEARD_IDS=256` with adaptive `vector_limit`; hardened `Container.start()` / `close()` cleanup isolation.
+- **Verify:** `ruff check --select F401,F821 src tests` (`All checks passed!`), `pytest tests/data/test_local_library_scanner.py tests/data/test_lancedb_client.py tests/data/test_track_repository.py tests/test_container.py tests/domain/test_domain_purity.py -q` (`150 passed in 12.77s`). Synced `docs/features/database-and-performance.md` and `CODEBASE_CONTEXT.md`.

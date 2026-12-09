@@ -3170,3 +3170,50 @@ async def test_delete_unembedded_by_artist_protects_embedded_heard_local_and_pla
     )
     assert rev_after_row is not None
     assert int(rev_after_row["revision"]) > rev_before
+
+
+async def test_reset_embeddings_keeps_sqlite_embedded_when_vector_clear_fails(
+    repository: HybridTrackRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await repository.upsert_many(
+        [_track("itunes:1", title="Alpha", embedding=_embedding())]
+    )
+    assert await repository.count_embedded() == 1
+
+    def fail_drop_table(_name: str) -> None:
+        raise OSError("vector drop failed")
+
+    monkeypatch.setattr(repository._vectors._db, "drop_table", fail_drop_table)
+    with pytest.raises(OSError, match="vector drop failed"):
+        await repository.reset_embeddings()
+
+    assert await repository.count_embedded() == 1
+
+
+async def test_exclude_heard_over_threshold_omits_inline_filter_and_still_excludes_heard(
+    repository: HybridTrackRepository,
+) -> None:
+    many_heard = frozenset(f"h:{i}" for i in range(300))
+    where = HybridTrackRepository._vector_where(
+        SearchFilter(exclude_heard=True), many_heard
+    )
+    assert where is None
+
+    tracks = [
+        _track(f"h:{i}", title=f"Heard {i}", artist="Art", embedding=_embedding(0.2))
+        for i in range(300)
+    ] + [
+        _track(f"u:{i}", title=f"Fresh {i}", artist="Art", embedding=_embedding(0.2))
+        for i in range(5)
+    ]
+    await repository.upsert_many(tracks)
+    for i in range(300):
+        await repository.set_heard(f"h:{i}", True)
+
+    matches = await repository.find_similar(
+        _embedding(0.2), SearchFilter(limit=5, exclude_heard=True)
+    )
+    assert [m.track.id for m in matches]
+    assert all(m.track.id.startswith("u:") for m in matches)
+    assert len(matches) == 5

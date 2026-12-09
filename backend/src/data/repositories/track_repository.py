@@ -35,6 +35,8 @@ from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 
 from ..datasources.local.lancedb_client import LanceDBClient
 from ..datasources.local.sqlite_client import SQLiteClient
+
+_MAX_INLINE_HEARD_IDS = 256
 from ..mappers.track_mapper import row_to_track, track_to_row, track_to_vector_row
 from ..normalization import (
     normalize_artist_key,
@@ -561,6 +563,11 @@ class HybridTrackRepository(ITrackRepository):
             if needs_post_filter
             else search_filter.limit
         )
+        if search_filter.exclude_heard and len(heard_ids) > _MAX_INLINE_HEARD_IDS:
+            vector_limit = min(
+                3000,
+                max(vector_limit, search_filter.limit + len(heard_ids)),
+            )
         vector_matches = await self._vectors.search(
             embedding.values,
             limit=vector_limit,
@@ -2709,7 +2716,11 @@ class HybridTrackRepository(ITrackRepository):
         if search_filter.genre_filter is not None:
             genre = search_filter.genre_filter.replace("'", "''")
             clauses.append(f"lower(genre) = lower('{genre}')")
-        if search_filter.exclude_heard and heard_ids:
+        if (
+            search_filter.exclude_heard
+            and heard_ids
+            and len(heard_ids) <= _MAX_INLINE_HEARD_IDS
+        ):
             ids = ", ".join(
                 "'" + track_id.replace("'", "''") + "'" for track_id in heard_ids
             )

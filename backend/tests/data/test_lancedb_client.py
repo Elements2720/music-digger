@@ -693,3 +693,56 @@ async def test_search_where_filter_still_applies(tmp_path: Path) -> None:
         assert all(int(m.track_id.split(":")[1]) >= 10 for m in matches)
     finally:
         await client.close()
+
+
+async def test_clear_all_drops_unopened_table_and_propagates_errors(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "lancedb"
+    # client2 connects before any table exists (_table is None), while client1 writes to disk.
+    client2 = LanceDBClient(db_path, vector_dimension=8)
+    await client2.connect()
+    client1 = LanceDBClient(db_path, vector_dimension=8)
+    await client1.connect()
+    await client1.upsert_many([{"id": "t:1", "vector": [0.1] * 8}])
+    await client1.close()
+
+    try:
+        assert client2._table is None
+        with patch.object(
+            client2._db, "drop_table", side_effect=OSError("locked on disk")
+        ):
+            with pytest.raises(OSError, match="locked on disk"):
+                await client2.clear_all()
+
+        # Without failure, clear_all drops the unopened on-disk table.
+        await client2.clear_all()
+        assert "track_vectors" not in client2._list_tables()
+        # Clearing again when absent is a clean no-op.
+        await client2.clear_all()
+    finally:
+        await client2.close()
+
+
+async def test_small_table_compacts_accumulated_fragments_without_ivf_threshold(
+    tmp_path: Path,
+) -> None:
+    client = LanceDBClient(
+        tmp_path / "lancedb_compact",
+        vector_dimension=8,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        for i in range(25):
+            await client.upsert_many([{"id": f"t:{i}", "vector": [0.1 + i * 0.01] * 8}])
+
+        table = await client._ensure_table()
+        assert len(table.to_lance().get_fragments()) >= 20
+
+        ran = await client.ensure_index_up_to_date(index_threshold=10_000, wait=True)
+        assert ran is True
+        assert len(table.to_lance().get_fragments()) == 1
+        assert list(table.list_indices()) == []
+    finally:
+        await client.close()

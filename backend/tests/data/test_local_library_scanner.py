@@ -191,3 +191,36 @@ async def test_scan_nonexistent_directory_raises(tmp_path: Path) -> None:
     scanner = LocalLibraryScanner(ffprobe_runner=lambda _: "")
     with pytest.raises(FileNotFoundError):
         await scanner.scan(tmp_path / "nonexistent")
+
+
+@pytest.mark.asyncio
+async def test_scan_does_not_block_event_loop(tmp_path: Path) -> None:
+    import asyncio
+    import time
+
+    for i in range(2):
+        (tmp_path / f"track_{i}.mp3").write_bytes(b"dummy")
+
+    def slow_ffprobe(args: list[str]) -> str:
+        time.sleep(0.15)
+        return _make_probe_output(duration=200.0)
+
+    scanner = LocalLibraryScanner(ffprobe_runner=slow_ffprobe)
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        tracks = await scanner.scan(tmp_path)
+    finally:
+        stop.set()
+        await tick_task
+
+    assert len(tracks) == 2
+    assert ticks >= 5

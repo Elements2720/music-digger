@@ -425,12 +425,21 @@ class Container:
         """Open storage, build adapters, and wire use cases."""
         if self._started:
             return
+        try:
+            await self._start_inner()
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _start_inner(self) -> None:
         settings = self.settings
         settings.storage_dir.mkdir(parents=True, exist_ok=True)
 
         sqlite = SQLiteClient(settings.sqlite_path)
+        self.sqlite = sqlite
         await sqlite.connect()
         vectors = LanceDBClient(settings.lancedb_path, auto_index_on_upsert=False)
+        self.vectors = vectors
         await vectors.connect()
         blacklist_repository = SQLiteBlacklistRepository(sqlite)
         liked_artist_repository = SQLiteLikedArtistRepository(sqlite)
@@ -444,6 +453,7 @@ class Container:
             timeout=httpx.Timeout(settings.itunes_timeout_seconds),
             headers={"User-Agent": "DigDeeperLocal/0.1"},
         )
+        self.http_client = http_client
         itunes_provider = ITunesProvider(
             http_client=http_client,
             country=settings.itunes_country,
@@ -603,6 +613,7 @@ class Container:
             table_name="set_vectors",
             schema=SET_VECTOR_SCHEMA,
         )
+        self.set_vectors = set_vectors
         await set_vectors.connect()
         set_repository = HybridSetRepository(sqlite, set_vectors)
         set_downloader = YtDlpSetDownloader(
@@ -612,7 +623,6 @@ class Container:
         )
         set_segmenter = SetSegmenter(embedder=clap_embedder)
         shazam_fingerprinter = ShazamFingerprinter()
-        self.set_vectors = set_vectors
         self.set_repository = set_repository
         self.set_downloader = set_downloader
         self.set_segmenter = set_segmenter
@@ -644,20 +654,27 @@ class Container:
         self._started = True
 
     async def close(self) -> None:
-        """Close HTTP and storage resources in reverse order."""
-        if not self._started:
-            return
-        if self.track_downloader is not None:
-            await self.track_downloader.close()
-        if self.http_client is not None:
-            await self.http_client.aclose()
-        if self.set_vectors is not None:
-            await self.set_vectors.close()
-        if self.vectors is not None:
-            await self.vectors.close()
-        if self.sqlite is not None:
-            await self.sqlite.close()
-        self._started = False
+        """Close HTTP and storage resources in reverse order, isolating partial failures."""
+        try:
+            for attr, method_name in (
+                ("track_downloader", "close"),
+                ("http_client", "aclose"),
+                ("set_vectors", "close"),
+                ("vectors", "close"),
+                ("sqlite", "close"),
+            ):
+                resource = getattr(self, attr, None)
+                setattr(self, attr, None)
+                if resource is None:
+                    continue
+                try:
+                    await getattr(resource, method_name)()
+                except Exception:
+                    LOGGER.warning(
+                        "Failed closing container resource %s", attr, exc_info=True
+                    )
+        finally:
+            self._started = False
 
     # -------------------------------------------------------- Colab pilot API
 

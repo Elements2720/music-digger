@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -37,6 +38,15 @@ def _default_ffprobe_runner(args: Sequence[str]) -> str:
     return result.stdout
 
 
+def _collect_audio_files(root: Path, *, recursive: bool) -> list[Path]:
+    iterator = root.rglob("*") if recursive else root.glob("*")
+    return sorted(
+        p
+        for p in iterator
+        if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+    )
+
+
 class LocalLibraryScanner(ILocalLibraryScanner):
     """Scan local directory trees for audio tracks and read tags via ffprobe."""
 
@@ -65,16 +75,16 @@ class LocalLibraryScanner(ILocalLibraryScanner):
         if max_duration_seconds < min_duration_seconds:
             raise ValueError("max_duration_seconds must be >= min_duration_seconds")
 
-        iterator = root.rglob("*") if recursive else root.glob("*")
-        audio_files = sorted(
-            p
-            for p in iterator
-            if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+        audio_files = await asyncio.to_thread(
+            _collect_audio_files,
+            root,
+            recursive=recursive,
         )
 
         tracks: list[Track] = []
         for file_path in audio_files:
-            track = self._probe_file(
+            track = await asyncio.to_thread(
+                self._probe_file,
                 file_path,
                 min_duration=min_duration_seconds,
                 max_duration=max_duration_seconds,

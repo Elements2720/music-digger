@@ -31,7 +31,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 ```
 
 - Enforced by AST check: [test_domain_purity.py](file:///g:/AI/Projects/muisc-digger/backend/tests/domain/test_domain_purity.py) (`uv run pytest tests/domain/test_domain_purity.py -q`).
-- `backend/src/container.py` (`Settings`, `Container`) wires concrete implementations, instantiates `IndexCatalog` before `FetchArtistTracks`, exposes `Container.open_track_repository(settings, read_only=...)` maintenance seams, and hosts `pilot_*` static facades.
+- `backend/src/container.py` (`Settings`, `Container`) wires concrete implementations, instantiates `IndexCatalog` before `FetchArtistTracks`, exposes `Container.open_track_repository(settings, read_only=...)` maintenance seams, rolls back partial `start()` handles on failure (`close()` isolates each handle unconditionally), and hosts `pilot_*` static facades.
 
 ---
 
@@ -63,16 +63,17 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
   - Additive `tracks` indexes: `idx_tracks_artist`, `idx_tracks_artist_art`, `idx_tracks_embedded_recent`, `idx_tracks_embedded_updated`, `idx_tracks_camelot_nonempty`, `idx_tracks_genre_nonempty`, `idx_tracks_unembedded_queue`, `idx_tracks_reindex_queue`.
 - **`LanceDBClient`** ([lancedb_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/lancedb_client.py)):
   - Disk-backed `float16` 512-dim tables: `track_vectors` and `set_vectors`.
-  - `auto_index_on_upsert=False` defers IVF-PQ rebuilds/`optimize()` to `schedule_index_maintenance()` / `ensure_index_up_to_date()`, drained cleanly in `close()`.
+  - `auto_index_on_upsert=False` defers IVF-PQ rebuilds/`optimize()` to `schedule_index_maintenance()` / `ensure_index_up_to_date()` (compacting tables with `>= FRAGMENT_COMPACT_THRESHOLD` = `20` fragments even below `10_000` rows, including `set_vectors`), drained cleanly in `close()`; `clear_all()` checks `_list_tables()` and propagates `drop_table` failures rather than swallowing them.
   - Vector scans (`_scan_similarity_sync`, `_score_track_ids_sync`, `_compute_taste_vector_sync`, `_get_vectors_sync`) convert Arrow fixed-size-list `vector` columns directly to `float32` NumPy via `_vector_column_to_numpy` without `.to_pylist()`.
   - `search()` over-fetches `min(max(limit * RERANK_OVERFETCH, limit + RERANK_MIN_EXTRA), RERANK_MAX_CANDIDATES)` candidates (`RERANK_OVERFETCH = 3`, `RERANK_MIN_EXTRA = 50`, `RERANK_MAX_CANDIDATES = 3000`), reads `id` and `vector` as Arrow (`select(["id", "vector"])`), and re-ranks with exact `float32` cosine similarity (`_rerank_candidates`).
-- **`LocalLibraryScanner`** ([local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)): Scans local audio directories for `ImportLocalLibrary`.
+- **`LocalLibraryScanner`** ([local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)): Scans local audio directories for `ImportLocalLibrary`, offloading traversal and `ffprobe` calls via `asyncio.to_thread`.
 
 ### Repositories & Mappers (`repositories/`, `mappers/`)
 - **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)):
   - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`, and uses `_LOCAL_UPSERT_SQL` when `track.source == "local"` conflicts with an iTunes-owned row (`itunes_track_id IS NOT NULL`) so iTunes metadata and identity stay intact while filling NULL tags; exposes `get_embedded_local_paths` so `ImportLocalLibrary` skips re-embedding already-embedded paths).
   - Matches artist queries/deletions (`delete_by_artist`, `delete_by_artists`, `list_by_artist`) via `_artist_match` (`artist = ? COLLATE NOCASE OR substr(normalized_key, 1, len + 1) = normalized + "|"`), avoiding SQL `LIKE` wildcard matching (`%`, `_`).
   - Excludes blacklisted artists/tracks from candidate queues (`_build_index_candidates_sql`, `list_unembedded`, `count_indexable_pending`) via chunked (400-key) `"<key>|"` / `normalized_key` predicates, and exposes `delete_unembedded_by_artist` to purge unembedded, non-local, non-heard, non-planned-set rows when blacklisting (skipped for liked artists; un-blacklisting does not restore purged rows, so the artist must be re-fetched).
+  - Caps inline `id NOT IN` pushdown in `_vector_where` at `_MAX_INLINE_HEARD_IDS = 256`, widening `vector_limit` and relying on `SearchFilter.matches` when more heard tracks exist.
   - Uses `(created_at, id)` keyset cursor pagination (`list_index_candidates_page`), whole-artist `HAVING` / family-aware genre filters (`list_artists_summary`), and 5-min TTL caches guarded by `_cache_epoch` + SQLite `cache_revisions` (`'catalog'`, `'blacklist'`).
   - `set_heard` / `mark_heard` share `_write_heard_flag`, which adopts the catalog revision its own `UPDATE` produced so heard toggles do not discard the caches (details in `docs/features/database-and-performance.md` §3).
 - Additional SQLite repositories: `seed_repository.py`, `set_repository.py`, `blacklist_repository.py`, `liked_artist_repository.py`, `planned_set_repository.py` (`SQLitePlannedSetRepository`), `staged_review_repository.py` (`SQLiteStagedReviewRepository`), `cleanup_run_repository.py` (`SQLiteCleanupRunRepository`), `write_lock.py` (`CrossProcessCatalogWriteLock`, supporting bounded `wait_seconds` wait for interactive routes and fail-fast `0.0` for background jobs).

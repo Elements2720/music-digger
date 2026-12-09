@@ -23,6 +23,7 @@ LOGGER = logging.getLogger(__name__)
 
 CLAP_DIMENSION = 512
 INDEX_THRESHOLD = 10_000
+FRAGMENT_COMPACT_THRESHOLD = 20
 RERANK_OVERFETCH = 3
 RERANK_MIN_EXTRA = 50
 RERANK_MAX_CANDIDATES = 3000
@@ -689,12 +690,11 @@ class LanceDBClient:
             raise RuntimeError("LanceDBClient is opened in read-only mode")
         if self._db is None:
             raise RuntimeError("LanceDBClient is not connected")
-        if self._table is None:
-            return  # Nothing stored yet.
-        try:
-            await asyncio.to_thread(self._db.drop_table, self._table_name)
-        except Exception:
-            LOGGER.debug("Dropping the vector table failed", exc_info=True)
+        table_names = await asyncio.to_thread(self._list_tables)
+        if self._table_name not in table_names:
+            self._table = None
+            return
+        await asyncio.to_thread(self._db.drop_table, self._table_name)
         self._table = None
 
     async def delete_ids(self, ids: Sequence[str]) -> int:
@@ -773,6 +773,35 @@ class LanceDBClient:
             return True
         return await task
 
+    @staticmethod
+    def _count_fragments_sync(table: Any) -> int:
+        to_lance = getattr(table, "to_lance", None)
+        if not callable(to_lance):
+            return 0
+        try:
+            dataset = to_lance()
+            get_fragments = getattr(dataset, "get_fragments", None)
+            if not callable(get_fragments):
+                return 0
+            return len(list(get_fragments()))
+        except Exception:
+            LOGGER.debug("Could not count LanceDB fragments", exc_info=True)
+            return 0
+
+    async def _maybe_compact_fragments(self, table: Any) -> bool:
+        optimize = getattr(table, "optimize", None)
+        if not callable(optimize):
+            return False
+        fragments = await asyncio.to_thread(self._count_fragments_sync, table)
+        if fragments < FRAGMENT_COMPACT_THRESHOLD:
+            return False
+        try:
+            await asyncio.to_thread(optimize)
+            return True
+        except Exception:
+            LOGGER.warning("Could not compact LanceDB fragments", exc_info=True)
+            return False
+
     async def _run_index_maintenance(
         self,
         *,
@@ -786,7 +815,7 @@ class LanceDBClient:
             table = self._table
             row_count = int(await asyncio.to_thread(table.count_rows))
             if row_count <= index_threshold:
-                return False
+                return await self._maybe_compact_fragments(table)
 
             try:
                 existing = await asyncio.to_thread(lambda: list(table.list_indices()))
