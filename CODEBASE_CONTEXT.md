@@ -1,22 +1,22 @@
 # DigDeeper Local — Codebase Context & Architectural Reference
 
-**Snapshot date:** `2026-11-28`  
+**Snapshot date:** `2026-12-09`  
 **Audience:** AI agents and developers picking up work on DigDeeper Local.
 
-> **Mandatory Workflow & Documentation Rule (see [AGENTS.md](file:///g:/AI/Projects/muisc-digger/AGENTS.md)):**  
-> Agents MUST enforce the Superpowers workflow (`using-superpowers` → `brainstorming` → `writing-plans` → `using-git-worktrees` → `test-driven-development` → execution → `requesting-code-review` → `verification-before-completion` → `finishing-a-development-branch`), refuse new work when blockers/incomplete items remain open, require both Spec + Plan before feature work, and update this file plus [docs/](file:///g:/AI/Projects/muisc-digger/docs/README.md) on every change.
+> **Mandatory Workflow & Documentation Rule (see [AGENTS.md](AGENTS.md)):**  
+> Agents MUST enforce the Superpowers workflow (`using-superpowers` → `brainstorming` → `writing-plans` → `using-git-worktrees` → `test-driven-development` → execution → `requesting-code-review` → `verification-before-completion` → `finishing-a-development-branch`), refuse new work when blockers/incomplete items remain open, require both Spec + Plan before feature work, and update this file plus [docs/](docs/README.md) on every change.
 
 ## 1. Documentation Map
 
-- [AGENTS.md](file:///g:/AI/Projects/muisc-digger/AGENTS.md) — Clean Architecture invariants, AST purity rule, hardware constraints, env/CLI setup, Mandatory Doc Sync Rule.
-- [docs/README.md](file:///g:/AI/Projects/muisc-digger/docs/README.md) — Onboarding guide, subsystem map, **Implemented vs. Pending Spec** matrix, maintenance protocol.
-- [docs/features/streaming-index-pipeline.md](file:///g:/AI/Projects/muisc-digger/docs/features/streaming-index-pipeline.md) — Phase 2 3-stage streaming `IndexCatalog`, `ClapAudioEmbedder` Auto window batching, worker pinning, atomic two-store commits, Turbo preset, `dig repair-features`, synthetic benchmark.
-- [docs/features/database-and-performance.md](file:///g:/AI/Projects/muisc-digger/docs/features/database-and-performance.md) — Phase 1 SQLite WAL + read pool + additive indexes, deferred LanceDB IVF-PQ maintenance, TTL caches with `_cache_epoch`, split Dashboard & paged Library.
-- [docs/features/colab-pilot.md](file:///g:/AI/Projects/muisc-digger/docs/features/colab-pilot.md) — Opt-in Google Colab indexing bundle (`POST /api/pilot/export`, `POST /api/pilot/import`, `import-colab` telemetry, `storage_guard.py`, `worker.py`, `dig pilot *`).
-- [docs/features/dj-workflow-and-frontend.md](file:///g:/AI/Projects/muisc-digger/docs/features/dj-workflow-and-frontend.md) — Seed discovery, Dig/Vibe search, multi-probe DJ set analysis, Set Helper/Builder, AMDL downloader, Octave Editorial React SPA.
+- [AGENTS.md](AGENTS.md) — Clean Architecture invariants, AST purity rule, hardware constraints, env/CLI setup, Mandatory Doc Sync Rule.
+- [docs/README.md](docs/README.md) — Onboarding guide, subsystem map, **Implemented vs. Pending Spec** matrix, maintenance protocol.
+- [docs/features/streaming-index-pipeline.md](docs/features/streaming-index-pipeline.md) — Phase 2 3-stage streaming `IndexCatalog`, `ClapAudioEmbedder` Auto window batching, worker pinning, atomic two-store commits, Turbo preset, `dig repair-features`, synthetic benchmark.
+- [docs/features/database-and-performance.md](docs/features/database-and-performance.md) — Phase 1 SQLite WAL + read pool + additive indexes, deferred LanceDB IVF-PQ maintenance, TTL caches with `_cache_epoch`, split Dashboard & paged Library.
+- [docs/features/colab-pilot.md](docs/features/colab-pilot.md) — Opt-in Google Colab indexing bundle (`POST /api/pilot/export`, `POST /api/pilot/import`, `import-colab` telemetry, `storage_guard.py`, `worker.py`, `dig pilot *`).
+- [docs/features/dj-workflow-and-frontend.md](docs/features/dj-workflow-and-frontend.md) — Seed discovery, Dig/Vibe search, multi-probe DJ set analysis, Set Helper/Builder, AMDL downloader, Octave Editorial React SPA.
 
-> **Pending Design Spec Warning:**  
-> [2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md](file:///g:/AI/Projects/muisc-digger/docs/superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md) is **BLOCKED / NOT IMPLEMENTED** (`cleanup_runs`, `preview_digest`, `protect_colab`, `artist_matches_name_pattern`, numbered Library paging, and `electronic_only=true` default fetch guard do not exist in code; see open findings in [2026-11-28-artist-triage-revised-plan-audit.md](file:///g:/AI/Projects/muisc-digger/docs/superpowers/reviews/2026-11-28-artist-triage-revised-plan-audit.md)).
+> **Artist Triage Status:**  
+> [2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md](docs/superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md) Phases A–D are **implemented** (`cleanup_runs`, `preview_digest`, `protect_colab`, `artist_matches_name_pattern`, numbered Library paging, staged triage; see [docs/README.md](docs/README.md) for current branch/review status).
 
 ---
 
@@ -30,7 +30,7 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
                        └───────────────────────  backend/src/container.py  ──────────────────────┘
 ```
 
-- Enforced by AST check: [test_domain_purity.py](file:///g:/AI/Projects/muisc-digger/backend/tests/domain/test_domain_purity.py) (`uv run pytest tests/domain/test_domain_purity.py -q`).
+- Enforced by AST check: [test_domain_purity.py](backend/tests/domain/test_domain_purity.py) (`uv run pytest tests/domain/test_domain_purity.py -q`).
 - `backend/src/container.py` (`Settings`, `Container`) wires concrete implementations, instantiates `IndexCatalog` before `FetchArtistTracks`, exposes `Container.open_track_repository(settings, read_only=...)` maintenance seams, rolls back partial `start()` handles on failure (`close()` isolates each handle unconditionally), and hosts `pilot_*` static facades.
 
 ---
@@ -58,19 +58,19 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 ## 4. Data Layer (`backend/src/data/`)
 
 ### Local Storage (`datasources/local/`)
-- **`SQLiteClient`** ([sqlite_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/sqlite_client.py)):
+- **`SQLiteClient`** ([sqlite_client.py](backend/src/data/datasources/local/sqlite_client.py)):
   - WAL journal mode, 2-connection `query_only=ON` `_read_pool`, `cache_size=-65536` (64 MiB), `temp_store=MEMORY`, `mmap_size=268435456` (256 MiB), plus optional `read_only=True` (`uri=True`) and `initialize_schema=False`.
   - Stores track catalog (`tracks`), seed artists (`seed_artists`), analyzed sets (`dj_sets`: `id, title, source_url, duration_sec, artist, thumbnail_url, bpm_min, bpm_max, created_at, updated_at`) & passages (`set_passages` with `embedding BLOB`), artist blacklist, liked artists, and planned sets.
   - Additive `tracks` indexes: `idx_tracks_artist`, `idx_tracks_artist_art`, `idx_tracks_embedded_recent`, `idx_tracks_embedded_updated`, `idx_tracks_camelot_nonempty`, `idx_tracks_genre_nonempty`, `idx_tracks_unembedded_queue`, `idx_tracks_reindex_queue`.
-- **`LanceDBClient`** ([lancedb_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/lancedb_client.py)):
+- **`LanceDBClient`** ([lancedb_client.py](backend/src/data/datasources/local/lancedb_client.py)):
   - Disk-backed `float16` 512-dim tables: `track_vectors` and `set_vectors`.
   - `auto_index_on_upsert=False` defers IVF-PQ rebuilds/`optimize()` to `schedule_index_maintenance()` / `ensure_index_up_to_date()` (compacting tables with `>= FRAGMENT_COMPACT_THRESHOLD` = `20` fragments even below `10_000` rows, including `set_vectors`), drained cleanly in `close()`; `clear_all()` checks `_list_tables()` and propagates `drop_table` failures rather than swallowing them.
   - Vector scans (`_scan_similarity_sync`, `_score_track_ids_sync`, `_compute_taste_vector_sync`, `_get_vectors_sync`) convert Arrow fixed-size-list `vector` columns directly to `float32` NumPy via `_vector_column_to_numpy` without `.to_pylist()`.
   - `search()` over-fetches `min(max(limit * RERANK_OVERFETCH, limit + RERANK_MIN_EXTRA), RERANK_MAX_CANDIDATES)` candidates (`RERANK_OVERFETCH = 3`, `RERANK_MIN_EXTRA = 50`, `RERANK_MAX_CANDIDATES = 3000`), reads `id` and `vector` as Arrow (`select(["id", "vector"])`), and re-ranks with exact `float32` cosine similarity (`_rerank_candidates`).
-- **`LocalLibraryScanner`** ([local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)): Scans local audio directories for `ImportLocalLibrary`, offloading traversal and `ffprobe` calls via `asyncio.to_thread`.
+- **`LocalLibraryScanner`** ([local_library_scanner.py](backend/src/data/datasources/local/local_library_scanner.py)): Scans local audio directories for `ImportLocalLibrary`, offloading traversal and `ffprobe` calls via `asyncio.to_thread`.
 
 ### Repositories & Mappers (`repositories/`, `mappers/`)
-- **`HybridTrackRepository`** ([track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py), analytics/cleanup summary queries in `track_analytics_queries.py` via `TrackAnalyticsQueriesMixin`):
+- **`HybridTrackRepository`** ([track_repository.py](backend/src/data/repositories/track_repository.py), analytics/cleanup summary queries in `track_analytics_queries.py` via `TrackAnalyticsQueriesMixin`):
   - Coordinates SQLite + LanceDB (`upsert_many` writes LanceDB first with snapshot + shielded compensating rollback, finalizes `is_embedded=1` in SQLite, preserves existing `bpm`/`camelot_key` via `COALESCE`/`NULLIF`, and uses `_LOCAL_UPSERT_SQL` when `track.source == "local"` conflicts with an iTunes-owned row (`itunes_track_id IS NOT NULL`) so iTunes metadata and identity stay intact while filling NULL tags; exposes `get_embedded_local_paths` so `ImportLocalLibrary` skips re-embedding already-embedded paths).
   - Matches artist queries/deletions (`delete_by_artist`, `delete_by_artists`, `list_by_artist`) via `_artist_match` (`artist = ? COLLATE NOCASE OR substr(normalized_key, 1, len + 1) = normalized + "|"`), avoiding SQL `LIKE` wildcard matching (`%`, `_`).
   - Excludes blacklisted artists/tracks from candidate queues (`_build_index_candidates_sql`, `list_unembedded`, `count_indexable_pending`) via chunked (400-key) `"<key>|"` / `normalized_key` predicates, aligns non-reindex candidates with `count_indexable_pending` (`TRIM(preview_url) != ''`, `source != 'local'`, empty `local_path`), widens `find_taste_matches(approx=True)` `candidate_limit` up to `3000` when `len(heard_ids) > _MAX_INLINE_HEARD_IDS`, and exposes `delete_unembedded_by_artist` to purge unembedded, non-local, non-heard, non-planned-set rows when blacklisting (skipped for liked artists; un-blacklisting does not restore purged rows, so the artist must be re-fetched).
@@ -83,11 +83,11 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 ### Remote Providers, Downloader & LLM (`datasources/remote/`, `llm/`)
 - **`ITunesProvider`**:
   - Rate-limited via `AsyncTokenBucket` (`<= 18 req/min`), with bounded `OrderedDict` LRU search/lookup caches (`max_cache_entries = 1024`, caching negative `None` lookup results via `_MISSING` sentinel), exponential backoff, and `retry_after_seconds` clamped to `120.0 s`.
-- **`DeezerSeedCrawler`** ([deezer_seed_crawler.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/deezer_seed_crawler.py)): BFS related-artist crawl from `CORE_ELECTRONIC_ARTISTS` + general charts via 8 req/s `AsyncTokenBucket`.
-- **`YtDlpSetDownloader`** ([ytdlp_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/ytdlp_downloader.py)): Downloads DJ sets to disk for windowed `TimeRange` decoding and owns temporary audio file cleanup via `cleanup_file()`.
-- **`ShazamFingerprinter`** ([shazam_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/shazam_client.py)): Async `shazamio` wrapper (`MAX_CONCURRENCY=3`, `JITTER_SECONDS=0.25`, `15.0s` timeout, circuit breaker `max_consecutive_failures=5`).
-- **`AmdlHttpTrackDownloader`** ([amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py)): Headless Chromium via Playwright against `am-dl.pages.dev` (sandboxing enabled by default; `PLAYWRIGHT_NO_SANDBOX=0`), generation-guarded 120s idle close without touching active FFmpeg jobs, `TargetClosedError` recovery, startup-race rejection/cleanup, gated warm page reuse, `>= 65%` duration guard, atomic `.staging_` FFmpeg `-c copy -movflags +faststart` + `os.replace`, collision-safe `[<track_id>]` disambiguation when another track owns `<artist> - <title>.m4a`, sync `kill()` + `wait()` on cancel/shutdown, coarse `on_stage` callbacks, stage-specific timeout errors, and real per-track stage/failure logging.
-- **`MultiLLMClient`** ([multi_llm_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/llm/multi_llm_client.py)): OpenAI-compatible chat-completions client with per-request auth isolation and defensive JSON extraction.
+- **`DeezerSeedCrawler`** ([deezer_seed_crawler.py](backend/src/data/datasources/remote/deezer_seed_crawler.py)): BFS related-artist crawl from `CORE_ELECTRONIC_ARTISTS` + general charts via 8 req/s `AsyncTokenBucket`.
+- **`YtDlpSetDownloader`** ([ytdlp_downloader.py](backend/src/data/datasources/remote/ytdlp_downloader.py)): Downloads DJ sets to disk for windowed `TimeRange` decoding and owns temporary audio file cleanup via `cleanup_file()`.
+- **`ShazamFingerprinter`** ([shazam_client.py](backend/src/data/datasources/remote/shazam_client.py)): Async `shazamio` wrapper (`MAX_CONCURRENCY=3`, `JITTER_SECONDS=0.25`, `15.0s` timeout, circuit breaker `max_consecutive_failures=5`).
+- **`AmdlHttpTrackDownloader`** ([amdl_http_downloader.py](backend/src/data/datasources/remote/amdl_http_downloader.py)): Headless Chromium via Playwright against `am-dl.pages.dev` (sandboxing enabled by default; `PLAYWRIGHT_NO_SANDBOX=0`), generation-guarded 120s idle close without touching active FFmpeg jobs, `TargetClosedError` recovery, startup-race rejection/cleanup, gated warm page reuse, `>= 65%` duration guard, atomic `.staging_` FFmpeg `-c copy -movflags +faststart` + `os.replace`, collision-safe `[<track_id>]` disambiguation when another track owns `<artist> - <title>.m4a`, sync `kill()` + `wait()` on cancel/shutdown, coarse `on_stage` callbacks, stage-specific timeout errors, and real per-track stage/failure logging.
+- **`MultiLLMClient`** ([multi_llm_client.py](backend/src/data/llm/multi_llm_client.py)): OpenAI-compatible chat-completions client with per-request auth isolation and defensive JSON extraction.
 
 ### ML Stack & Colab Pilot (`ml/`, `colab_pilot/`)
 - **ML (`backend/src/data/ml/`)**:
@@ -102,9 +102,9 @@ presentation (API + Typer CLI + React SPA)  ──►  domain (Python stdlib ONL
 
 ## 5. Presentation Layer: FastAPI REST & SSE (`backend/src/presentation/api/`)
 
-Served via `uv run dig serve` ([server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py) `GracefulUvicornServer`, resolving [host_origin_policy.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/host_origin_policy.py) with `serve_port=port`). [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py) enforces `TrustedHostMiddleware` (default `127.0.0.1`, `localhost`, `[::1]`, `testserver` -> 400) and unsafe-method `Origin` validation (default Vite `:5173` + active `serve_port` -> 403, no `CORSMiddleware`; extended from `.env` + `os.environ` via `LOCAL_API_ALLOWED_HOSTS` / `LOCAL_API_ALLOWED_ORIGINS`), mounts `/api/*` routers, schedules startup `ensure_vector_index(wait=False)`, enforces a single bounded shutdown deadline via `await_within_deadline` / `shutdown_runtime` (waking SSE streams and stopping Playwright/jobs cleanly on Windows without force-kill timers), installs a Windows proactor `10054` noise handler, and serves `frontend/dist` with SPA fallback.
+Served via `uv run dig serve` ([server.py](backend/src/presentation/api/server.py) `GracefulUvicornServer`, resolving [host_origin_policy.py](backend/src/presentation/api/host_origin_policy.py) with `serve_port=port`). [app.py](backend/src/presentation/api/app.py) enforces `TrustedHostMiddleware` (default `127.0.0.1`, `localhost`, `[::1]`, `testserver` -> 400) and unsafe-method `Origin` validation (default Vite `:5173` + active `serve_port` -> 403, no `CORSMiddleware`; extended from `.env` + `os.environ` via `LOCAL_API_ALLOWED_HOSTS` / `LOCAL_API_ALLOWED_ORIGINS`), mounts `/api/*` routers, schedules startup `ensure_vector_index(wait=False)`, enforces a single bounded shutdown deadline via `await_within_deadline` / `shutdown_runtime` (waking SSE streams and stopping Playwright/jobs cleanly on Windows without force-kill timers), installs a Windows proactor `10054` noise handler, and serves `frontend/dist` with SPA fallback.
 
-[job_manager.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/job_manager.py) runs one background job at a time (9 `JobKind`s + `import-colab`), defaults `index` `electronic_only` to `False`, computes filtered `index` pending totals via `count_indexable_pending(...)`, streams events over SSE (with `critical=True` queue-head eviction on `QueueFull` for terminal frames and `close_streams()` / `shutdown()` on server exit), streams coarse `download-tracks` stages + `"success" | "partial" | "failed"` outcomes, and applies job-scoped Turbo overrides (`cpu_workers=8`, `download_concurrency=24`, `track_batch_size=32`, `clap_batch_size="auto"`, queue `128`).
+[job_manager.py](backend/src/presentation/api/job_manager.py) runs one background job at a time (9 `JobKind`s + `import-colab`), defaults `index` `electronic_only` to `False`, computes filtered `index` pending totals via `count_indexable_pending(...)`, streams events over SSE (with `critical=True` queue-head eviction on `QueueFull` for terminal frames and `close_streams()` / `shutdown()` on server exit), streams coarse `download-tracks` stages + `"success" | "partial" | "failed"` outcomes, and applies job-scoped Turbo overrides (`cpu_workers=8`, `download_concurrency=24`, `track_batch_size=32`, `clap_batch_size="auto"`, queue `128`).
 
 ### Verified Route Inventory
 
@@ -126,7 +126,7 @@ Served via `uv run dig serve` ([server.py](file:///g:/AI/Projects/muisc-digger/b
 Run from `backend/` via `uv run dig <command>`:
 
 - **Environment & Server**: `check-hw`, `serve`, `stats`
-- **Seeding & Ingestion**: `seed-crawl` (`--use-local-seeds`, `--use-liked-seeds`, `--electronic-limit`, `--general-limit`), `seed-llm`, `seed-itunes` (`--min-year`, `--electronic-only`), `fetch-metadata`, `fetch-artist` (`--index-now`), `import-local`
+- **Seeding & Ingestion**: `seed-crawl` (`--use-local-seeds`, `--use-liked-seeds`, `--electronic-limit`, `--general-limit`), `seed-llm`, `seed-itunes` (`--terms`, `--tracks-per-term`, `--min-year`, `--electronic-only/--all-genres`), `fetch-metadata`, `fetch-artist` (`--tracks`, `--auto-index/--no-auto-index`, `--discover-related`, `--min-year`, `--electronic-only/--all-genres`), `import-local`
 - **Indexing & Maintenance**: `index` (`--track-batch-size`, `--batch-size`, `--workers`, `--download-concurrency`, `--turbo`, `--retry-failed`, `--reindex`, `--electronic-only/--all-genres`), `repair-features` (`--apply`, `--batch-size`, `--storage-dir`), `reset-embeddings`
 - **Search, Sets & Downloads**: `dig` (`--limit`, `--bpm-tolerance`, `--harmonic`), `list-tracks`, `analyze-set` (`--shazam-probes 1..5`), `show-set`, `list-sets`, `mark-heard`, `download`
 - **Curation**: `delete-track`, `delete-artist`, `cleanup-preview`, `cleanup-confirm <preview_id> <preview_digest>`, `cleanup-retry <run_id>`, `blacklist-list`, `blacklist-remove`, `like-artist`, `unlike-artist`, `liked-artists`, `seeds-list`, `seeds-purge`
@@ -136,7 +136,7 @@ Run from `backend/` via `uv run dig <command>`:
 
 ## 7. Frontend (`frontend/`)
 
-React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide icons. [frontend/package.json](file:///g:/AI/Projects/muisc-digger/frontend/package.json) defines `dev`, `build` (`tsc --noEmit && vite build`), `build:fast`, `typecheck` (`tsc --noEmit`), `test` (`node --experimental-strip-types --test tests/*.test.ts`), and `preview`; root [package.json](file:///g:/AI/Projects/muisc-digger/package.json) delegates `dev`, `build`, `typecheck`, and `test`. Built assets in `frontend/dist/` are served by FastAPI.
+React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide icons. [frontend/package.json](frontend/package.json) defines `dev`, `build` (`tsc --noEmit && vite build`), `build:fast`, `typecheck` (`tsc --noEmit`), `test` (`node --experimental-strip-types --test tests/*.test.ts`), and `preview`; root [package.json](package.json) delegates `dev`, `build`, `typecheck`, and `test`. Built assets in `frontend/dist/` are served by FastAPI.
 
 - **Routes (`src/App.tsx`)**:
   - `/` (`Dashboard.tsx`), `/dig` (`Dig.tsx`), `/builder` (`Builder.tsx`), `/mix` (`Mix.tsx`), `/library` (`Library.tsx`), `/pipeline` (`Pipeline.tsx`), `/settings` (`Settings.tsx`)
@@ -153,7 +153,7 @@ React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide 
 
 - **Environment (`.env.example`)**: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_FAST_MODEL`, `STORAGE_DIR`, `DEVICE=cuda`, `CLAP_BATCH_SIZE=auto`, `INDEX_TRACK_BATCH_SIZE=16`, `ANALYSIS_MAX_WORKERS=6`, `PREVIEW_CONCURRENCY=16`, `CATALOG_WRITE_LOCK_WAIT_SECONDS=10`, `LOCAL_API_ALLOWED_HOSTS`, `LOCAL_API_ALLOWED_ORIGINS`, `DOWNLOAD_DIR`, `AMDL_*`, `PLAYWRIGHT_*`, `YTDLP_*`.
 - **Tests & Benchmarks**:
-  - `backend/tests/domain/` (25 files incl. `test_domain_purity.py`), `backend/tests/data/` (24 files), `backend/tests/presentation/` (`api_fakes.py`, `test_api_routes.py`, `test_host_origin_policy.py`, `test_job_manager.py`, `test_server_shutdown.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_library_pagination_races.py`).
-  - `frontend/tests/` (`artistPagination.test.ts`, `downloadResultState.test.ts`, `likesStore.test.ts`, `pipelineParams.test.ts`, `pilotImportState.test.ts`, `settingsStore.test.ts`).
+  - `backend/tests/domain/` (26 files incl. `test_domain_purity.py`), `backend/tests/data/` (29 files), `backend/tests/presentation/` (7 files: `test_api_routes.py`, `test_cli_pilot.py`, `test_cli_repair.py`, `test_host_origin_policy.py`, `test_job_manager.py`, `test_library_pagination_races.py`, `test_server_shutdown.py`, plus `api_fakes.py`).
+  - `frontend/tests/` (8 files: `artistPagination.test.ts`, `camelot.test.ts`, `downloadResultState.test.ts`, `likesStore.test.ts`, `persistGuard.test.ts`, `pilotImportState.test.ts`, `pipelineParams.test.ts`, `settingsStore.test.ts`).
   - `backend/scripts/bench_index_pipeline.py` — synthetic Phase 2 benchmark script.
   - `backend/scripts/bench_download_pipeline.py` — isolated 10k-row cold/warm/failure download benchmark script.

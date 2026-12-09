@@ -5,16 +5,16 @@ DigDeeper Local includes an opt-in pilot workflow for offloading heavy CLAP + li
 ## Key Files
 
 - Pilot package: `backend/src/data/colab_pilot/`:
-  - [__init__.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/__init__.py)
-  - [bundle.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/bundle.py) — Single-ZIP UI upload/result bundle helper & `.colab_pilot_manifests.json` ledger
-  - [storage_guard.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/storage_guard.py) — Strict live-`storage/` isolation guard for disposable CLI pilot tests
-  - [worker.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/worker.py) — Parity-matched standalone indexer (`digdeeper.colab_index_result.v1`)
-  - [manifest.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/manifest.py) & [results_format.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/results_format.py) — Frozen JSONL manifest + SHA-256 `manifest_digest` contract
-  - [exporter.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/exporter.py), [importer.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/importer.py), [search_verify.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/search_verify.py), [benchmark.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/benchmark.py), [disk_io.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/disk_io.py), [notebook_builder.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/colab_pilot/notebook_builder.py)
-- Colab notebook: [digdeeper_colab_index_pilot.ipynb](file:///g:/AI/Projects/muisc-digger/notebooks/digdeeper_colab_index_pilot.ipynb)
-- API & Job Runner: [pilot.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/routes/pilot.py), [job_manager.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/job_manager.py), [container.py](file:///g:/AI/Projects/muisc-digger/backend/src/container.py)
-- CLI: [commands.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/cli/commands.py) (`dig pilot ...`)
-- Frontend UI: [Pipeline.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Pipeline.tsx), [pilotImportState.ts](file:///g:/AI/Projects/muisc-digger/frontend/src/views/pilotImportState.ts)
+  - [__init__.py](../../backend/src/data/colab_pilot/__init__.py)
+  - [bundle.py](../../backend/src/data/colab_pilot/bundle.py) — Single-ZIP UI upload/result bundle helper & `.colab_pilot_manifests.json` ledger
+  - [storage_guard.py](../../backend/src/data/colab_pilot/storage_guard.py) — Strict live-`storage/` isolation guard for disposable CLI pilot tests
+  - [worker.py](../../backend/src/data/colab_pilot/worker.py) — Parity-matched standalone indexer (`digdeeper.colab_index_result.v1`)
+  - [manifest.py](../../backend/src/data/colab_pilot/manifest.py) & [results_format.py](../../backend/src/data/colab_pilot/results_format.py) — Frozen JSONL manifest + SHA-256 `manifest_digest` contract
+  - [exporter.py](../../backend/src/data/colab_pilot/exporter.py), [importer.py](../../backend/src/data/colab_pilot/importer.py), [search_verify.py](../../backend/src/data/colab_pilot/search_verify.py), [benchmark.py](../../backend/src/data/colab_pilot/benchmark.py), [disk_io.py](../../backend/src/data/colab_pilot/disk_io.py), [notebook_builder.py](../../backend/src/data/colab_pilot/notebook_builder.py)
+- Colab notebook: [digdeeper_colab_index_pilot.ipynb](../../notebooks/digdeeper_colab_index_pilot.ipynb)
+- API & Job Runner: [pilot.py](../../backend/src/presentation/api/routes/pilot.py), [job_manager.py](../../backend/src/presentation/api/job_manager.py), [container.py](../../backend/src/container.py)
+- CLI: [pilot_commands.py](../../backend/src/presentation/cli/pilot_commands.py) (`dig pilot ...`, wired through [commands.py](../../backend/src/presentation/cli/commands.py))
+- Frontend UI: [Pipeline.tsx](../../frontend/src/views/Pipeline.tsx), [pilotImportState.ts](../../frontend/src/views/pilotImportState.ts)
 
 ## 1. Parity Contract (`worker.py` & `results_format.py`)
 
@@ -23,7 +23,7 @@ To guarantee Colab embeddings occupy the exact same vector space and feature sem
 - **Pinned Model Revision**: `laion/clap-htsat-unfused` pinned to Hugging Face commit `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a`.
 - **Audio Decode Parity**: RAM-streamed preview decoded via FFmpeg `-threads 1` into `48 kHz` `f32le` mono PCM; librosa extracts BPM & Camelot key at `22050 Hz`; 10 s CLAP windows use duration-weighted mean (`len(w)` sample weights) + L2 norm matching local `ClapAudioEmbedder`.
 - **Versioned Result Contract**: Outputs use format `digdeeper.colab_index_result.v1` tied via SHA-256 `manifest_digest` to the exported manifest JSONL.
-- **Notebook Time Budget**: [digdeeper_colab_index_pilot.ipynb](file:///g:/AI/Projects/muisc-digger/notebooks/digdeeper_colab_index_pilot.ipynb) checkpoints progress and stops cleanly under a configurable budget (3h default) so Colab disconnects never lose completed batches.
+- **Notebook Time Budget**: [digdeeper_colab_index_pilot.ipynb](../../notebooks/digdeeper_colab_index_pilot.ipynb) checkpoints progress and stops cleanly under a configurable budget (3h default) so Colab disconnects never lose completed batches.
 
 ## 2. Two Workflows & Safety Boundaries
 
@@ -52,7 +52,7 @@ Designed for indexing real unembedded catalog tracks from the live catalog safel
 Used for controlled pilot benchmarks and parity verification **without ever risking live `storage/`**:
 
 - `storage_guard.py` actively blocks CLI pilot commands from mutating the live runtime `storage/` directory — `clone-snapshot`, `import`, `verify-search`, and `compare` operate against disposable catalog snapshots.
-- Subcommands in [commands.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/cli/commands.py):
+- Subcommands in [pilot_commands.py](../../backend/src/presentation/cli/pilot_commands.py):
   - `dig pilot export` / `export-batches` / `export-failed`
   - `dig pilot clone-snapshot`
   - `dig pilot import`

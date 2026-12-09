@@ -6,30 +6,30 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 
 ### Seed Generation & Crawling
 - **Deezer Crawler (`DeezerSeedCrawler`, `BuildSeedList`, `dig seed-crawl`)**:
-  - Source: [deezer_seed_crawler.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/deezer_seed_crawler.py)
+  - Source: [deezer_seed_crawler.py](../../backend/src/data/datasources/remote/deezer_seed_crawler.py)
   - Walks `/artist/{id}/related` breadth-first from curated `CORE_ELECTRONIC_ARTISTS` plus Deezer chart feeds for general-genre balance (~75% electronic, ~25% general), rate-limited via `AsyncTokenBucket` (8 req/s).
   - Supports `--use-local-seeds`, `--use-liked-seeds`, `--electronic-limit`, `--general-limit`.
 - **Local LLM Seeds (`MultiLLMClient`, `BuildSeedList`, `dig seed-llm`)**:
-  - Source: [multi_llm_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/llm/multi_llm_client.py)
+  - Source: [multi_llm_client.py](../../backend/src/data/llm/multi_llm_client.py)
   - OpenAI-compatible async client (`POST {LLM_BASE_URL}/chat/completions`) for Ollama, LM Studio, vLLM, or llama.cpp with defensive JSON fence stripping. Sends bearer auth only on LLM requests (never shared with third-party catalog clients).
 - **Direct iTunes Genre Seeds (`CrawlITunesSeeds`, `dig seed-itunes`)**:
-  - Source: [crawl_itunes_seeds.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/crawl_itunes_seeds.py), [itunes_provider.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/itunes_provider.py)
-  - Options: `--genre`, `--limit`, `--min-year`, `--electronic-only`, genre preset mapping from [genres.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/genres.py).
-  - Enforces the hard **18 requests/minute** ceiling via `TokenBucketRateLimiter`, deduplication/caching, and exponential backoff + `Retry-After` handling.
+  - Source: [crawl_itunes_seeds.py](../../backend/src/domain/use_cases/crawl_itunes_seeds.py), [itunes_provider.py](../../backend/src/data/datasources/remote/itunes_provider.py)
+  - Options: `--terms`, `--tracks-per-term`, `--min-year`, `--electronic-only/--all-genres`, `--expand-compilations/--no-expand-compilations`, genre preset mapping from [genres.py](../../backend/src/domain/genres.py).
+  - Enforces the hard **18 requests/minute** ceiling via `AsyncTokenBucket`, deduplication/caching, and exponential backoff + `Retry-After` handling.
 
 ### Metadata Fetch & Local Library Import
 - **Artist & Metadata Fetch (`FetchCatalogMetadata`, `FetchArtistTracks`, `dig fetch-metadata`, `dig fetch-artist`)**:
-  - Pulls preview URLs and catalog metadata into SQLite. `dig fetch-artist <name> --index-now` immediately invokes `IndexCatalog` for that artist.
+  - Pulls preview URLs and catalog metadata into SQLite. `dig fetch-artist <name> --tracks <n> --auto-index` immediately invokes `IndexCatalog` for that artist.
 - **Local Library Import (`ImportLocalLibrary`, `dig import-local`)**:
-  - Source: [import_local_library.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/import_local_library.py), [local_library_scanner.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/local_library_scanner.py)
+  - Source: [import_local_library.py](../../backend/src/domain/use_cases/import_local_library.py), [local_library_scanner.py](../../backend/src/data/datasources/local/local_library_scanner.py)
   - Scans local folders (`recursive=True`, `min_duration=60.0` .. `max_duration=900.0`), decodes core audio windows (`TimeRange`), extracts BPM/key in `ProcessPoolExecutor` (`cpu_workers=4` default in `ImportLocalLibrary`), skips tracks already embedded by ID or `local_path` (`get_embedded_ids` + `get_embedded_local_paths`) when `reindex=False`, preserves existing iTunes metadata on conflict (`_LOCAL_UPSERT_SQL`), embeds with CLAP, optionally parses/seeds artists, and schedules LanceDB index maintenance.
 
 ### Curation, Blacklist & Taste Profile
-- **Catalog Management (`ManageCatalog`, `/api/catalog/*`, [Library.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Library.tsx))**:
+- **Catalog Management (`ManageCatalog`, `/api/catalog/*`, [Library.tsx](../../frontend/src/views/Library.tsx))**:
   - Single track deletion (`DELETE /api/catalog/tracks/{id}`), artist inspection (`GET /api/catalog/artists/{name}/tracks`), artist & bulk-artist deletion, and bulk cleanup preview/apply (`POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`).
   - **Artist Blacklist**: Persisted in SQLite; prevents excluded artists from re-entering during seed/fetch/Colab export workflows (`GET|POST /api/catalog/blacklist`, `dig blacklist-list`, `dig blacklist-remove`).
   - **Liked Artists & Taste Centroid**: Artists marked liked (`POST|DELETE /api/catalog/liked-artists/{name}`, `dig like-artist`) build a mean CLAP taste vector cached in `HybridTrackRepository` for `<TopPicks />` (`GET /api/catalog/taste-ranking?approx=true|false`, widening `find_taste_matches(approx=True)` `candidate_limit` up to `3000` when `len(heard_ids) > 256`) and `GET /api/catalog/liked-artists/similar`.
-  - **Note on Pending Artist Triage Spec**: [2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md](file:///g:/AI/Projects/muisc-digger/docs/superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md) is **pending (not implemented)** — features such as `cleanup_runs` undo receipts, `preview_digest`, `protect_colab`, `artist_matches_name_pattern`, numbered Library paging, and `electronic_only=true` defaults are not live yet.
+  - **Artist Triage & Cleanup (`ArtistCleanupPanel`, `STAGING REVIEW`, `PURGE MALFORMED )[` )**: Phases A–D of [2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md](../superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md) are **implemented** (`cleanup_runs` undo receipts, `preview_digest`, `protect_colab`, `artist_matches_name_pattern`, numbered Library paging, staged triage; rollout pending).
 
 ## 2. Audio & Vibe Similarity Search
 
@@ -41,7 +41,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
   - **Key notation** (`keyNotation`: `camelot` default / `musical`; `showRelativeKey`): `formatKeyLabel` renders `8A`, `A min`, `8A / 8B` or `A min / C maj` in `KeyPill`, the Dig catalog key select, Builder transitions/chart and Mix passage pills. Stored keys, API payloads, select values and `/dig?camelot=` deep links stay Camelot.
   - **Set Builder agreement**: `evaluate_transition` scores a one-step move to the other side of the wheel (e.g. `8A → 9B`) as `diag+1` / `diag-1` with harmonic score 78 instead of `clash` (28), matching the distance-2 tier Dig returns.
 - **Natural-Language Vibe Search (`VibeSearch`, `POST /api/vibe-search`)**:
-  - Source: [vibe_search.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/vibe_search.py)
+  - Source: [vibe_search.py](../../backend/src/domain/use_cases/vibe_search.py)
   - Embeds text prompts (e.g., `"dark hypnotic peak-time techno"`) via `IAudioEmbedder.embed_text` (`asyncio.to_thread`) into the shared 512-dim CLAP space and searches LanceDB using absolute `SearchFilter` bounds.
 - **Heard State (`PATCH /api/tracks/{track_id}/heard`, `dig mark-heard`)**:
   - Tracks marked heard update SQLite (`is_heard`) and optimistic Zustand state (`useLikesStore`).
@@ -51,18 +51,18 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 ## 3. Multi-Probe DJ Set Analysis & Matching
 
 - **Set Analysis (`AnalyzeDJSet`, `dig analyze-set`, `POST /api/jobs` kind `analyze-set`)**:
-  - Source: [analyze_dj_set.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/analyze_dj_set.py), [ytdlp_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/ytdlp_downloader.py), [set_segmenter.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/ml/set_segmenter.py), [shazam_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/shazam_client.py)
+  - Source: [analyze_dj_set.py](../../backend/src/domain/use_cases/analyze_dj_set.py), [ytdlp_downloader.py](../../backend/src/data/datasources/remote/ytdlp_downloader.py), [set_segmenter.py](../../backend/src/data/ml/set_segmenter.py), [shazam_client.py](../../backend/src/data/datasources/remote/shazam_client.py)
   - Downloads full sets via `yt-dlp` (or accepts local files) and decodes **window by window** (`TimeRange`) rather than buffering whole multi-hour files into RAM.
   - Segments transitions, extracts BPM/key/CLAP vectors per passage, and runs **multi-probe Shazam recognition** (`--shazam-probes 1..5`, default `3` at ~50%/30%/70% passage offsets via `_safe_interior()` to avoid crossfades).
   - `ShazamFingerprinter` limits concurrency (`MAX_CONCURRENCY=3`, `JITTER_SECONDS=0.25`, `15.0s` timeout) and opens a circuit breaker after `max_consecutive_failures=5` so endpoint failures never abort analysis; `_merge_duplicate_passages()` collapses adjacent identical IDs.
   - Stores set records (`dj_sets`) and passages (`set_passages` with `embedding BLOB`) in SQLite and set-level vectors in LanceDB `set_vectors`.
 - **Set Discovery (`FindSimilarForSet`, `GET /api/sets/{set_id}`)**:
-  - Source: [find_similar_for_set.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/find_similar_for_set.py)
+  - Source: [find_similar_for_set.py](../../backend/src/domain/use_cases/find_similar_for_set.py)
   - Supports `view=tracklist`, `view=tracks` (deduplicated per-passage catalog track aggregation keeping best similarity per track), and `view=sets` (`similar_sets` whole-set vector search).
 
 ## 4. DJ Set Helper / Set Builder
 
-- Source: [dj_set_helper.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/dj_set_helper.py), [set_helper.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/routes/set_helper.py), [Builder.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Builder.tsx), [SetCrateDrawer.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/components/SetCrateDrawer.tsx)
+- Source: [dj_set_helper.py](../../backend/src/domain/use_cases/dj_set_helper.py), [set_helper.py](../../backend/src/presentation/api/routes/set_helper.py), [Builder.tsx](../../frontend/src/views/Builder.tsx), [SetCrateDrawer.tsx](../../frontend/src/components/SetCrateDrawer.tsx)
 - **Transition Planning Capabilities**:
   - `POST /api/set-helper/evaluate` — transition compatibility evaluation across ordered tracks
   - `POST /api/set-helper/suggest-next` — next-track suggestions balancing key, BPM, and CLAP similarity. The composite score is 40% harmony, 30% BPM, 30% audio; `suggest_next` passes `TrackMatch.similarity_percent` (0–100) as the audio term, so a 0.93-cosine candidate in the same key and BPM scores `audio_score 93.0`, `score 97.9`.
@@ -76,7 +76,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 
 ## 5. Track Downloader, Clean Server Shutdown & Range Audio Streaming
 
-- Source: [download_tracks.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/remote/amdl_http_downloader.py), [server.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/server.py), [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py)
+- Source: [download_tracks.py](../../backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](../../backend/src/data/datasources/remote/amdl_http_downloader.py), [server.py](../../backend/src/presentation/api/server.py), [app.py](../../backend/src/presentation/api/app.py)
 - **`AmdlHttpTrackDownloader`**:
   - Drives headless Chromium via Playwright (`PLAYWRIGHT_*`, `AMDL_*`) against `am-dl.pages.dev` with Chromium sandboxing enabled by default (`PLAYWRIGHT_NO_SANDBOX=0`; `--no-sandbox` omitted unless explicitly opted in), generation-guarded 120s idle close (closing only idle browser handles when `shutting_down=False`, never killing active FFmpeg jobs), `TargetClosedError` single-retry recovery, startup-race rejection/cleanup (`_startup_tasks`), and gated warm page reuse (`_page`) after clean success.
   - Browser launch/close and active page usage stay serialized, and an interrupted or half-closed browser context is never reused.
@@ -97,7 +97,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 ## 6. Octave Editorial React Frontend (`frontend/src/`)
 
 - **Stack**: React 19, TypeScript 5.8, Vite 6 (`host: 127.0.0.1`, `/api -> 127.0.0.1:8000`, `VITE_ALLOWED_HOSTS` omitted unless non-empty after trim), Tailwind 4, Zustand 5, React Router 7, Lucide icons, local WOFF2 fonts (`inter-var-latin`, `jetbrains-mono-var-latin`), compiled into `frontend/dist` and served by FastAPI (`dig serve`).
-- **Routes ([App.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/App.tsx))**:
+- **Routes ([App.tsx](../../frontend/src/App.tsx))**:
   - `/` (`Dashboard.tsx`) — Catalog health KPIs, analytics charts, `<TopPicks />`
   - `/dig` (`Dig.tsx`) — Track-seed similarity (with `SORT` by audio match, circle of fifths or pitch distance) & Vibe text search, filters, Dig Trail navigation
   - `/builder` (`Builder.tsx`) — Planned set workspace (suggest next, bridge, auto-sequence, save/export `.m3u8`)

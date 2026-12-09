@@ -1746,7 +1746,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         candidate_limit = (
             min(1000, max(limit * 8, 200)) if needs_post_filter else limit
         )
-        if where is None and hide_heard and len(heard_ids) > _MAX_INLINE_HEARD_IDS:
+        if hide_heard and len(heard_ids) > _MAX_INLINE_HEARD_IDS:
             candidate_limit = min(
                 3000, max(limit * 8, 200) + len(heard_ids)
             )

@@ -1,17 +1,17 @@
 # Streaming Audio Index Pipeline
 
-Covers Phase 2 streaming indexing ([spec](file:///g:/AI/Projects/muisc-digger/docs/superpowers/specs/2026-11-27-phase2-streaming-index-pipeline-design.md)), GPU auto-batching, atomic two-store persistence, job-scoped Turbo execution, feature repair, and the synthetic pipeline benchmark.
+Covers Phase 2 streaming indexing ([spec](../superpowers/specs/2026-11-27-phase2-streaming-index-pipeline-design.md)), GPU auto-batching, atomic two-store persistence, job-scoped Turbo execution, feature repair, and the synthetic pipeline benchmark.
 
 ## Key Files
 
-- Orchestration: [index_catalog.py](file:///g:/AI/Projects/muisc-digger/backend/src/domain/use_cases/index_catalog.py) (`IndexCatalog`, `IndexResult`)
-- Audio decode: [ffmpeg_decoder.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/ml/ffmpeg_decoder.py) (`FFmpegAudioDecoder`)
-- CPU analysis: [librosa_analyzer.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/ml/librosa_analyzer.py) (`LibrosaFeatureExtractor`, `configure_analysis_worker_process`)
-- GPU embeddings: [clap_embedder.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/ml/clap_embedder.py) (`ClapAudioEmbedder`)
-- Dual-store repository & rollback: [track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py) (`HybridTrackRepository.upsert_many`)
-- API runner & Turbo: [job_manager.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/job_manager.py)
-- CLI & feature repair: [commands.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/cli/commands.py), [container.py](file:///g:/AI/Projects/muisc-digger/backend/src/container.py)
-- Synthetic benchmark: [bench_index_pipeline.py](file:///g:/AI/Projects/muisc-digger/backend/scripts/bench_index_pipeline.py)
+- Orchestration: [index_catalog.py](../../backend/src/domain/use_cases/index_catalog.py) (`IndexCatalog`, `IndexResult`)
+- Audio decode: [ffmpeg_decoder.py](../../backend/src/data/ml/ffmpeg_decoder.py) (`FFmpegAudioDecoder`)
+- CPU analysis: [librosa_analyzer.py](../../backend/src/data/ml/librosa_analyzer.py) (`LibrosaFeatureExtractor`, `configure_analysis_worker_process`)
+- GPU embeddings: [clap_embedder.py](../../backend/src/data/ml/clap_embedder.py) (`ClapAudioEmbedder`)
+- Dual-store repository & rollback: [track_repository.py](../../backend/src/data/repositories/track_repository.py) (`HybridTrackRepository.upsert_many`)
+- API runner & Turbo: [job_manager.py](../../backend/src/presentation/api/job_manager.py)
+- CLI & feature repair: [pipeline_commands.py](../../backend/src/presentation/cli/pipeline_commands.py), [commands.py](../../backend/src/presentation/cli/commands.py), [container.py](../../backend/src/container.py)
+- Synthetic benchmark: [bench_index_pipeline.py](../../backend/scripts/bench_index_pipeline.py)
 
 ## 1. Overlapped 3-Stage Architecture
 

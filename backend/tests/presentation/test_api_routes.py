@@ -2224,12 +2224,19 @@ def test_presentation_modules_respect_layer_boundaries() -> None:
     from pathlib import Path
 
     src_root = Path(__file__).resolve().parents[2] / "src"
+    cli_paths = {
+        "presentation/cli/commands.py",
+        "presentation/cli/pipeline_commands.py",
+        "presentation/cli/curation_commands.py",
+        "presentation/cli/pilot_commands.py",
+        "presentation/cli/shared.py",
+    }
     for rel_path in (
         "presentation/api/routes/catalog.py",
         "presentation/api/routes/pilot.py",
         "presentation/api/routes/set_helper.py",
         "presentation/api/job_manager.py",
-        "presentation/cli/commands.py",
+        *sorted(cli_paths),
     ):
         source = (src_root / rel_path).read_text(encoding="utf-8")
         tree = ast.parse(source)
@@ -2238,7 +2245,7 @@ def test_presentation_modules_respect_layer_boundaries() -> None:
                 assert node.module != "data" and not node.module.startswith("data."), (
                     f"{rel_path} imports data layer module {node.module}"
                 )
-                if rel_path != "presentation/cli/commands.py":
+                if rel_path not in cli_paths:
                     assert node.module != "container", (
                         f"{rel_path} imports composition root container"
                     )

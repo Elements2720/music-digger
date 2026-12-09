@@ -37,12 +37,12 @@
 - [x] Commit: `chore(wave-c4): fix F811/B023/auto-fixable ruff lint, clean dead eslint comments, and mark browser tests`.
 
 ### Phase D1 — Documentation Accuracy, Portable Relative Links & Final Review (#29, #30)
-- [ ] Fix stale CLI flags (`seed-itunes --terms --tracks-per-term`, `fetch-artist --tracks --auto-index`, `index --electronic-only`), symbol names (`AsyncTokenBucket`, `IFeatureExtractor`), and test counts/lists in `AGENTS.md`, `CODEBASE_CONTEXT.md`, and `docs/features/*.md`.
-- [ ] Convert all `file:///g:/AI/Projects/muisc-digger/...` links in active docs (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`, `docs/features/*.md`) to repo-relative Markdown links (verify zero remaining `file:///` links in active docs).
-- [ ] Update `docs/README.md` matrix rows & hygiene tracker.
-- [ ] Verify final full branch gate (`ruff check --select F401,F821 src tests`, `pytest tests/domain/test_domain_purity.py -q`, full `pytest -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`).
-- [ ] Independent `research` final branch review over Wave C + Wave D recorded under `docs/superpowers/reviews/2026-12-09-wave-c-d-review.md`.
-- [ ] Commit: `docs(wave-d1): sync flags/symbols/test counts, convert to relative links, and record Wave C+D review`.
+- [x] Fix stale CLI flags (`seed-itunes --terms --tracks-per-term`, `fetch-artist --tracks --auto-index`, `index --electronic-only`), symbol names (`AsyncTokenBucket`, `IFeatureExtractor`), and test counts/lists in `AGENTS.md`, `CODEBASE_CONTEXT.md`, and `docs/features/*.md`.
+- [x] Convert all `file:///g:/AI/Projects/muisc-digger/...` links in active docs (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`, `docs/features/*.md`) to repo-relative Markdown links (verify zero remaining `file:///` links in active docs).
+- [x] Update `docs/README.md` matrix rows & hygiene tracker.
+- [x] Verify final full branch gate (`ruff check --select F401,F821 src tests`, `pytest tests/domain/test_domain_purity.py -q`, full `pytest -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`).
+- [x] Independent `research` final branch review over Wave C + Wave D recorded under `docs/superpowers/reviews/2026-12-09-wave-c-d-review.md`.
+- [x] Commit: `docs(wave-d1): sync flags/symbols/test counts, convert to relative links, and record Wave C+D review`.
 
 ---
 
@@ -50,4 +50,5 @@
 - **Phase C1 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/domain/test_domain_purity.py tests/domain/test_manage_catalog.py tests/domain/test_analyze_dj_set.py tests/data/test_staged_review_repository.py tests/presentation/test_api_routes.py tests/presentation/test_cli_pilot.py -q` -> `162 passed in 7.32s` (`test_interfaces.py` `22 passed`). Commit `9f78a43`.
 - **Phase C2 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/presentation/test_job_manager.py tests/data/test_track_repository.py tests/data/test_blacklist_repository.py tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -q` -> `151 passed in 24.89s`; `npm --prefix frontend run build` clean (`2.47s`). Commit `aac83b5`.
 - **Phase C3 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `python -m presentation.cli --help` clean; `pytest tests/domain/test_interfaces.py tests/domain/test_domain_purity.py tests/data/test_track_repository.py tests/presentation/test_cli_pilot.py tests/presentation/test_cli_repair.py tests/presentation/test_host_origin_policy.py -q` -> `165 passed in 12.28s`. Commit `aed5f27`.
-- **Phase C4 (2026-12-09):** `ruff check --select F401,F821,F811,B023 src tests` clean (`0` errors; full `ruff check --statistics src tests` -> `64` remaining items after 42 safe auto-fixes); `npm --prefix frontend run build` clean (`2.43s`); `npm --prefix frontend test` -> `57 passed`; `pytest -m browser -q` -> `3 passed, 1168 deselected in 8.94s`; `pytest -m "not browser" -q` -> `1168 passed, 3 deselected, 5 warnings in 85.32s`.
+- **Phase C4 (2026-12-09):** `ruff check --select F401,F821,F811,B023 src tests` clean (`0` errors; full `ruff check --statistics src tests` -> `64` remaining items after 42 safe auto-fixes); `npm --prefix frontend run build` clean (`2.43s`); `npm --prefix frontend test` -> `57 passed`; `pytest -m browser -q` -> `3 passed, 1168 deselected in 8.94s`; `pytest -m "not browser" -q` -> `1168 passed, 3 deselected, 5 warnings in 85.32s`. Commit `a5e1ce3`.
+- **Phase D1 & Final Gate (2026-12-09):** Converted 124 `file:///` links to repo-relative paths (`0` remaining across active docs), fixed stale CLI flags/symbols/test counts, fixed independent review Important finding (`find_taste_matches(approx=True)` filter widening) + 4 Minors; post-fix full verification: `ruff check --select F401,F821,F811,B023 src tests` clean, `pytest tests/domain/test_domain_purity.py -q` -> `41 passed in 0.18s`, `npm --prefix frontend run build` clean (`2.40s`), `npm --prefix frontend test` -> `57 passed`, full `pytest -q` (incl. browser) -> `1171 passed, 5 warnings in 91.86s`.

@@ -1,15 +1,15 @@
 # Database & UI Performance Architecture
 
-Covers Phase 1 storage and responsiveness optimizations ([spec](file:///g:/AI/Projects/muisc-digger/docs/superpowers/specs/2026-11-27-phase1-db-ui-performance-design.md)), concurrency hardening, TTL repository caching, deferred vector indexing, and split/paged frontend loading.
+Covers Phase 1 storage and responsiveness optimizations ([spec](../superpowers/specs/2026-11-27-phase1-db-ui-performance-design.md)), concurrency hardening, TTL repository caching, deferred vector indexing, and split/paged frontend loading.
 
 ## Key Files
 
-- SQLite client: [sqlite_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/sqlite_client.py)
-- LanceDB client: [lancedb_client.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/datasources/local/lancedb_client.py)
-- Repository caching & taste queries: [track_repository.py](file:///g:/AI/Projects/muisc-digger/backend/src/data/repositories/track_repository.py)
-- App startup/shutdown lifecycle: [app.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/app.py), [container.py](file:///g:/AI/Projects/muisc-digger/backend/src/container.py)
-- Catalog REST endpoints: [catalog.py](file:///g:/AI/Projects/muisc-digger/backend/src/presentation/api/routes/catalog.py)
-- Dashboard & Library views: [Dashboard.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Dashboard.tsx), [Library.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Library.tsx)
+- SQLite client: [sqlite_client.py](../../backend/src/data/datasources/local/sqlite_client.py)
+- LanceDB client: [lancedb_client.py](../../backend/src/data/datasources/local/lancedb_client.py)
+- Repository caching & taste queries: [track_repository.py](../../backend/src/data/repositories/track_repository.py)
+- App startup/shutdown lifecycle: [app.py](../../backend/src/presentation/api/app.py), [container.py](../../backend/src/container.py)
+- Catalog REST endpoints: [catalog.py](../../backend/src/presentation/api/routes/catalog.py)
+- Dashboard & Library views: [Dashboard.tsx](../../frontend/src/views/Dashboard.tsx), [Library.tsx](../../frontend/src/views/Library.tsx)
 
 ## 1. SQLite Read Pool, PRAGMAs & Additive Indexes
 
@@ -91,7 +91,7 @@ To eliminate monolithic first-paint hangs when navigating to `/` or `/library`:
 
 ## 6. Container Wiring & Cross-Process Safety (Phase B)
 
-- `Container` instantiates `IndexCatalog` before `FetchArtistTracks` so `dig fetch-artist ... --index-now` and API artist fetches receive a live `IndexCatalog` use case rather than `None`.
+- `Container` instantiates `IndexCatalog` before `FetchArtistTracks` so `dig fetch-artist ... --auto-index` and API artist fetches receive a live `IndexCatalog` use case rather than `None`.
 - `CrossProcessCatalogWriteLock` (`data/repositories/write_lock.py`) coordinates exclusive writes across processes via an OS file lock (`<storage_dir>/catalog.write.lock`, `msvcrt.locking`/`fcntl.flock`) with per-instance re-entrancy (`ContextVar`) and dirty `cleanup_runs` recovery checks.
 - **SQLite `execute` / `executemany` rollback & transaction discipline (`SQLiteClient`)**: `execute()` and `executemany()` share a `_execute_committed` guard inside `self._lock` that catches `BaseException` (including `asyncio.CancelledError`), runs a shielded `rollback()` (suppressing any secondary `rollback()` `Exception` so the original error is never masked), and re-raises — preventing partial `executemany` failures or cancellations from leaking into the next unrelated write. Wait-free `transaction()` holds the same lock without an active-transaction counter: callers inside `async with sqlite.transaction() as conn:` **must use the yielded `conn`** (`conn.execute`/`conn.executemany`) and never call `SQLiteClient.execute`/`executemany`/`fetchone` (which would deadlock on the held lock). `SQLitePlannedSetRepository.save` uses `transaction() as conn` so set rename/insert, track-list replacement, and timestamp readback commit or roll back atomically.
 - **Exact artist key prefix matching (`_artist_match`)**: `HybridTrackRepository.delete_by_artist`, `delete_by_artists`, and `list_by_artist` match `(artist = ? COLLATE NOCASE OR substr(normalized_key, 1, len(norm) + 1) = norm || "|")` instead of SQL `LIKE`, preventing `%`, `_`, or `\` in artist names from matching unrelated artists.

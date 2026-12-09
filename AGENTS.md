@@ -25,7 +25,7 @@ Agents MUST follow the repository's Superpowers workflow skills rather than impr
 
 Before starting **any** new feature or unrelated change, inspect:
 - `git status -s` & branch state (`git worktree list`)
-- [docs/README.md](file:///g:/AI/Projects/muisc-digger/docs/README.md) (**Implemented vs. Pending** matrix and **Known Repo Hygiene Issues**)
+- [docs/README.md](docs/README.md) (**Implemented vs. Pending** matrix and **Known Repo Hygiene Issues**)
 - Active specs, plans, and audits in `docs/superpowers/{specs,plans,reviews}/`
 - Baseline test/build scripts (`uv run pytest`, `npm --prefix frontend run build`)
 
@@ -74,12 +74,12 @@ All core backend, ML, CLI, API, and frontend workspaces listed below are **imple
 
 ## Context Pointers (Read Before Modifying Subsystems)
 
-- [docs/README.md](file:///g:/AI/Projects/muisc-digger/docs/README.md) — Agent onboarding guide, file-to-doc map, Implemented vs. Pending matrix, and doc-update triggers.
-- [CODEBASE_CONTEXT.md](file:///g:/AI/Projects/muisc-digger/CODEBASE_CONTEXT.md) — Full architectural contract, SQLite/LanceDB schemas, REST/SSE endpoints, CLI commands, and frontend module reference.
-- [docs/features/streaming-index-pipeline.md](file:///g:/AI/Projects/muisc-digger/docs/features/streaming-index-pipeline.md) — Overlapped 3-stage `IndexCatalog` pipeline, `ClapAudioEmbedder` Auto batching, `LibrosaFeatureExtractor` worker pinning, atomic two-store upserts, Turbo preset, `dig repair-features`, and `bench_index_pipeline.py`.
-- [docs/features/database-and-performance.md](file:///g:/AI/Projects/muisc-digger/docs/features/database-and-performance.md) — SQLite WAL/read-pool & indexes, deferred LanceDB vector indexing, 5-min TTL repository caches, split Dashboard & paged Library.
-- [docs/features/colab-pilot.md](file:///g:/AI/Projects/muisc-digger/docs/features/colab-pilot.md) — Opt-in Google Colab indexing bundle (`POST /api/pilot/export`, `POST /api/pilot/import`, `import-colab` SSE telemetry, CLI `dig pilot *`, `storage_guard.py`).
-- [docs/features/dj-workflow-and-frontend.md](file:///g:/AI/Projects/muisc-digger/docs/features/dj-workflow-and-frontend.md) — Seed curation, Dig/Vibe search, multi-probe DJ set analysis, Set Helper/Builder, AMDL download + range streaming, Octave Editorial React UI.
+- [docs/README.md](docs/README.md) — Agent onboarding guide, file-to-doc map, Implemented vs. Pending matrix, and doc-update triggers.
+- [CODEBASE_CONTEXT.md](CODEBASE_CONTEXT.md) — Full architectural contract, SQLite/LanceDB schemas, REST/SSE endpoints, CLI commands, and frontend module reference.
+- [docs/features/streaming-index-pipeline.md](docs/features/streaming-index-pipeline.md) — Overlapped 3-stage `IndexCatalog` pipeline, `ClapAudioEmbedder` Auto batching, `LibrosaFeatureExtractor` worker pinning, atomic two-store upserts, Turbo preset, `dig repair-features`, and `bench_index_pipeline.py`.
+- [docs/features/database-and-performance.md](docs/features/database-and-performance.md) — SQLite WAL/read-pool & indexes, deferred LanceDB vector indexing, 5-min TTL repository caches, split Dashboard & paged Library.
+- [docs/features/colab-pilot.md](docs/features/colab-pilot.md) — Opt-in Google Colab indexing bundle (`POST /api/pilot/export`, `POST /api/pilot/import`, `import-colab` SSE telemetry, CLI `dig pilot *`, `storage_guard.py`).
+- [docs/features/dj-workflow-and-frontend.md](docs/features/dj-workflow-and-frontend.md) — Seed curation, Dig/Vibe search, multi-probe DJ set analysis, Set Helper/Builder, AMDL download + range streaming, Octave Editorial React UI.
 
 ## Non-Negotiable Architecture
 
@@ -119,7 +119,7 @@ Domain rules of thumb:
 
 ### SOLID & External Dependencies
 
-- **Single Responsibility**, **Open/Closed**, **Liskov Substitution**, **Interface Segregation** (`IAudioDecoder`, `IAudioEmbedder`, `IAudioFeatureExtractor`, `IFingerprinter`, `ITrackDownloader`, `ITrackRepository`, etc.), and **Dependency Inversion** (use cases depend on ABCs; `container.py` wires concrete adapters).
+- **Single Responsibility**, **Open/Closed**, **Liskov Substitution**, **Interface Segregation** (`IAudioDecoder`, `IAudioEmbedder`, `IFeatureExtractor`, `IFingerprinter`, `ITrackDownloader`, `ITrackReadStore`/`ITrackWriteStore`/`ITrackAnalyticsStore`/`ITrackCleanupStore` -> `ITrackRepository`, etc.), and **Dependency Inversion** (use cases depend on ABCs; `container.py` wires concrete adapters).
 
 ## Target Hardware and Performance Constraints
 
@@ -143,7 +143,7 @@ Hard engineering constraints for this repository:
 
 ### iTunes Rate Limits & Catalog Scope
 
-- **Maximum 18 requests per minute** against iTunes metadata endpoints (search, lookup, artist listings), serialized through `TokenBucketRateLimiter` with response caching, deduplication, and exponential backoff + `Retry-After` on 429/5xx.
+- **Maximum 18 requests per minute** against iTunes metadata endpoints (search, lookup, artist listings), serialized through `AsyncTokenBucket` with response caching, deduplication, and exponential backoff + `Retry-After` on 429/5xx.
 - Preview downloads remain polite and bounded (`PREVIEW_CONCURRENCY=16` default).
 - Catalog scope targets **~75% electronic/club** (`Techno`, `Melodic Techno`, `Progressive House`, `Deep House`, `Afro House`, `Tech House`, `Trance`, `Indie Dance`, `Minimal`, `Drum & Bass`) and **~25% general** (`Pop`, `Hip-Hop`, `Arabic`, `Latin`, `Rock`), defined in `domain/genres.py`.
 
@@ -205,9 +205,9 @@ uv run dig serve                               # Start FastAPI + React SPA serve
 uv run dig check-hw                            # Verify ffmpeg / torch / CUDA / VRAM / RAM
 uv run dig seed-crawl --electronic-limit 1000 --general-limit 300
 uv run dig seed-llm --genre "Melodic Techno & Afro House" --count 100
-uv run dig seed-itunes --genre "Afro House" --limit 100 --min-year 2018 --electronic-only
+uv run dig seed-itunes --terms "Afro House" --tracks-per-term 100 --min-year 2018 --electronic-only
 uv run dig fetch-metadata --artists-limit 50
-uv run dig fetch-artist "Solomun" --limit 25 --index-now
+uv run dig fetch-artist "Solomun" --tracks 25 --auto-index
 uv run dig index --limit 500 --track-batch-size 16 --batch-size auto --workers 6 --download-concurrency 16
 uv run dig index --turbo                       # High-throughput preset (8 workers, 24 dl, 32 tracks)
 uv run dig import-local "D:/Music"

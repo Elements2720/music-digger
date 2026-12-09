@@ -3290,10 +3290,22 @@ async def test_find_taste_matches_approx_widens_candidates_beyond_inline_heard_l
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tracks = [
-        _track(f"h:{i}", title=f"Heard {i}", artist="TasteDJ", embedding=_embedding(0.2))
+        _track(
+            f"h:{i}",
+            title=f"Heard {i}",
+            artist="TasteDJ",
+            embedding=_embedding(0.2),
+            bpm=BPM(126.0),
+        )
         for i in range(270)
     ] + [
-        _track(f"u:{i}", title=f"Unheard {i}", artist=f"NewDJ{i}", embedding=_embedding(0.2))
+        _track(
+            f"u:{i}",
+            title=f"Unheard {i}",
+            artist=f"NewDJ{i}",
+            embedding=_embedding(0.2),
+            bpm=BPM(126.0),
+        )
         for i in range(5)
     ]
     await repository.upsert_many(tracks)
@@ -3319,6 +3331,17 @@ async def test_find_taste_matches_approx_widens_candidates_beyond_inline_heard_l
     assert len(ranked) == 5
     assert all(tid.startswith("u:") for tid, _pct in ranked)
     assert seen_limits and seen_limits[0] >= 275
+
+    ranked_filtered = await repository.find_taste_matches(
+        limit=5,
+        mode="liked",
+        liked_artist_keys=frozenset({"tastedj"}),
+        hide_heard=True,
+        bpm_min=120.0,
+        approx=True,
+    )
+    assert len(ranked_filtered) == 5
+    assert seen_limits[-1] >= 275
 
 
 async def test_sync_catalog_revision_only_ignores_sqlite_operational_error(

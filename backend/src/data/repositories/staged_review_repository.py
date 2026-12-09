@@ -151,23 +151,30 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
         unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
         if not unique_ids:
             return {}
-        placeholders = ", ".join("?" for _ in unique_ids)
-        rows = await self._sqlite.fetchall(
-            f"SELECT * FROM staged_review_tracks WHERE id IN ({placeholders})",
-            tuple(unique_ids),
-        )
-        return {str(r["id"]): _row_to_staged(r) for r in rows}
+        result: dict[str, StagedReviewTrack] = {}
+        for start in range(0, len(unique_ids), 900):
+            chunk = unique_ids[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT * FROM staged_review_tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for r in rows:
+                result[str(r["id"])] = _row_to_staged(r)
+        return result
 
     async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
         unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
         if not unique_ids:
             return 0
-        placeholders = ", ".join("?" for _ in unique_ids)
         before = await self.count()
-        await self._sqlite.execute(
-            f"DELETE FROM staged_review_tracks WHERE id IN ({placeholders})",
-            tuple(unique_ids),
-        )
+        for start in range(0, len(unique_ids), 900):
+            chunk = unique_ids[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            await self._sqlite.execute(
+                f"DELETE FROM staged_review_tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
         after = await self.count()
         return max(0, before - after)
 
