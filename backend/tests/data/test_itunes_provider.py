@@ -480,3 +480,49 @@ async def test_crawl_keyword_validates_inputs(
         assert empty == ()
     finally:
         await provider.aclose()
+
+
+async def test_lookup_track_caches_negative_lookups_bounds_lru_and_caps_retry_after(
+    fake_clock: FakeClock,
+) -> None:
+    from data.datasources.remote.rate_limiter import retry_after_seconds
+
+    lookup_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/lookup"):
+            tid = request.url.params["id"]
+            lookup_calls.append(tid)
+            if tid == "missing":
+                return httpx.Response(200, json={"resultCount": 0, "results": []})
+            return httpx.Response(
+                200,
+                json={
+                    "resultCount": 1,
+                    "results": [_track_item(int(tid), artist=f"Artist {tid}")],
+                },
+            )
+        return httpx.Response(404)
+
+    provider = ITunesProvider(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        rate_limit_per_minute=18,
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+        max_cache_entries=3,
+    )
+    try:
+        assert await provider.lookup_track("missing") is None
+        assert await provider.lookup_track("missing") is None
+        assert lookup_calls == ["missing"]
+
+        await provider.lookup_track("1")
+        await provider.lookup_track("2")
+        await provider.lookup_track("3")
+        assert len(provider._lookup_cache) == 3
+        assert ("missing", "US") not in provider._lookup_cache
+    finally:
+        await provider.aclose()
+
+    huge_retry = httpx.Response(429, headers={"Retry-After": "86400"})
+    assert retry_after_seconds(huge_retry, 5.0) == 120.0

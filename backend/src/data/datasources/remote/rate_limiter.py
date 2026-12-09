@@ -79,23 +79,29 @@ class AsyncTokenBucket:
             return wait_seconds
 
 
-def retry_after_seconds(response: httpx.Response, default: float) -> float:
-    """Read ``Retry-After`` as seconds, accepting both numeric and HTTP dates."""
+def retry_after_seconds(
+    response: httpx.Response,
+    default: float,
+    *,
+    max_seconds: float = 120.0,
+) -> float:
+    """Read ``Retry-After`` as seconds (clamped to ``max_seconds``)."""
+    cap = max(0.0, float(max_seconds))
     value = response.headers.get("Retry-After")
     if not value:
-        return default
+        return min(cap, max(0.0, default))
     value = value.strip()
     try:
-        return max(0.0, float(value))
+        return min(cap, max(0.0, float(value)))
     except ValueError:
         pass
     try:
         retry_at = parsedate_to_datetime(value)
     except (TypeError, ValueError):
-        return default
+        return min(cap, max(0.0, default))
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=UTC)
-    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    return min(cap, max(0.0, (retry_at - datetime.now(UTC)).total_seconds()))
 
 
 def exponential_backoff(

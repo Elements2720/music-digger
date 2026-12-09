@@ -2176,3 +2176,39 @@ async def test_blacklist_total_matches_search_query() -> None:
         assert body["total"] == 2
 
 
+async def test_pilot_import_streams_and_rejects_oversized_upload_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import presentation.api.routes.pilot as pilot_route
+    from api_fakes import make_container
+
+    monkeypatch.setattr(pilot_route, "_MAX_UPLOAD_BYTES", 64)
+    chunks_yielded = 0
+
+    async def oversized_stream():
+        nonlocal chunks_yielded
+        for _ in range(10):
+            chunks_yielded += 1
+            yield b"x" * 32
+
+    container = make_container()
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        hdr_resp = await client.post(
+            "/api/pilot/import",
+            headers={"Content-Length": "128"},
+            content=b"y" * 128,
+        )
+        assert hdr_resp.status_code == 413
+
+        stream_resp = await client.post(
+            "/api/pilot/import",
+            content=oversized_stream(),
+        )
+        assert stream_resp.status_code == 413
+        assert chunks_yielded <= 3
+
+

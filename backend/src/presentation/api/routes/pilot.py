@@ -19,6 +19,30 @@ router = APIRouter(prefix="/api/pilot", tags=["pilot"])
 _MAX_UPLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB cap for results zip/json
 
 
+async def _read_bounded_upload(request: Request, *, max_bytes: int) -> bytes:
+    content_length_raw = request.headers.get("content-length")
+    if content_length_raw is not None:
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            content_length = -1
+        if content_length > max_bytes:
+            raise HTTPException(
+                status_code=413, detail="Uploaded results file exceeds 512 MiB"
+            )
+
+    buffer = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buffer.extend(chunk)
+        if len(buffer) > max_bytes:
+            raise HTTPException(
+                status_code=413, detail="Uploaded results file exceeds 512 MiB"
+            )
+    return bytes(buffer)
+
+
 def _manifest_ledger_path(container: Any) -> Path | None:
     settings = getattr(container, "settings", None)
     storage_dir = getattr(settings, "storage_dir", None)
@@ -108,11 +132,9 @@ async def pilot_import_bundle(
             detail="Cannot import Colab results while a background job is running",
         )
 
-    raw_bytes = await request.body()
+    raw_bytes = await _read_bounded_upload(request, max_bytes=_MAX_UPLOAD_BYTES)
     if not raw_bytes:
         raise HTTPException(status_code=422, detail="Uploaded results file is empty")
-    if len(raw_bytes) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Uploaded results file exceeds 512 MiB")
 
     upload_bytes: bytes | None = None
     results_bytes = raw_bytes

@@ -48,6 +48,33 @@ MAX_WINDOW_SAMPLES = 480_000
 DEFAULT_AUTO_START_WINDOWS = 24
 _AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
 _MAX_PAYLOAD_BYTES = 33_554_432
+_MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_bytes: int | None = None,
+    total_remaining: int | None = None,
+) -> bytes:
+    """Read a zip entry while bounding header-declared and actual uncompressed bytes."""
+    member_cap = _MAX_ZIP_MEMBER_BYTES if max_bytes is None else max_bytes
+    remaining_cap = _MAX_ZIP_TOTAL_BYTES if total_remaining is None else total_remaining
+    cap = min(member_cap, remaining_cap)
+    info = zf.getinfo(name)
+    if info.file_size > cap:
+        raise ValueError(
+            f"Zip member {name!r} uncompressed size ({info.file_size} bytes) exceeds limit ({cap} bytes)"
+        )
+    with zf.open(name, "r") as handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError(
+            f"Zip member {name!r} uncompressed size exceeds limit ({cap} bytes)"
+        )
+    return data
 
 ANALYSIS_SAMPLE_RATE = 22_050
 TEMPO_FOLD_LOW = 70.0
@@ -221,10 +248,15 @@ def load_upload_bundle(
     if raw_bytes[:4] == b"PK\x03\x04":
         batches: list[tuple[str, tuple[ManifestItem, ...], str]] = []
         with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
+            remaining_budget = _MAX_ZIP_TOTAL_BYTES
             names = [n for n in zf.namelist() if not n.endswith("/")]
             ordered_files: list[tuple[str, str | None]] = []
             if "batches_index.json" in names:
-                idx_obj = json.loads(zf.read("batches_index.json").decode("utf-8"))
+                idx_bytes = _read_zip_member_bounded(
+                    zf, "batches_index.json", total_remaining=remaining_budget
+                )
+                remaining_budget -= len(idx_bytes)
+                idx_obj = json.loads(idx_bytes.decode("utf-8"))
                 for entry in idx_obj.get("batches", []):
                     ordered_files.append(
                         (str(entry["filename"]), entry.get("manifest_sha256"))
@@ -236,7 +268,10 @@ def load_upload_bundle(
             if not ordered_files:
                 raise ValueError(f"Upload zip contains no JSONL manifests: {upload_path}")
             for fname, expected_sha in ordered_files:
-                m_bytes = zf.read(fname)
+                m_bytes = _read_zip_member_bounded(
+                    zf, fname, total_remaining=remaining_budget
+                )
+                remaining_budget -= len(m_bytes)
                 items, sha = parse_manifest_bytes(m_bytes)
                 if expected_sha is not None and sha != expected_sha:
                     raise ValueError(
@@ -1434,7 +1469,8 @@ def _read_upload_export_id(upload_path: Path) -> str | None:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
             if "batches_index.json" not in zf.namelist():
                 return None
-            idx_obj = json.loads(zf.read("batches_index.json").decode("utf-8"))
+            idx_bytes = _read_zip_member_bounded(zf, "batches_index.json")
+            idx_obj = json.loads(idx_bytes.decode("utf-8"))
             exp_id = idx_obj.get("export_id")
             return str(exp_id).strip() if isinstance(exp_id, str) and exp_id.strip() else None
     except Exception:

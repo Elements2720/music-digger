@@ -14,8 +14,9 @@ import asyncio
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Final
 
 import httpx
 
@@ -33,6 +34,7 @@ from .rate_limiter import (
 )
 
 LOGGER = logging.getLogger(__name__)
+_MISSING: Final[object] = object()
 
 ITUNES_BASE_URL = "https://itunes.apple.com"
 ITUNES_SEARCH_LIMIT = 200
@@ -72,11 +74,14 @@ class ITunesProvider(ICatalogProvider):
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
         cache_ttl_seconds: float = 3600.0,
+        max_cache_entries: int = 1024,
     ) -> None:
         if rate_limit_per_minute <= 0:
             raise ValueError("rate_limit_per_minute must be positive")
         if max_retries < 0:
             raise ValueError("max_retries must not be negative")
+        if max_cache_entries <= 0:
+            raise ValueError("max_cache_entries must be positive")
 
         self._client = http_client or httpx.AsyncClient(
             timeout=timeout_seconds,
@@ -89,14 +94,19 @@ class ITunesProvider(ICatalogProvider):
         self._clock = clock
         self._sleep = sleep
         self._cache_ttl_seconds = cache_ttl_seconds
+        self._max_cache_entries = max_cache_entries
         self._rate_limiter = rate_limiter or AsyncTokenBucket(
             rate_limit_per_minute / 60.0,
             capacity=1.0,
             clock=clock,
             sleep=sleep,
         )
-        self._search_cache: dict[tuple[str, str], tuple[float, tuple[Track, ...]]] = {}
-        self._lookup_cache: dict[tuple[str, str], tuple[float, Track | None]] = {}
+        self._search_cache: OrderedDict[
+            tuple[str, str], tuple[float, tuple[Track, ...]]
+        ] = OrderedDict()
+        self._lookup_cache: OrderedDict[tuple[str, str], tuple[float, Track | None]] = (
+            OrderedDict()
+        )
 
     @property
     def provider_id(self) -> str:
@@ -127,7 +137,7 @@ class ITunesProvider(ICatalogProvider):
 
         cache_key = (provider_track_id, self._country)
         cached = self._cache_get(self._lookup_cache, cache_key)
-        if cached is not None:
+        if cached is not _MISSING:
             return cached
 
         payload = await self._request_json(
@@ -268,7 +278,7 @@ class ITunesProvider(ICatalogProvider):
     async def _search_all(self, query: str) -> tuple[Track, ...]:
         cache_key = (query.casefold(), self._country)
         cached = self._cache_get(self._search_cache, cache_key)
-        if cached is not None:
+        if cached is not _MISSING:
             return cached
 
         payload = await self._request_json(
@@ -434,25 +444,33 @@ class ITunesProvider(ICatalogProvider):
 
     def _cache_get(
         self,
-        cache: dict[Any, tuple[float, Any]],
+        cache: OrderedDict[Any, tuple[float, Any]],
         key: Any,
-    ) -> Any | None:
+    ) -> Any:
         entry = cache.get(key)
         if entry is None:
-            return None
+            return _MISSING
         expires_at, value = entry
         if self._clock() >= expires_at:
             cache.pop(key, None)
-            return None
+            return _MISSING
+        cache.move_to_end(key)
         return value
 
     def _cache_set(
         self,
-        cache: dict[Any, tuple[float, Any]],
+        cache: OrderedDict[Any, tuple[float, Any]],
         key: Any,
         value: Any,
     ) -> None:
-        cache[key] = (self._clock() + self._cache_ttl_seconds, value)
+        now = self._clock()
+        expired = [k for k, (exp, _) in cache.items() if now >= exp]
+        for k in expired:
+            cache.pop(k, None)
+        cache[key] = (now + self._cache_ttl_seconds, value)
+        cache.move_to_end(key)
+        while len(cache) > self._max_cache_entries:
+            cache.popitem(last=False)
 
 
 def _duration_seconds(value: object) -> float | None:

@@ -43,7 +43,8 @@ Designed for indexing real unembedded catalog tracks from the live catalog safel
    - **Digest & Export Attribution Guard (`ColabExportLedgerStore`)**:
      - Exports, batches, and track outcomes are persisted in SQLite (`colab_exports`, `colab_export_batches`, `colab_export_tracks`) with `.colab_pilot_manifests.json` as an atomic mirror.
      - Pre-upgrade v1/v2 JSON ledgers migrate on connect (`cache_revisions` scope `'colab_ledger_migrated'`) as `legacy_unattributed` so pre-upgrade exports remain protected before results arrive.
-     - `worker.py` embeds `export_id` in `results_index.json` and batch payloads; if an untagged/legacy result matches multiple active/partial exports, import raises `AmbiguousExportAttributionError` until the original `digdeeper_colab_upload.zip` is attached.
+     - `worker.py` (`_read_zip_member_bounded`) and `bundle.py` enforce per-member (`512 MiB`) and cumulative (`1 GiB`) uncompressed size limits on zip extraction, and `POST /api/pilot/import` (`routes/pilot.py` `_read_bounded_upload`) checks `Content-Length` and streams `request.stream()` to abort with HTTP `413` above `512 MiB` without buffering oversized uploads.
+   - `worker.py` embeds `export_id` in `results_index.json` and batch payloads; if an untagged/legacy result matches multiple active/partial exports, import raises `AmbiguousExportAttributionError` until the original `digdeeper_colab_upload.zip` is attached.
      - If an uploaded result ZIP references an `unknown_manifest_digest`, import aborts **before writing to storage** and `pilotImportState.ts` prompts the user to attach the matching upload ZIP.
 
 ### B. CLI Disposable-Catalog & Parity Verification (`dig pilot ...`)

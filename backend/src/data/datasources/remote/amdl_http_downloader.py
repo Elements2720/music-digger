@@ -685,7 +685,16 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
 
         safe_artist = sanitize_filename(track.artist)
         safe_title = sanitize_filename(track.title)
-        dest_file = out_dir / f"{safe_artist} - {safe_title}.m4a"
+        base_dest = out_dir / f"{safe_artist} - {safe_title}.m4a"
+        same_track_existing = (
+            bool(track.local_path)
+            and Path(track.local_path).resolve() == base_dest.resolve()
+        )
+        if base_dest.exists() and not same_track_existing:
+            safe_id = sanitize_filename(track.id)
+            dest_file = out_dir / f"{safe_artist} - {safe_title} [{safe_id}].m4a"
+        else:
+            dest_file = base_dest
 
         temp_fd, temp_raw_str = tempfile.mkstemp(suffix=".m4a", prefix="amdl_raw_")
         os.close(temp_fd)

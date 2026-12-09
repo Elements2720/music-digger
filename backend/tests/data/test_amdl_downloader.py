@@ -1089,3 +1089,46 @@ async def test_chromium_launch_excludes_no_sandbox_by_default_and_honors_opt_in(
 
     assert len(recorded_args) >= 1
     assert "--no-sandbox" in recorded_args[0]
+
+
+@pytest.mark.asyncio
+async def test_two_distinct_tracks_with_same_artist_and_title_do_not_overwrite(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    t1 = _make_track(track_id="itunes:1001", title="Same Track", artist="Same Artist")
+    t2 = _make_track(track_id="itunes:2002", title="Same Track", artist="Same Artist")
+
+    counter = {"n": 0}
+
+    async def fake_browser_download(url: str, output_path: Path) -> None:
+        counter["n"] += 1
+        output_path.write_bytes(f"RAW_{counter['n']}".encode("ascii"))
+
+    downloader._download_via_browser = fake_browser_download  # type: ignore[assignment]
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        proc = AsyncMock()
+        proc.returncode = 0
+        if args[0] == downloader._ffprobe_binary:
+            proc.communicate.return_value = (b"384.0\n", b"")
+        elif args[0] == downloader._ffmpeg_binary:
+            dest = args[-1]
+            if dest.endswith(".m4a"):
+                Path(dest).write_bytes(f"AUDIO_{counter['n']}".encode("ascii"))
+            proc.communicate.return_value = (b"", b"")
+        return proc
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_create_subprocess_exec
+    ):
+        res1 = await downloader.download_track(t1, str(tmp_path))
+        res2 = await downloader.download_track(t2, str(tmp_path))
+
+    p1 = Path(res1.file_path)
+    p2 = Path(res2.file_path)
+    assert p1 != p2
+    assert p1.read_bytes() == b"AUDIO_1"
+    assert p2.read_bytes() == b"AUDIO_2"

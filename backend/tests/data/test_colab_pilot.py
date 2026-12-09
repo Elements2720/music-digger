@@ -1952,3 +1952,38 @@ async def test_colab_durable_lifecycle_ambiguity_pre_upgrade_and_discard(
         await vectors.close()
         await sqlite.close()
 
+
+def test_zip_member_read_enforces_decompressed_size_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import zipfile
+
+    import data.colab_pilot.bundle as bundle_mod
+    import data.colab_pilot.worker as worker_mod
+
+    payload = json.dumps({"padding": "A" * 512}).encode("utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("batch_001.json", payload)
+    zip_bytes = buf.getvalue()
+
+    monkeypatch.setattr(bundle_mod, "_MAX_ZIP_MEMBER_BYTES", 128)
+    with pytest.raises(ValueError, match="uncompressed size"):
+        bundle_mod._extract_result_payloads(zip_bytes)
+
+    # Also verify cumulative total cap across multiple smaller members
+    multi_buf = io.BytesIO()
+    with zipfile.ZipFile(multi_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("batch_001.json", b'{"a": "' + b"A" * 100 + b'"}')
+        zf.writestr("batch_002.json", b'{"b": "' + b"B" * 100 + b'"}')
+    monkeypatch.setattr(bundle_mod, "_MAX_ZIP_MEMBER_BYTES", 200)
+    monkeypatch.setattr(bundle_mod, "_MAX_ZIP_TOTAL_BYTES", 180)
+    with pytest.raises(ValueError, match="uncompressed size"):
+        bundle_mod._extract_result_payloads(multi_buf.getvalue())
+
+    monkeypatch.setattr(worker_mod, "_MAX_ZIP_MEMBER_BYTES", 128)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        with pytest.raises(ValueError, match="uncompressed size"):
+            worker_mod._read_zip_member_bounded(zf, "batch_001.json")
+

@@ -35,6 +35,33 @@ RESULTS_BUNDLE_VERSION = "digdeeper.colab_results_bundle.v1"
 
 _MAX_LEDGER_EXPORTS = 50
 _MAX_LEDGER_MANIFESTS = 500
+_MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_bytes: int | None = None,
+    total_remaining: int | None = None,
+) -> bytes:
+    """Read a zip entry while bounding header-declared and actual uncompressed bytes."""
+    member_cap = _MAX_ZIP_MEMBER_BYTES if max_bytes is None else max_bytes
+    remaining_cap = _MAX_ZIP_TOTAL_BYTES if total_remaining is None else total_remaining
+    cap = min(member_cap, remaining_cap)
+    info = zf.getinfo(name)
+    if info.file_size > cap:
+        raise ValueError(
+            f"Zip member {name!r} uncompressed size ({info.file_size} bytes) exceeds limit ({cap} bytes)"
+        )
+    with zf.open(name, "r") as handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError(
+            f"Zip member {name!r} uncompressed size exceeds limit ({cap} bytes)"
+        )
+    return data
 
 
 class UnknownManifestDigestError(ValueError):
@@ -1044,11 +1071,16 @@ def _parse_upload_manifests(
             raise ValueError(f"Invalid original upload zip: {exc}") from exc
 
         with zf:
+            remaining_budget = _MAX_ZIP_TOTAL_BYTES
             names = set(zf.namelist())
             if "batches_index.json" not in names:
                 raise ValueError("Original upload zip is missing batches_index.json")
             try:
-                index_obj = json.loads(zf.read("batches_index.json").decode("utf-8"))
+                index_bytes = _read_zip_member_bounded(
+                    zf, "batches_index.json", total_remaining=remaining_budget
+                )
+                remaining_budget -= len(index_bytes)
+                index_obj = json.loads(index_bytes.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise ValueError(f"Invalid batches_index.json in upload zip: {exc}") from exc
 
@@ -1078,8 +1110,12 @@ def _parse_upload_manifests(
                 expected_sha = entry.get("manifest_sha256")
                 if not isinstance(fname, str) or fname not in names:
                     raise ValueError(f"Missing batch manifest {fname!r} in upload zip")
+                manifest_raw = _read_zip_member_bounded(
+                    zf, fname, total_remaining=remaining_budget
+                )
+                remaining_budget -= len(manifest_raw)
                 rows, actual_sha = read_manifest_bytes(
-                    zf.read(fname), source_name=fname
+                    manifest_raw, source_name=fname
                 )
                 if isinstance(expected_sha, str) and expected_sha != actual_sha:
                     raise ValueError(
@@ -1136,6 +1172,7 @@ def _extract_result_payloads(
         upload_bytes = 0
         runtime_summary: dict[str, Any] = {}
         with zf:
+            remaining_budget = _MAX_ZIP_TOTAL_BYTES
             names = sorted(
                 n
                 for n in zf.namelist()
@@ -1143,20 +1180,30 @@ def _extract_result_payloads(
             )
             if "results_index.json" in names:
                 try:
-                    idx_raw = json.loads(zf.read("results_index.json").decode("utf-8"))
+                    idx_bytes = _read_zip_member_bounded(
+                        zf, "results_index.json", total_remaining=remaining_budget
+                    )
+                    remaining_budget -= len(idx_bytes)
+                    idx_raw = json.loads(idx_bytes.decode("utf-8"))
                     if isinstance(idx_raw, dict):
                         if isinstance(idx_raw.get("upload_bundle_bytes"), int):
                             upload_bytes = max(0, int(idx_raw["upload_bundle_bytes"]))
                         if isinstance(idx_raw.get("runtime_summary"), dict):
                             runtime_summary = dict(idx_raw["runtime_summary"])
+                except ValueError:
+                    raise
                 except Exception:
                     pass
             result_names = [n for n in names if Path(n).name != "results_index.json"]
             if not result_names:
                 raise ValueError("Zip bundle contains no result JSON files")
             for name in result_names:
+                member_bytes = _read_zip_member_bounded(
+                    zf, name, total_remaining=remaining_budget
+                )
+                remaining_budget -= len(member_bytes)
                 try:
-                    obj = json.loads(zf.read(name).decode("utf-8"))
+                    obj = json.loads(member_bytes.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise ValueError(f"Invalid JSON in {name}: {exc}") from exc
                 payloads.append(obj)
@@ -1203,7 +1250,8 @@ def _extract_explicit_export_id(
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
                 if "results_index.json" in zf.namelist():
-                    idx_raw = json.loads(zf.read("results_index.json").decode("utf-8"))
+                    idx_bytes = _read_zip_member_bounded(zf, "results_index.json")
+                    idx_raw = json.loads(idx_bytes.decode("utf-8"))
                     exp = idx_raw.get("export_id")
                     if isinstance(exp, str) and exp.strip():
                         index_exp_id = exp.strip()
