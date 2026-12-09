@@ -853,8 +853,6 @@ class JobManager:
     async def _run_import_colab(
         self, job: JobState, container: Any, config: dict[str, Any]
     ) -> None:
-        from container import Container
-
         payload = self._pilot_import_payload
         self._pilot_import_payload = None
         if payload is None:
@@ -921,7 +919,7 @@ class JobManager:
             self._emit(payload)
 
         try:
-            report: Any = await Container.pilot_import_results_bundle(
+            report: Any = await container.pilot_import_results_bundle(
                 container.track_repository,
                 raw_bytes=results_bytes,
                 upload_bytes=upload_bytes,

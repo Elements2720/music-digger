@@ -29,7 +29,9 @@ from domain.interfaces.repositories import (
     IColabWorkTracker,
     ILikedArtistRepository,
     ISeedRepository,
+    IStagedReviewRepository,
     ITrackRepository,
+    StagedReviewTrack,
 )
 from domain.use_cases.manage_catalog import (
     BulkCleanupCriteria,
@@ -1261,3 +1263,150 @@ async def test_add_blacklist_artist_purges_unembedded_unless_artist_is_liked() -
     liked_blocked = await manage.add_blacklist_artist("Beloved DJ", reason="test")
     assert liked_blocked.purged_tracks == 0
     assert repo.purged_artists == ["Spam DJ"]
+
+
+class FakeStagedReviewRepository(IStagedReviewRepository):
+    def __init__(self, items: Sequence[tuple[Track, str, str | None]] = ()) -> None:
+        self.items: dict[str, StagedReviewTrack] = {
+            t.id: StagedReviewTrack(track=t, reason=reason, seed_name=seed_name)
+            for t, reason, seed_name in items
+        }
+
+    async def stage_tracks(
+        self,
+        items: Sequence[tuple[Track, str, str | None]],
+    ) -> int:
+        added = 0
+        for track, reason, seed_name in items:
+            if track.id not in self.items:
+                self.items[track.id] = StagedReviewTrack(
+                    track=track, reason=reason, seed_name=seed_name
+                )
+                added += 1
+        return added
+
+    async def list_staged(
+        self,
+        *,
+        reason: str | None = None,
+        artist_query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[Sequence[StagedReviewTrack], int]:
+        rows = list(self.items.values())
+        return tuple(rows[offset : offset + limit]), len(rows)
+
+    async def count(self) -> int:
+        return len(self.items)
+
+    async def get_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, StagedReviewTrack]:
+        return {tid: self.items[tid] for tid in track_ids if tid in self.items}
+
+    async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
+        removed = 0
+        for tid in track_ids:
+            if self.items.pop(tid, None) is not None:
+                removed += 1
+        return removed
+
+    async def approve_tracks(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("ManageCatalog should orchestrate approval, not repo")
+
+    async def dismiss_tracks(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("ManageCatalog should orchestrate dismissal, not repo")
+
+
+@pytest.mark.asyncio
+async def test_manage_catalog_approve_and_dismiss_staged_tracks() -> None:
+    t1 = Track(id="st:1", title="Club Cut", artist="Fresh DJ", genre="House")
+    t2 = Track(id="st:2", title="Blocked Cut", artist="Spam DJ", genre="House")
+    t3 = Track(id="st:3", title="Dismiss Me", artist="Unknown DJ", genre="House")
+    t4 = Track(id="st:4", title="Loved Tune", artist="Loved DJ", genre="House")
+    staged = FakeStagedReviewRepository(
+        [
+            (t1, "broad_electronic_untrusted", "seed1"),
+            (t2, "broad_electronic_untrusted", "seed1"),
+            (t3, "broad_electronic_untrusted", "seed1"),
+            (t4, "broad_electronic_untrusted", "seed1"),
+        ]
+    )
+    track_repo = FakeTrackRepository()
+    seed_repo = FakeSeedRepository()
+    blacklist_repo = FakeBlacklistRepository()
+    await blacklist_repo.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="spam dj",
+            display_name="Spam DJ",
+            artist_name="Spam DJ",
+        )
+    )
+    liked_repo = FakeLikedArtistRepository(liked_names=("Loved DJ",))
+
+    manage = ManageCatalog(
+        track_repository=track_repo,
+        seed_repository=seed_repo,
+        blacklist_repository=blacklist_repo,
+        liked_artist_repository=liked_repo,
+        staged_review_repository=staged,
+    )
+
+    approved = await manage.approve_staged_tracks(["st:1", "st:2", "st:missing"])
+    assert approved == {
+        "approved": 1,
+        "skipped_blacklisted": 1,
+        "already_resolved": 1,
+    }
+    assert await track_repo.get_by_id("st:1") is not None
+    assert await track_repo.get_by_id("st:2") is None
+    assert any(s.name == "Fresh DJ" for s in seed_repo.seeds.values())
+
+    dismissed = await manage.dismiss_staged_tracks(
+        ["st:3", "st:4", "st:missing"],
+        blacklist_artist=True,
+    )
+    assert dismissed == {
+        "dismissed": 2,
+        "blacklisted": 1,
+        "blocks_withheld": 1,
+        "already_resolved": 1,
+    }
+    assert await blacklist_repo.is_artist_blocked("unknown dj")
+    assert not await blacklist_repo.is_artist_blocked("loved dj")
+
+
+@pytest.mark.asyncio
+async def test_execute_cleanup_calls_blacklist_invalidate_cache() -> None:
+    class CacheTrackingBlacklistRepo(FakeBlacklistRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.invalidate_calls = 0
+
+        def invalidate_cache(self) -> None:
+            self.invalidate_calls += 1
+
+    t1 = Track(id="t1", title="Pop Track", artist="Pop Artist", genre="Pop")
+    track_repo = FakeTrackRepository([t1])
+    run_repo = FakeCleanupRunRepository(track_repo)
+    blacklist_repo = CacheTrackingBlacklistRepo()
+    manage = ManageCatalog(
+        track_repository=track_repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=blacklist_repo,
+        cleanup_run_repository=run_repo,
+    )
+    preview = await manage.prepare_cleanup_preview(BulkCleanupCriteria(genre="Pop"))
+    assert preview.preview_id is not None and preview.preview_digest is not None
+    await manage.execute_cleanup_run(
+        preview.preview_id, expected_preview_digest=preview.preview_digest
+    )
+    assert blacklist_repo.invalidate_calls == 1
+    from pathlib import Path
+
+    manage_src = (
+        Path(__file__).resolve().parents[2] / "src/domain/use_cases/manage_catalog.py"
+    ).read_text(encoding="utf-8")
+    assert 'hasattr(self._blacklist_repository, "invalidate_cache")' not in manage_src

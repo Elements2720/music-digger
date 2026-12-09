@@ -9,11 +9,11 @@
 ## Phases & Checklists
 
 ### Phase C1 — Layer Boundaries & Test-Double Cleanup (#22, #23)
-- [ ] RED: add domain tests (`tests/domain/test_manage_catalog.py` for `ManageCatalog.approve_staged_tracks`/`dismiss_staged_tracks`, `tests/domain/test_analyze_dj_set.py` for `ISetDownloader.cleanup_file` delegation, `tests/domain/test_interfaces.py` for `IBlacklistRepository.invalidate_cache`) and import-boundary assertion verifying `routes/catalog.py`, `routes/pilot.py`, and `cli/commands.py` do not import `data.normalization` or runtime `Container` at module top level.
-- [ ] GREEN: add `domain/normalization.py` (re-export from `data/normalization.py`), `ISetDownloader.cleanup_file`, `IStagedReviewRepository` CRUD + `ManageCatalog` staging orchestration (`SQLiteStagedReviewRepository` backward-compat delegators if needed), `IBlacklistRepository.invalidate_cache`, and remove private `_invalidate_taste_cache` / redundant `hasattr` checks.
-- [ ] Verify: `ruff check --select F401,F821 src tests`, targeted tests (`test_manage_catalog.py`, `test_staged_review_repository.py`, `test_analyze_dj_set.py`, `test_interfaces.py`, `test_api_routes.py`, `test_domain_purity.py`).
-- [ ] Docs sync: `CODEBASE_CONTEXT.md`.
-- [ ] Commit: `refactor(wave-c1): enforce layer boundaries and replace test-double hasattr shims`.
+- [x] RED: add domain tests (`tests/domain/test_manage_catalog.py` for `ManageCatalog.approve_staged_tracks`/`dismiss_staged_tracks`, `tests/domain/test_analyze_dj_set.py` for `ISetDownloader.cleanup_file` delegation, `tests/domain/test_interfaces.py` for `IBlacklistRepository.invalidate_cache`) and import-boundary assertion verifying `routes/catalog.py`, `routes/pilot.py`, and `cli/commands.py` do not import `data.normalization` or runtime `Container` at module top level.
+- [x] GREEN: add `domain/normalization.py` (re-export from `data/normalization.py`), `ISetDownloader.cleanup_file`, `IStagedReviewRepository` CRUD + `ManageCatalog` staging orchestration (`SQLiteStagedReviewRepository` backward-compat delegators if needed), `IBlacklistRepository.invalidate_cache`, and remove private `_invalidate_taste_cache` / redundant `hasattr` checks.
+- [x] Verify: `ruff check --select F401,F821 src tests`, targeted tests (`test_manage_catalog.py`, `test_staged_review_repository.py`, `test_analyze_dj_set.py`, `test_interfaces.py`, `test_api_routes.py`, `test_domain_purity.py`).
+- [x] Docs sync: `CODEBASE_CONTEXT.md`.
+- [x] Commit: `refactor(wave-c1): enforce layer boundaries and replace test-double hasattr shims`.
 
 ### Phase C2 — Consistent Rules & Narrowed Exception Blocks (#26, #27, Wave B Minors #1/#3/#5)
 - [ ] RED: add tests in `tests/presentation/test_job_manager.py` (`_validate_index` defaults `electronic_only=False`), `tests/data/test_track_repository.py` (`_build_index_candidates_sql` excludes blank preview / local / downloaded tracks when non-reindex; `taste_rank_tracks` widens `candidate_limit` >256 heard; `_sync_catalog_revision` only ignores `OperationalError`), and `tests/data/test_colab_pilot.py` (malformed `results_index.json` does not hide `_read_zip_member_bounded` cap error).
@@ -47,4 +47,4 @@
 ---
 
 ## Execution Log
-- *(Populated per phase as tests run.)*
+- **Phase C1 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/domain/test_domain_purity.py tests/domain/test_manage_catalog.py tests/domain/test_analyze_dj_set.py tests/data/test_staged_review_repository.py tests/presentation/test_api_routes.py tests/presentation/test_cli_pilot.py -q` -> `162 passed in 7.32s`.

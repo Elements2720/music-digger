@@ -145,6 +145,32 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
         )
         return int(row["total"]) if row is not None else 0
 
+    async def get_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, StagedReviewTrack]:
+        unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        rows = await self._sqlite.fetchall(
+            f"SELECT * FROM staged_review_tracks WHERE id IN ({placeholders})",
+            tuple(unique_ids),
+        )
+        return {str(r["id"]): _row_to_staged(r) for r in rows}
+
+    async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
+        unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
+        if not unique_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in unique_ids)
+        before = await self.count()
+        await self._sqlite.execute(
+            f"DELETE FROM staged_review_tracks WHERE id IN ({placeholders})",
+            tuple(unique_ids),
+        )
+        after = await self.count()
+        return max(0, before - after)
+
     async def approve_tracks(
         self,
         track_ids: Sequence[str],

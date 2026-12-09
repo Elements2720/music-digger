@@ -54,12 +54,8 @@ async def suggest_next_track(
     except TrackNotEmbeddedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    heard = (
-        await container.track_repository.get_heard_ids_for(
-            [s.track.id for s in suggestions]
-        )
-        if hasattr(container.track_repository, "get_heard_ids_for")
-        else frozenset()
+    heard = await container.track_repository.get_heard_ids_for(
+        [s.track.id for s in suggestions]
     )
     return {
         "from_track_id": payload.from_track_id,
@@ -91,12 +87,8 @@ async def find_bridge_tracks(
     except TrackNotEmbeddedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    heard = (
-        await container.track_repository.get_heard_ids_for(
-            [b.bridge_track.id for b in bridges]
-        )
-        if hasattr(container.track_repository, "get_heard_ids_for")
-        else frozenset()
+    heard = await container.track_repository.get_heard_ids_for(
+        [b.bridge_track.id for b in bridges]
     )
     return {
         "track_a_id": payload.track_a_id,
@@ -188,17 +180,9 @@ async def get_planned_set(
     if pset is None:
         raise HTTPException(status_code=404, detail=f"Planned set {set_id} not found")
 
-    tracks = (
-        list(await container.track_repository.get_many(pset.track_ids))
-        if hasattr(container.track_repository, "get_many")
-        else []
-    )
+    tracks = list(await container.track_repository.get_many(pset.track_ids))
 
-    heard = (
-        await container.track_repository.get_heard_ids_for([t.id for t in tracks])
-        if hasattr(container.track_repository, "get_heard_ids_for")
-        else frozenset()
-    )
+    heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     return planned_set_payload(pset, tracks=tracks, heard=heard)
 
 

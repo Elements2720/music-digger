@@ -20,7 +20,7 @@ from .._validation import (
     require_str,
 )
 from ..entities.analytics import ArtistSummary
-from ..entities.track import BlacklistEntry, LikedArtist, SeedArtist
+from ..entities.track import BlacklistEntry, LikedArtist, SeedArtist, Track
 from ..genres import (
     NamePatternPreset,
     artist_matches_name_pattern,
@@ -39,6 +39,7 @@ from ..interfaces.repositories import (
     IColabWorkTracker,
     ILikedArtistRepository,
     ISeedRepository,
+    IStagedReviewRepository,
     ITrackRepository,
 )
 
@@ -347,6 +348,7 @@ class ManageCatalog:
         liked_artist_repository: ILikedArtistRepository | None = None,
         cleanup_run_repository: ICleanupRunRepository | None = None,
         colab_work_tracker: IColabWorkTracker | None = None,
+        staged_review_repository: IStagedReviewRepository | None = None,
         write_lock: ICatalogWriteLock | None = None,
         run_id_factory: Callable[[], str] | None = None,
     ) -> None:
@@ -356,6 +358,7 @@ class ManageCatalog:
         self._liked_artist_repository = liked_artist_repository
         self._cleanup_run_repository = cleanup_run_repository
         self._colab_work_tracker = colab_work_tracker
+        self._staged_review_repository = staged_review_repository
         self._write_lock = write_lock
         self._run_id_factory = run_id_factory
         self._preview_seq = 0
@@ -1242,8 +1245,7 @@ class ManageCatalog:
 
             await repo.mark_completed(run.run_id)
             self._track_repository.invalidate_all_caches()
-            if hasattr(self._blacklist_repository, "invalidate_cache"):
-                self._blacklist_repository.invalidate_cache()  # type: ignore[attr-defined]
+            self._blacklist_repository.invalidate_cache()
             final = await repo.get_run(run.run_id)
             assert final is not None
             return BulkDeleteArtistsResult(
@@ -1260,8 +1262,7 @@ class ManageCatalog:
         except Exception as exc:
             await repo.mark_failed(run.run_id, error_message=str(exc) or type(exc).__name__)
             self._track_repository.invalidate_all_caches()
-            if hasattr(self._blacklist_repository, "invalidate_cache"):
-                self._blacklist_repository.invalidate_cache()  # type: ignore[attr-defined]
+            self._blacklist_repository.invalidate_cache()
             raise
 
     async def add_blacklist_artist(
@@ -1342,3 +1343,136 @@ class ManageCatalog:
     ) -> int:
         """Return the count of blacklist entries."""
         return await self._blacklist_repository.count(kind=kind, query=query)
+
+    async def approve_staged_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        promote_seed: bool = True,
+    ) -> dict[str, int]:
+        """Idempotently promote staged review tracks after a fresh blacklist check."""
+        if self._staged_review_repository is None:
+            raise RuntimeError("Staging repository unavailable")
+        unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
+        if not unique_ids:
+            return {"approved": 0, "skipped_blacklisted": 0, "already_resolved": 0}
+
+        by_id = await self._staged_review_repository.get_by_ids(unique_ids)
+        already_resolved = len(unique_ids) - len(by_id)
+        if not by_id:
+            return {
+                "approved": 0,
+                "skipped_blacklisted": 0,
+                "already_resolved": already_resolved,
+            }
+
+        blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
+        blocked_tracks = await self._blacklist_repository.get_blocked_track_keys()
+
+        to_save: list[Track] = []
+        skipped_blacklisted = 0
+        for item in by_id.values():
+            track = item.track
+            if (
+                normalize_artist_key(track.artist) in blocked_artists
+                or normalize_track_key(track.artist, track.title) in blocked_tracks
+            ):
+                skipped_blacklisted += 1
+                continue
+            to_save.append(track)
+
+        approved = 0
+        if to_save:
+            approved = await self._track_repository.upsert_many(to_save)
+
+        if promote_seed and to_save:
+            artists = list(dict.fromkeys(t.artist for t in to_save))
+            await self._seed_repository.upsert_many(
+                [
+                    SeedArtist(
+                        name=name,
+                        priority_score=0.75,
+                        category="electronic",
+                        status="pending",
+                        source="user-approved-review",
+                    )
+                    for name in artists
+                ]
+            )
+
+        await self._staged_review_repository.delete_by_ids(unique_ids)
+        return {
+            "approved": approved,
+            "skipped_blacklisted": skipped_blacklisted,
+            "already_resolved": already_resolved,
+        }
+
+    async def dismiss_staged_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        blacklist_artist: bool = False,
+        reason: str | None = None,
+    ) -> dict[str, int]:
+        """Idempotently dismiss staged tracks, withholding blocks for protected artists."""
+        if self._staged_review_repository is None:
+            raise RuntimeError("Staging repository unavailable")
+        unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
+        if not unique_ids:
+            return {
+                "dismissed": 0,
+                "blacklisted": 0,
+                "blocks_withheld": 0,
+                "already_resolved": 0,
+            }
+
+        by_id = await self._staged_review_repository.get_by_ids(unique_ids)
+        already_resolved = len(unique_ids) - len(by_id)
+
+        blacklisted = 0
+        withheld = 0
+        if blacklist_artist and by_id:
+            liked_keys: frozenset[str] = (
+                await self._liked_artist_repository.get_liked_keys()
+                if self._liked_artist_repository is not None
+                else frozenset()
+            )
+            artists: dict[str, str] = {}
+            for item in by_id.values():
+                norm_key = normalize_artist_key(item.track.artist)
+                if norm_key and norm_key not in artists:
+                    artists[norm_key] = item.track.artist
+
+            unliked_keys = [key for key in artists if key not in liked_keys]
+            norm_counts: dict[str, int] = {}
+            if unliked_keys:
+                norm_counts = (
+                    await self._track_repository.count_tracks_by_normalized_keys(
+                        unliked_keys
+                    )
+                )
+
+            for norm_key, artist_name in artists.items():
+                if norm_key in liked_keys or norm_counts.get(norm_key, 0) > 0:
+                    withheld += 1
+                    continue
+                await self._blacklist_repository.add(
+                    BlacklistEntry(
+                        id=None,
+                        kind="artist",
+                        normalized_key=norm_key,
+                        display_name=artist_name,
+                        artist_name=artist_name,
+                        reason=reason or "staging_dismissed",
+                    )
+                )
+                blacklisted += 1
+
+        if by_id:
+            await self._staged_review_repository.delete_by_ids(unique_ids)
+        return {
+            "dismissed": len(by_id),
+            "blacklisted": blacklisted,
+            "blocks_withheld": withheld,
+            "already_resolved": already_resolved,
+        }

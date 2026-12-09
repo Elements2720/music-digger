@@ -37,12 +37,17 @@ def _vector(seed: float) -> EmbeddingVector:
 class FakeDownloader:
     downloaded: DownloadedSet
     calls: list[tuple[str, Path, bool]] = field(default_factory=list)
+    cleaned_paths: list[Path] = field(default_factory=list)
 
     async def fetch_set(
         self, source: str, destination_dir: Path, *, fetch_comments: bool = True
     ) -> DownloadedSet:
         self.calls.append((source, destination_dir, fetch_comments))
         return self.downloaded
+
+    def cleanup_file(self, path: Path) -> None:
+        self.cleaned_paths.append(path)
+        path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -190,8 +195,9 @@ def _use_case(
     seed_repository = FakeSeedRepository()
     executor = ThreadPoolExecutor(max_workers=2)
     _EXECUTORS.append(executor)
+    downloader = FakeDownloader(downloaded)
     use_case = AnalyzeDJSet(
-        set_downloader=FakeDownloader(downloaded),  # type: ignore[arg-type]
+        set_downloader=downloader,  # type: ignore[arg-type]
         audio_segmenter=FakeSegmenter(ranges),  # type: ignore[arg-type]
         audio_decoder=FakeDecoder(),  # type: ignore[arg-type]
         feature_extractor=FakeFeatureExtractor(),  # type: ignore[arg-type]
@@ -208,6 +214,7 @@ def _use_case(
         "track_repository": track_repository,
         "set_repository": set_repository,
         "seed_repository": seed_repository,
+        "set_downloader": downloader,
     }
 
 
@@ -273,8 +280,13 @@ async def test_full_pipeline_identifies_and_persists(tmp_path) -> None:
     assert stages[:3] == ["download", "segment", "extract"]
     assert {"extract", "embed", "match", "identify", "persist"} <= set(stages)
 
-    # The temporary download was cleaned up.
+    # The temporary download was cleaned up through the downloader port, not raw domain I/O.
     assert not downloaded.audio_path.exists()
+    assert stores["set_downloader"].cleaned_paths == [downloaded.audio_path]
+    analyze_src = (
+        Path(__file__).resolve().parents[2] / "src/domain/use_cases/analyze_dj_set.py"
+    ).read_text(encoding="utf-8")
+    assert ".unlink(" not in analyze_src
 
 
 async def test_keep_audio_leaves_the_download_in_place(tmp_path) -> None:

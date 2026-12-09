@@ -144,6 +144,13 @@ class YtDlpSetDownloader(ISetDownloader):
             source, destination_dir, fetch_comments=fetch_comments
         )
 
+    def cleanup_file(self, path: Path) -> None:
+        """Remove a temporary downloaded audio file if present."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            LOGGER.warning("could not delete temporary set audio %s", path)
+
     # ---------------------------------------------------------------- local
 
     @staticmethod

@@ -721,6 +721,10 @@ class IBlacklistRepository(ABC):
         """Fetch a blacklist entry by kind and normalized key."""
         return None
 
+    def invalidate_cache(self) -> None:
+        """Clear any in-memory blacklist cache after mutations."""
+        return None
+
 
 class ILikedArtistRepository(ABC):
     """Persistence for user-liked artists."""
@@ -804,6 +808,18 @@ class IStagedReviewRepository(ABC):
     @abstractmethod
     async def count(self) -> int:
         """Return total staged review tracks awaiting decision."""
+
+    async def get_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, StagedReviewTrack]:
+        """Fetch staged review tracks keyed by track ID."""
+        del track_ids
+        return {}
+
+    async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
+        """Delete staged review rows by track ID, returning rows deleted."""
+        del track_ids
+        return 0
 
     @abstractmethod
     async def approve_tracks(

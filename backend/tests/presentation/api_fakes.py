@@ -802,6 +802,17 @@ class FakeSeedRepository:
             SeedArtist("Dead Artist", 0.1, "general", status="failed", source="crawl"),
         ]
 
+    async def upsert_many(self, seeds: Sequence[SeedArtist]) -> int:
+        existing = {s.name.casefold(): i for i, s in enumerate(self.seeds)}
+        for seed in seeds:
+            idx = existing.get(seed.name.casefold())
+            if idx is None:
+                existing[seed.name.casefold()] = len(self.seeds)
+                self.seeds.append(seed)
+            else:
+                self.seeds[idx] = seed
+        return len(seeds)
+
     async def count(self) -> int:
         return len(self.seeds)
 
@@ -1692,6 +1703,17 @@ def make_container(
         async def count(self):
             return len(self.items)
 
+        async def get_by_ids(self, track_ids):
+            unique_ids = [tid for tid in dict.fromkeys(track_ids) if tid]
+            return {tid: self.items[tid] for tid in unique_ids if tid in self.items}
+
+        async def delete_by_ids(self, track_ids):
+            removed = 0
+            for tid in dict.fromkeys(track_ids):
+                if tid and self.items.pop(tid, None) is not None:
+                    removed += 1
+            return removed
+
         async def approve_tracks(
             self,
             track_ids,
@@ -1755,6 +1777,7 @@ def make_container(
         liked_artist_repository=liked_artist_repository,
         cleanup_run_repository=cleanup_run_repository,
         colab_work_tracker=colab_work_tracker,
+        staged_review_repository=staged_review_repository,
     )
     dj_set_helper = DJSetHelper(
         track_repository=track_repository,
@@ -1772,6 +1795,16 @@ def make_container(
         downloader=track_downloader,
         output_dir="storage/downloads",
     )
+
+    async def _pilot_export_upload_bundle(*args: Any, **kwargs: Any) -> object:
+        from data.colab_pilot.bundle import export_upload_bundle_from_repo
+
+        return await export_upload_bundle_from_repo(*args, **kwargs)
+
+    async def _pilot_import_results_bundle(*args: Any, **kwargs: Any) -> object:
+        from data.colab_pilot.bundle import import_results_bundle_to_repo
+
+        return await import_results_bundle_to_repo(*args, **kwargs)
 
     return SimpleNamespace(
         settings=SimpleNamespace(
@@ -1816,6 +1849,8 @@ def make_container(
         import_local_library=FakeImportLocalLibrary(),
         analyze_dj_set=FakeAnalyzeDJSet(dj_set),
         set_downloader=FakeDownloader(),
+        pilot_export_upload_bundle=_pilot_export_upload_bundle,
+        pilot_import_results_bundle=_pilot_import_results_bundle,
         clap_embedder=embedder,
         audio_decoder=decoder,
         feature_extractor=object(),

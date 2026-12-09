@@ -202,7 +202,9 @@ class AnalyzeDJSet:
             return dj_set
         finally:
             if downloaded.is_temporary and not keep_audio:
-                await asyncio.to_thread(_delete_quietly, downloaded.audio_path)
+                await asyncio.to_thread(
+                    self._set_downloader.cleanup_file, downloaded.audio_path
+                )
 
     # --------------------------------------------------------- core windows
 
@@ -674,13 +676,6 @@ def _mean_embedding(
         return None
     normalized = tuple(value / count / norm for value in mean)
     return EmbeddingVector(values=normalized, dimension=dimension)
-
-
-def _delete_quietly(path: Path) -> None:
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        LOGGER.warning("could not delete temporary set audio %s", path)
 
 
 __all__ = ["MAX_EMBED_BATCH", "AnalyzeDJSet", "AnalyzeEvent"]

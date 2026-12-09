@@ -2212,3 +2212,32 @@ async def test_pilot_import_streams_and_rejects_oversized_upload_early(
         assert chunks_yielded <= 3
 
 
+def test_presentation_modules_respect_layer_boundaries() -> None:
+    import ast
+    from pathlib import Path
+
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    for rel_path in (
+        "presentation/api/routes/catalog.py",
+        "presentation/api/routes/pilot.py",
+        "presentation/api/routes/set_helper.py",
+        "presentation/api/job_manager.py",
+        "presentation/cli/commands.py",
+    ):
+        source = (src_root / rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module != "data" and not node.module.startswith("data."), (
+                    f"{rel_path} imports data layer module {node.module}"
+                )
+                if rel_path != "presentation/cli/commands.py":
+                    assert node.module != "container", (
+                        f"{rel_path} imports composition root container"
+                    )
+        assert "_invalidate_taste_cache" not in source, (
+            f"{rel_path} still references private _invalidate_taste_cache"
+        )
+
+
+

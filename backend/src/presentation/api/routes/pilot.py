@@ -9,8 +9,6 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
-from container import Container
-
 from ..job_manager import JobConflictError, JobParamError
 from . import acquire_catalog_write_lock, get_container, get_job_manager
 
@@ -93,7 +91,7 @@ async def pilot_export_bundle(
     )
     try:
         async with acquire_catalog_write_lock(container, "pilot_export"):
-            result: Any = await Container.pilot_export_upload_bundle(
+            result: Any = await container.pilot_export_upload_bundle(
                 container.track_repository,
                 total_limit=total_limit,
                 batch_size=batch_size,

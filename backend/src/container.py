@@ -555,6 +555,7 @@ class Container:
             liked_artist_repository=liked_artist_repository,
             cleanup_run_repository=self.cleanup_run_repository,
             colab_work_tracker=self.colab_work_tracker,
+            staged_review_repository=staged_review_repository,
             write_lock=self.catalog_write_lock,
             run_id_factory=lambda: f"cleanup_{uuid.uuid4().hex[:16]}",
         )

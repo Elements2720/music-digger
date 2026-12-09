@@ -190,3 +190,7 @@ class ISetDownloader(ABC):
         ``is_temporary=False``. ``description``/``comments`` are populated when
         ``fetch_comments`` is True and the source exposes them.
         """
+
+    def cleanup_file(self, path: Path) -> None:
+        """Delete a temporary downloaded set file after analysis."""
+        del path

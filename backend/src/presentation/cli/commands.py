@@ -23,7 +23,7 @@ from rich.progress import (
 from rich.table import Table
 
 from container import Container, Settings
-from data.normalization import normalize_artist_key
+from domain.normalization import normalize_artist_key
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
 from domain.errors import IndexRunAbortedError
@@ -1521,8 +1521,7 @@ def like_artist_cmd(
                         [SeedArtist(clean, 1.0, "electronic", source="liked-artist")],
                         priority_increment=0.5,
                     )
-            if hasattr(container.track_repository, "_invalidate_taste_cache"):
-                container.track_repository._invalidate_taste_cache()
+            container.track_repository.invalidate_all_caches()
             console.print(f"[green]Liked artist:[/] {liked.artist_name}")
 
     _run(run())
@@ -1540,8 +1539,7 @@ def unlike_artist_cmd(
             assert container.catalog_write_lock is not None
             async with container.catalog_write_lock.acquire("unlike_artist"):
                 deleted = await container.liked_artist_repository.unlike(name.strip())
-            if hasattr(container.track_repository, "_invalidate_taste_cache"):
-                container.track_repository._invalidate_taste_cache()
+            container.track_repository.invalidate_all_caches()
             if deleted:
                 console.print(f"[green]Unliked artist:[/] {name.strip()}")
             else:

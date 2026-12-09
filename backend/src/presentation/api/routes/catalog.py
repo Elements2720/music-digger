@@ -10,7 +10,7 @@ from typing import Any, Final, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from data.normalization import normalize_artist_key
+from domain.normalization import normalize_artist_key
 from domain.entities.analytics import SimilarArtistMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
@@ -941,17 +941,16 @@ async def approve_staged_review_tracks(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Promote selected staged review tracks into the catalog queue."""
-    repo = getattr(container, "staged_review_repository", None)
-    if repo is None:
+    if getattr(container, "staged_review_repository", None) is None:
         raise HTTPException(status_code=503, detail="Staging repository unavailable")
     async with acquire_catalog_write_lock(container, "staging_approve"):
-        res = await repo.approve_tracks(
-            req.track_ids,
-            blacklist_repo=getattr(container, "blacklist_repository", None),
-            track_repo=container.track_repository,
-            seed_repo=getattr(container, "seed_repository", None),
-            promote_seed=req.promote_seed,
-        )
+        try:
+            res = await container.manage_catalog.approve_staged_tracks(
+                req.track_ids,
+                promote_seed=req.promote_seed,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     return res
 
 
@@ -961,18 +960,17 @@ async def dismiss_staged_review_tracks(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Dismiss selected staged review tracks and optionally blacklist artist."""
-    repo = getattr(container, "staged_review_repository", None)
-    if repo is None:
+    if getattr(container, "staged_review_repository", None) is None:
         raise HTTPException(status_code=503, detail="Staging repository unavailable")
     async with acquire_catalog_write_lock(container, "staging_dismiss"):
-        res = await repo.dismiss_tracks(
-            req.track_ids,
-            blacklist_artist=req.blacklist_artist,
-            blacklist_repo=getattr(container, "blacklist_repository", None),
-            track_repo=container.track_repository,
-            liked_repo=getattr(container, "liked_artist_repository", None),
-            reason=req.reason,
-        )
+        try:
+            res = await container.manage_catalog.dismiss_staged_tracks(
+                req.track_ids,
+                blacklist_artist=req.blacklist_artist,
+                reason=req.reason,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     return res
 
 
@@ -1166,8 +1164,7 @@ async def like_artist(
                 [SeedArtist(clean_name, 1.0, "electronic", source="liked-artist")],
                 priority_increment=0.5,
             )
-        if hasattr(container.track_repository, "_invalidate_taste_cache"):
-            container.track_repository._invalidate_taste_cache()
+        container.track_repository.invalidate_all_caches()
     return {"liked": True, "artist": liked_artist_payload(liked)}
 
 
@@ -1182,8 +1179,7 @@ async def unlike_artist(
         return {"deleted": False, "unliked": False, "artist": clean_name}
     async with acquire_catalog_write_lock(container, "unlike_artist"):
         deleted = await container.liked_artist_repository.unlike(clean_name)
-        if hasattr(container.track_repository, "_invalidate_taste_cache"):
-            container.track_repository._invalidate_taste_cache()
+        container.track_repository.invalidate_all_caches()
     return {"deleted": deleted, "unliked": deleted, "artist": clean_name}
 
 
