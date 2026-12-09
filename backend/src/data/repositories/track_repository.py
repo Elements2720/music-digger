@@ -24,7 +24,10 @@ from domain.entities.analytics import (
 from domain.entities.dj_set import TrackMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import Track
-from domain.genres import genre_matches_token_or_family
+from domain.genres import (
+    genre_matches_token_or_family,
+    track_passes_backlog_gate,
+)
 from domain.interfaces.repositories import (
     CleanupTrackRef,
     IBlacklistRepository,
@@ -762,7 +765,15 @@ class HybridTrackRepository(ITrackRepository):
         )
         return int(row["total"]) if row is not None else 0
 
-    async def count_indexable_pending(self, *, max_failures: int = 3) -> int:
+    async def count_indexable_pending(
+        self,
+        *,
+        max_failures: int = 3,
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+    ) -> int:
         blocked_artists, blocked_tracks = await self._blocked_keys()
         bl_clauses, bl_params = self._blacklist_exclusion_sql(
             blocked_artists, blocked_tracks
@@ -777,11 +788,36 @@ class HybridTrackRepository(ITrackRepository):
             *bl_clauses,
         ]
         params: list[Any] = [max_failures, *bl_params]
-        row = await self._sqlite.fetchone(
-            f"SELECT COUNT(*) AS total FROM tracks WHERE {' AND '.join(clauses)}",
+        has_gate = bool(
+            min_year is not None
+            or allowed_genres
+            or electronic_only
+            or not allow_missing_genre
+        )
+        if not has_gate:
+            row = await self._sqlite.fetchone(
+                f"SELECT COUNT(*) AS total FROM tracks WHERE {' AND '.join(clauses)}",
+                tuple(params),
+            )
+            return int(row["total"]) if row is not None else 0
+
+        rows = await self._sqlite.fetchall(
+            f"SELECT genre, release_year FROM tracks WHERE {' AND '.join(clauses)}",
             tuple(params),
         )
-        return int(row["total"]) if row is not None else 0
+        genres_tuple = tuple(allowed_genres) if allowed_genres else ()
+        return sum(
+            1
+            for r in rows
+            if track_passes_backlog_gate(
+                r["genre"],
+                r["release_year"],
+                min_year=min_year,
+                allowed_genres=genres_tuple,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            )
+        )
 
     async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
         if not track_ids:

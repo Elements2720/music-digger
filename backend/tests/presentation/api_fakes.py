@@ -339,7 +339,18 @@ class FakeTrackRepository(ITrackRepository):
             if track_id in self.tracks and self.tracks[track_id].embedding is not None
         )
 
-    async def count_indexable_pending(self, *, max_failures: int = 3) -> int:
+    async def count_indexable_pending(
+        self,
+        *,
+        max_failures: int = 3,
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+    ) -> int:
+        from domain.genres import track_passes_backlog_gate
+
+        genres_tuple = tuple(allowed_genres) if allowed_genres else ()
         return sum(
             1
             for t in self.tracks.values()
@@ -348,6 +359,14 @@ class FakeTrackRepository(ITrackRepository):
             and t.preview_url.strip() != ""
             and t.source != "local"
             and not (t.local_path and t.local_path.strip())
+            and track_passes_backlog_gate(
+                t.genre,
+                t.release_year,
+                min_year=min_year,
+                allowed_genres=genres_tuple,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            )
         )
 
     async def list_unembedded(

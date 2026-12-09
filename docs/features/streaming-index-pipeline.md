@@ -45,6 +45,9 @@ Single ThreadPoolExecutor(1) GPU/persist stage
   - Known track errors (`PreviewDownloadError` e.g. 404/empty/too-large, `AudioDecodeError`, `ValueError` in CPU extraction) increment only that track's failure counter.
   - Unclassified errors in track-scoped stages (decode/CPU) retry that track once: failing again on the *same* track with the same normalized signature counts as a single-track failure; hitting the same signature across *two different tracks* aborts the run as infrastructure.
   - `FetchCatalogMetadata` catches `ProviderRateLimitError` cleanly, stopping the run with `rate_limited=True` and leaving current/remaining seeds pending.
+- **Accurate Filtered Totals & Critical SSE Delivery (`JobManager`)**:
+  - For non-reindex runs, `JobManager._run_index` computes `job.total` through `count_indexable_pending(...)` using the same year, genre, electronic-only, and missing-genre gates applied by `IndexCatalog`.
+  - `_emit_final` passes `critical=True` to `JobManager._emit`, evicting one oldest queued frame on `asyncio.QueueFull` so slow SSE clients never miss terminal `done`/`error`/`cancelled` events.
 
 ## 2. Two Distinct Batch Sizes
 
@@ -69,6 +72,7 @@ A 30-second preview typically spans multiple 10-second windows, so batching 16 t
 `ClapAudioEmbedder` loads `laion/clap-htsat-unfused` (512-dim; never switch to `laion/larger_clap_music`) lazily on first inference call so `dig stats` and API metadata paths remain instantaneous.
 
 - Runs inside `torch.inference_mode()` plus `torch.amp.autocast("cuda", dtype=torch.float16)` on CUDA.
+- **Duration-weighted window pooling**: `_split_into_windows` tracks exact sample lengths (`len(w)`) per 10 s slice and `_average_windows` weights each window proportionally before L2-normalization (identical to unweighted mean when all slices are full 10 s, while preventing short tail slices from dominating).
 - **`CLAP_BATCH_SIZE=auto` behavior**:
   - Starts from a known-working window batch size of **`24` windows**.
   - Probes larger batch sizes along `(24, 32, 48, 64, 96, 128, 192, 256)` when queued window volume permits, keeping a larger size when throughput improves by at least **2%**.

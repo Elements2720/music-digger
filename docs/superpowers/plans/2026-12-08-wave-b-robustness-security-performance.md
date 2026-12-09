@@ -37,11 +37,11 @@
 - [x] Commit: `fix(wave-b4): bound iTunes cache and Retry-After, stream Colab upload/zip caps, and prevent AMDL filename collisions`.
 
 ### Phase B5 — Duration-Weighted CLAP Windows & Reliable SSE Terminal Events / Filtered Index Totals (#18, #19)
-- [ ] RED: add tests in `test_clap_embedder.py` & `test_colab_pilot.py` (short tail window contributes proportionally to duration while 3x10s equals prior behavior), `test_job_manager.py` (full SSE queue still receives terminal `done`/`error`/`cancelled`; filtered `index` computes filtered pending total), and `test_track_repository.py` (`count_indexable_pending` honors genre/year/electronic gates).
-- [ ] GREEN: update `clap_embedder.py`, `worker.py` (+ regenerate notebook), `job_manager.py`, `domain/interfaces/repositories.py`, `track_repository.py`, `api_fakes.py`.
-- [ ] Verify: `ruff check --select F401,F821 src tests`, `pytest tests/domain/test_domain_purity.py -q`, full `pytest -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
-- [ ] Docs sync: `docs/features/streaming-index-pipeline.md`, `docs/features/colab-pilot.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`.
-- [ ] Commit: `fix(wave-b5): duration-weight CLAP tail windows, guarantee SSE terminal events, and filter index job totals`.
+- [x] RED: add tests in `test_clap_embedder.py` & `test_colab_pilot.py` (short tail window contributes proportionally to duration while 3x10s equals prior behavior), `test_job_manager.py` (full SSE queue still receives terminal `done`/`error`/`cancelled`; filtered `index` computes filtered pending total), and `test_track_repository.py` (`count_indexable_pending` honors genre/year/electronic gates).
+- [x] GREEN: update `clap_embedder.py`, `worker.py` (+ regenerate notebook), `job_manager.py`, `domain/interfaces/repositories.py`, `track_repository.py`, `api_fakes.py`.
+- [x] Verify: `ruff check --select F401,F821 src tests`, `pytest tests/domain/test_domain_purity.py -q`, full `pytest -q`, `npm --prefix frontend run build`, `npm --prefix frontend test`.
+- [x] Docs sync: `docs/features/streaming-index-pipeline.md`, `docs/features/colab-pilot.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`.
+- [x] Commit: `fix(wave-b5): duration-weight CLAP tail windows, guarantee SSE terminal events, and filter index job totals`.
 
 ### Wave B Review
 - [ ] Independent `research` branch review recorded at `docs/superpowers/reviews/2026-12-08-wave-b-review.md` and committed cleanly before Wave C.
@@ -68,3 +68,8 @@
 - **RED:** 4 failures across `test_itunes_provider.py` (`max_cache_entries` missing), `test_api_routes.py` (`chunks_yielded == 10 > 3`), `test_colab_pilot.py`, and `test_amdl_downloader.py` (same `Same Artist - Same Track.m4a` path overwritten).
 - **GREEN:** Added `_MISSING` sentinel + `OrderedDict` LRU eviction (`max_cache_entries=1024`) to `ITunesProvider`, clamped `retry_after_seconds` to `120.0s`, replaced `request.body()` with streaming `_read_bounded_upload` in `routes/pilot.py`, added `_read_zip_member_bounded` (512 MiB member / 1 GiB total) to `bundle.py` & `worker.py` (regenerating `digdeeper_colab_index_pilot.ipynb`), and added `[<track_id>]` disambiguation in `AmdlHttpTrackDownloader.download_track` when `<artist> - <title>.m4a` belongs to another track.
 - **Verify:** `ruff check --select F401,F821 src tests` (`All checks passed!`), `pytest tests/data/test_itunes_provider.py tests/data/test_colab_pilot.py tests/data/test_amdl_downloader.py tests/presentation/test_api_routes.py tests/domain/test_domain_purity.py -q` (`165 passed in 20.07s`). Synced `docs/features/colab-pilot.md`, `docs/features/dj-workflow-and-frontend.md`, `CODEBASE_CONTEXT.md`.
+
+### Phase B5 (Findings #18, #19)
+- **RED:** 5 failures across `test_clap_embedder.py`, `test_colab_pilot.py`, `test_job_manager.py` (terminal SSE event dropped when queue full; unfiltered job total), and `test_track_repository.py` (`count_indexable_pending` missing filter kwargs).
+- **GREEN:** Added duration-weighted `_split_into_windows` / `_average_windows` in `ClapAudioEmbedder` and `WorkerClapEmbedder` (regenerating `digdeeper_colab_index_pilot.ipynb`); added `critical=True` head eviction in `JobManager._emit` for terminal SSE frames; added `min_year`/`allowed_genres`/`electronic_only`/`allow_missing_genre` gating to `count_indexable_pending` (`ITrackRepository`, `HybridTrackRepository`, `FakeTrackRepository`, `JobManager._run_index`).
+- **Verify:** `ruff check --select F401,F821 src tests` (`All checks passed!`), `pytest tests/domain/test_domain_purity.py -q` (`40 passed in 0.18s`), full `pytest -q` (`1161 passed, 5 warnings in 97.06s`), `npm --prefix frontend run build` (`vite v6.4.6 built in 2.46s`), `npm --prefix frontend test` (`57 passed, 0 failed`). Synced `docs/features/streaming-index-pipeline.md`, `docs/features/colab-pilot.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`.

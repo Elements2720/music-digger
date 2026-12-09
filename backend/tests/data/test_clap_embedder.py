@@ -746,3 +746,74 @@ def test_reset_run_stats_moves_model_back_to_cuda_after_cpu_fallback() -> None:
     assert embedder.resolved_device is not None and embedder.resolved_device.type == "cuda"
     assert model.current_device_type == "cuda"
     assert embedder.inference_stats()["cpu_fallbacks"] == 0
+
+
+def test_embed_batch_weights_short_tail_window_by_duration() -> None:
+    import numpy as np
+
+    from data.ml.clap_embedder import MAX_WINDOW_SAMPLES
+
+    class DirectionalModel(FakeModel):
+        def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+            batch = inputs["input_features"]
+            rows = []
+            for row in batch:
+                vec = np.zeros(DIMENSION, dtype=np.float32)
+                mean_val = float(row.mean().item())
+                if mean_val < 0.0:
+                    vec[1] = 1.0  # short tail marker
+                else:
+                    vec[0] = 1.0  # main window marker
+                rows.append(vec)
+            return torch.from_numpy(np.stack(rows))
+
+    class MeanEncodingProcessor:
+        def __call__(
+            self,
+            audios: Any = None,
+            *,
+            sampling_rate: int = 48000,
+            return_tensors: str = "pt",
+            padding: bool = True,
+        ) -> dict[str, Any]:
+            feats = np.stack(
+                [np.asarray([float(np.mean(a))], dtype=np.float32) for a in audios]
+            )
+            return {"input_features": torch.from_numpy(feats)}
+
+    embedder = ClapAudioEmbedder(
+        model_factory=lambda: FakeBundle(
+            model=DirectionalModel(), processor=MeanEncodingProcessor()
+        ),
+        batch_size=8,
+        device="cpu",
+    )
+
+    # 10s positive window (480_000) + 0.01s negative tail (480)
+    tail_samples = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 1.0, dtype=np.float32),
+            np.full(480, -1.0, dtype=np.float32),
+        ]
+    )
+    tail_buf = AudioBuffer(
+        pcm_bytes=tail_samples.tobytes(),
+        sample_rate=48_000,
+    )
+    vec = embedder.embed(tail_buf)
+    assert vec.values[0] > 0.99
+    assert abs(vec.values[1]) < 0.02
+
+    # Two equal 10s windows stay 50/50 -> 1/sqrt(2) each
+    equal_samples = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 1.0, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, -1.0, dtype=np.float32),
+        ]
+    )
+    eq_buf = AudioBuffer(
+        pcm_bytes=equal_samples.tobytes(),
+        sample_rate=48_000,
+    )
+    eq_vec = embedder.embed(eq_buf)
+    assert eq_vec.values[0] == pytest.approx(eq_vec.values[1], abs=1e-2)

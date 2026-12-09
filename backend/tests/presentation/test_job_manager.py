@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from api_fakes import FakeIndexCatalog, make_container
@@ -964,3 +965,52 @@ async def test_seed_crawl_uses_settings_max_depth_when_omitted() -> None:
     snap = manager.snapshot()
     assert snap is not None and snap["status"] == "done"
     assert container.build_seed_list.calls[-1]["max_depth"] == 4
+
+
+async def test_emit_final_delivers_terminal_event_when_sse_queue_is_full() -> None:
+    container = make_container()
+    manager = make_manager(container)
+    small_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
+    manager._subscribers.add(small_queue)
+
+    # Saturate queue with non-critical progress frames
+    manager._emit({"type": "progress", "n": 1})
+    manager._emit({"type": "progress", "n": 2})
+    assert small_queue.full()
+
+    await manager.start("seed-crawl", {"electronic_limit": 1, "general_limit": 0})
+    await manager.wait()
+
+    drained: list[dict[str, Any]] = []
+    while not small_queue.empty():
+        drained.append(small_queue.get_nowait())
+    assert any(ev.get("type") == "done" for ev in drained)
+
+
+async def test_index_job_total_respects_genre_and_year_gates() -> None:
+    from dataclasses import replace
+
+    from api_fakes import make_track
+
+    tracks = [
+        replace(make_track("ok_1", title="OK", artist="A", embedding=None), genre="Melodic Techno", release_year=2022, preview_url="https://ex/1.m4a"),
+        replace(make_track("old_1", title="Old", artist="B", embedding=None), genre="Techno", release_year=1998, preview_url="https://ex/2.m4a"),
+        replace(make_track("pop_1", title="Pop", artist="C", embedding=None), genre="Pop", release_year=2023, preview_url="https://ex/3.m4a"),
+        replace(make_track("emb_1", title="Emb", artist="D", embedding=(1.0, 0.0)), genre="Techno", release_year=2023, preview_url="https://ex/4.m4a"),
+    ]
+    container = make_container(tracks=tracks)
+    manager = make_manager(container)
+    await manager.start(
+        "index",
+        {
+            "limit": 50,
+            "min_year": 2015,
+            "electronic_only": True,
+            "allowed_genres": ["Techno"],
+            "allow_missing_genre": False,
+        },
+    )
+    await manager.wait()
+    snap = manager.snapshot()
+    assert snap is not None
+    assert snap["total"] == 1

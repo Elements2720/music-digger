@@ -301,7 +301,19 @@ class JobManager:
         if config["reindex"]:
             estimate = await repository.count()
         else:
-            estimate = await repository.count() - await repository.count_embedded()
+            max_failures = _UNLIMITED if config["retry_failed"] else 3
+            try:
+                estimate = await repository.count_indexable_pending(
+                    max_failures=max_failures,
+                    min_year=config.get("min_year"),
+                    allowed_genres=config.get("allowed_genres"),
+                    electronic_only=config.get("electronic_only", False),
+                    allow_missing_genre=config.get("allow_missing_genre", True),
+                )
+            except TypeError:
+                estimate = await repository.count_indexable_pending(
+                    max_failures=max_failures
+                )
         job.total = min(estimate, limit) if limit < _UNLIMITED else estimate
 
         embedder = container.clap_embedder
@@ -1057,12 +1069,18 @@ class JobManager:
             "ram_total_mb": info.ram_total_mb,
         }
 
-    def _emit(self, event: dict[str, Any]) -> None:
+    def _emit(self, event: dict[str, Any], *, critical: bool = False) -> None:
         for queue in tuple(self._subscribers):
             try:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
-                LOGGER.debug("dropping SSE event for a slow client")
+                if critical:
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        queue.put_nowait(event)
+                else:
+                    LOGGER.debug("dropping SSE event for a slow client")
 
     def _emit_final(self, job: JobState) -> None:
         if job._final_emitted:
@@ -1079,7 +1097,8 @@ class JobManager:
                 "job": job.snapshot(),
                 "result": job.result,
                 "message": job.error,
-            }
+            },
+            critical=True,
         )
 
     # ------------------------------------------------------------- validation

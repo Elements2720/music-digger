@@ -210,7 +210,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
                 )
             sample_rate = sample_rates.pop()
 
-            windows, window_counts = self._split_into_windows(waveforms)
+            windows, window_counts, window_weights = self._split_into_windows(waveforms)
             window_vectors: list[EmbeddingVector] = []
             cursor = 0
 
@@ -278,24 +278,26 @@ class ClapAudioEmbedder(IAudioEmbedder):
                             ):
                                 self._best_window_throughput = throughput
 
-            return self._average_windows(window_vectors, window_counts)
+            return self._average_windows(window_vectors, window_counts, window_weights)
 
     @staticmethod
     def _split_into_windows(
         waveforms: Sequence[Any],
-    ) -> tuple[list[Any], list[int]]:
-        """Slice each waveform into ≤3 non-overlapping 10 s windows.
+    ) -> tuple[list[Any], list[int], list[float]]:
+        """Slice each waveform into non-overlapping 10 s windows.
 
-        Returns the flat window list plus one count per input waveform so
-        window embeddings can be regrouped per track.
+        Returns the flat window list, per-track window counts, and per-window
+        sample counts for duration-weighted pooling.
         """
         windows: list[Any] = []
         counts: list[int] = []
+        weights: list[float] = []
         for waveform in waveforms:
             total = len(waveform)
             if total <= MAX_WINDOW_SAMPLES:
                 windows.append(waveform)
                 counts.append(1)
+                weights.append(float(max(1, total)))
                 continue
             slices = [
                 waveform[start : start + MAX_WINDOW_SAMPLES]
@@ -303,29 +305,46 @@ class ClapAudioEmbedder(IAudioEmbedder):
             ]
             windows.extend(slices)
             counts.append(len(slices))
-        return windows, counts
+            weights.extend(float(max(1, len(s))) for s in slices)
+        return windows, counts, weights
 
     @staticmethod
     def _average_windows(
-        vectors: Sequence[EmbeddingVector], counts: Sequence[int]
+        vectors: Sequence[EmbeddingVector],
+        counts: Sequence[int],
+        weights: Sequence[float] | None = None,
     ) -> list[EmbeddingVector]:
-        """Mean-pool each track's window vectors and L2-normalize."""
+        """Duration-weighted mean-pool each track's window vectors and L2-normalize."""
         import numpy as np
 
         if len(vectors) != sum(counts):
             raise EmbeddingError(
                 f"got {len(vectors)} window embeddings for {sum(counts)} windows"
             )
+        if weights is not None and len(weights) != len(vectors):
+            raise EmbeddingError(
+                f"got {len(weights)} window weights for {len(vectors)} windows"
+            )
         averaged: list[EmbeddingVector] = []
         offset = 0
         for count in counts:
             block = vectors[offset : offset + count]
+            block_weights = (
+                weights[offset : offset + count] if weights is not None else None
+            )
             offset += count
             if count == 1:
                 averaged.append(block[0])
                 continue
             stack = np.asarray([v.values for v in block], dtype=np.float32)
-            mean = stack.mean(axis=0)
+            if block_weights is not None and sum(block_weights) > 0.0:
+                mean = np.average(
+                    stack,
+                    axis=0,
+                    weights=np.asarray(block_weights, dtype=np.float32),
+                ).astype(np.float32)
+            else:
+                mean = stack.mean(axis=0)
             norm = float(np.linalg.norm(mean))
             if norm <= 0.0:
                 raise EmbeddingError("window embeddings cancelled out to zero")

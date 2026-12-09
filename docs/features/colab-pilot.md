@@ -21,7 +21,7 @@ DigDeeper Local includes an opt-in pilot workflow for offloading heavy CLAP + li
 To guarantee Colab embeddings occupy the exact same vector space and feature semantics as local GPU indexing:
 
 - **Pinned Model Revision**: `laion/clap-htsat-unfused` pinned to Hugging Face commit `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a`.
-- **Audio Decode Parity**: RAM-streamed preview decoded via FFmpeg `-threads 1` into `48 kHz` `f32le` mono PCM; librosa extracts BPM & Camelot key at `22050 Hz`.
+- **Audio Decode Parity**: RAM-streamed preview decoded via FFmpeg `-threads 1` into `48 kHz` `f32le` mono PCM; librosa extracts BPM & Camelot key at `22050 Hz`; 10 s CLAP windows use duration-weighted mean (`len(w)` sample weights) + L2 norm matching local `ClapAudioEmbedder`.
 - **Versioned Result Contract**: Outputs use format `digdeeper.colab_index_result.v1` tied via SHA-256 `manifest_digest` to the exported manifest JSONL.
 - **Notebook Time Budget**: [digdeeper_colab_index_pilot.ipynb](file:///g:/AI/Projects/muisc-digger/notebooks/digdeeper_colab_index_pilot.ipynb) checkpoints progress and stops cleanly under a configurable budget (3h default) so Colab disconnects never lose completed batches.
 

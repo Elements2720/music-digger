@@ -1987,3 +1987,25 @@ def test_zip_member_read_enforces_decompressed_size_caps(
         with pytest.raises(ValueError, match="uncompressed size"):
             worker_mod._read_zip_member_bounded(zf, "batch_001.json")
 
+
+def test_worker_average_windows_weights_short_tail_proportionally() -> None:
+    import numpy as np
+
+    import data.colab_pilot.worker as worker_mod
+
+    w1 = np.ones(worker_mod.MAX_WINDOW_SAMPLES, dtype=np.float32)
+    w2 = np.ones(480, dtype=np.float32)
+    windows, counts, weights = worker_mod.WorkerClapEmbedder._split_into_windows(
+        [np.concatenate([w1, w2])]
+    )
+    assert counts == [2]
+    assert weights == [float(worker_mod.MAX_WINDOW_SAMPLES), 480.0]
+
+    v1 = [1.0] + [0.0] * 511
+    v2 = [0.0, 1.0] + [0.0] * 510
+    pooled = worker_mod.WorkerClapEmbedder._average_windows(
+        [v1, v2], counts, weights
+    )
+    assert pooled[0][0] > 0.99
+    assert abs(pooled[0][1]) < 0.02
+

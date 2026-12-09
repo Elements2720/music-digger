@@ -3217,3 +3217,33 @@ async def test_exclude_heard_over_threshold_omits_inline_filter_and_still_exclud
     assert [m.track.id for m in matches]
     assert all(m.track.id.startswith("u:") for m in matches)
     assert len(matches) == 5
+
+
+async def test_count_indexable_pending_applies_year_genre_and_electronic_gates(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("ok_mt", title="Melodic", artist="A", genre="Melodic Techno", release_year=2022),
+            _track("old_t", title="Old", artist="B", genre="Techno", release_year=1999),
+            _track("pop_t", title="Pop", artist="C", genre="Pop", release_year=2023),
+            _track("missing_t", title="NoGenre", artist="D", genre=None, release_year=2023),
+        ]
+    )
+    assert await repository.count_indexable_pending() == 4
+    assert (
+        await repository.count_indexable_pending(
+            min_year=2015,
+            electronic_only=True,
+            allowed_genres=["Techno"],
+            allow_missing_genre=False,
+        )
+        == 1
+    )
+    assert (
+        await repository.count_indexable_pending(
+            electronic_only=True,
+            allow_missing_genre=True,
+        )
+        == 3
+    )

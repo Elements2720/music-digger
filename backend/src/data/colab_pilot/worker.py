@@ -820,7 +820,7 @@ class WorkerClapEmbedder:
                 raise RuntimeError(f"batch mixes sample rates {sorted(sample_rates)}")
             sample_rate = sample_rates.pop()
 
-            windows, counts = self._split_into_windows(waveforms)
+            windows, counts, weights = self._split_into_windows(waveforms)
             window_vectors: list[list[float]] = []
             cursor = 0
 
@@ -888,17 +888,21 @@ class WorkerClapEmbedder:
                             ):
                                 self._best_window_throughput = throughput
 
-            return self._average_windows(window_vectors, counts)
+            return self._average_windows(window_vectors, counts, weights)
 
     @staticmethod
-    def _split_into_windows(waveforms: Sequence[Any]) -> tuple[list[Any], list[int]]:
+    def _split_into_windows(
+        waveforms: Sequence[Any],
+    ) -> tuple[list[Any], list[int], list[float]]:
         windows: list[Any] = []
         counts: list[int] = []
+        weights: list[float] = []
         for waveform in waveforms:
             total = len(waveform)
             if total <= MAX_WINDOW_SAMPLES:
                 windows.append(waveform)
                 counts.append(1)
+                weights.append(float(max(1, total)))
                 continue
             slices = [
                 waveform[start : start + MAX_WINDOW_SAMPLES]
@@ -906,11 +910,14 @@ class WorkerClapEmbedder:
             ]
             windows.extend(slices)
             counts.append(len(slices))
-        return windows, counts
+            weights.extend(float(max(1, len(s))) for s in slices)
+        return windows, counts, weights
 
     @staticmethod
     def _average_windows(
-        vectors: Sequence[list[float]], counts: Sequence[int]
+        vectors: Sequence[list[float]],
+        counts: Sequence[int],
+        weights: Sequence[float] | None = None,
     ) -> list[list[float]]:
         import numpy as np
 
@@ -918,16 +925,30 @@ class WorkerClapEmbedder:
             raise RuntimeError(
                 f"got {len(vectors)} window embeddings for {sum(counts)} windows"
             )
+        if weights is not None and len(weights) != len(vectors):
+            raise RuntimeError(
+                f"got {len(weights)} window weights for {len(vectors)} windows"
+            )
         averaged: list[list[float]] = []
         offset = 0
         for count in counts:
             block = vectors[offset : offset + count]
+            block_weights = (
+                weights[offset : offset + count] if weights is not None else None
+            )
             offset += count
             if count == 1:
                 averaged.append(list(block[0]))
                 continue
             stack = np.asarray(block, dtype=np.float32)
-            mean = stack.mean(axis=0)
+            if block_weights is not None and sum(block_weights) > 0.0:
+                mean = np.average(
+                    stack,
+                    axis=0,
+                    weights=np.asarray(block_weights, dtype=np.float32),
+                ).astype(np.float32)
+            else:
+                mean = stack.mean(axis=0)
             norm = float(np.linalg.norm(mean))
             if norm <= 0.0:
                 raise RuntimeError("window embeddings cancelled out to zero")
