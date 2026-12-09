@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import time
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -38,14 +39,15 @@ from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 
 from ..datasources.local.lancedb_client import LanceDBClient
 from ..datasources.local.sqlite_client import SQLiteClient
-
-_MAX_INLINE_HEARD_IDS = 256
 from ..mappers.track_mapper import row_to_track, track_to_row, track_to_vector_row
 from ..normalization import (
     normalize_artist_key,
     normalize_text,
     normalize_track_key,
 )
+
+LOGGER = logging.getLogger(__name__)
+_MAX_INLINE_HEARD_IDS = 256
 
 _UPSERT_SQL = """
 INSERT INTO tracks (
@@ -154,7 +156,8 @@ class HybridTrackRepository(ITrackRepository):
                 "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
             )
             rev = int(row["revision"]) if row is not None else 0
-        except Exception:
+        except sqlite3.OperationalError as exc:
+            LOGGER.debug("Skipping catalog revision read: %s", exc)
             return
         if rev != self._seen_catalog_revision:
             self._invalidate_taste_cache()
@@ -179,8 +182,8 @@ class HybridTrackRepository(ITrackRepository):
             )
             if row is not None:
                 self._seen_catalog_revision = int(row["revision"])
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            LOGGER.debug("Skipping catalog revision bump: %s", exc)
 
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         return await self._vectors.ensure_index_up_to_date(wait=wait)
@@ -725,7 +728,8 @@ class HybridTrackRepository(ITrackRepository):
                 "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
             ) as cursor:
                 row = await cursor.fetchone()
-        except Exception:
+        except sqlite3.OperationalError as exc:
+            LOGGER.debug("Skipping catalog revision read on tx connection: %s", exc)
             return None
         return int(row["revision"]) if row is not None else 0
 
@@ -924,9 +928,20 @@ class HybridTrackRepository(ITrackRepository):
         clauses: list[str] = []
         params: list[Any] = []
         if not reindex:
-            clauses.append("is_embedded = 0")
-        clauses.append("preview_url IS NOT NULL")
-        clauses.append("index_failures < ?")
+            clauses.extend(
+                (
+                    "is_embedded = 0",
+                    "source != 'local'",
+                    "(local_path IS NULL OR TRIM(local_path) = '')",
+                )
+            )
+        clauses.extend(
+            (
+                "preview_url IS NOT NULL",
+                "TRIM(preview_url) != ''",
+                "index_failures < ?",
+            )
+        )
         params.append(max_failures)
         bl_clauses, bl_params = HybridTrackRepository._blacklist_exclusion_sql(
             blocked_artists, blocked_tracks
@@ -1010,6 +1025,9 @@ class HybridTrackRepository(ITrackRepository):
         clauses = [
             "is_embedded = 0",
             "preview_url IS NOT NULL",
+            "TRIM(preview_url) != ''",
+            "source != 'local'",
+            "(local_path IS NULL OR TRIM(local_path) = '')",
             "index_failures < ?",
             *bl_clauses,
         ]
@@ -1731,6 +1749,10 @@ class HybridTrackRepository(ITrackRepository):
         candidate_limit = (
             min(1000, max(limit * 8, 200)) if needs_post_filter else limit
         )
+        if where is None and hide_heard and len(heard_ids) > _MAX_INLINE_HEARD_IDS:
+            candidate_limit = min(
+                3000, max(limit * 8, 200) + len(heard_ids)
+            )
         vector_matches = await self._vectors.search(
             taste_vec, limit=candidate_limit, where=where
         )

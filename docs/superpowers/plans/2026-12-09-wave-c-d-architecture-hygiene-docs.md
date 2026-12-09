@@ -16,11 +16,11 @@
 - [x] Commit: `refactor(wave-c1): enforce layer boundaries and replace test-double hasattr shims`.
 
 ### Phase C2 — Consistent Rules & Narrowed Exception Blocks (#26, #27, Wave B Minors #1/#3/#5)
-- [ ] RED: add tests in `tests/presentation/test_job_manager.py` (`_validate_index` defaults `electronic_only=False`), `tests/data/test_track_repository.py` (`_build_index_candidates_sql` excludes blank preview / local / downloaded tracks when non-reindex; `taste_rank_tracks` widens `candidate_limit` >256 heard; `_sync_catalog_revision` only ignores `OperationalError`), and `tests/data/test_colab_pilot.py` (malformed `results_index.json` does not hide `_read_zip_member_bounded` cap error).
-- [ ] GREEN: align `JobManager._validate_index` (`electronic_only=False`), CLI `dig index --electronic-only`, `_build_index_candidates_sql`, `taste_rank_tracks`, `VITE_ALLOWED_HOSTS.length > 0`, and narrow `except Exception` in `track_repository.py`, `blacklist_repository.py`, `bundle.py`.
-- [ ] Verify: `ruff check --select F401,F821 src tests`, targeted pytest (`test_job_manager.py`, `test_track_repository.py`, `test_blacklist_repository.py`, `test_colab_pilot.py`, `test_sqlite_client.py`), `npm --prefix frontend run build`.
-- [ ] Docs sync: `CODEBASE_CONTEXT.md`, `docs/features/streaming-index-pipeline.md`, `docs/features/dj-workflow-and-frontend.md`.
-- [ ] Commit: `fix(wave-c2): align electronic_only and candidate queue filters, narrow silent catches`.
+- [x] RED: add tests in `tests/presentation/test_job_manager.py` (`_validate_index` defaults `electronic_only=False`), `tests/data/test_track_repository.py` (`_build_index_candidates_sql` excludes blank preview / local / downloaded tracks when non-reindex; `find_taste_matches` widens `candidate_limit` >256 heard; `_sync_catalog_revision` only ignores `OperationalError`), and `tests/data/test_colab_pilot.py` (malformed `results_index.json` does not hide `_read_zip_member_bounded` cap error).
+- [x] GREEN: align `JobManager._validate_index` (`electronic_only=False`), CLI `dig index --electronic-only`, `_build_index_candidates_sql`, `find_taste_matches`, `VITE_ALLOWED_HOSTS.length > 0`, and narrow `except Exception` in `track_repository.py`, `blacklist_repository.py`, `bundle.py`.
+- [x] Verify: `ruff check --select F401,F821 src tests`, targeted pytest (`test_job_manager.py`, `test_track_repository.py`, `test_blacklist_repository.py`, `test_colab_pilot.py`, `test_sqlite_client.py`), `npm --prefix frontend run build`.
+- [x] Docs sync: `CODEBASE_CONTEXT.md`, `docs/features/streaming-index-pipeline.md`, `docs/features/dj-workflow-and-frontend.md`.
+- [x] Commit: `fix(wave-c2): align electronic_only and candidate queue filters, narrow silent catches`.
 
 ### Phase C3 — Modular Decomposition of Oversized Units (#24)
 - [ ] RED / Contract Guard: verify `ITrackRepository` MRO inherits segregated parent ABCs (`ITrackReadStore`, `ITrackWriteStore`, `ITrackAnalyticsStore`, `ITrackCleanupStore`) in `tests/domain/test_interfaces.py`, and existing CLI registration tests cover all subcommands on `presentation.cli.commands.app`.
@@ -47,4 +47,5 @@
 ---
 
 ## Execution Log
-- **Phase C1 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/domain/test_domain_purity.py tests/domain/test_manage_catalog.py tests/domain/test_analyze_dj_set.py tests/data/test_staged_review_repository.py tests/presentation/test_api_routes.py tests/presentation/test_cli_pilot.py -q` -> `162 passed in 7.32s`.
+- **Phase C1 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/domain/test_domain_purity.py tests/domain/test_manage_catalog.py tests/domain/test_analyze_dj_set.py tests/data/test_staged_review_repository.py tests/presentation/test_api_routes.py tests/presentation/test_cli_pilot.py -q` -> `162 passed in 7.32s` (`test_interfaces.py` `22 passed`). Commit `9f78a43`.
+- **Phase C2 (2026-12-09):** `ruff check --select F401,F821 src tests` clean; `pytest tests/presentation/test_job_manager.py tests/data/test_track_repository.py tests/data/test_blacklist_repository.py tests/data/test_colab_pilot.py tests/data/test_sqlite_client.py -q` -> `151 passed in 24.89s`; `npm --prefix frontend run build` clean (`2.47s`).

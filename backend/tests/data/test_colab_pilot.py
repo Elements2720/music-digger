@@ -2009,3 +2009,27 @@ def test_worker_average_windows_weights_short_tail_proportionally() -> None:
     assert pooled[0][0] > 0.99
     assert abs(pooled[0][1]) < 0.02
 
+
+def test_extract_result_payloads_tolerates_malformed_index_and_propagates_zip_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+    import zipfile
+
+    import data.colab_pilot.bundle as bundle_mod
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("results_index.json", "{not valid json")
+        zf.writestr("batch_001.json", json.dumps({"results": []}))
+
+    payloads, upload_bytes, runtime = bundle_mod._extract_result_payloads(buf.getvalue())
+    assert payloads == [{"results": []}]
+    assert upload_bytes == 0
+    assert runtime == {}
+
+    monkeypatch.setattr(bundle_mod, "_MAX_ZIP_MEMBER_BYTES", 8)
+    with pytest.raises(ValueError, match="uncompressed size"):
+        bundle_mod._extract_result_payloads(buf.getvalue())
+

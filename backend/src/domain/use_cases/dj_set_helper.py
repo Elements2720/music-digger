@@ -152,7 +152,12 @@ class DJSetHelper:
         bpm_max_delta: float = 6.0,
         candidate_pool_limit: int = 200,
     ) -> Sequence[NextTrackSuggestion]:
-        """Suggest candidate tracks to follow ``from_track_id`` in a DJ set."""
+        """Suggest candidate tracks to follow ``from_track_id`` in a DJ set.
+
+        Note: ``local_only`` restricts candidates to imported local library rows
+        (``source == "local"``), whereas ``SearchFilter.has_local`` filters on
+        ``local_path`` presence (including downloaded catalog tracks).
+        """
         from_track = await self._track_repo.get_by_id(from_track_id)
         if from_track is None:
             raise TrackNotFoundError(f"Track '{from_track_id}' not found")

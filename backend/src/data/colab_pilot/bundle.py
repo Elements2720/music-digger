@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import time
 import zipfile
 from collections import deque
@@ -29,6 +30,8 @@ from domain.interfaces.repositories import (
 from .disk_io import DiskWriteMonitor
 from .manifest import is_public_https_preview_url, read_manifest_bytes
 from .results_format import ValidatedOutcome, ValidatedResults, validate_results_payload
+
+LOGGER = logging.getLogger(__name__)
 
 UPLOAD_BUNDLE_VERSION = "digdeeper.colab_upload_bundle.v1"
 RESULTS_BUNDLE_VERSION = "digdeeper.colab_results_bundle.v1"
@@ -1179,21 +1182,20 @@ def _extract_result_payloads(
                 if not n.endswith("/") and n.lower().endswith(".json")
             )
             if "results_index.json" in names:
+                idx_bytes = _read_zip_member_bounded(
+                    zf, "results_index.json", total_remaining=remaining_budget
+                )
+                remaining_budget -= len(idx_bytes)
                 try:
-                    idx_bytes = _read_zip_member_bounded(
-                        zf, "results_index.json", total_remaining=remaining_budget
-                    )
-                    remaining_budget -= len(idx_bytes)
                     idx_raw = json.loads(idx_bytes.decode("utf-8"))
-                    if isinstance(idx_raw, dict):
-                        if isinstance(idx_raw.get("upload_bundle_bytes"), int):
-                            upload_bytes = max(0, int(idx_raw["upload_bundle_bytes"]))
-                        if isinstance(idx_raw.get("runtime_summary"), dict):
-                            runtime_summary = dict(idx_raw["runtime_summary"])
-                except ValueError:
-                    raise
-                except Exception:
-                    pass
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    LOGGER.debug("Ignoring malformed results_index.json metadata: %s", exc)
+                    idx_raw = None
+                if isinstance(idx_raw, dict):
+                    if isinstance(idx_raw.get("upload_bundle_bytes"), int):
+                        upload_bytes = max(0, int(idx_raw["upload_bundle_bytes"]))
+                    if isinstance(idx_raw.get("runtime_summary"), dict):
+                        runtime_summary = dict(idx_raw["runtime_summary"])
             result_names = [n for n in names if Path(n).name != "results_index.json"]
             if not result_names:
                 raise ValueError("Zip bundle contains no result JSON files")
@@ -1251,12 +1253,17 @@ def _extract_explicit_export_id(
             with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
                 if "results_index.json" in zf.namelist():
                     idx_bytes = _read_zip_member_bounded(zf, "results_index.json")
-                    idx_raw = json.loads(idx_bytes.decode("utf-8"))
-                    exp = idx_raw.get("export_id")
-                    if isinstance(exp, str) and exp.strip():
-                        index_exp_id = exp.strip()
-        except Exception:
-            pass
+                    try:
+                        idx_raw = json.loads(idx_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        LOGGER.debug("Ignoring malformed results_index.json export_id: %s", exc)
+                        idx_raw = None
+                    if isinstance(idx_raw, dict):
+                        exp = idx_raw.get("export_id")
+                        if isinstance(exp, str) and exp.strip():
+                            index_exp_id = exp.strip()
+        except (zipfile.BadZipFile, OSError, KeyError) as exc:
+            LOGGER.debug("Skipping zip results_index.json export_id lookup: %s", exc)
     batch_exp_ids = {
         str(p["export_id"]).strip()
         for p in payloads

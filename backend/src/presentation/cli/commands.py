@@ -153,6 +153,11 @@ def index(
         help="High-throughput preset: 8 workers, Auto CLAP windows, track batch 32, "
         "24 concurrent downloads.",
     ),
+    electronic_only: bool = typer.Option(
+        False,
+        "--electronic-only/--all-genres",
+        help="Restrict preview indexing to electronic/club genres (default: all genres).",
+    ),
 ) -> None:
     """Download previews, extract BPM/key, embed with CLAP, and persist."""
 
@@ -195,8 +200,9 @@ def index(
                 # Re-embedding touches every catalog track with a preview.
                 total_estimate = await container.track_repository.count()
             else:
-                total_estimate = await container.track_repository.count() - (
-                    await container.track_repository.count_embedded()
+                total_estimate = await container.track_repository.count_indexable_pending(
+                    max_failures=10**9 if retry_failed else 3,
+                    electronic_only=electronic_only,
                 )
             total = min(total_estimate, limit) if limit else total_estimate
             # Warm the ffmpeg/torch caches so per-tick probes stay cheap.
@@ -247,6 +253,7 @@ def index(
                             # times they have failed before (transient-bug recovery).
                             max_failures=10**9 if retry_failed else 3,
                             reindex=reindex,
+                            electronic_only=electronic_only,
                             progress=on_progress,
                         )
                 except IndexRunAbortedError as exc:

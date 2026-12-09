@@ -1014,3 +1014,8 @@ async def test_index_job_total_respects_genre_and_year_gates() -> None:
     snap = manager.snapshot()
     assert snap is not None
     assert snap["total"] == 1
+
+
+def test_index_job_defaults_electronic_only_to_false() -> None:
+    validated = JobManager._validate_index({})
+    assert validated["electronic_only"] is False

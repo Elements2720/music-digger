@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 from collections.abc import Sequence
 
 from domain.entities.track import BlacklistEntry
@@ -10,6 +12,8 @@ from domain.interfaces.repositories import IBlacklistRepository
 
 from ..datasources.local.sqlite_client import SQLiteClient
 from ..mappers.blacklist_mapper import row_to_blacklist
+
+LOGGER = logging.getLogger(__name__)
 
 _UPSERT_SQL = """
 INSERT INTO blacklist (
@@ -54,7 +58,8 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
                 "SELECT revision FROM cache_revisions WHERE scope = 'blacklist'"
             )
             return int(row["revision"]) if row is not None else 0
-        except Exception:
+        except sqlite3.OperationalError as exc:
+            LOGGER.debug("Skipping blacklist revision read: %s", exc)
             return 0
 
     async def _load_cache_if_needed(self) -> None:

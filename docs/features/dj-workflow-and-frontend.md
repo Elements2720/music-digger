@@ -28,7 +28,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 - **Catalog Management (`ManageCatalog`, `/api/catalog/*`, [Library.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/views/Library.tsx))**:
   - Single track deletion (`DELETE /api/catalog/tracks/{id}`), artist inspection (`GET /api/catalog/artists/{name}/tracks`), artist & bulk-artist deletion, and bulk cleanup preview/apply (`POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`).
   - **Artist Blacklist**: Persisted in SQLite; prevents excluded artists from re-entering during seed/fetch/Colab export workflows (`GET|POST /api/catalog/blacklist`, `dig blacklist-list`, `dig blacklist-remove`).
-  - **Liked Artists & Taste Centroid**: Artists marked liked (`POST|DELETE /api/catalog/liked-artists/{name}`, `dig like-artist`) build a mean CLAP taste vector cached in `HybridTrackRepository` for `<TopPicks />` (`GET /api/catalog/taste-ranking?approx=true|false`) and `GET /api/catalog/liked-artists/similar`.
+  - **Liked Artists & Taste Centroid**: Artists marked liked (`POST|DELETE /api/catalog/liked-artists/{name}`, `dig like-artist`) build a mean CLAP taste vector cached in `HybridTrackRepository` for `<TopPicks />` (`GET /api/catalog/taste-ranking?approx=true|false`, widening `find_taste_matches(approx=True)` `candidate_limit` up to `3000` when `len(heard_ids) > 256`) and `GET /api/catalog/liked-artists/similar`.
   - **Note on Pending Artist Triage Spec**: [2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md](file:///g:/AI/Projects/muisc-digger/docs/superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md) is **pending (not implemented)** — features such as `cleanup_runs` undo receipts, `preview_digest`, `protect_colab`, `artist_matches_name_pattern`, numbered Library paging, and `electronic_only=true` defaults are not live yet.
 
 ## 2. Audio & Vibe Similarity Search
@@ -96,7 +96,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 
 ## 6. Octave Editorial React Frontend (`frontend/src/`)
 
-- **Stack**: React 19, TypeScript 5.8, Vite 6, Tailwind 4, Zustand 5, React Router 7, Lucide icons, local WOFF2 fonts (`inter-var-latin`, `jetbrains-mono-var-latin`), compiled into `frontend/dist` and served by FastAPI (`dig serve`).
+- **Stack**: React 19, TypeScript 5.8, Vite 6 (`host: 127.0.0.1`, `/api -> 127.0.0.1:8000`, `VITE_ALLOWED_HOSTS` omitted unless non-empty after trim), Tailwind 4, Zustand 5, React Router 7, Lucide icons, local WOFF2 fonts (`inter-var-latin`, `jetbrains-mono-var-latin`), compiled into `frontend/dist` and served by FastAPI (`dig serve`).
 - **Routes ([App.tsx](file:///g:/AI/Projects/muisc-digger/frontend/src/App.tsx))**:
   - `/` (`Dashboard.tsx`) — Catalog health KPIs, analytics charts, `<TopPicks />`
   - `/dig` (`Dig.tsx`) — Track-seed similarity (with `SORT` by audio match, circle of fifths or pitch distance) & Vibe text search, filters, Dig Trail navigation

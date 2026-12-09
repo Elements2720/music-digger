@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     server: {
       host: env.VITE_HOST || "127.0.0.1",
-      ...(allowedHosts ? { allowedHosts } : {}),
+      ...(allowedHosts && allowedHosts.length > 0 ? { allowedHosts } : {}),
       strictPort: false,
       proxy: {
         "/api": env.VITE_API_TARGET || "http://127.0.0.1:8000",

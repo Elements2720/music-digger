@@ -1156,7 +1156,7 @@ class JobManager:
             "retry_failed": _as_bool(params, "retry_failed", False),
             "min_year": _as_optional_year(params, "min_year"),
             "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
-            "electronic_only": _as_bool(params, "electronic_only", True),
+            "electronic_only": _as_bool(params, "electronic_only", False),
             "allow_missing_genre": _as_bool(params, "allow_missing_genre", True),
         }
 

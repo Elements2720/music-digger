@@ -3247,3 +3247,95 @@ async def test_count_indexable_pending_applies_year_genre_and_electronic_gates(
         )
         == 3
     )
+
+
+async def test_index_candidates_align_with_pending_count_and_skip_local_and_blank_preview(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("ok:1", title="Valid Remote", artist="A", preview_url="https://ex/ok.m4a"),
+            Track(
+                id="local:1",
+                title="Local File",
+                artist="C",
+                preview_url="https://ex/loc.m4a",
+                source="local",
+                local_path="D:/Music/local.mp3",
+            ),
+            _track(
+                "downloaded:1",
+                title="Already Downloaded",
+                artist="D",
+                preview_url="https://ex/dl.m4a",
+                local_path="D:/Music/dl.m4a",
+            ),
+        ]
+    )
+    await repository._sqlite.execute(
+        """
+        INSERT INTO tracks (id, title, artist, normalized_key, source, preview_url, is_embedded, index_failures)
+        VALUES ('blank:1', 'Blank Preview', 'B', 'b|blank preview', 'itunes', '   ', 0, 0)
+        """
+    )
+    assert await repository.count_indexable_pending() == 1
+    assert [t.id for t in await repository.list_unembedded(limit=10)] == ["ok:1"]
+    page, next_cursor = await repository.list_index_candidates_page(limit=10, reindex=False)
+    assert [t.id for t in page] == ["ok:1"]
+    assert next_cursor is None
+
+
+async def test_find_taste_matches_approx_widens_candidates_beyond_inline_heard_limit(
+    repository: HybridTrackRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracks = [
+        _track(f"h:{i}", title=f"Heard {i}", artist="TasteDJ", embedding=_embedding(0.2))
+        for i in range(270)
+    ] + [
+        _track(f"u:{i}", title=f"Unheard {i}", artist=f"NewDJ{i}", embedding=_embedding(0.2))
+        for i in range(5)
+    ]
+    await repository.upsert_many(tracks)
+    for i in range(270):
+        await repository.set_heard(f"h:{i}", True)
+
+    seen_limits: list[int] = []
+    real_search = repository._vectors.search
+
+    async def spy_search(vector, *, limit: int, where=None):
+        seen_limits.append(limit)
+        return await real_search(vector, limit=limit, where=where)
+
+    monkeypatch.setattr(repository._vectors, "search", spy_search)
+
+    ranked = await repository.find_taste_matches(
+        limit=5,
+        mode="liked",
+        liked_artist_keys=frozenset({"tastedj"}),
+        hide_heard=True,
+        approx=True,
+    )
+    assert len(ranked) == 5
+    assert all(tid.startswith("u:") for tid, _pct in ranked)
+    assert seen_limits and seen_limits[0] >= 275
+
+
+async def test_sync_catalog_revision_only_ignores_sqlite_operational_error(
+    repository: HybridTrackRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    async def raise_operational(*_args, **_kwargs):
+        raise sqlite3.OperationalError("no such table: cache_revisions")
+
+    monkeypatch.setattr(repository._sqlite, "fetchone", raise_operational)
+    await repository._sync_catalog_revision()
+
+    async def raise_runtime(*_args, **_kwargs):
+        raise RuntimeError("unexpected sqlite wrapper bug")
+
+    monkeypatch.setattr(repository._sqlite, "fetchone", raise_runtime)
+    with pytest.raises(RuntimeError, match="unexpected sqlite wrapper bug"):
+        await repository._sync_catalog_revision()
