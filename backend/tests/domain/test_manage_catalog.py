@@ -641,10 +641,16 @@ class FakeBlacklistRepository(IBlacklistRepository):
             result = [e for e in result if q in e.display_name.casefold()]
         return tuple(result[offset : offset + limit])
 
-    async def count(self, *, kind: str | None = None) -> int:
+    async def count(
+        self, *, kind: str | None = None, query: str | None = None
+    ) -> int:
+        result = list(self.entries.values())
         if kind:
-            return sum(1 for e in self.entries.values() if e.kind == kind)
-        return len(self.entries)
+            result = [e for e in result if e.kind == kind]
+        if query and query.strip():
+            q = query.strip().casefold()
+            result = [e for e in result if q in e.display_name.casefold()]
+        return len(result)
 
     async def get_blocked_artist_keys(self) -> frozenset[str]:
         return frozenset(

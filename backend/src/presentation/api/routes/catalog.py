@@ -198,15 +198,15 @@ async def dig(
     genres_tuple = (
         tuple(g.strip() for g in genres.split(",") if g.strip()) if genres else ()
     )
-    search_filter = SearchFilter(
-        limit=limit,
-        genre_filter=genre,
-        genres=genres_tuple,
-        min_year=min_year,
-        max_year=max_year,
-        exclude_heard=exclude_heard,
-    )
     try:
+        search_filter = SearchFilter(
+            limit=limit,
+            genre_filter=genre,
+            genres=genres_tuple,
+            min_year=min_year,
+            max_year=max_year,
+            exclude_heard=exclude_heard,
+        )
         result = await container.dig_similar_tracks.execute(
             track_id,
             search_filter,
@@ -217,6 +217,8 @@ async def dig(
             max_key_distance=max_key_distance,
             include_unknown_key=include_unknown_key,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except TrackNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except TrackNotEmbeddedError as exc:
@@ -1014,7 +1016,7 @@ async def get_blacklist(
     entries = await container.manage_catalog.list_blacklist(
         kind=kind, query=q, limit=limit, offset=offset
     )
-    total = await container.manage_catalog.count_blacklist(kind=kind)
+    total = await container.manage_catalog.count_blacklist(kind=kind, query=q)
     return {
         "entries": [blacklist_entry_payload(e) for e in entries],
         "total": total,

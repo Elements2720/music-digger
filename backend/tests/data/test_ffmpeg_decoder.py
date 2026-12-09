@@ -417,3 +417,21 @@ async def test_decode_url_raises_preview_transient_error_after_retry_exhaustion(
     with pytest.raises(PreviewDownloadError, match="404") as err_404:
         await decoder.decode_url("https://example.test/404.m4a")
     assert not isinstance(err_404.value, PreviewTransientError)
+
+
+async def test_decode_url_forwards_preview_timeout_to_http_client() -> None:
+    captured_timeouts: list[object] = []
+
+    class FakeHttp:
+        async def get(self, url: str, **kwargs):
+            captured_timeouts.append(kwargs.get("timeout"))
+            return httpx.Response(200, content=FAKE_PREVIEW, request=httpx.Request("GET", url))
+
+    run, _ = fake_runner()
+    decoder = FFmpegAudioDecoder(
+        http_client=FakeHttp(),  # type: ignore[arg-type]
+        process_runner=run,  # type: ignore[arg-type]
+        timeout_seconds=7.5,
+    )
+    await decoder.decode_url("https://example.test/timeout.m4a")
+    assert captured_timeouts == [7.5]

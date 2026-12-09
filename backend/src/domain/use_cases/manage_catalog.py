@@ -1337,6 +1337,8 @@ class ManageCatalog:
             offset=offset,
         )
 
-    async def count_blacklist(self, *, kind: str | None = None) -> int:
+    async def count_blacklist(
+        self, *, kind: str | None = None, query: str | None = None
+    ) -> int:
         """Return the count of blacklist entries."""
-        return await self._blacklist_repository.count(kind=kind)
+        return await self._blacklist_repository.count(kind=kind, query=query)

@@ -118,15 +118,12 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
             self._invalidate_cache()
         return deleted
 
-    async def list_all(
-        self,
+    @staticmethod
+    def _build_filter_clause(
         *,
         kind: str | None = None,
         query: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> Sequence[BlacklistEntry]:
-        """List blacklist entries with optional filtering by kind and query."""
+    ) -> tuple[str, list[object]]:
         clauses: list[str] = []
         params: list[object] = []
         if kind:
@@ -138,8 +135,19 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
             )
             pattern = f"%{query.strip()}%"
             params.extend([pattern, pattern, pattern])
-
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
+
+    async def list_all(
+        self,
+        *,
+        kind: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[BlacklistEntry]:
+        """List blacklist entries with optional filtering by kind and query."""
+        where, params = self._build_filter_clause(kind=kind, query=query)
         sql = f"""
         SELECT id, kind, normalized_key, display_name, artist_name, track_title, reason, created_at
         FROM blacklist
@@ -151,14 +159,14 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
         rows = await self._sqlite.fetchall(sql, params)
         return tuple(row_to_blacklist(r) for r in rows)
 
-    async def count(self, *, kind: str | None = None) -> int:
-        """Return the count of blacklist entries, optionally filtered by kind."""
-        if kind:
-            row = await self._sqlite.fetchone(
-                "SELECT COUNT(*) FROM blacklist WHERE kind = ?", (kind,)
-            )
-        else:
-            row = await self._sqlite.fetchone("SELECT COUNT(*) FROM blacklist")
+    async def count(
+        self, *, kind: str | None = None, query: str | None = None
+    ) -> int:
+        """Return the count of blacklist entries, optionally filtered by kind and query."""
+        where, params = self._build_filter_clause(kind=kind, query=query)
+        row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) FROM blacklist {where}", params
+        )
         return int(row[0]) if row else 0
 
     async def get_blocked_artist_keys(self) -> frozenset[str]:

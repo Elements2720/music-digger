@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
@@ -268,13 +269,21 @@ async def export_planned_set_m3u8(
         raise HTTPException(status_code=404, detail=f"Planned set {set_id} not found")
 
     content = await helper.export_m3u8(pset.name, pset.track_ids)
-    safe_name = re.sub(r'[\/:*?"<>|]+', "_", pset.name.strip() or f"set_{set_id}")
+    raw_stem = re.sub(r'[\\/:*?"<>|\r\n]+', "_", pset.name.strip() or f"set_{set_id}")
+    ascii_stem = (
+        re.sub(r"[^A-Za-z0-9._ -]+", "_", raw_stem).strip("._ ")
+        or f"set_{set_id}"
+    )
+    utf8_quoted = quote(f"{raw_stem}.m3u8", safe="")
 
     return Response(
         content=content.encode("utf-8"),
         media_type="application/x-mpegurl",
         headers={
-            "Content-Disposition": f'attachment; filename="{safe_name}.m3u8"',
+            "Content-Disposition": (
+                f'attachment; filename="{ascii_stem}.m3u8"; '
+                f"filename*=UTF-8''{utf8_quoted}"
+            ),
         },
     )
 

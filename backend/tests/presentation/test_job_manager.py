@@ -950,3 +950,17 @@ async def test_fetch_metadata_rate_limited_surfaces_in_job_result() -> None:
     assert snap["stage"] == "rate-limited"
     assert snap["result"]["rate_limited"] is True
     assert snap["result"]["artists_failed"] == 0
+
+
+async def test_seed_crawl_uses_settings_max_depth_when_omitted() -> None:
+    from types import SimpleNamespace
+
+    container = make_container()
+    container.settings = SimpleNamespace(seed_crawl_max_depth=4)
+    manager = make_manager(container)
+    await manager.start("seed-crawl", {"electronic_limit": 20, "general_limit": 5})
+    await manager.wait()
+
+    snap = manager.snapshot()
+    assert snap is not None and snap["status"] == "done"
+    assert container.build_seed_list.calls[-1]["max_depth"] == 4

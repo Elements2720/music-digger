@@ -947,11 +947,11 @@ def seed_crawl(
         min=0,
         help="Maximum general-genre seeds to discover.",
     ),
-    max_depth: int = typer.Option(
-        2,
+    max_depth: int | None = typer.Option(
+        None,
         "--max-depth",
         min=0,
-        help="Deezer related-artist BFS depth.",
+        help="Deezer related-artist BFS depth (defaults to SEED_CRAWL_MAX_DEPTH).",
     ),
     use_local_seeds: bool = typer.Option(
         False,
@@ -990,10 +990,15 @@ def seed_crawl(
                         description=desc,
                     )
 
+                effective_depth = (
+                    max_depth
+                    if max_depth is not None
+                    else container.settings.seed_crawl_max_depth
+                )
                 result = await container.build_seed_list.execute(
                     electronic_limit=electronic_limit,
                     general_limit=general_limit,
-                    max_depth=max_depth,
+                    max_depth=effective_depth,
                     use_deezer=True,
                     progress=on_progress,
                     use_local_seeds=use_local_seeds,

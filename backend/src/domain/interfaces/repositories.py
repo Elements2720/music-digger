@@ -688,8 +688,10 @@ class IBlacklistRepository(ABC):
         """List blacklist entries with optional filtering by kind and query."""
 
     @abstractmethod
-    async def count(self, *, kind: str | None = None) -> int:
-        """Return the count of blacklist entries, optionally filtered by kind."""
+    async def count(
+        self, *, kind: str | None = None, query: str | None = None
+    ) -> int:
+        """Return the count of blacklist entries, optionally filtered by kind and query."""
 
     @abstractmethod
     async def get_blocked_artist_keys(self) -> frozenset[str]:

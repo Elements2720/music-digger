@@ -86,7 +86,6 @@ class Settings:
     deezer_rate_limit_per_second: float
     deezer_timeout_seconds: float
     seed_crawl_max_depth: int
-    catalog_electronic_ratio: float
     device: str
     clap_model_id: str
     clap_batch_size: int | Literal["auto"]
@@ -191,9 +190,6 @@ class Settings:
             deezer_rate_limit_per_second=max(0.1, min(8.0, deezer_rate)),
             deezer_timeout_seconds=_env_float("DEEZER_TIMEOUT_SECONDS", 30.0, dotenv_map),
             seed_crawl_max_depth=_env_int("SEED_CRAWL_MAX_DEPTH", 2, dotenv_map),
-            catalog_electronic_ratio=_env_float(
-                "CATALOG_ELECTRONIC_RATIO", 0.75, dotenv_map
-            ),
             device=_read_env("DEVICE", dotenv_map, "cuda") or "cuda",
             clap_model_id=(
                 _read_env("CLAP_MODEL_ID", dotenv_map, "laion/clap-htsat-unfused")

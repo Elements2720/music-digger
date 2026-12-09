@@ -92,6 +92,8 @@ async def set_detail(
                 set_id, limit=limit
             )
             payload["sets"] = [set_match_payload(match) for match in matches]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SetNotEmbeddedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return payload

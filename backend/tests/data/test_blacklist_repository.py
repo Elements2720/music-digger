@@ -116,6 +116,8 @@ async def test_list_all_and_filtering(repository: SQLiteBlacklistRepository) -> 
     searched = await repository.list_all(query="Item 3")
     assert len(searched) == 1
     assert searched[0].display_name == "Item 3"
+    assert await repository.count(query="Item 3") == 1
+    assert await repository.count(kind="artist", query="Item 3") == 0
 
 
 async def test_remove_entry_and_cache_invalidation(

@@ -72,7 +72,7 @@ Documents end-to-end music discovery, catalog curation, similarity search, multi
 - **Saved Planned Sets & M3U8 Export**:
   - CRUD via `GET|POST /api/set-helper/sets` and `GET|PUT|DELETE /api/set-helper/sets/{set_id}` (`SQLitePlannedSetRepository`).
   - `DJSetHelper.auto_sequence`, `evaluate_sequence`, `export_m3u8`, and `GET /api/set-helper/sets/{set_id}` load track metadata in one SQLite-only batch via `get_many(track_ids)` instead of per-track `get_by_id` vector reads.
-  - Export via `GET /api/set-helper/sets/{set_id}/export.m3u8` or client-side `.m3u8` export in `SetCrateDrawer` (honoring `m3u8PathMode`, `m3u8PathPrefix`, and `m3u8IncludeMetadata` settings).
+  - Export via `GET /api/set-helper/sets/{set_id}/export.m3u8` (using RFC 5987 `filename*` UTF-8 headers with ASCII fallback so non-ASCII Arabic/Cyrillic/CJK/emoji set names download safely) or client-side `.m3u8` export in `SetCrateDrawer` (honoring `m3u8PathMode`, `m3u8PathPrefix`, and `m3u8IncludeMetadata` settings).
 
 ## 5. Track Downloader, Clean Server Shutdown & Range Audio Streaming
 

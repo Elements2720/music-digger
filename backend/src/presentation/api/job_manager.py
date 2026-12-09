@@ -460,10 +460,19 @@ class JobManager:
                 memory=self._memory(container),
             )
 
+        max_depth = config["max_depth"]
+        if max_depth is None:
+            max_depth = int(
+                getattr(
+                    getattr(container, "settings", None),
+                    "seed_crawl_max_depth",
+                    2,
+                )
+            )
         result = await container.build_seed_list.execute(
             electronic_limit=config["electronic_limit"],
             general_limit=config["general_limit"],
-            max_depth=config["max_depth"],
+            max_depth=max_depth,
             use_deezer=True,
             progress=on_progress,
             use_local_seeds=config.get("use_local_seeds", False),
@@ -1139,7 +1148,11 @@ class JobManager:
         return {
             "electronic_limit": _as_int(params, "electronic_limit", 1000, minimum=0),
             "general_limit": _as_int(params, "general_limit", 300, minimum=0),
-            "max_depth": _as_int(params, "max_depth", 2, minimum=0, maximum=5),
+            "max_depth": (
+                None
+                if params.get("max_depth") is None
+                else _as_int(params, "max_depth", 2, minimum=0, maximum=5)
+            ),
             "use_local_seeds": _as_bool(params, "use_local_seeds", False),
             "use_liked_seeds": _as_bool(params, "use_liked_seeds", False),
         }

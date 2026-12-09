@@ -79,3 +79,13 @@ async def test_container_close_isolates_resource_errors_and_clears_state(
     assert container.vectors is None
     assert container.http_client is None
     assert container.set_vectors is None
+
+
+def test_settings_wires_seed_crawl_max_depth_and_drops_dead_ratio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SEED_CRAWL_MAX_DEPTH", "4")
+    settings = Settings.from_env(tmp_path)
+    assert settings.seed_crawl_max_depth == 4
+    assert not hasattr(settings, "catalog_electronic_ratio")

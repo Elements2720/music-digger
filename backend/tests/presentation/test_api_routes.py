@@ -2057,3 +2057,122 @@ async def test_add_blacklist_artist_response_includes_purged_tracks() -> None:
         assert res.json()["purged_tracks"] == 4
 
 
+async def test_dig_and_sets_return_422_on_invalid_filter_inputs() -> None:
+    from api_fakes import make_container, make_track
+    from domain.entities.dj_set import DJSet
+
+    track = make_track("itunes:1", title="One", artist="Artist")
+    dj_set = DJSet(
+        id="s1",
+        title="Club Mix",
+        source_url="https://example.test/mix",
+        passages=(),
+        embedding=None,
+    )
+    container = make_container(tracks=[track])
+    container.set_repository.sets["s1"] = dj_set
+
+    orig_dig = container.dig_similar_tracks.execute
+
+    async def boom_on_dig_bpm(*args, **kwargs):
+        if kwargs.get("bpm_tolerance") == 999.0:
+            raise ValueError("bpm window does not overlap")
+        return await orig_dig(*args, **kwargs)
+
+    container.dig_similar_tracks.execute = boom_on_dig_bpm  # type: ignore[method-assign]
+
+    orig_similar_tracks = container.find_similar_for_set.similar_tracks
+
+    async def boom_if_negative_bpm(*args, **kwargs):
+        if kwargs.get("bpm_tolerance") == 999.0:
+            raise ValueError("bpm window does not overlap")
+        return await orig_similar_tracks(*args, **kwargs)
+
+    container.find_similar_for_set.similar_tracks = boom_if_negative_bpm  # type: ignore[method-assign]
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        r_year = await client.get(
+            "/api/dig/itunes:1",
+            params={"min_year": 2025, "max_year": 2020},
+        )
+        assert r_year.status_code == 422
+
+        r_dig_genre = await client.get(
+            "/api/dig/itunes:1",
+            params={"genre": ""},
+        )
+        assert r_dig_genre.status_code == 422
+
+        r_dig_bpm = await client.get(
+            "/api/dig/itunes:1",
+            params={"bpm_tolerance": 999.0},
+        )
+        assert r_dig_bpm.status_code == 422
+
+        r_set_genre = await client.get(
+            "/api/sets/s1",
+            params={"view": "tracks", "genre": ""},
+        )
+        assert r_set_genre.status_code == 422
+
+        r_set_bpm = await client.get(
+            "/api/sets/s1",
+            params={"view": "tracks", "bpm_tolerance": 999.0},
+        )
+        assert r_set_bpm.status_code == 422
+
+
+async def test_export_m3u8_supports_non_ascii_set_names() -> None:
+    from api_fakes import make_container
+    from domain.entities.set_plan import PlannedSet
+
+    container = make_container()
+    saved = await container.planned_set_repository.save(
+        PlannedSet(id=None, name="مجموعة 🔥 Сет プレイ", track_ids=())
+    )
+    assert saved.id is not None
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.get(f"/api/set-helper/sets/{saved.id}/export.m3u8")
+        assert resp.status_code == 200
+        disp = resp.headers["content-disposition"]
+        disp.encode("latin-1")
+        assert "filename*=UTF-8''" in disp
+
+
+async def test_blacklist_total_matches_search_query() -> None:
+    from api_fakes import make_container
+    from domain.entities.track import BlacklistEntry
+
+    container = make_container()
+    for name in ("Spam One", "Spam Two", "Clean Artist"):
+        await container.blacklist_repository.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key=name.lower(),
+                display_name=name,
+                artist_name=name,
+            )
+        )
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.get("/api/catalog/blacklist", params={"q": "spam"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["entries"]) == 2
+        assert body["total"] == 2
+
+

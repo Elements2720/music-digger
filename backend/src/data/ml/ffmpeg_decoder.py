@@ -200,7 +200,11 @@ class FFmpegAudioDecoder(IAudioDecoder):
         attempt = 0
         while True:
             try:
-                response = await self._http.get(url, follow_redirects=True)
+                response = await self._http.get(
+                    url,
+                    follow_redirects=True,
+                    timeout=self._timeout_seconds,
+                )
                 status = response.status_code
                 if status == 404:
                     raise PreviewDownloadError(f"preview not found (404): {url}")
