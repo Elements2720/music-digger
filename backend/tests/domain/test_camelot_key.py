@@ -179,3 +179,29 @@ def test_distance_rejects_non_keys() -> None:
         CamelotKey("8A").distance_to("9A")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="other must be a CamelotKey"):
         CamelotKey("8A").wheel_steps("9A")  # type: ignore[arg-type]
+
+
+def test_from_pitch_class_maps_all_24_major_and_minor_keys() -> None:
+    assert CamelotKey.from_pitch_class(0, "major") == CamelotKey("8B")
+    assert CamelotKey.from_pitch_class(9, "minor") == CamelotKey("8A")
+    assert CamelotKey.from_pitch_class(0, "minor") == CamelotKey("5A")
+    assert CamelotKey.from_pitch_class(11, "major") == CamelotKey("1B")
+
+    produced = {
+        CamelotKey.from_pitch_class(pc, mode).notation
+        for pc in range(12)
+        for mode in ("major", "minor")
+    }
+    assert produced == set(ALL_KEYS)
+
+    with pytest.raises(ValueError, match="pitch_class"):
+        CamelotKey.from_pitch_class(-1, "major")
+    with pytest.raises(ValueError, match="pitch_class"):
+        CamelotKey.from_pitch_class(12, "minor")
+    with pytest.raises(TypeError, match="pitch_class"):
+        CamelotKey.from_pitch_class(True, "major")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mode"):
+        CamelotKey.from_pitch_class(0, "dorian")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="mode"):
+        CamelotKey.from_pitch_class(0, 1)  # type: ignore[arg-type]
+

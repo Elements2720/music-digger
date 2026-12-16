@@ -385,3 +385,33 @@ async def test_fetch_artist_defaults_electronic_only_and_preserves_comma_group()
     res = await use_case.execute("Earth, Wind & Fire", auto_index=False)
     assert res.tracks_saved == 1
     assert list(track_repo.tracks.keys()) == ["g1"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_artist_tracks_resolves_canonical_ids_on_auto_index() -> None:
+    class DeduplicatingTrackRepo(FakeTrackRepository):
+        async def resolve_canonical_ids(self, tracks: Sequence[Track]) -> tuple[str, ...]:
+            return tuple(f"existing:{t.id}" for t in tracks)
+
+    track1 = Track(
+        id="itunes:new99",
+        title="Eternity",
+        artist="Solomun",
+        genre="Melodic Techno",
+        release_year=2024,
+        preview_url="https://cdn.test/99.m4a",
+        source="itunes",
+    )
+    provider = FakeCatalogProvider({"Solomun": [track1]})
+    track_repo = DeduplicatingTrackRepo()
+    indexer = FakeIndexCatalog()
+    use_case = FetchArtistTracks(
+        catalog_provider=provider,
+        track_repository=track_repo,
+        index_catalog=indexer,  # type: ignore[arg-type]
+    )
+
+    res = await use_case.execute("Solomun", auto_index=True)
+    assert res.tracks_indexed == 1
+    assert indexer.calls[0]["track_ids"] == ["existing:itunes:new99"]
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from domain.errors import (
+    ArtistBlacklistedError,
     AudioDecodeError,
     AudioPipelineError,
     DataLayerError,
@@ -14,11 +15,13 @@ from domain.errors import (
     PreviewDownloadError,
     PreviewTransientError,
     ProviderError,
+    ProviderNotFoundError,
     ProviderRateLimitError,
     SetDownloadError,
 )
 
 __all__ = [
+    "ArtistBlacklistedError",
     "AudioDecodeError",
     "AudioPipelineError",
     "DataLayerError",
@@ -30,6 +33,7 @@ __all__ = [
     "PreviewDownloadError",
     "PreviewTransientError",
     "ProviderError",
+    "ProviderNotFoundError",
     "ProviderRateLimitError",
     "SetDownloadError",
 ]

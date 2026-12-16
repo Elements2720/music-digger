@@ -342,3 +342,73 @@ async def test_crawl_itunes_seeds_stages_broad_dance_without_track_or_seed_write
     assert [s.name for s in seed_repo.discovered] == ["Techno DJ"]
     assert [t.id for t, _, _ in staged.items] == ["10", "11"]
     assert res.tracks_staged == 2
+
+
+async def test_crawl_itunes_seeds_stops_on_rate_limit_filters_blacklist_and_normalizes_ligatures() -> None:
+    from domain.entities.track import BlacklistEntry
+    from domain.errors import ProviderRateLimitError
+    from domain.interfaces.repositories import IBlacklistRepository
+
+    class RateLimitedProvider(FakeCatalogProvider):
+        async def crawl_keyword(
+            self,
+            keyword: str,
+            *,
+            limit: int = 200,
+            expand_compilations: bool = True,
+        ) -> Sequence[Track]:
+            self.calls.append((keyword, limit, expand_compilations))
+            if keyword == "term2":
+                raise ProviderRateLimitError("429 rate limited")
+            return self.tracks_by_keyword.get(keyword, ())
+
+    class StubBlacklist(IBlacklistRepository):
+        async def add(self, entry: BlacklistEntry) -> BlacklistEntry:
+            return entry
+
+        async def remove(self, entry_id: int) -> bool:
+            return False
+
+        async def list_all(self, **kwargs):
+            return ()
+
+        async def count(self, **kwargs) -> int:
+            return 1
+
+        async def get_blocked_artist_keys(self) -> frozenset[str]:
+            return frozenset({"blocked dj"})
+
+        async def get_blocked_track_keys(self) -> frozenset[str]:
+            return frozenset({"sonin|blocked cut"})
+
+        async def is_artist_blocked(self, normalized_artist: str) -> bool:
+            return normalized_artist == "blocked dj"
+
+        async def is_track_blocked(self, normalized_track_key: str) -> bool:
+            return normalized_track_key == "sonin|blocked cut"
+
+    tracks = [
+        _make_track("1", title="Cut A", artist="SØNIN"),
+        _make_track("2", title="Cut B", artist="Sonin"),  # ligature duplicate of SØNIN
+        _make_track("3", title="Blocked Cut", artist="SØNIN"),
+        _make_track("4", title="Spam", artist="Blocked DJ"),
+    ]
+    provider = RateLimitedProvider({"term1": tracks, "term3": tracks})
+    track_repo = FakeTrackRepository()
+    seed_repo = FakeSeedRepository()
+    uc = CrawlITunesSeeds(
+        catalog_provider=provider,
+        track_repository=track_repo,
+        seed_repository=seed_repo,
+        blacklist_repository=StubBlacklist(),
+    )
+
+    res = await uc.execute(terms=["term1", "term2", "term3"])
+    assert res.rate_limited is True
+    assert res.terms_processed == 1
+    assert res.terms_failed == 0
+    assert [c[0] for c in provider.calls] == ["term1", "term2"]  # term3 never called!
+    assert [t.id for t in track_repo.saved] == ["1", "2"]
+    assert res.artists_discovered == 1
+    assert len(seed_repo.discovered) == 1
+

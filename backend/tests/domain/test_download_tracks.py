@@ -260,3 +260,28 @@ async def test_download_many_emits_starting_and_coarse_stages_with_injected_cloc
     assert timing_map["remux_s"] == pytest.approx(0.4)
     assert timing_map["repo_read_s"] == pytest.approx(0.1)
     assert timing_map["repo_write_s"] == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_download_tracks_guards_blank_ids_and_derives_existing_extension_format() -> None:
+    t1 = _make_track("t1", local_path="D:/Music/Solomun - Home.FLAC")
+    repo = InMemoryTrackRepository({"t1": t1})
+    downloader = FakeDownloader()
+    use_case = DownloadTracks(repo, downloader, output_dir="storage/downloads")
+
+    with pytest.raises(ValueError, match="track_id"):
+        await use_case.download_one("   ")
+
+    existing = await use_case.download_one("t1", force=False)
+    assert existing.format == "flac"
+
+    events: list[BatchDownloadProgress] = []
+    batch_res = await use_case.download_many(
+        ["", "   ", "t1", "  "],
+        skip_existing=True,
+        progress=events.append,
+    )
+    assert batch_res.total == 1
+    assert batch_res.skipped == 1
+    assert batch_res.failed == 0
+

@@ -87,6 +87,16 @@ class ISeedDiscovery(ABC):
         as discovery proceeds.
         """
 
+    async def list_related_artists(
+        self,
+        artist_name: str,
+        *,
+        limit: int = 10,
+    ) -> Sequence[SeedArtist]:
+        """Return direct related-artist seeds for ``artist_name`` (default: empty)."""
+        del artist_name, limit
+        return ()
+
 
 class ISeedCrawler(ABC):
     """Streams catalog tracks for seed artists without materializing the catalog."""

@@ -16,17 +16,21 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Literal
 
-from .._validation import require_int
+from .._validation import normalize_artist_key, require_int
 from ..entities.analytics import (
     ArtistSummary,
     CatalogAnalytics,
     GenreStat,
+    IndexQueuePreviewResult,
+    MalformedSeedsPurgeResult,
     SeedBreakdown,
+    SimilarArtistMatch,
 )
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.set_plan import PlannedSet
 from ..entities.track import BlacklistEntry, LikedArtist, SeedArtist, SeedStatus, Track
+from ..genres import track_passes_backlog_gate
 from ..value_objects.audio_features import EmbeddingVector
 
 
@@ -246,6 +250,82 @@ class ITrackReadStore(ABC):
         """Return mapping of track_id to EmbeddingVector for specified IDs."""
         return {}
 
+    async def resolve_canonical_ids(self, tracks: Sequence[Track]) -> tuple[str, ...]:
+        """Resolve persisted canonical track IDs for ``tracks`` after deduplication."""
+        return tuple(dict.fromkeys(t.id for t in tracks if t.id))
+
+    async def resolve_index_candidate_ids(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+    ) -> tuple[str, ...]:
+        """Resolve scoped/liked-prioritized candidate track IDs for indexing."""
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        wanted_artist_keys = frozenset(
+            normalize_artist_key(a) for a in artists if a and a.strip()
+        )
+        if len(artists) > 0 and not wanted_artist_keys:
+            return ()
+        liked_norm = frozenset(
+            normalize_artist_key(k) for k in liked_artist_keys if k and k.strip()
+        )
+        if liked_only and not liked_norm:
+            return ()
+
+        total_count = await self.count()
+        fetch_cap = max(total_count, limit, 1000)
+        fetcher = self.list_reindexable if reindex else self.list_unembedded
+        rows = await fetcher(limit=fetch_cap, max_failures=max_failures)
+
+        has_gate = (
+            min_year is not None
+            or bool(allowed_genres)
+            or electronic_only
+            or not allow_missing_genre
+        )
+        genres_tuple = tuple(allowed_genres) if allowed_genres else ()
+
+        liked_ids: list[str] = []
+        other_ids: list[str] = []
+        for track in rows:
+            if not track.id or track.preview_url is None:
+                continue
+            artist_key = normalize_artist_key(track.artist)
+            if wanted_artist_keys and artist_key not in wanted_artist_keys:
+                continue
+            is_liked = artist_key in liked_norm
+            if liked_only and not is_liked:
+                continue
+            if has_gate and not track_passes_backlog_gate(
+                track.genre,
+                track.release_year,
+                min_year=min_year,
+                allowed_genres=genres_tuple,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            ):
+                continue
+            if prioritize_liked and is_liked:
+                liked_ids.append(track.id)
+            else:
+                other_ids.append(track.id)
+
+        merged = list(dict.fromkeys([*liked_ids, *other_ids]))
+        if limit > 0:
+            merged = merged[:limit]
+        return tuple(merged)
+
 
 class ITrackWriteStore(ABC):
     """Persistence mutations and index maintenance over the local track catalog."""
@@ -323,8 +403,12 @@ class ITrackAnalyticsStore(ABC):
         *,
         query: str | None = None,
         genre: str | None = None,
+        genres: Sequence[str] = (),
+        genre_mode: Literal["any", "only", "none"] = "any",
         source: str | None = None,
         min_year: int | None = None,
+        max_year: int | None = None,
+        include_unknown_year: bool = False,
         sort: str = "tracks_desc",
         limit: int = 50,
         offset: int = 0,
@@ -407,6 +491,8 @@ class ITrackAnalyticsStore(ABC):
         bpm_min: float | None = None,
         bpm_max: float | None = None,
         seed_artist: str | None = None,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> dict[str, float]:
         """Rank embedded catalog tracks against the taste profile."""
         return {}
@@ -428,6 +514,8 @@ class ITrackAnalyticsStore(ABC):
         seed_artist: str | None = None,
         limit: int = 50,
         approx: bool = False,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> Sequence[tuple[str, float]]:
         """Return up to ``limit`` (track_id, similarity_percent) taste matches."""
         if limit <= 0:
@@ -445,9 +533,58 @@ class ITrackAnalyticsStore(ABC):
             bpm_min=bpm_min,
             bpm_max=bpm_max,
             seed_artist=seed_artist,
+            exclude_liked_artists=exclude_liked_artists,
+            diversity=diversity,
         )
+        if diversity > 0.0:
+            return tuple(list(scores.items())[:limit])
         ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
         return tuple(ordered[:limit])
+
+    async def find_similar_artists_by_seed_keys(
+        self,
+        seed_artist_keys: frozenset[str],
+        *,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        limit: int = 24,
+    ) -> tuple[int, Sequence[SimilarArtistMatch]]:
+        """Return ``(seed_tracks_used, similar_artists)`` for ``seed_artist_keys``."""
+        del seed_artist_keys, liked_artist_keys, min_year, limit
+        return (0, ())
+
+    async def preview_index_queue(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        artist_limit: int = 50,
+    ) -> IndexQueuePreviewResult:
+        """Return dry-run track/artist counts and per-artist breakdown for indexing."""
+        del (
+            limit,
+            max_failures,
+            reindex,
+            artists,
+            liked_only,
+            prioritize_liked,
+            liked_artist_keys,
+            min_year,
+            allowed_genres,
+            electronic_only,
+            allow_missing_genre,
+            artist_limit,
+        )
+        return IndexQueuePreviewResult(0, 0, ())
 
     async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
         """Return top genres ordered by descending track count."""
@@ -686,6 +823,17 @@ class ISeedRepository(ABC):
     async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
         """Purge only malformed bracketed seed names."""
         return 0
+
+    async def purge_malformed_seeds_report(
+        self,
+        *,
+        status: str | None = "pending",
+        dry_run: bool = False,
+        sample_limit: int = 25,
+    ) -> MalformedSeedsPurgeResult:
+        """Scan or purge malformed bracketed seed names and return a detailed report."""
+        del status, dry_run, sample_limit
+        return MalformedSeedsPurgeResult(0, 0, ())
 
     async def get_dashboard_counts(self) -> dict[str, int]:
         """Return summary seed counts for Dashboard KPIs."""
@@ -987,7 +1135,7 @@ class CleanupRunRecord:
     run_id: str
     preview_digest: str
     criteria_json: str
-    status: Literal["previewed", "running", "failed", "completed"]
+    status: Literal["preparing", "previewed", "running", "failed", "completed"]
     phase: Literal[
         "previewed",
         "deleting_vectors",

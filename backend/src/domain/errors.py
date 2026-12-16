@@ -11,8 +11,16 @@ class ProviderError(DataLayerError):
     """A remote catalog/provider request failed."""
 
 
+class ProviderNotFoundError(ProviderError):
+    """A requested artist, track, or resource was not found on the provider."""
+
+
 class ProviderRateLimitError(ProviderError):
     """A provider kept returning rate-limit responses after retries."""
+
+
+class ArtistBlacklistedError(ValueError):
+    """Raised when an operation targets an artist currently on the blacklist."""
 
 
 class LLMError(DataLayerError):
@@ -60,6 +68,7 @@ class IndexRunAbortedError(Exception):
 
 
 __all__ = [
+    "ArtistBlacklistedError",
     "AudioDecodeError",
     "AudioPipelineError",
     "DataLayerError",
@@ -71,6 +80,7 @@ __all__ = [
     "PreviewDownloadError",
     "PreviewTransientError",
     "ProviderError",
+    "ProviderNotFoundError",
     "ProviderRateLimitError",
     "SetDownloadError",
 ]

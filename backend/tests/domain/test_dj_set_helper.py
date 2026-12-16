@@ -415,3 +415,97 @@ async def test_set_helper_keeps_artists_that_are_not_blacklisted() -> None:
 
     assert [s.track.id for s in await helper.suggest_next("ref")] == ["c1"]
     assert [b.bridge_track.id for b in await helper.find_bridge("ref", "end")] == ["c1"]
+
+
+async def test_dj_set_helper_dedupes_uses_clap_similarity_delegates_optimizer_local_filter_and_strips_crlf() -> None:
+    from domain.entities.search import SearchFilter
+    from domain.interfaces import ISequenceOptimizer
+
+    # Orthogonal vs aligned CLAP embeddings distinguish real audio_similarity from harmonic/bpm fallback!
+    tracks = {
+        "t1": _make_track(
+            "t1",
+            title="Peak\r\n/evil.mp3",
+            artist="Art\nOne",
+            bpm=128.0,
+            key="8A",
+            embedding=(1.0, 0.0),
+            local_path="/music/t1.mp3\r\n#EXTVLCOPT:bad",
+        ),
+        "t2": _make_track(
+            "t2",
+            title="Opener",
+            artist="Art Two",
+            bpm=126.0,
+            key="8A",
+            embedding=(0.0, 1.0),  # cosine 0.0 -> audio_score 0.0 (fallback would be 94.0!)
+        ),
+        "bridge": _make_track(
+            "bridge",
+            title="Bridge",
+            artist="Art Three",
+            bpm=127.0,
+            key="8A",
+            embedding=(0.70710678, 0.70710678),  # cosine ~0.7071 -> 70.7%
+        ),
+    }
+
+    seen_filters: list[SearchFilter] = []
+
+    class Repo:
+        async def get_by_id(self, tid: str) -> Track | None:
+            return tracks.get(tid)
+
+        async def get_many(self, tids: list[str]) -> list[Track]:
+            return [tracks[tid] for tid in tids if tid in tracks]
+
+        async def find_similar(self, embedding, *, search_filter: SearchFilter):
+            seen_filters.append(search_filter)
+            return (TrackMatch(tracks["bridge"], 0.71),)
+
+    optimizer_calls: list[tuple[int, bool]] = []
+
+    class RecordingOptimizer(ISequenceOptimizer):
+        def optimize(self, score_matrix, *, lock_first: bool = False) -> tuple[int, ...]:
+            n = len(score_matrix)
+            optimizer_calls.append((n, lock_first))
+            if n == 2 and not lock_first and score_matrix[1][0] > score_matrix[0][1]:
+                return (1, 0)
+            return tuple(range(n))
+
+    repo = Repo()
+    helper = DJSetHelper(repo, sequence_optimizer=RecordingOptimizer())  # type: ignore[arg-type]
+
+    # 1. Deduplicates track_ids AND delegates n == 2 (when not lock_first) to ISequenceOptimizer!
+    ordered, avg = await helper.auto_sequence(
+        ["t1", "t2", "t1"], flow="ramp_up", lock_first=False
+    )
+    assert ordered == ("t2", "t1")
+    assert optimizer_calls == [(2, False)]
+    # With real CLAP cosine 0.0 -> audio_score 0.0, harmonic 100.0 (40), bpm 100.0 (30) -> score == 70.0!
+    assert avg == 70.0
+
+    # 2. evaluate_sequence passes real CLAP audio_similarity (0.0% for orthogonal vectors, not 88.0% fallback)
+    evals = await helper.evaluate_sequence(["t2", "t1"], flow="steady")
+    assert len(evals) == 1
+    assert evals[0].audio_score == 0.0
+
+    # 3. find_bridge passes real CLAP audio_similarity AND sets SearchFilter.source_filter="local" when local_only=True
+    bridges = await helper.find_bridge("t2", "t1", local_only=True)
+    assert len(bridges) == 1
+    assert bridges[0].eval_from_a.audio_score == 70.7
+    assert bridges[0].eval_to_b.audio_score == 70.7
+    assert seen_filters[-1].source_filter == "local"
+
+    await helper.suggest_next("t2", local_only=True)
+    assert seen_filters[-1].source_filter == "local"
+
+    # 4. export_m3u8 strips CR/LF injection across playlist name, artist, title, and path
+    m3u8 = await helper.export_m3u8("Club\r\nInjected", ["t1"])
+    assert "\r" not in m3u8
+    lines = m3u8.strip().split("\n")
+    assert len(lines) == 4
+    assert lines[0] == "#EXTM3U"
+    assert lines[1].startswith("#PLAYLIST:")
+    assert lines[2].startswith("#EXTINF:")
+

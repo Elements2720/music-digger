@@ -160,8 +160,12 @@ class FakeTrackRepository(ITrackRepository):
         *,
         query: str | None = None,
         genre: str | None = None,
+        genres: Sequence[str] = (),
+        genre_mode: str = "any",
         source: str | None = None,
         min_year: int | None = None,
+        max_year: int | None = None,
+        include_unknown_year: bool = False,
         sort: str = "tracks_desc",
         limit: int = 50,
         offset: int = 0,
@@ -173,6 +177,7 @@ class FakeTrackRepository(ITrackRepository):
     ) -> tuple[Sequence[ArtistSummary], int]:
         from domain._validation import normalize_artist_key
 
+        del genres, genre_mode, min_year, max_year, include_unknown_year, taste_mode, include_taste, include_artwork
         by_artist: dict[str, list[Track]] = {}
         for t in self.tracks.values():
             by_artist.setdefault(t.artist, []).append(t)
@@ -191,9 +196,11 @@ class FakeTrackRepository(ITrackRepository):
                 continue
             if source and not any(t.source == source for t in trks):
                 continue
-            genres = tuple({t.genre for t in trks if t.genre})
+            art_genres = tuple({t.genre for t in trks if t.genre})
             sources = tuple({t.source for t in trks if t.source})
             years = [t.release_year for t in trks if t.release_year is not None]
+            unk_years = sum(1 for t in trks if t.release_year is None)
+            unk_genres = sum(1 for t in trks if t.genre is None)
             emb_cnt = sum(1 for t in trks if t.embedding is not None)
             taste_val = getattr(self, "artist_taste_map", {}).get(artist)
             summaries.append(
@@ -201,7 +208,7 @@ class FakeTrackRepository(ITrackRepository):
                     artist=artist,
                     track_count=len(trks),
                     embedded_count=emb_cnt,
-                    genres=genres,
+                    genres=art_genres,
                     sources=sources,
                     sample_track_id=trks[0].id if trks else None,
                     sample_track_title=trks[0].title if trks else None,
@@ -209,6 +216,8 @@ class FakeTrackRepository(ITrackRepository):
                     year_max=max(years) if years else None,
                     taste_match_percent=taste_val,
                     is_liked=is_liked,
+                    unknown_year_count=unk_years,
+                    unknown_genre_count=unk_genres,
                 )
             )
         return tuple(summaries[offset : offset + limit]), len(summaries)
@@ -915,10 +924,10 @@ def test_bulk_cleanup_criteria_validation() -> None:
         BulkCleanupCriteria(genre="   ", max_taste_percent=None)
 
     # Out of range taste rejected
-    with pytest.raises(ValueError, match="between 0.0 and 100.0"):
+    with pytest.raises(ValueError, match=r"between 0\.0 and 100\.0"):
         BulkCleanupCriteria(max_taste_percent=105.0)
 
-    with pytest.raises(ValueError, match="between 0.0 and 100.0"):
+    with pytest.raises(ValueError, match=r"between 0\.0 and 100\.0"):
         BulkCleanupCriteria(max_taste_percent=-5.0)
 
     # Invalid taste mode rejected
@@ -1410,3 +1419,309 @@ async def test_execute_cleanup_calls_blacklist_invalidate_cache() -> None:
         Path(__file__).resolve().parents[2] / "src/domain/use_cases/manage_catalog.py"
     ).read_text(encoding="utf-8")
     assert 'hasattr(self._blacklist_repository, "invalidate_cache")' not in manage_src
+
+
+@pytest.mark.asyncio
+async def test_taste_filtered_preview_preserves_unknown_year_and_unknown_genre_counts() -> None:
+    emb = EmbeddingVector(tuple([0.1] * 8))
+    tracks = [
+        # Mixed artist: 1 known 2019 Pop track + 1 unknown-year/unknown-genre track -> must NOT match strict genre_mode="only" or include_unknown_year=False!
+        Track(
+            id="t1",
+            title="Pop Hit",
+            artist="Mixed Artist",
+            genre="Pop",
+            release_year=2019,
+            embedding=emb,
+        ),
+        Track(
+            id="t2",
+            title="Untagged",
+            artist="Mixed Artist",
+            genre=None,
+            release_year=None,
+            embedding=emb,
+        ),
+        Track(
+            id="t3",
+            title="Pure Pop",
+            artist="Pure Pop Artist",
+            genre="Pop",
+            release_year=2019,
+            embedding=emb,
+        ),
+    ]
+    repo = FakeTrackRepository(tracks)
+    repo.artist_taste_map = {"Mixed Artist": 25.0, "Pure Pop Artist": 25.0}  # type: ignore[attr-defined]
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+    )
+
+    p_year = await manage.preview_bulk_cleanup(
+        BulkCleanupCriteria(
+            max_taste_percent=50.0,
+            max_year=2021,
+            include_unknown_year=False,
+        )
+    )
+    assert [a.artist for a in p_year.sample_artists] == ["Pure Pop Artist"]
+
+    p_genre = await manage.preview_bulk_cleanup(
+        BulkCleanupCriteria(
+            max_taste_percent=50.0,
+            genres=("Pop",),
+            genre_mode="only",
+        )
+    )
+    assert [a.artist for a in p_genre.sample_artists] == ["Pure Pop Artist"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_preview_counts_distinct_per_artist_protected_planned_set_tracks() -> None:
+    tracks = [
+        Track(id="pa1", title="P1", artist="Planned A", genre="Pop"),
+        Track(id="pa2", title="P2", artist="Planned A", genre="Pop"),
+        Track(id="pb1", title="P3", artist="Planned B", genre="Pop"),
+        # Unrelated artist NOT matching Pop cleanup criteria, also in a planned set
+        Track(id="pc1", title="T1", artist="Planned Techno", genre="Techno"),
+        Track(id="pc2", title="T2", artist="Planned Techno", genre="Techno"),
+        Track(id="del1", title="D1", artist="Delete Me", genre="Pop"),
+    ]
+    repo = FakeTrackRepository(tracks)
+    repo.planned_set_track_ids = frozenset({"pa1", "pb1", "pc1", "pc2"})  # type: ignore[attr-defined]
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+    )
+
+    preview = await manage.preview_bulk_cleanup(
+        BulkCleanupCriteria(genre="Pop", protect_planned_sets=True)
+    )
+    assert [a.artist for a in preview.sample_artists] == ["Delete Me"]
+    # Only pa1 (from Planned A) and pb1 (from Planned B) were protected in this Pop preview = 2 tracks (NOT 4 * 2 = 8!)
+    assert preview.protected_planned_set_tracks == 2
+
+
+@pytest.mark.asyncio
+async def test_like_and_unlike_artist_invalidate_caches_and_raise_artist_blacklisted_error() -> None:
+    from domain.errors import ArtistBlacklistedError
+
+    class CacheSpyRepo(FakeTrackRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.invalidations = 0
+
+        def invalidate_all_caches(self) -> None:
+            self.invalidations += 1
+
+    repo = CacheSpyRepo()
+    blacklist_repo = FakeBlacklistRepository()
+    await blacklist_repo.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="sonin",
+            display_name="SØNIN",
+            artist_name="SØNIN",
+        )
+    )
+    liked_repo = FakeLikedArtistRepository()
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=blacklist_repo,
+        liked_artist_repository=liked_repo,
+    )
+
+    with pytest.raises(ArtistBlacklistedError):
+        await manage.like_artist("SØNIN")
+    assert repo.invalidations == 0
+
+    liked = await manage.like_artist("Solomun")
+    assert liked.artist_name == "Solomun"
+    assert repo.invalidations == 1
+
+    removed = await manage.unlike_artist("Solomun")
+    assert removed is True
+    assert repo.invalidations == 2
+
+
+@pytest.mark.asyncio
+async def test_manage_catalog_similar_liked_preview_remote_and_discover_related_from_taste() -> None:
+    from domain.entities import SimilarArtistMatch
+    from domain.errors import ArtistBlacklistedError
+    from domain.interfaces.catalog import ICatalogProvider, ISeedDiscovery
+
+    class SimRepo(FakeTrackRepository):
+        async def find_similar_artists_by_seed_keys(
+            self,
+            seed_artist_keys: frozenset[str],
+            *,
+            liked_artist_keys: frozenset[str] = frozenset(),
+            min_year: int | None = None,
+            limit: int = 24,
+        ):
+            assert "solomun" in seed_artist_keys
+            return (
+                5,
+                (
+                    SimilarArtistMatch(
+                        artist="Adriatique",
+                        similarity_percent=92.5,
+                        track_count=10,
+                        embedded_count=10,
+                        genres=("Melodic Techno",),
+                        year_min=min_year or 2020,
+                        year_max=2024,
+                        is_liked="adriatique" in liked_artist_keys,
+                    ),
+                ),
+            )
+
+    class SpyCatalogProvider(ICatalogProvider):
+        provider_id = "itunes"
+
+        def __init__(self) -> None:
+            self.list_calls: list[tuple[str, int]] = []
+
+        async def search_tracks(self, query: str, *, limit: int = 25):
+            raise AssertionError("search_tracks must not be called")
+
+        async def lookup_track(self, provider_track_id: str):
+            raise AssertionError("lookup_track must not be called")
+
+        async def list_artist_tracks(self, artist_name: str, *, limit: int = 50):
+            self.list_calls.append((artist_name, limit))
+            return (
+                Track(
+                    id="itunes:p1",
+                    title="Home",
+                    artist=artist_name,
+                    genre="Indie Dance",
+                    release_year=2023,
+                    preview_url="https://cdn.test/home.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="itunes:p2",
+                    title="Pop Ballad",
+                    artist=artist_name,
+                    genre="Pop",
+                    release_year=2023,
+                    preview_url="https://cdn.test/pop.m4a",
+                    source="itunes",
+                ),
+            )
+
+        async def fetch_preview(self, track: Track):
+            raise AssertionError("fetch_preview must not be called")
+
+    class SpySeedDiscovery(ISeedDiscovery):
+        def __init__(self) -> None:
+            self.related_calls: list[tuple[str, int]] = []
+
+        async def discover(self, **kwargs):
+            raise AssertionError("full discover() crawl must not be called")
+
+        async def list_related_artists(self, artist_name: str, *, limit: int = 10):
+            self.related_calls.append((artist_name, limit))
+            if artist_name == "Solomun":
+                return (
+                    SeedArtist("Adriatique", 0.92, "electronic", source="deezer-graph", external_id="101"),
+                    SeedArtist("Blocked DJ", 0.88, "electronic", source="deezer-graph", external_id="102"),
+                )
+            if artist_name == "Disk Hero":
+                return (
+                    SeedArtist("Adriatique", 0.90, "electronic", source="deezer-graph", external_id="101"),
+                    SeedArtist("Massano", 0.86, "electronic", source="deezer-graph", external_id="103"),
+                )
+            return ()
+
+    local_track = Track(
+        id="loc:1",
+        title="Warehouse",
+        artist="Disk Hero",
+        genre="Techno",
+        source="local",
+        local_path="D:/Music/warehouse.flac",
+    )
+    repo = SimRepo([local_track])
+    seed_repo = FakeSeedRepository()
+    blacklist_repo = FakeBlacklistRepository()
+    await blacklist_repo.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="blocked dj",
+            display_name="Blocked DJ",
+            artist_name="Blocked DJ",
+        )
+    )
+    liked_repo = FakeLikedArtistRepository(["Solomun"])
+    staged_repo = FakeStagedReviewRepository()
+    provider = SpyCatalogProvider()
+    discovery = SpySeedDiscovery()
+
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=seed_repo,
+        blacklist_repository=blacklist_repo,
+        liked_artist_repository=liked_repo,
+        staged_review_repository=staged_repo,
+        catalog_provider=provider,
+        seed_discovery=discovery,
+    )
+
+    # 1. get_similar_liked_artists
+    sim = await manage.get_similar_liked_artists(min_year=2021, limit=10)
+    assert sim.seed_artists == ("Solomun",)
+    assert sim.seed_tracks_used == 5
+    assert [m.artist for m in sim.items] == ["Adriatique"]
+
+    # 2. preview_remote_artist is strictly read-only (zero DB writes)
+    with pytest.raises(ArtistBlacklistedError):
+        await manage.preview_remote_artist("Blocked DJ")
+    assert provider.list_calls == []
+
+    preview = await manage.preview_remote_artist(
+        "Solomun", limit=5, min_year=2020, electronic_only=True, include_related=True
+    )
+    assert preview.artist == "Solomun"
+    assert preview.accepted_count == 1
+    assert preview.rejected_count == 1
+    assert preview.tracks[0].disposition == "accept"
+    assert preview.tracks[0].preview_url == "https://cdn.test/home.m4a"
+    assert preview.tracks[1].disposition == "reject"
+    assert preview.related_artists == ("Adriatique",)
+    assert await repo.count() == 1  # zero tracks written
+    assert await seed_repo.count() == 0  # zero seeds written
+    assert await staged_repo.count() == 0  # zero staged tracks written
+
+    # 3. discover_related_from_taste uses Deezer + local SQLite ONLY (zero iTunes calls!)
+    provider.list_calls.clear()
+    candidates = await manage.discover_related_from_taste(
+        source_mode="both",
+        max_roots=5,
+        related_per_root=5,
+        save_as_pending_seeds=False,
+    )
+    assert provider.list_calls == []  # ZERO catalog_provider/iTunes calls!
+    assert [c.artist for c in candidates] == ["Adriatique", "Massano"]
+    assert set(candidates[0].matched_roots) == {"Solomun", "Disk Hero"}
+    assert await seed_repo.count() == 0
+
+    saved_candidates = await manage.discover_related_from_taste(
+        source_mode="liked",
+        max_roots=5,
+        related_per_root=5,
+        save_as_pending_seeds=True,
+    )
+    assert provider.list_calls == []
+    assert [c.artist for c in saved_candidates] == ["Adriatique"]
+    persisted_seed = await seed_repo.get_by_name("Adriatique")
+    assert persisted_seed is not None
+    assert persisted_seed.source == "liked-related"
+

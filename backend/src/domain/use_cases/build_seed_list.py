@@ -87,13 +87,21 @@ class BuildSeedList:
         if llm_count < 0:
             raise ValueError("llm_count must not be negative")
 
-        effective_seed_artists = seed_artists
+        effective_seed_artists: tuple[str, ...] | None = (
+            tuple(seed_artists) if seed_artists is not None else None
+        )
         if use_local_seeds:
             local_seeds = await self._seed_repository.list_by_source(
                 "local-library", limit=100
             )
             if local_seeds:
-                effective_seed_artists = tuple(seed.name for seed in local_seeds)
+                local_names = tuple(seed.name for seed in local_seeds)
+                if effective_seed_artists:
+                    effective_seed_artists = tuple(
+                        dict.fromkeys([*effective_seed_artists, *local_names])
+                    )
+                else:
+                    effective_seed_artists = local_names
 
         if use_liked_seeds and self._liked_artist_repository is not None:
             liked = await self._liked_artist_repository.list_all()

@@ -20,8 +20,16 @@ LOGGER = logging.getLogger(__name__)
 
 
 def _default_artist_parser(artist_name: str, track_title: str = "") -> tuple[str, ...]:
+    del track_title
     cleaned = artist_name.strip()
     return (cleaned,) if cleaned else ()
+
+
+def _shutdown_executor_sync(executor: Executor) -> None:
+    executor.shutdown(wait=True, cancel_futures=True)
+
+
+_WORKER_DONE = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +69,7 @@ class ImportLocalLibrary:
         artist_parser: Callable[[str, str], Sequence[str]] | None = None,
         cpu_executor: Executor | None = None,
         cpu_workers: int = 4,
+        worker_initializer: Callable[[], Any] | None = None,
     ) -> None:
         if cpu_workers < 1:
             raise ValueError("cpu_workers must be at least 1")
@@ -73,6 +82,7 @@ class ImportLocalLibrary:
         self._artist_parser = artist_parser or _default_artist_parser
         self._cpu_executor = cpu_executor
         self._cpu_workers = cpu_workers
+        self._worker_initializer = worker_initializer
 
     async def execute(
         self,
@@ -92,11 +102,15 @@ class ImportLocalLibrary:
 
         loop = asyncio.get_running_loop()
         own_executor = self._cpu_executor is None
-        executor = self._cpu_executor or ProcessPoolExecutor(
-            max_workers=self._cpu_workers
-        )
+        executor: Executor | None = self._cpu_executor
 
         try:
+            if own_executor:
+                executor_kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
+                if self._worker_initializer is not None:
+                    executor_kwargs["initializer"] = self._worker_initializer
+                executor = ProcessPoolExecutor(**executor_kwargs)
+            assert executor is not None
             if progress is not None:
                 progress(
                     ImportLocalProgress(
@@ -154,69 +168,121 @@ class ImportLocalLibrary:
             all_hydrated_tracks: list[Track] = []
             batch: list[tuple[Track, Any, AudioBuffer]] = []
 
-            for track in tracks_to_process:
+            if total_to_process > 0:
+                worker_count = min(max(1, self._cpu_workers), total_to_process)
+                track_queue: asyncio.Queue[Track | object] = asyncio.Queue()
+                for trk in tracks_to_process:
+                    track_queue.put_nowait(trk)
+                for _ in range(worker_count):
+                    track_queue.put_nowait(_WORKER_DONE)
+
+                decoded_queue: asyncio.Queue[object] = asyncio.Queue(
+                    maxsize=max(batch_size, worker_count)
+                )
+                pool = executor
+
+                async def _decode_and_extract_worker() -> None:
+                    while True:
+                        item = await track_queue.get()
+                        if item is _WORKER_DONE:
+                            await decoded_queue.put(_WORKER_DONE)
+                            return
+                        assert isinstance(item, Track)
+                        try:
+                            if not item.local_path:
+                                raise ValueError(f"Track {item.id} has no local_path")
+                            duration = item.duration_seconds or 180.0
+                            if duration <= 30.0:
+                                start_sec = 0.0
+                                win_dur = duration
+                            else:
+                                start_sec = max(0.0, duration * 0.40)
+                                start_sec = min(start_sec, duration - 30.0)
+                                win_dur = 30.0
+                            time_range = TimeRange(
+                                start_seconds=round(start_sec, 3),
+                                end_seconds=round(start_sec + win_dur, 3),
+                            )
+                            buffer = await self._audio_decoder.decode_segment(
+                                Path(item.local_path),
+                                time_range,
+                                sample_rate=48_000,
+                                channels=1,
+                            )
+                            features = await loop.run_in_executor(
+                                pool,
+                                self._feature_extractor.extract,
+                                buffer,
+                            )
+                            await decoded_queue.put(("ok", item, features, buffer))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            await decoded_queue.put(("err", item, exc))
+
+                workers = [
+                    asyncio.create_task(
+                        _decode_and_extract_worker(),
+                        name=f"import-local-worker-{idx}",
+                    )
+                    for idx in range(worker_count)
+                ]
+                done_workers = 0
                 try:
-                    if not track.local_path:
-                        raise ValueError(f"Track {track.id} has no local_path")
-
-                    duration = track.duration_seconds or 180.0
-                    if duration <= 30.0:
-                        start_sec = 0.0
-                        win_dur = duration
-                    else:
-                        start_sec = max(0.0, duration * 0.40)
-                        start_sec = min(start_sec, duration - 30.0)
-                        win_dur = 30.0
-
-                    time_range = TimeRange(
-                        start_seconds=round(start_sec, 3),
-                        end_seconds=round(start_sec + win_dur, 3),
-                    )
-
-                    buffer = await self._audio_decoder.decode_segment(
-                        Path(track.local_path),
-                        time_range,
-                        sample_rate=48_000,
-                        channels=1,
-                    )
-
-                    features = await loop.run_in_executor(
-                        executor,
-                        self._feature_extractor.extract,
-                        buffer,
-                    )
-                    batch.append((track, features, buffer))
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.warning(
-                        "Processing local track %s failed: %s", track.id, exc
-                    )
-                    failed_count += 1
-                    if progress is not None:
-                        progress(
-                            ImportLocalProgress(
-                                stage="extracting",
-                                completed=processed_count,
-                                total=total_to_process,
-                                failed=failed_count,
-                                message=f"Failed: {track.display_name}",
+                    while done_workers < worker_count:
+                        outcome = await decoded_queue.get()
+                        if outcome is _WORKER_DONE:
+                            done_workers += 1
+                            continue
+                        tag = outcome[0]  # type: ignore[index]
+                        if tag == "err":
+                            _, failed_track, exc = outcome  # type: ignore[misc]
+                            LOGGER.warning(
+                                "Processing local track %s failed: %s",
+                                failed_track.id,
+                                exc,
                             )
-                        )
-                    continue
+                            failed_count += 1
+                            if progress is not None:
+                                progress(
+                                    ImportLocalProgress(
+                                        stage="extracting",
+                                        completed=processed_count,
+                                        total=total_to_process,
+                                        failed=failed_count,
+                                        message=f"Failed: {failed_track.display_name}",
+                                    )
+                                )
+                            continue
 
-                if len(batch) >= batch_size:
-                    persisted = await self._flush_batch(batch)
-                    all_hydrated_tracks.extend(persisted)
-                    processed_count += len(persisted)
-                    if progress is not None:
-                        progress(
-                            ImportLocalProgress(
-                                stage="indexing",
-                                completed=processed_count,
-                                total=total_to_process,
-                                failed=failed_count,
-                                message=persisted[-1].display_name if persisted else "",
-                            )
-                        )
+                        _, ok_track, ok_features, ok_buffer = outcome  # type: ignore[misc]
+                        batch.append((ok_track, ok_features, ok_buffer))
+                        del outcome, ok_track, ok_features, ok_buffer
+                        if len(batch) >= batch_size:
+                            persisted = await self._flush_batch(batch)
+                            all_hydrated_tracks.extend(persisted)
+                            processed_count += len(persisted)
+                            if progress is not None:
+                                progress(
+                                    ImportLocalProgress(
+                                        stage="indexing",
+                                        completed=processed_count,
+                                        total=total_to_process,
+                                        failed=failed_count,
+                                        message=(
+                                            persisted[-1].display_name
+                                            if persisted
+                                            else ""
+                                        ),
+                                    )
+                                )
+                    await asyncio.gather(*workers)
+                except BaseException:
+                    for w in workers:
+                        if not w.done():
+                            w.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+                    raise
 
             if batch:
                 persisted = await self._flush_batch(batch)
@@ -281,8 +347,8 @@ class ImportLocalLibrary:
                 artists_seeded=artists_seeded_count,
             )
         finally:
-            if own_executor:
-                executor.shutdown(wait=False, cancel_futures=True)
+            if own_executor and executor is not None:
+                await asyncio.to_thread(_shutdown_executor_sync, executor)
 
     async def _flush_batch(
         self,
@@ -297,12 +363,12 @@ class ImportLocalLibrary:
                 f"embedder returned {len(vectors)} vectors for {len(batch)} items"
             )
         hydrated: list[Track] = []
-        for (track, features, _), vector in zip(batch, vectors):
+        for (track, features, _), vector in zip(batch, vectors, strict=True):
             hydrated.append(
                 replace(
                     track,
-                    bpm=features.bpm,
-                    key=features.key,
+                    bpm=features.bpm or track.bpm,
+                    key=features.key or track.key,
                     embedding=vector,
                 )
             )

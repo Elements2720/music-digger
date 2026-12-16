@@ -7,10 +7,13 @@ from dataclasses import dataclass
 from .._validation import (
     freeze_tuple,
     optional_str,
+    require_bool,
     require_float,
     require_int,
     require_str,
 )
+from ..genres import FetchDisposition
+from .track import SEED_STATUSES, SeedStatus, Track
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +141,11 @@ class ArtistSummary:
                 "taste_match_percent",
                 require_float(self.taste_match_percent, "taste_match_percent"),
             )
+        object.__setattr__(
+            self,
+            "artwork_url",
+            optional_str(self.artwork_url, "artwork_url"),
+        )
         if not isinstance(self.is_liked, bool):
             raise TypeError("is_liked must be a bool")
         object.__setattr__(self, "is_liked", self.is_liked)
@@ -150,6 +158,14 @@ class ArtistSummary:
         if scored_cnt < 0:
             raise ValueError("scored_track_count must be non-negative")
         object.__setattr__(self, "scored_track_count", scored_cnt)
+        unk_year = require_int(self.unknown_year_count, "unknown_year_count")
+        if unk_year < 0:
+            raise ValueError("unknown_year_count must be non-negative")
+        object.__setattr__(self, "unknown_year_count", unk_year)
+        unk_genre = require_int(self.unknown_genre_count, "unknown_genre_count")
+        if unk_genre < 0:
+            raise ValueError("unknown_genre_count must be non-negative")
+        object.__setattr__(self, "unknown_genre_count", unk_genre)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,15 +209,30 @@ class SimilarArtistMatch:
         if not isinstance(self.is_liked, bool):
             raise TypeError("is_liked must be a bool")
         object.__setattr__(self, "is_liked", self.is_liked)
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarArtistsResult:
+    """Artists ranked by CLAP similarity to seed/liked artists."""
+
+    seed_artists: tuple[str, ...]
+    seed_tracks_used: int
+    items: tuple[SimilarArtistMatch, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw_seeds = freeze_tuple(self.seed_artists, "seed_artists", str)
         object.__setattr__(
             self,
-            "sample_preview_url",
-            optional_str(self.sample_preview_url, "sample_preview_url"),
+            "seed_artists",
+            tuple(require_str(s, "seed_artist") for s in raw_seeds),
         )
-        scored_cnt = require_int(self.scored_track_count, "scored_track_count")
-        if scored_cnt < 0:
-            raise ValueError("scored_track_count must be non-negative")
-        object.__setattr__(self, "scored_track_count", scored_cnt)
+        used = require_int(self.seed_tracks_used, "seed_tracks_used")
+        if used < 0:
+            raise ValueError("seed_tracks_used must be non-negative")
+        object.__setattr__(self, "seed_tracks_used", used)
+        object.__setattr__(
+            self, "items", freeze_tuple(self.items, "items", SimilarArtistMatch)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,3 +320,255 @@ class SeedBreakdown:
             "by_source",
             freeze_tuple(self.by_source, "by_source", SeedSourceStat),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class MalformedSeedsPurgeResult:
+    """Report from scanning or purging malformed bracketed seed names."""
+
+    scanned: int
+    removed_seeds: int
+    sample_names: tuple[str, ...] = ()
+    purged: int | None = None
+
+    def __post_init__(self) -> None:
+        scanned = require_int(self.scanned, "scanned")
+        if scanned < 0:
+            raise ValueError("scanned must be non-negative")
+        object.__setattr__(self, "scanned", scanned)
+        removed = require_int(self.removed_seeds, "removed_seeds")
+        if removed < 0:
+            raise ValueError("removed_seeds must be non-negative")
+        object.__setattr__(self, "removed_seeds", removed)
+        raw_samples = freeze_tuple(self.sample_names, "sample_names", str)
+        object.__setattr__(
+            self,
+            "sample_names",
+            tuple(require_str(name, "sample_name") for name in raw_samples),
+        )
+        if self.purged is None:
+            object.__setattr__(self, "purged", removed)
+        else:
+            purged_val = require_int(self.purged, "purged")
+            if purged_val < 0:
+                raise ValueError("purged must be non-negative")
+            object.__setattr__(self, "purged", purged_val)
+
+
+@dataclass(frozen=True, slots=True)
+class ArtistPreviewTrack:
+    """One remote catalog track evaluated during a read-only live artist preview."""
+
+    id: str
+    title: str
+    artist: str
+    disposition: FetchDisposition
+    reason: str
+    genre: str | None = None
+    release_year: int | None = None
+    duration_seconds: float | None = None
+    preview_url: str | None = None
+    artwork_url: str | None = None
+    album: str | None = None
+    store_url: str | None = None
+    source: str = "itunes"
+    in_catalog: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", require_str(self.id, "id"))
+        object.__setattr__(self, "title", require_str(self.title, "title"))
+        object.__setattr__(self, "artist", require_str(self.artist, "artist"))
+        if self.disposition not in ("accept", "review", "reject"):
+            raise ValueError(
+                f"disposition must be 'accept', 'review', or 'reject', got {self.disposition!r}"
+            )
+        object.__setattr__(self, "reason", require_str(self.reason, "reason"))
+        object.__setattr__(self, "genre", optional_str(self.genre, "genre"))
+        if self.release_year is not None:
+            object.__setattr__(
+                self, "release_year", require_int(self.release_year, "release_year")
+            )
+        if self.duration_seconds is not None:
+            dur = require_float(self.duration_seconds, "duration_seconds")
+            if dur <= 0:
+                raise ValueError("duration_seconds must be positive")
+            object.__setattr__(self, "duration_seconds", dur)
+        object.__setattr__(
+            self, "preview_url", optional_str(self.preview_url, "preview_url")
+        )
+        object.__setattr__(
+            self, "artwork_url", optional_str(self.artwork_url, "artwork_url")
+        )
+        object.__setattr__(self, "album", optional_str(self.album, "album"))
+        object.__setattr__(self, "store_url", optional_str(self.store_url, "store_url"))
+        object.__setattr__(self, "source", require_str(self.source, "source"))
+        object.__setattr__(
+            self, "in_catalog", require_bool(self.in_catalog, "in_catalog")
+        )
+
+    @property
+    def track(self) -> Track:
+        """Reconstruct a lightweight :class:`Track` for playback/serialization."""
+        return Track(
+            id=self.id,
+            title=self.title,
+            artist=self.artist,
+            duration_seconds=self.duration_seconds,
+            genre=self.genre,
+            release_year=self.release_year,
+            preview_url=self.preview_url,
+            artwork_url=self.artwork_url,
+            album=self.album,
+            store_url=self.store_url,
+            source=self.source,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ArtistLivePreviewResult:
+    """Read-only remote preview of an artist's tracks, dispositions, and related graph."""
+
+    artist: str
+    tracks: tuple[ArtistPreviewTrack, ...] = ()
+    accepted_count: int = 0
+    review_count: int = 0
+    rejected_count: int = 0
+    related_artists: tuple[str, ...] = ()
+    existing_track_count: int = 0
+    is_liked: bool = False
+    seed_status: SeedStatus | None = None
+    artwork_url: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "artist", require_str(self.artist, "artist"))
+        object.__setattr__(
+            self,
+            "tracks",
+            freeze_tuple(self.tracks, "tracks", ArtistPreviewTrack),
+        )
+        for field_name in (
+            "accepted_count",
+            "review_count",
+            "rejected_count",
+            "existing_track_count",
+        ):
+            val = require_int(getattr(self, field_name), field_name)
+            if val < 0:
+                raise ValueError(f"{field_name} must be non-negative")
+            object.__setattr__(self, field_name, val)
+        raw_related = freeze_tuple(self.related_artists, "related_artists", str)
+        object.__setattr__(
+            self,
+            "related_artists",
+            tuple(require_str(r, "related_artist") for r in raw_related),
+        )
+        object.__setattr__(self, "is_liked", require_bool(self.is_liked, "is_liked"))
+        if self.seed_status is not None and (
+            not isinstance(self.seed_status, str)
+            or self.seed_status not in SEED_STATUSES
+        ):
+            raise ValueError(
+                f"seed_status must be one of {sorted(SEED_STATUSES)} or None"
+            )
+        object.__setattr__(
+            self, "artwork_url", optional_str(self.artwork_url, "artwork_url")
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RelatedArtistCandidate:
+    """Related artist discovered outward from local-disk and/or liked root artists."""
+
+    artist: str
+    priority_score: float
+    matched_roots: tuple[str, ...] = ()
+    source: str = "liked-related"
+    external_id: str | None = None
+    in_catalog_tracks: int = 0
+    seed_status: SeedStatus | None = None
+    is_liked: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "artist", require_str(self.artist, "artist"))
+        score = require_float(self.priority_score, "priority_score")
+        if not 0.0 <= score <= 1.0:
+            raise ValueError("priority_score must be between 0.0 and 1.0")
+        object.__setattr__(self, "priority_score", score)
+        raw_roots = freeze_tuple(self.matched_roots, "matched_roots", str)
+        object.__setattr__(
+            self,
+            "matched_roots",
+            tuple(require_str(r, "matched_root") for r in raw_roots),
+        )
+        object.__setattr__(self, "source", require_str(self.source, "source"))
+        object.__setattr__(
+            self, "external_id", optional_str(self.external_id, "external_id")
+        )
+        in_cat = require_int(self.in_catalog_tracks, "in_catalog_tracks")
+        if in_cat < 0:
+            raise ValueError("in_catalog_tracks must be non-negative")
+        object.__setattr__(self, "in_catalog_tracks", in_cat)
+        if self.seed_status is not None and (
+            not isinstance(self.seed_status, str)
+            or self.seed_status not in SEED_STATUSES
+        ):
+            raise ValueError(
+                f"seed_status must be one of {sorted(SEED_STATUSES)} or None"
+            )
+        object.__setattr__(self, "is_liked", require_bool(self.is_liked, "is_liked"))
+
+    @property
+    def name(self) -> str:
+        """Alias for ``artist``."""
+        return self.artist
+
+    @property
+    def shared_root_count(self) -> int:
+        """Number of local/liked roots that pointed to this candidate."""
+        return len(self.matched_roots)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexQueueArtistItem:
+    """Per-artist breakdown entry in a dry-run indexing queue preview."""
+
+    artist: str
+    track_count: int
+    is_liked: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "artist", require_str(self.artist, "artist"))
+        cnt = require_int(self.track_count, "track_count")
+        if cnt < 0:
+            raise ValueError("track_count must be non-negative")
+        object.__setattr__(self, "track_count", cnt)
+        object.__setattr__(self, "is_liked", require_bool(self.is_liked, "is_liked"))
+
+
+@dataclass(frozen=True, slots=True)
+class IndexQueuePreviewResult:
+    """Dry-run summary of tracks and artists matched for an indexing run."""
+
+    total_tracks: int
+    total_artists: int
+    artists: tuple[IndexQueueArtistItem, ...] = ()
+
+    def __post_init__(self) -> None:
+        tracks_cnt = require_int(self.total_tracks, "total_tracks")
+        if tracks_cnt < 0:
+            raise ValueError("total_tracks must be non-negative")
+        object.__setattr__(self, "total_tracks", tracks_cnt)
+        artists_cnt = require_int(self.total_artists, "total_artists")
+        if artists_cnt < 0:
+            raise ValueError("total_artists must be non-negative")
+        object.__setattr__(self, "total_artists", artists_cnt)
+        object.__setattr__(
+            self,
+            "artists",
+            freeze_tuple(self.artists, "artists", IndexQueueArtistItem),
+        )
+
+    @property
+    def items(self) -> tuple[IndexQueueArtistItem, ...]:
+        """Alias for ``artists``."""
+        return self.artists

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from .._validation import normalize_artist_key, normalize_track_key
 from ..entities.track import SeedArtist, Track
+from ..errors import ArtistBlacklistedError
 from ..genres import classify_fetched_track
 from ..interfaces.catalog import ICatalogProvider, ISeedDiscovery
 from ..interfaces.repositories import (
@@ -105,7 +106,7 @@ class FetchArtistTracks:
         if self._blacklist_repository is not None:
             blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
             if normalize_artist_key(artist_clean) in blocked_artists:
-                raise ValueError(f"Artist '{artist_clean}' is blacklisted")
+                raise ArtistBlacklistedError(f"Artist '{artist_clean}' is blacklisted")
 
         # 2. Fetch tracks from provider
         notify("fetching", 0, tracks_limit, f"Querying iTunes for '{artist_clean}'...")
@@ -179,24 +180,29 @@ class FetchArtistTracks:
         # 5. Auto-index if requested
         tracks_indexed = 0
         if auto_index and self._index_catalog is not None and filtered_tracks:
-            notify(
-                "indexing",
-                0,
-                len(filtered_tracks),
-                f"Auto-indexing audio for {len(filtered_tracks)} tracks...",
+            track_ids = (
+                list(await self._track_repository.resolve_canonical_ids(filtered_tracks))
+                if hasattr(self._track_repository, "resolve_canonical_ids")
+                else list(dict.fromkeys(t.id for t in filtered_tracks if t.id))
             )
-            track_ids = [t.id for t in filtered_tracks]
-            idx_res = await self._index_catalog.execute(
-                track_ids=track_ids,
-                limit=len(track_ids),
-                progress=lambda p: notify(
+            if track_ids:
+                notify(
                     "indexing",
-                    p.processed,
+                    0,
                     len(track_ids),
-                    f"Indexing: {p.processed}/{len(track_ids)} (failed {p.failed})",
-                ),
-            )
-            tracks_indexed = idx_res.processed
+                    f"Auto-indexing audio for {len(track_ids)} tracks...",
+                )
+                idx_res = await self._index_catalog.execute(
+                    track_ids=track_ids,
+                    limit=len(track_ids),
+                    progress=lambda p: notify(
+                        "indexing",
+                        p.processed,
+                        len(track_ids),
+                        f"Indexing: {p.processed}/{len(track_ids)} (failed {p.failed})",
+                    ),
+                )
+                tracks_indexed = idx_res.processed
 
         # 6. Discover related if requested (only when at least one track was accepted)
         related_seeds_count = 0
@@ -232,7 +238,7 @@ class FetchArtistTracks:
                     )
                 else:
                     related_seeds_count = len(related)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 LOGGER.warning(
                     "Related artist discovery failed for '%s': %s", artist_clean, e
                 )

@@ -6,10 +6,13 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from .._validation import normalize_artist_key, normalize_track_key
 from ..entities.track import SeedArtist, Track
-from ..genres import classify_fetched_track
+from ..errors import ProviderRateLimitError
+from ..genres import classify_fetched_track, is_corrupted_artist_name
 from ..interfaces.catalog import ICatalogProvider
 from ..interfaces.repositories import (
+    IBlacklistRepository,
     ISeedRepository,
     IStagedReviewRepository,
     ITrackRepository,
@@ -51,6 +54,7 @@ class CrawlITunesResult:
     tracks_saved: int
     artists_discovered: int
     tracks_staged: int = 0
+    rate_limited: bool = False
 
 
 class CrawlITunesSeeds:
@@ -63,11 +67,13 @@ class CrawlITunesSeeds:
         track_repository: ITrackRepository,
         seed_repository: ISeedRepository,
         staged_review_repository: IStagedReviewRepository | None = None,
+        blacklist_repository: IBlacklistRepository | None = None,
     ) -> None:
         self._catalog_provider = catalog_provider
         self._track_repository = track_repository
         self._seed_repository = seed_repository
         self._staged_review_repository = staged_review_repository
+        self._blacklist_repository = blacklist_repository
 
     async def execute(
         self,
@@ -106,11 +112,18 @@ class CrawlITunesSeeds:
                 cleaned.append(stripped)
             terms_tuple = tuple(cleaned)
 
+        blocked_artists: frozenset[str] = frozenset()
+        blocked_tracks: frozenset[str] = frozenset()
+        if self._blacklist_repository is not None:
+            blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
+            blocked_tracks = await self._blacklist_repository.get_blocked_track_keys()
+
         terms_processed = 0
         terms_failed = 0
         tracks_found = 0
         tracks_saved = 0
         tracks_staged = 0
+        rate_limited = False
         seen_artists_overall: set[str] = set()
 
         total = len(terms_tuple)
@@ -128,6 +141,14 @@ class CrawlITunesSeeds:
                 accepted_tracks: list[Track] = []
                 review_items: list[tuple[Track, str, str | None]] = []
                 for t in tracks:
+                    if (
+                        blocked_artists
+                        and normalize_artist_key(t.artist) in blocked_artists
+                    ) or (
+                        blocked_tracks
+                        and normalize_track_key(t.artist, t.title) in blocked_tracks
+                    ):
+                        continue
                     disposition, reason = classify_fetched_track(
                         t.artist,
                         t.title,
@@ -159,8 +180,10 @@ class CrawlITunesSeeds:
                 artists_to_record: list[SeedArtist] = []
                 for track in accepted_tracks:
                     name = track.artist.strip()
-                    key = name.casefold()
-                    if not key or key in seen_in_term:
+                    if not name or is_corrupted_artist_name(name):
+                        continue
+                    key = normalize_artist_key(name)
+                    if not key or key in seen_in_term or key in blocked_artists:
                         continue
                     seen_in_term.add(key)
                     artists_to_record.append(
@@ -177,12 +200,20 @@ class CrawlITunesSeeds:
                     seen_artists_overall.update(seen_in_term)
 
                 terms_processed += 1
+            except ProviderRateLimitError:
+                LOGGER.warning(
+                    "iTunes rate limit reached while crawling term %r; stopping crawl early",
+                    term,
+                )
+                rate_limited = True
+                if progress is not None:
+                    progress(term, index, total, term_tracks_found)
+                break
             except Exception:
                 LOGGER.warning("iTunes crawl failed for term %r", term, exc_info=True)
                 terms_failed += 1
-            finally:
-                if progress is not None:
-                    progress(term, index, total, term_tracks_found)
+            if progress is not None:
+                progress(term, index, total, term_tracks_found)
 
         return CrawlITunesResult(
             terms_processed=terms_processed,
@@ -191,4 +222,5 @@ class CrawlITunesSeeds:
             tracks_saved=tracks_saved,
             artists_discovered=len(seen_artists_overall),
             tracks_staged=tracks_staged,
+            rate_limited=rate_limited,
         )

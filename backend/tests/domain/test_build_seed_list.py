@@ -148,3 +148,36 @@ async def test_build_seed_list_uses_local_library_seeds() -> None:
     )
 
     assert discovery.received_seed_artists == ("Local 1", "Local 2")
+
+
+async def test_build_seed_list_merges_explicit_seed_artists_with_local_seeds() -> None:
+    repo = FakeSeedRepository()
+    await repo.upsert_many(
+        [
+            SeedArtist(
+                name="Local 1",
+                priority_score=1.0,
+                category="electronic",
+                source="local-library",
+            ),
+            SeedArtist(
+                name="Solomun",
+                priority_score=1.0,
+                category="electronic",
+                source="local-library",
+            ),
+        ]
+    )
+    discovery = FakeDiscovery([])
+    use_case = BuildSeedList(discovery=discovery, seed_repository=repo)
+
+    await use_case.execute(
+        electronic_limit=100,
+        general_limit=20,
+        use_deezer=True,
+        use_local_seeds=True,
+        seed_artists=("Solomun", "Explicit 2"),
+    )
+
+    assert discovery.received_seed_artists == ("Solomun", "Explicit 2", "Local 1")
+

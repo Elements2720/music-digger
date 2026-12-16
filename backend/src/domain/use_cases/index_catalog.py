@@ -12,7 +12,12 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Sequence
-from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import (
+    BrokenExecutor,
+    Executor,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+)
 from dataclasses import dataclass, replace
 from typing import Any, Literal, NoReturn
 
@@ -26,7 +31,7 @@ from ..errors import (
 )
 from ..genres import track_passes_backlog_gate
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
-from ..interfaces.repositories import ITrackRepository
+from ..interfaces.repositories import ILikedArtistRepository, ITrackRepository
 
 LOGGER = logging.getLogger(__name__)
 
@@ -129,6 +134,12 @@ class _CandidateSource:
         stop_check: Callable[[], bool],
     ) -> None:
         """Feed eligible tracks sequentially until ``limit`` or catalog exhaustion."""
+        has_backlog_gate = (
+            self._min_year is not None
+            or bool(self._allowed_genres)
+            or self._electronic_only
+            or not self._allow_missing_genre
+        )
         if self._track_ids is not None:
             unique_ids = list(dict.fromkeys(tid for tid in self._track_ids if tid))
             if not unique_ids:
@@ -152,6 +163,15 @@ class _CandidateSource:
                         return
                     if track.preview_url is None:
                         continue
+                    if has_backlog_gate and not track_passes_backlog_gate(
+                        track.genre,
+                        track.release_year,
+                        min_year=self._min_year,
+                        allowed_genres=self._allowed_genres,
+                        electronic_only=self._electronic_only,
+                        allow_missing_genre=self._allow_missing_genre,
+                    ):
+                        continue
                     await emit(track)
                     emitted += 1
                     if self._limit > 0 and emitted >= self._limit:
@@ -164,9 +184,13 @@ class _CandidateSource:
             if self._limit > 0 and scheduled >= self._limit:
                 return
             next_limit = (
-                min(self._page_size, self._limit - scheduled)
-                if self._limit > 0
-                else self._page_size
+                self._page_size
+                if has_backlog_gate
+                else (
+                    min(self._page_size, self._limit - scheduled)
+                    if self._limit > 0
+                    else self._page_size
+                )
             )
             page, cursor = await self._repository.list_index_candidates_page(
                 limit=next_limit,
@@ -177,12 +201,7 @@ class _CandidateSource:
             for track in page:
                 if stop_check():
                     return
-                if (
-                    self._min_year is not None
-                    or self._allowed_genres
-                    or self._electronic_only
-                    or not self._allow_missing_genre
-                ) and not track_passes_backlog_gate(
+                if has_backlog_gate and not track_passes_backlog_gate(
                     track.genre,
                     track.release_year,
                     min_year=self._min_year,
@@ -242,6 +261,7 @@ class IndexCatalog:
         audio_decoder: IAudioDecoder,
         feature_extractor: IFeatureExtractor,
         audio_embedder: IAudioEmbedder,
+        liked_artist_repository: ILikedArtistRepository | None = None,
         cpu_executor: Executor | None = None,
         cpu_workers: int = _DEFAULT_CPU_WORKERS,
         decode_workers: int = _DEFAULT_DECODE_WORKERS,
@@ -266,6 +286,7 @@ class IndexCatalog:
         self._audio_decoder = audio_decoder
         self._feature_extractor = feature_extractor
         self._audio_embedder = audio_embedder
+        self._liked_artist_repository = liked_artist_repository
         self._cpu_executor = cpu_executor
         self._cpu_workers = cpu_workers
         self._decode_workers = decode_workers
@@ -284,7 +305,7 @@ class IndexCatalog:
         Checks ``PreviewTransientError`` before ``PreviewDownloadError`` because
         the transient error inherits from ``PreviewDownloadError``.
         """
-        if isinstance(exc, (FFmpegNotFoundError, PreviewTransientError)):
+        if isinstance(exc, (FFmpegNotFoundError, PreviewTransientError, BrokenExecutor)):
             return "infrastructure"
         if isinstance(exc, (PreviewDownloadError, AudioDecodeError)):
             return "track"
@@ -300,6 +321,9 @@ class IndexCatalog:
         max_failures: int = 3,
         reindex: bool = False,
         track_ids: Sequence[str] | None = None,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
         min_year: int | None = None,
         allowed_genres: Sequence[str] | None = None,
         electronic_only: bool = False,
@@ -326,6 +350,36 @@ class IndexCatalog:
         if hasattr(self._audio_embedder, "reset_run_stats"):
             self._audio_embedder.reset_run_stats()  # type: ignore[attr-defined]
 
+        clean_artists = tuple(a.strip() for a in artists if a and a.strip())
+        effective_track_ids: Sequence[str] | None = track_ids
+        if effective_track_ids is None and (
+            len(artists) > 0 or liked_only or prioritize_liked
+        ):
+            if len(artists) > 0 and not clean_artists:
+                effective_track_ids = ()
+            else:
+                liked_keys = (
+                    await self._liked_artist_repository.get_liked_keys()
+                    if (liked_only or prioritize_liked)
+                    and self._liked_artist_repository is not None
+                    else frozenset()
+                )
+                effective_track_ids = (
+                    await self._track_repository.resolve_index_candidate_ids(
+                        limit=limit,
+                        max_failures=max_failures,
+                        reindex=reindex,
+                        artists=clean_artists,
+                        liked_only=liked_only,
+                        prioritize_liked=prioritize_liked,
+                        liked_artist_keys=liked_keys,
+                        min_year=min_year,
+                        allowed_genres=allowed_genres,
+                        electronic_only=electronic_only,
+                        allow_missing_genre=allow_missing_genre,
+                    )
+                )
+
         counters = _RunCounters()
         stop_event = threading.Event()
         abort_reason: str | None = None
@@ -333,8 +387,8 @@ class IndexCatalog:
         unclassified_tracks_by_sig: dict[tuple[type[BaseException], str], set[str]] = {}
         effective_track_batch_size = int(batch_size)
         num_decode_workers = (
-            min(self._decode_workers, max(1, len(track_ids)))
-            if track_ids is not None
+            min(self._decode_workers, max(1, len(effective_track_ids)))
+            if effective_track_ids is not None
             else self._decode_workers
         )
         fetch_queue: asyncio.Queue[object] = asyncio.Queue(
@@ -418,9 +472,7 @@ class IndexCatalog:
 
         owns_executor = self._cpu_executor is None
         executor: Executor | None = self._cpu_executor
-        embed_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="index-embed"
-        )
+        embed_executor: ThreadPoolExecutor | None = None
         active_persist_task: asyncio.Task[int] | None = None
 
         source = _CandidateSource(
@@ -429,7 +481,7 @@ class IndexCatalog:
             limit=limit,
             max_failures=max_failures,
             reindex=reindex,
-            track_ids=track_ids,
+            track_ids=effective_track_ids,
             min_year=min_year,
             allowed_genres=allowed_genres or (),
             electronic_only=electronic_only,
@@ -532,7 +584,14 @@ class IndexCatalog:
                         del track, buffer
                         raise
                     except Exception as exc:
-                        if isinstance(exc, (FFmpegNotFoundError, PreviewTransientError)):
+                        if isinstance(
+                            exc,
+                            (
+                                FFmpegNotFoundError,
+                                PreviewTransientError,
+                                BrokenExecutor,
+                            ),
+                        ):
                             del track, buffer
                             abort_run(
                                 f"CPU feature extraction infrastructure failure: {exc}",
@@ -644,6 +703,7 @@ class IndexCatalog:
                 payload_box = [tuple(item[1] for item in batch)]
                 batch.clear()
 
+                assert embed_executor is not None
                 t_emb0 = clock()
                 embed_future = embed_executor.submit(
                     _embed_and_release, self._audio_embedder, payload_box
@@ -703,13 +763,6 @@ class IndexCatalog:
                 if saw_sentinel:
                     break
 
-        if owns_executor:
-            executor_kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
-            if self._worker_initializer is not None:
-                executor_kwargs["initializer"] = self._worker_initializer
-            executor = ProcessPoolExecutor(**executor_kwargs)
-
-        assert executor is not None
         feeder_task: asyncio.Task[None] | None = None
         decode_task: asyncio.Task[None] | None = None
         cpu_task: asyncio.Task[None] | None = None
@@ -717,6 +770,15 @@ class IndexCatalog:
         cancelled = False
 
         try:
+            if owns_executor:
+                executor_kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
+                if self._worker_initializer is not None:
+                    executor_kwargs["initializer"] = self._worker_initializer
+                executor = ProcessPoolExecutor(**executor_kwargs)
+            assert executor is not None
+            embed_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="index-embed"
+            )
             feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
             decode_task = asyncio.create_task(run_decode_stage(), name="index-decode-stage")
             cpu_task = asyncio.create_task(run_cpu_stage(executor), name="index-cpu-stage")
@@ -746,7 +808,8 @@ class IndexCatalog:
             async def _settle_and_drain() -> None:
                 if stage_tasks:
                     await asyncio.gather(*stage_tasks, return_exceptions=True)
-                await asyncio.to_thread(_shutdown_executor_sync, embed_executor)
+                if embed_executor is not None:
+                    await asyncio.to_thread(_shutdown_executor_sync, embed_executor)
                 if active_persist_task is not None and not active_persist_task.done():
                     await asyncio.gather(active_persist_task, return_exceptions=True)
                 _drain_queue_nowait(fetch_queue)
@@ -755,15 +818,19 @@ class IndexCatalog:
                 if owns_executor and executor is not None:
                     await asyncio.to_thread(_shutdown_executor_sync, executor)
 
+            cancelled_in_finally = False
             cleanup_task = asyncio.ensure_future(_settle_and_drain())
             while not cleanup_task.done():
                 try:
                     await asyncio.shield(cleanup_task)
                 except asyncio.CancelledError:
                     cancelled = True
+                    cancelled_in_finally = True
             cleanup_exc = cleanup_task.exception()
             if cleanup_exc is not None:
                 raise cleanup_exc
+            if cancelled_in_finally:
+                raise asyncio.CancelledError
 
         if abort_reason is not None and not cancelled:
             raise IndexRunAbortedError(abort_reason) from abort_cause

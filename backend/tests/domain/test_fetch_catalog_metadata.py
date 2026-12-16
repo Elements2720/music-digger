@@ -206,3 +206,127 @@ async def test_fetch_catalog_metadata_marks_single_seed_failed_on_non_rate_limit
     assert res.artists_processed == 1
     assert provider.calls == ["Alpha", "Beta"]
     assert seed_repo.status_updates == [("Alpha", "failed"), ("Beta", "fetched")]
+
+
+@pytest.mark.asyncio
+async def test_fetch_catalog_metadata_accurate_skipped_staging_blacklist_seed_names_and_auto_index() -> None:
+    from domain.entities.track import BlacklistEntry
+    from domain.interfaces.repositories import (
+        IBlacklistRepository,
+        IStagedReviewRepository,
+    )
+    from domain.use_cases import IndexResult
+
+    class CanonicalRemapTrackRepo(_StubTrackRepo):
+        async def resolve_canonical_ids(self, tracks: Sequence[Track]) -> tuple[str, ...]:
+            return tuple(f"canonical:{t.id}" for t in tracks)
+
+    class StubBlacklist(IBlacklistRepository):
+        async def add(self, entry: BlacklistEntry) -> BlacklistEntry:
+            return entry
+
+        async def remove(self, entry_id: int) -> bool:
+            return False
+
+        async def list_all(self, **kwargs):
+            return ()
+
+        async def count(self, **kwargs) -> int:
+            return 2
+
+        async def get_blocked_artist_keys(self) -> frozenset[str]:
+            return frozenset({"blocked artist"})
+
+        async def get_blocked_track_keys(self) -> frozenset[str]:
+            return frozenset({"alpha|blocked review track"})
+
+        async def is_artist_blocked(self, normalized_artist: str) -> bool:
+            return normalized_artist == "blocked artist"
+
+        async def is_track_blocked(self, normalized_track_key: str) -> bool:
+            return normalized_track_key == "alpha|blocked review track"
+
+    class StubStaged(IStagedReviewRepository):
+        def __init__(self) -> None:
+            self.staged: list[tuple[Track, str, str | None]] = []
+
+        async def stage_tracks(self, items):
+            self.staged.extend(items)
+            return len(items)
+
+        async def list_staged(self, **kwargs):
+            return ((), 0)
+
+        async def count(self) -> int:
+            return len(self.staged)
+
+        async def approve_tracks(self, *args, **kwargs):
+            return {}
+
+        async def dismiss_tracks(self, *args, **kwargs):
+            return {}
+
+    class SpyIndexer:
+        def __init__(self) -> None:
+            self.track_ids_seen: list[tuple[str, ...]] = []
+
+        async def execute(self, *, track_ids: Sequence[str] | None = None, **kwargs):
+            ids = tuple(track_ids or ())
+            self.track_ids_seen.append(ids)
+            return IndexResult(processed=len(ids), failed=0, embedded_total=len(ids))
+
+    seeds = [
+        SeedArtist(name="Alpha", priority_score=0.9, category="electronic", status="pending", source="itunes-crawl"),
+        SeedArtist(name="Blocked Artist", priority_score=0.8, category="electronic", status="pending", source="deezer"),
+    ]
+    seed_repo = _FakeSeedRepo(seeds)
+    provider = _StubProvider(
+        {
+            "Alpha": [
+                Track(
+                    id="itunes:ok",
+                    title="Warehouse",
+                    artist="Alpha",
+                    genre="Melodic Techno",
+                    release_year=2024,
+                    preview_url="https://example.test/ok.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="itunes:blk-stage",
+                    title="Blocked Review Track",
+                    artist="Alpha",
+                    genre="Dance",
+                    release_year=2024,
+                    preview_url="https://example.test/blk.m4a",
+                    source="itunes",
+                ),
+            ],
+            "Blocked Artist": [],
+        }
+    )
+    staged_repo = StubStaged()
+    indexer = SpyIndexer()
+    uc = FetchCatalogMetadata(
+        seed_repository=seed_repo,
+        catalog_provider=provider,
+        track_repository=CanonicalRemapTrackRepo(),
+        blacklist_repository=StubBlacklist(),
+        staged_review_repository=staged_repo,
+        index_catalog=indexer,  # type: ignore[arg-type]
+    )
+
+    res = await uc.execute(
+        artists_limit=50,
+        seed_names=["Alpha", "Blocked Artist"],
+        auto_index=True,
+    )
+    # 1 processed ("Alpha"), 1 skipped ("Blocked Artist"), NOT 50 - 2 = 48!
+    assert res.artists_processed == 1
+    assert res.artists_skipped == 1
+    assert res.tracks_saved == 1
+    assert res.tracks_staged == 0
+    assert staged_repo.staged == []
+    assert res.tracks_indexed == 1
+    assert indexer.track_ids_seen == [("canonical:itunes:ok",)]
+

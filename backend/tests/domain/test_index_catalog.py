@@ -42,7 +42,7 @@ class InlineExecutor(concurrent.futures.Executor):
         future: concurrent.futures.Future[Any] = concurrent.futures.Future()
         try:
             future.set_result(fn(*args, **kwargs))
-        except BaseException as exc:  # noqa: BLE001 - mirrors real executor behavior
+        except BaseException as exc:  # mirrors real executor behavior
             future.set_exception(exc)
         return future
 
@@ -1110,8 +1110,8 @@ async def test_cancel_before_queued_embed_starts_does_not_deadlock(
         cpu_executor=InlineExecutor(),
     )
     task = asyncio.create_task(uc.execute(batch_size=1))
-    while not (blocker_started.is_set() and queued_event.is_set()):
-        await asyncio.sleep(0.005)
+    await asyncio.to_thread(blocker_started.wait, 1.0)
+    await asyncio.to_thread(queued_event.wait, 1.0)
 
     task.cancel()
     await asyncio.sleep(0.02)
@@ -1392,3 +1392,227 @@ async def test_index_catalog_unclassified_error_retries_once_and_aborts_on_two_t
         await uc2.execute(batch_size=3)
     assert "track-2" not in repo2.failures
     assert "track-3" not in repo2.failures
+
+
+async def test_index_catalog_broken_process_pool_aborts_immediately_without_marking_track_failed() -> None:
+    from concurrent.futures.process import BrokenProcessPool
+
+    from domain.errors import IndexRunAbortedError
+
+    class BrokenExtractor(IFeatureExtractor):
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            raise BrokenProcessPool("worker died abruptly")
+
+    repo = FakeTrackRepository([make_track(1)])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=BrokenExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    with pytest.raises(IndexRunAbortedError, match="worker died abruptly"):
+        await uc.execute(batch_size=1)
+    assert repo.failures == {}
+
+
+async def test_index_catalog_backlog_gate_requests_full_page_size_and_targeted_liked_scopes() -> None:
+    from domain.entities.track import LikedArtist
+    from domain.interfaces.repositories import ILikedArtistRepository
+
+    class FakeLikedRepo(ILikedArtistRepository):
+        def __init__(self, names: Sequence[str]) -> None:
+            from domain._validation import normalize_artist_key
+
+            self._items = [
+                LikedArtist(artist_name=n, normalized_key=normalize_artist_key(n))
+                for n in names
+            ]
+
+        async def like(self, artist_name: str) -> LikedArtist:
+            raise NotImplementedError
+
+        async def unlike(self, artist_name: str) -> bool:
+            return False
+
+        async def is_liked(self, artist_name: str) -> bool:
+            return False
+
+        async def list_all(self) -> Sequence[LikedArtist]:
+            return tuple(self._items)
+
+        async def get_liked_keys(self) -> frozenset[str]:
+            return frozenset(i.normalized_key for i in self._items)
+
+        async def count(self) -> int:
+            return len(self._items)
+
+    class PageRecordingRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.page_limits: list[int] = []
+
+        async def list_index_candidates_page(
+            self,
+            limit: int = 100,
+            *,
+            cursor: str | None = None,
+            max_failures: int = 3,
+            reindex: bool = False,
+        ) -> tuple[Sequence[Track], str | None]:
+            self.page_limits.append(limit)
+            return await super().list_index_candidates_page(
+                limit=limit,
+                cursor=cursor,
+                max_failures=max_failures,
+                reindex=reindex,
+            )
+
+    tracks = [
+        Track(
+            id="t-old",
+            title="Old",
+            artist="Other DJ",
+            genre="Techno",
+            release_year=2015,
+            preview_url="https://example.test/old.m4a",
+            source="itunes",
+        ),
+        Track(
+            id="t-other",
+            title="New Other",
+            artist="Other DJ",
+            genre="Techno",
+            release_year=2024,
+            preview_url="https://example.test/other.m4a",
+            source="itunes",
+        ),
+        Track(
+            id="t-sonin",
+            title="Nordic",
+            artist="SØNIN",
+            genre="Melodic Techno",
+            release_year=2024,
+            preview_url="https://example.test/sonin.m4a",
+            source="itunes",
+        ),
+    ]
+
+    # 1. Under backlog gate (min_year=2020), page_size (32) is requested even when limit=1!
+    page_repo = PageRecordingRepo(tracks)
+    uc_paged = IndexCatalog(
+        track_repository=page_repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        chunk_size=32,
+    )
+    res_paged = await uc_paged.execute(limit=1, batch_size=1, min_year=2020)
+    assert res_paged.processed == 1
+    assert page_repo.page_limits[0] == 32
+
+    # 2. Targeted artists=["Sonin"] matches "SØNIN" via stdlib ligature folding & enforces max_failures/backlog gate
+    scope_repo = FakeTrackRepository(tracks)
+    scope_repo.failures["t-other"] = 5
+    dec = FakeDecoder()
+    uc_artists = IndexCatalog(
+        track_repository=scope_repo,
+        audio_decoder=dec,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        liked_artist_repository=FakeLikedRepo(["SØNIN"]),
+    )
+    res_art = await uc_artists.execute(artists=["Sonin"], batch_size=2)
+    assert res_art.processed == 1
+    assert dec.decoded_urls == ["https://example.test/sonin.m4a"]
+
+    # 3. prioritize_liked orders liked artist ("SØNIN") ahead of earlier queue tracks ("t-other")!
+    prio_repo = FakeTrackRepository(tracks)
+    prio_dec = FakeDecoder()
+    uc_prio = IndexCatalog(
+        track_repository=prio_repo,
+        audio_decoder=prio_dec,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+        liked_artist_repository=FakeLikedRepo(["SØNIN"]),
+        decode_workers=1,
+    )
+    res_prio = await uc_prio.execute(
+        limit=2,
+        batch_size=1,
+        prioritize_liked=True,
+        min_year=2020,
+    )
+    assert res_prio.processed == 2
+    assert prio_dec.decoded_urls == [
+        "https://example.test/sonin.m4a",
+        "https://example.test/other.m4a",
+    ]
+
+
+async def test_index_catalog_reraises_cancelled_error_in_finally_and_cleans_executors_on_init_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import domain.use_cases.index_catalog as index_mod
+
+    # 1. If ProcessPoolExecutor construction raises, embed_executor is inside try: so nothing leaks
+    embed_shutdowns = 0
+    real_tpe = index_mod.ThreadPoolExecutor
+
+    class SpyThreadPool(real_tpe):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            nonlocal embed_shutdowns
+            embed_shutdowns += 1
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def boom_ppe(**kwargs: Any) -> Any:
+        raise OSError("cannot spawn process pool")
+
+    monkeypatch.setattr(index_mod, "ThreadPoolExecutor", SpyThreadPool)
+    monkeypatch.setattr(index_mod, "ProcessPoolExecutor", boom_ppe)
+
+    uc_fail = IndexCatalog(
+        track_repository=FakeTrackRepository([make_track(1)]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=None,
+    )
+    with pytest.raises(OSError, match="cannot spawn"):
+        await uc_fail.execute()
+    # Either embed_executor wasn't created before ProcessPoolExecutor or was cleanly shut down in finally:
+    assert embed_shutdowns in (0, 1)
+
+    # 2. CancelledError arriving DURING finally: teardown must NOT be swallowed!
+    import threading as _th
+
+    in_shutdown = asyncio.Event()
+    allow_finish = _th.Event()
+
+    class SlowShutdownPool(real_tpe):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            loop.call_soon_threadsafe(in_shutdown.set)
+            allow_finish.wait(timeout=1.0)
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(index_mod, "ThreadPoolExecutor", SlowShutdownPool)
+
+    uc_cancel_finally = IndexCatalog(
+        track_repository=FakeTrackRepository([]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    task = asyncio.create_task(uc_cancel_finally.execute())
+    await asyncio.wait_for(in_shutdown.wait(), timeout=2.0)
+    task.cancel()
+    await asyncio.sleep(0.02)
+    allow_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+

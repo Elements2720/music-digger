@@ -6,6 +6,7 @@ import inspect
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import PurePath
 from typing import Literal
 
 from .._validation import require_int, require_str
@@ -116,15 +117,17 @@ class DownloadTracks:
         force: bool = False,
     ) -> TrackDownloadResult:
         """Download a single track by id and persist its local_path."""
-        track = await self._track_repository.get_metadata_by_id(track_id)
+        clean_id = require_str(track_id, "track_id")
+        track = await self._track_repository.get_metadata_by_id(clean_id)
         if track is None:
-            raise ValueError(f"Track not found: {track_id}")
+            raise ValueError(f"Track not found: {clean_id}")
 
         if not force and track.local_path:
+            ext = PurePath(track.local_path).suffix.lstrip(".").lower() or "m4a"
             return TrackDownloadResult(
                 track_id=track.id,
                 file_path=track.local_path,
-                format="m4a",
+                format=ext,
             )
 
         result = await self._downloader.download_track(track, self._output_dir)
@@ -142,9 +145,13 @@ class DownloadTracks:
         deduped: list[str] = []
         seen: set[str] = set()
         for tid in track_ids:
-            if tid not in seen:
-                seen.add(tid)
-                deduped.append(tid)
+            if not isinstance(tid, str):
+                raise TypeError("track_ids must contain strings")
+            clean_tid = tid.strip()
+            if not clean_tid or clean_tid in seen:
+                continue
+            seen.add(clean_tid)
+            deduped.append(clean_tid)
 
         total = len(deduped)
         downloaded = 0
@@ -235,7 +242,7 @@ class DownloadTracks:
                     if self._clock is not None:
                         add_timing("repo_write_s", max(0.0, self._clock() - t_write))
                     downloaded += 1
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 failed += 1
                 errors.append(f"{track_label}: {exc}")
 

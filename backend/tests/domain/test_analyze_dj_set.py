@@ -584,3 +584,105 @@ async def test_multi_probe_shazam_early_exit_and_fallback(tmp_path: Path) -> Non
     assert passage.exact_id_title == "Second Probe Title"
     # Should have called probe 1 (failed) then probe 2 (succeeded) and exited early without probe 3
     assert len(probe_starts) == 2
+
+
+async def test_analyze_dj_set_aligns_start_only_comments_on_long_passages_and_merges_embeddings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import domain.use_cases.analyze_dj_set as analyze_mod
+    from domain.entities.dj_set import Passage
+    from domain.interfaces import ITracklistAligner
+
+    downloaded = _downloaded(tmp_path)
+    # Two 240-second (>180s) passages where old midpoint±45s failed 100% of the time on 00:00 and 04:00!
+    long_ranges = (TimeRange(0.0, 240.0), TimeRange(240.0, 480.0))
+    point_refs = (
+        TrackReference(artist="Solomun", title="Eternity", start_seconds=0.0),
+        TrackReference(artist="Anyma", title="Pictures Of You", start_seconds=240.0),
+    )
+
+    # 1. Default stdlib fallback (tracklist_aligner=None) matches start-only timestamps on >180s passages!
+    uc_fallback, _ = _use_case(
+        tmp_path,
+        downloaded,
+        llm=FakeLLM(references=point_refs),
+        ranges=long_ranges,
+    )
+    dj_set_fb = await uc_fallback.execute(
+        "https://sound.test/set-fb",
+        destination_dir=tmp_path / "cache",
+        use_shazam=False,
+        keep_audio=True,
+    )
+    assert [p.exact_id_display_name for p in dj_set_fb.passages] == [
+        "Solomun - Eternity",
+        "Anyma - Pictures Of You",
+    ]
+
+    # 2. Injected ITracklistAligner + worker_initializer + off-loop executor shutdown + embedding pooling on merge
+    init_seen: list[Any] = []
+
+    class FakePool(ThreadPoolExecutor):
+        def __init__(self, *, max_workers: int = 1, initializer: Any = None, **kwargs: Any) -> None:
+            init_seen.append(initializer)
+            super().__init__(max_workers=max_workers)
+
+    monkeypatch.setattr(analyze_mod, "ProcessPoolExecutor", FakePool)
+
+    def my_worker_init() -> None:
+        return None
+
+    class CustomAligner(ITracklistAligner):
+        def align(self, passages, references, *, lead_tolerance_seconds: float = 30.0):
+            return {0: references[0], 1: TrackReference("Solomun", "Eternity (Extended Mix)", start_seconds=240.0)}
+
+        def are_same_track(self, a_artist: str, a_title: str, b_artist: str, b_title: str) -> bool:
+            return a_artist == b_artist and a_title.startswith("Eternity") and b_title.startswith("Eternity")
+
+    uc_aligned = AnalyzeDJSet(
+        set_downloader=FakeDownloader(downloaded),  # type: ignore[arg-type]
+        audio_segmenter=FakeSegmenter(long_ranges),  # type: ignore[arg-type]
+        audio_decoder=FakeDecoder(),  # type: ignore[arg-type]
+        feature_extractor=FakeFeatureExtractor(),  # type: ignore[arg-type]
+        audio_embedder=FakeEmbedder(),  # type: ignore[arg-type]
+        track_repository=FakeTrackRepository(),  # type: ignore[arg-type]
+        set_repository=FakeSetRepository(),  # type: ignore[arg-type]
+        seed_repository=FakeSeedRepository(),  # type: ignore[arg-type]
+        llm_service=FakeLLM(references=point_refs),  # type: ignore[arg-type]
+        tracklist_aligner=CustomAligner(),
+        worker_initializer=my_worker_init,
+        cpu_workers=1,
+    )
+    dj_set_merged = await uc_aligned.execute(
+        "https://sound.test/set-aligned",
+        destination_dir=tmp_path / "cache",
+        use_shazam=False,
+    )
+    assert init_seen == [my_worker_init]
+    assert len(dj_set_merged.passages) == 1
+    assert dj_set_merged.passages[0].time_range == TimeRange(0.0, 480.0)
+
+    # Verify _merge_duplicate_passages pools orthogonal vectors into L2-normalized mean instead of keeping only p1's vector
+    p_a = Passage(
+        time_range=TimeRange(0.0, 120.0),
+        embedding=EmbeddingVector((1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+        exact_id_match=True,
+        exact_id_artist="Solomun",
+        exact_id_title="Eternity",
+        exact_id_source="comments",
+    )
+    p_b = Passage(
+        time_range=TimeRange(120.0, 240.0),
+        embedding=EmbeddingVector((0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
+        exact_id_match=True,
+        exact_id_artist="Solomun",
+        exact_id_title="Eternity (Extended Mix)",
+        exact_id_source="shazam",
+    )
+    pooled = uc_aligned._merge_duplicate_passages([p_a, p_b], total_duration_seconds=240.0)
+    assert len(pooled) == 1
+    assert pooled[0].embedding is not None
+    assert pooled[0].embedding.values[0] == pytest.approx(0.70710678, rel=1e-4)
+    assert pooled[0].embedding.values[1] == pytest.approx(0.70710678, rel=1e-4)
+

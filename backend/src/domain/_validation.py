@@ -15,13 +15,38 @@ T = TypeVar("T")
 
 _NON_WORD = re.compile(r"[^\w\s]", flags=re.UNICODE)
 _WHITESPACE = re.compile(r"\s+", flags=re.UNICODE)
+_LIGATURE_TABLE = str.maketrans(
+    {
+        "ø": "o",
+        "Ø": "o",
+        "ł": "l",
+        "Ł": "l",
+        "æ": "ae",
+        "Æ": "ae",
+        "œ": "oe",
+        "Œ": "oe",
+        "đ": "d",
+        "Đ": "d",
+        "ð": "d",
+        "Ð": "d",
+        "þ": "th",
+        "Þ": "th",
+        "ß": "ss",
+        "ẞ": "ss",
+    }
+)
+
+
+def fold_ligatures(value: str) -> str:
+    """Fold Nordic/Latin non-NFKD letters and ligatures into ASCII equivalents."""
+    return value.translate(_LIGATURE_TABLE)
 
 
 def normalize_key(value: str) -> str:
     """Return a case-folded, accent-stripped, punctuation-free key."""
     if not isinstance(value, str):
         raise TypeError("value must be a string")
-    decomposed = unicodedata.normalize("NFKD", value)
+    decomposed = unicodedata.normalize("NFKD", value.translate(_LIGATURE_TABLE))
     without_accents = "".join(
         character for character in decomposed if not unicodedata.combining(character)
     )

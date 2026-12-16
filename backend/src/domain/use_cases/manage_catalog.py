@@ -17,15 +17,28 @@ from typing import Any, Literal
 from .._validation import (
     normalize_artist_key,
     normalize_track_key,
+    require_int,
     require_str,
 )
-from ..entities.analytics import ArtistSummary
+from ..entities.analytics import (
+    ArtistLivePreviewResult,
+    ArtistPreviewTrack,
+    ArtistSummary,
+    RelatedArtistCandidate,
+    SimilarArtistsResult,
+)
+from ..entities.search import SearchFilter
 from ..entities.track import BlacklistEntry, LikedArtist, SeedArtist, Track
+from ..errors import ArtistBlacklistedError, ProviderError, ProviderNotFoundError
 from ..genres import (
     NamePatternPreset,
     artist_matches_name_pattern,
+    classify_fetched_track,
     genre_matches_token_or_family,
+    is_corrupted_artist_name,
+    is_trusted_seed_source,
 )
+from ..interfaces.catalog import ICatalogProvider, ISeedDiscovery
 from ..interfaces.repositories import (
     CleanupDriftError,
     CleanupProtectedError,
@@ -349,6 +362,8 @@ class ManageCatalog:
         cleanup_run_repository: ICleanupRunRepository | None = None,
         colab_work_tracker: IColabWorkTracker | None = None,
         staged_review_repository: IStagedReviewRepository | None = None,
+        catalog_provider: ICatalogProvider | None = None,
+        seed_discovery: ISeedDiscovery | None = None,
         write_lock: ICatalogWriteLock | None = None,
         run_id_factory: Callable[[], str] | None = None,
     ) -> None:
@@ -359,6 +374,8 @@ class ManageCatalog:
         self._cleanup_run_repository = cleanup_run_repository
         self._colab_work_tracker = colab_work_tracker
         self._staged_review_repository = staged_review_repository
+        self._catalog_provider = catalog_provider
+        self._seed_discovery = seed_discovery
         self._write_lock = write_lock
         self._run_id_factory = run_id_factory
         self._preview_seq = 0
@@ -375,7 +392,7 @@ class ManageCatalog:
         clean = require_str(artist_name, "artist_name").strip()
         blocked = await self._blacklist_repository.get_blocked_artist_keys()
         if normalize_artist_key(clean) in blocked:
-            raise ValueError(
+            raise ArtistBlacklistedError(
                 f"Cannot like blacklisted artist '{clean}'. Unblock first."
             )
         if self._liked_artist_repository is None:
@@ -385,13 +402,366 @@ class ManageCatalog:
             [SeedArtist(clean, 1.0, "electronic", source="liked-artist")],
             priority_increment=0.5,
         )
+        self._track_repository.invalidate_all_caches()
         return liked
 
     async def unlike_artist(self, artist_name: str) -> bool:
         clean = require_str(artist_name, "artist_name").strip()
         if self._liked_artist_repository is None:
             return False
-        return await self._liked_artist_repository.unlike(clean)
+        removed = await self._liked_artist_repository.unlike(clean)
+        self._track_repository.invalidate_all_caches()
+        return removed
+
+    async def get_similar_liked_artists(
+        self,
+        artist: str | None = None,
+        *,
+        min_year: int | None = None,
+        limit: int = 24,
+    ) -> SimilarArtistsResult:
+        """Rank catalog artists by CLAP audio similarity to liked/seed artists."""
+        limit_val = require_int(limit, "limit")
+        if limit_val < 1:
+            raise ValueError("limit must be at least 1")
+
+        if artist is not None and artist.strip():
+            seed_artists: tuple[str, ...] = (artist.strip(),)
+        elif self._liked_artist_repository is not None:
+            all_liked = await self._liked_artist_repository.list_all()
+            seed_artists = tuple(a.artist_name for a in all_liked)
+        else:
+            seed_artists = ()
+
+        if not seed_artists:
+            return SimilarArtistsResult(
+                seed_artists=(),
+                seed_tracks_used=0,
+                items=(),
+            )
+
+        seed_keys = frozenset(
+            k for k in (normalize_artist_key(a) for a in seed_artists) if k
+        )
+        if not seed_keys:
+            return SimilarArtistsResult(
+                seed_artists=seed_artists,
+                seed_tracks_used=0,
+                items=(),
+            )
+        liked_keys = (
+            await self._liked_artist_repository.get_liked_keys()
+            if self._liked_artist_repository is not None
+            else frozenset()
+        )
+        used, matches = await self._track_repository.find_similar_artists_by_seed_keys(
+            seed_keys,
+            liked_artist_keys=liked_keys,
+            min_year=min_year,
+            limit=limit_val,
+        )
+        return SimilarArtistsResult(
+            seed_artists=seed_artists,
+            seed_tracks_used=used,
+            items=tuple(matches)[:limit_val],
+        )
+
+    async def preview_remote_artist(
+        self,
+        artist_name: str,
+        *,
+        limit: int = 10,
+        min_year: int | None = None,
+        electronic_only: bool = True,
+        include_related: bool = True,
+        allowed_genres: Sequence[str] | None = None,
+        strict_review_broad_electronic: bool = True,
+    ) -> ArtistLivePreviewResult:
+        """Fetch a strictly read-only live preview of a remote artist (zero DB writes)."""
+        clean_artist = require_str(artist_name, "artist_name")
+        limit_val = require_int(limit, "limit")
+        if limit_val < 1:
+            raise ValueError("limit must be at least 1")
+
+        blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
+        norm_key = normalize_artist_key(clean_artist)
+        if norm_key in blocked_artists:
+            raise ArtistBlacklistedError(
+                f"Artist '{clean_artist}' is blacklisted. Unblock first before previewing."
+            )
+        if self._catalog_provider is None:
+            raise RuntimeError("CatalogProvider not configured")
+
+        blocked_tracks = await self._blacklist_repository.get_blocked_track_keys()
+        existing_seed = await self._seed_repository.get_by_name(clean_artist)
+        trusted = (
+            is_trusted_seed_source(existing_seed.source)
+            if existing_seed is not None
+            else True
+        )
+        is_liked = (
+            await self._liked_artist_repository.is_liked(clean_artist)
+            if self._liked_artist_repository is not None
+            else False
+        )
+        existing_counts = await self._track_repository.count_tracks_by_normalized_keys(
+            [norm_key]
+        )
+        local_rows = await self._track_repository.list_by_artist(clean_artist, limit=500)
+        local_ids = {t.id for t in local_rows}
+        local_keys = {normalize_track_key(t.artist, t.title) for t in local_rows}
+        existing_track_count = max(
+            existing_counts.get(norm_key, 0),
+            len(local_rows),
+        )
+
+        remote_tracks = await self._catalog_provider.list_artist_tracks(
+            clean_artist, limit=limit_val
+        )
+        preview_tracks: list[ArtistPreviewTrack] = []
+        accepted_count = 0
+        review_count = 0
+        rejected_count = 0
+        artwork_url: str | None = None
+
+        for t in remote_tracks[:limit_val]:
+            if artwork_url is None and t.artwork_url:
+                artwork_url = t.artwork_url
+            t_artist_key = normalize_artist_key(t.artist)
+            t_track_key = normalize_track_key(t.artist, t.title)
+            if t_artist_key in blocked_artists or t_track_key in blocked_tracks:
+                disposition, reason = ("reject", "blacklisted")
+            else:
+                disposition, reason = classify_fetched_track(
+                    t.artist,
+                    t.title,
+                    t.genre,
+                    t.release_year,
+                    query_artist=clean_artist,
+                    trusted_artist=trusted,
+                    min_year=min_year,
+                    electronic_only=electronic_only,
+                    allowed_genres=allowed_genres or (),
+                    strict_review_broad_electronic=strict_review_broad_electronic,
+                )
+            if disposition == "accept":
+                accepted_count += 1
+            elif disposition == "review":
+                review_count += 1
+            else:
+                rejected_count += 1
+
+            preview_tracks.append(
+                ArtistPreviewTrack(
+                    id=t.id,
+                    title=t.title,
+                    artist=t.artist,
+                    disposition=disposition,
+                    reason=reason,
+                    genre=t.genre,
+                    release_year=t.release_year,
+                    duration_seconds=t.duration_seconds,
+                    preview_url=t.preview_url,
+                    artwork_url=t.artwork_url,
+                    album=t.album,
+                    store_url=t.store_url,
+                    source=t.source,
+                    in_catalog=(t.id in local_ids or t_track_key in local_keys),
+                )
+            )
+
+        related_names: list[str] = []
+        if include_related and self._seed_discovery is not None:
+            try:
+                related_seeds = await self._seed_discovery.list_related_artists(
+                    clean_artist, limit=10
+                )
+            except ProviderError:
+                related_seeds = ()
+            seen_rel: set[str] = {norm_key}
+            for rel in related_seeds:
+                rel_name = rel.name.strip()
+                if not rel_name or is_corrupted_artist_name(rel_name):
+                    continue
+                rel_key = normalize_artist_key(rel_name)
+                if not rel_key or rel_key in seen_rel or rel_key in blocked_artists:
+                    continue
+                seen_rel.add(rel_key)
+                related_names.append(rel_name)
+
+        return ArtistLivePreviewResult(
+            artist=clean_artist,
+            tracks=tuple(preview_tracks),
+            accepted_count=accepted_count,
+            review_count=review_count,
+            rejected_count=rejected_count,
+            related_artists=tuple(related_names),
+            existing_track_count=existing_track_count,
+            is_liked=is_liked,
+            seed_status=existing_seed.status if existing_seed is not None else None,
+            artwork_url=artwork_url,
+        )
+
+    async def discover_related_from_taste(
+        self,
+        *,
+        source_mode: Literal["local", "liked", "both"] = "both",
+        max_roots: int = 12,
+        related_per_root: int = 8,
+        save_as_pending_seeds: bool = False,
+    ) -> tuple[RelatedArtistCandidate, ...]:
+        """Expand outward from local-disk and/or liked artists via Deezer graph + local SQLite only."""
+        if source_mode not in ("local", "liked", "both"):
+            raise ValueError(f"Invalid source_mode: {source_mode!r}")
+        max_roots_val = require_int(max_roots, "max_roots")
+        if max_roots_val < 1:
+            raise ValueError("max_roots must be at least 1")
+        per_root_val = require_int(related_per_root, "related_per_root")
+        if per_root_val < 1:
+            raise ValueError("related_per_root must be at least 1")
+        if self._seed_discovery is None:
+            raise RuntimeError("SeedDiscovery not configured")
+
+        blocked_artists = await self._blacklist_repository.get_blocked_artist_keys()
+        liked_list = (
+            await self._liked_artist_repository.list_all()
+            if self._liked_artist_repository is not None
+            else ()
+        )
+        liked_keys = frozenset(normalize_artist_key(a.artist_name) for a in liked_list)
+
+        ordered_roots: list[str] = []
+        seen_root_keys: set[str] = set()
+
+        def _push_root(raw_name: str) -> None:
+            clean = raw_name.strip()
+            if not clean or is_corrupted_artist_name(clean):
+                return
+            rk = normalize_artist_key(clean)
+            if not rk or rk in seen_root_keys or rk in blocked_artists:
+                return
+            seen_root_keys.add(rk)
+            ordered_roots.append(clean)
+
+        if source_mode in ("liked", "both"):
+            for item in liked_list:
+                _push_root(item.artist_name)
+
+        if source_mode in ("local", "both"):
+            local_summaries, _ = await self._track_repository.list_artists_summary(
+                source="local",
+                sort="tracks_desc",
+                limit=max(max_roots_val * 3, 50),
+                include_taste=False,
+                include_artwork=False,
+            )
+            for summary in local_summaries:
+                _push_root(summary.artist)
+            if len(ordered_roots) < max_roots_val:
+                disk_tracks = await self._track_repository.find_by_filter(
+                    SearchFilter(has_local=True, limit=500)
+                )
+                for trk in disk_tracks:
+                    _push_root(trk.artist)
+
+        roots = ordered_roots[:max_roots_val]
+        if not roots:
+            return ()
+
+        # Map norm_key -> [display_name, max_priority, matched_roots_list, external_id]
+        aggregated: dict[str, list[Any]] = {}
+        for root_name in roots:
+            try:
+                related_seeds = await self._seed_discovery.list_related_artists(
+                    root_name, limit=per_root_val
+                )
+            except ProviderNotFoundError:
+                continue
+            for seed in related_seeds:
+                cand_name = seed.name.strip()
+                if not cand_name or is_corrupted_artist_name(cand_name):
+                    continue
+                cand_key = normalize_artist_key(cand_name)
+                if (
+                    not cand_key
+                    or cand_key in blocked_artists
+                    or cand_key in seen_root_keys
+                    or cand_key in liked_keys
+                ):
+                    continue
+                bucket = aggregated.get(cand_key)
+                if bucket is None:
+                    aggregated[cand_key] = [
+                        cand_name,
+                        float(seed.priority_score),
+                        [root_name],
+                        seed.external_id,
+                    ]
+                else:
+                    bucket[1] = max(bucket[1], float(seed.priority_score))
+                    if root_name not in bucket[2]:
+                        bucket[2].append(root_name)
+                    if bucket[3] is None and seed.external_id is not None:
+                        bucket[3] = seed.external_id
+
+        if not aggregated:
+            return ()
+
+        catalog_counts = await self._track_repository.count_tracks_by_normalized_keys(
+            list(aggregated.keys())
+        )
+        existing_seeds: dict[str, SeedArtist | None] = {}
+        for cand_key, bucket in aggregated.items():
+            existing_seeds[cand_key] = await self._seed_repository.get_by_name(bucket[0])
+
+        seeds_to_save: list[SeedArtist] = []
+        results: list[RelatedArtistCandidate] = []
+        for cand_key, (cand_name, base_prio, matched_roots, ext_id) in aggregated.items():
+            boosted = min(1.0, round(base_prio + 0.05 * (len(matched_roots) - 1), 4))
+            has_liked_root = any(
+                normalize_artist_key(r) in liked_keys for r in matched_roots
+            )
+            seed_source = (
+                "liked-related"
+                if (source_mode == "liked" or has_liked_root)
+                else "deezer-graph"
+            )
+            existing = existing_seeds.get(cand_key)
+            seed_status = existing.status if existing is not None else None
+            if save_as_pending_seeds:
+                seeds_to_save.append(
+                    SeedArtist(
+                        name=cand_name,
+                        priority_score=max(0.85, boosted),
+                        category="electronic",
+                        status="pending",
+                        source=seed_source,
+                        external_id=ext_id,
+                    )
+                )
+                if seed_status is None:
+                    seed_status = "pending"
+            results.append(
+                RelatedArtistCandidate(
+                    artist=cand_name,
+                    priority_score=boosted,
+                    matched_roots=tuple(matched_roots),
+                    source=seed_source,
+                    external_id=ext_id,
+                    in_catalog_tracks=catalog_counts.get(cand_key, 0),
+                    seed_status=seed_status,
+                    is_liked=cand_key in liked_keys,
+                )
+            )
+
+        results.sort(
+            key=lambda c: (len(c.matched_roots), c.priority_score, -c.in_catalog_tracks),
+            reverse=True,
+        )
+        if save_as_pending_seeds and seeds_to_save:
+            async with self._lock_context("discover_related_seeds"):
+                await self._seed_repository.record_discovery(seeds_to_save)
+        return tuple(results)
 
     async def delete_track(
         self,
@@ -576,12 +946,14 @@ class ManageCatalog:
                     for g in artist.genres
                 ):
                     return False
-            elif criteria.genre_mode == "none":
-                if artist.unknown_genre_count > 0 or any(
+            elif criteria.genre_mode == "none" and (
+                artist.unknown_genre_count > 0
+                or any(
                     genre_matches_token_or_family(g, criteria.genres)
                     for g in artist.genres
-                ):
-                    return False
+                )
+            ):
+                return False
         return True
 
     async def _resolve_cleanup_matches(
@@ -633,16 +1005,12 @@ class ManageCatalog:
             )
             in_scope = len(summaries)
         else:
-            extra_summary_kwargs: dict[str, Any] = {}
-            if criteria.min_year is not None or criteria.max_year is not None:
-                if criteria.max_year is not None:
-                    extra_summary_kwargs["max_year"] = criteria.max_year
-                if criteria.include_unknown_year:
-                    extra_summary_kwargs["include_unknown_year"] = True
             summaries, in_scope = await self._track_repository.list_artists_summary(
                 genre=None,
                 source=criteria.source,
                 min_year=criteria.min_year,
+                max_year=criteria.max_year,
+                include_unknown_year=criteria.include_unknown_year,
                 taste_mode=criteria.taste_mode,
                 liked_artist_keys=liked_keys,
                 liked_only=criteria.liked_only,
@@ -651,7 +1019,6 @@ class ManageCatalog:
                 limit=100_000,
                 offset=0,
                 include_artwork=False,
-                **extra_summary_kwargs,
             )
 
         # Hydrate taste scores & scored_track_count consistently onto summaries
@@ -660,20 +1027,9 @@ class ManageCatalog:
             if s.artist in scores_with_counts:
                 pct, sc_cnt = scores_with_counts[s.artist]
                 hydrated.append(
-                    ArtistSummary(
-                        artist=s.artist,
-                        track_count=s.track_count,
-                        embedded_count=s.embedded_count,
-                        genres=s.genres,
-                        sources=s.sources,
-                        sample_track_id=s.sample_track_id,
-                        sample_track_title=s.sample_track_title,
-                        year_min=s.year_min,
-                        year_max=s.year_max,
+                    replace(
+                        s,
                         taste_match_percent=pct,
-                        artwork_url=s.artwork_url,
-                        is_liked=s.is_liked,
-                        sample_preview_url=s.sample_preview_url,
                         scored_track_count=max(s.scored_track_count, sc_cnt),
                     )
                 )
@@ -683,7 +1039,19 @@ class ManageCatalog:
         matched: list[ArtistSummary] = []
         protected_colab_artists = 0
         protected_colab_tracks = 0
-        protected_planned_set_tracks = 0
+        protected_planned_track_set: set[str] = set()
+        protected_planned_fallback_count = 0
+
+        planned_tracks_by_norm_artist: dict[str, set[str]] = {}
+        if criteria.protect_planned_sets and planned_track_ids:
+            planned_id_list = sorted(planned_track_ids)
+            for i in range(0, len(planned_id_list), _CHUNK_SIZE):
+                for pt in await self._track_repository.get_many(
+                    planned_id_list[i : i + _CHUNK_SIZE]
+                ):
+                    planned_tracks_by_norm_artist.setdefault(
+                        normalize_artist_key(pt.artist), set()
+                    ).add(pt.id)
 
         # Precompute colab-protected artist set when colab_outstanding is non-empty
         colab_protected_artists: set[str] = set()
@@ -743,10 +1111,17 @@ class ManageCatalog:
                 protected_colab_artists += 1
                 continue
             if criteria.protect_planned_sets and norm_k in planned_artist_keys:
-                protected_planned_set_tracks += len(planned_track_ids) or 1
+                artist_ps_ids = planned_tracks_by_norm_artist.get(norm_k)
+                if artist_ps_ids:
+                    protected_planned_track_set.update(artist_ps_ids)
+                else:
+                    protected_planned_fallback_count += 1
                 continue
             matched.append(artist)
 
+        protected_planned_set_tracks = (
+            len(protected_planned_track_set) + protected_planned_fallback_count
+        )
         counts = {
             "protected_colab_tracks": protected_colab_tracks,
             "protected_colab_artists": protected_colab_artists,

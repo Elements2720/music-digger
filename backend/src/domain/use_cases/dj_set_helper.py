@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Sequence
 
@@ -14,6 +15,7 @@ from ..entities.set_plan import (
     TransitionEvaluation,
 )
 from ..entities.track import Track
+from ..interfaces.ml_algorithms import ISequenceOptimizer
 from ..interfaces.repositories import (
     IBlacklistRepository,
     IPlannedSetRepository,
@@ -21,6 +23,49 @@ from ..interfaces.repositories import (
 )
 from ..value_objects.audio_features import CamelotKey, EmbeddingVector
 from .dig_similar_tracks import TrackNotEmbeddedError, TrackNotFoundError
+
+
+def _pair_audio_similarity(from_track: Track, to_track: Track) -> float | None:
+    """Return clamped ``[0.0, 100.0]`` CLAP cosine percentage when both vectors exist."""
+    if from_track.embedding is None or to_track.embedding is None:
+        return None
+    try:
+        cos = from_track.embedding.cosine_similarity(to_track.embedding)
+    except ValueError:
+        return None
+    return round(max(0.0, min(1.0, cos)) * 100.0, 1)
+
+
+def _greedy_sequence_fallback(
+    score_matrix: Sequence[Sequence[float]],
+    *,
+    lock_first: bool = False,
+) -> tuple[int, ...]:
+    """Pure-stdlib multi-start greedy fallback when no ``ISequenceOptimizer`` is injected."""
+    n = len(score_matrix)
+    if n <= 1:
+        return tuple(range(n))
+    starts = (0,) if lock_first else tuple(range(n))
+    best_order: tuple[int, ...] = tuple(range(n))
+    best_total = -math.inf
+    for start in starts:
+        path = [start]
+        remaining = set(range(n))
+        remaining.remove(start)
+        while remaining:
+            curr = path[-1]
+            nxt = max(remaining, key=lambda cand: score_matrix[curr][cand])
+            path.append(nxt)
+            remaining.remove(nxt)
+        total = sum(score_matrix[path[k]][path[k + 1]] for k in range(n - 1))
+        if total > best_total:
+            best_total = total
+            best_order = tuple(path)
+    return best_order
+
+
+def _strip_crlf(value: str) -> str:
+    return value.replace("\r", "").replace("\n", "")
 
 
 def evaluate_transition(
@@ -137,10 +182,22 @@ class DJSetHelper:
         track_repository: ITrackRepository,
         planned_set_repository: IPlannedSetRepository | None = None,
         blacklist_repository: IBlacklistRepository | None = None,
+        sequence_optimizer: ISequenceOptimizer | None = None,
     ) -> None:
         self._track_repo = track_repository
         self._set_repo = planned_set_repository
         self._blacklist_repo = blacklist_repository
+        self._sequence_optimizer = sequence_optimizer
+
+    async def _hydrate_embeddings(self, tracks: Sequence[Track]) -> dict[str, Track]:
+        by_id: dict[str, Track] = {t.id: t for t in tracks}
+        missing = [tid for tid, t in by_id.items() if t.embedding is None]
+        if missing and hasattr(self._track_repo, "get_embeddings_map"):
+            emb_map = await self._track_repo.get_embeddings_map(missing)
+            for tid, emb in emb_map.items():
+                if tid in by_id and emb is not None:
+                    by_id[tid] = by_id[tid].with_embedding(emb)
+        return by_id
 
     async def suggest_next(
         self,
@@ -173,10 +230,12 @@ class DJSetHelper:
             bpm_min = max(40.0, from_track.bpm.value - bpm_max_delta)
             bpm_max = min(220.0, from_track.bpm.value + bpm_max_delta)
 
+        source_filter = "local" if local_only else None
         search_filter = SearchFilter(
             limit=candidate_pool_limit,
             bpm_min=bpm_min,
             bpm_max=bpm_max,
+            source_filter=source_filter,
         )
 
         matches = await self._track_repo.find_similar(
@@ -185,7 +244,10 @@ class DJSetHelper:
 
         # Fallback to broader search if BPM window produced too few matches
         if len(matches) < limit and bpm_min is not None:
-            broad_filter = SearchFilter(limit=candidate_pool_limit)
+            broad_filter = SearchFilter(
+                limit=candidate_pool_limit,
+                source_filter=source_filter,
+            )
             matches = await self._track_repo.find_similar(
                 from_track.embedding, search_filter=broad_filter
             )
@@ -248,8 +310,8 @@ class DJSetHelper:
 
         va = track_a.embedding.values
         vb = track_b.embedding.values
-        midpoint_vec = tuple((a + b) / 2.0 for a, b in zip(va, vb))
-        norm = math.sqrt(sum(x * x for x in midpoint_vec))
+        midpoint_vec = tuple((a + b) / 2.0 for a, b in zip(va, vb, strict=True))
+        norm = math.hypot(*midpoint_vec)
         if norm > 0:
             midpoint_vec = tuple(x / norm for x in midpoint_vec)
         midpoint_embedding = EmbeddingVector(midpoint_vec)
@@ -261,7 +323,12 @@ class DJSetHelper:
             bpm_min = max(40.0, min(track_a.bpm.value, track_b.bpm.value) - 2.0)
             bpm_max = min(220.0, max(track_a.bpm.value, track_b.bpm.value) + 2.0)
 
-        search_filter = SearchFilter(limit=100, bpm_min=bpm_min, bpm_max=bpm_max)
+        search_filter = SearchFilter(
+            limit=100,
+            bpm_min=bpm_min,
+            bpm_max=bpm_max,
+            source_filter="local" if local_only else None,
+        )
         matches = await self._track_repo.find_similar(
             midpoint_embedding, search_filter=search_filter
         )
@@ -272,7 +339,7 @@ class DJSetHelper:
             blocked_artists = await self._blacklist_repo.get_blocked_artist_keys()
             blocked_tracks = await self._blacklist_repo.get_blocked_track_keys()
 
-        bridges: list[BridgeSuggestion] = []
+        eligible: list[Track] = []
         for m in matches:
             c = m.track
             if c.id in (track_a_id, track_b_id):
@@ -286,9 +353,24 @@ class DJSetHelper:
                 and normalize_track_key(c.artist, c.title) in blocked_tracks
             ):
                 continue
+            eligible.append(c)
 
-            eval_a = evaluate_transition(track_a, c, flow="steady")
-            eval_b = evaluate_transition(c, track_b, flow="steady")
+        hydrated_candidates = await self._hydrate_embeddings(eligible)
+        bridges: list[BridgeSuggestion] = []
+        for raw_c in eligible:
+            c = hydrated_candidates.get(raw_c.id, raw_c)
+            eval_a = evaluate_transition(
+                track_a,
+                c,
+                audio_similarity=_pair_audio_similarity(track_a, c),
+                flow="steady",
+            )
+            eval_b = evaluate_transition(
+                c,
+                track_b,
+                audio_similarity=_pair_audio_similarity(c, track_b),
+                flow="steady",
+            )
             combined_score = round((eval_a.score + eval_b.score) / 2.0, 1)
 
             bridges.append(
@@ -310,102 +392,68 @@ class DJSetHelper:
         flow: FlowMode = "ramp_up",
         lock_first: bool = False,
     ) -> tuple[Sequence[str], float]:
-        """Re-order tracks to maximize overall transition smoothness using nearest-neighbor + 2-opt search."""
-        if len(track_ids) <= 1:
-            return (tuple(track_ids), 100.0)
+        """Re-order deduplicated tracks to maximize overall transition smoothness."""
+        unique_requested = list(dict.fromkeys(tid for tid in track_ids if tid))
+        if len(unique_requested) <= 1:
+            return (tuple(unique_requested), 100.0)
 
-        # Resolve tracks
-        tracks = await self._track_repo.get_many(track_ids)
-        tracks_map: dict[str, Track] = {t.id: t for t in tracks}
+        tracks = await self._track_repo.get_many(unique_requested)
+        tracks_map = await self._hydrate_embeddings(tracks)
 
-        valid_ids = [tid for tid in track_ids if tid in tracks_map]
+        valid_ids = [tid for tid in unique_requested if tid in tracks_map]
         n = len(valid_ids)
         if n <= 1:
             return (tuple(valid_ids), 100.0)
-        if n == 2:
-            ev = evaluate_transition(
-                tracks_map[valid_ids[0]], tracks_map[valid_ids[1]], flow=flow
-            )
-            return (tuple(valid_ids), ev.score)
 
-        # Precompute transition score matrix
-        matrix: dict[tuple[str, str], float] = {}
+        score_matrix: list[list[float]] = [[0.0] * n for _ in range(n)]
         for i in range(n):
-            id_i = valid_ids[i]
-            t_i = tracks_map[id_i]
+            t_i = tracks_map[valid_ids[i]]
             for j in range(n):
                 if i == j:
                     continue
-                id_j = valid_ids[j]
-                t_j = tracks_map[id_j]
-                ev = evaluate_transition(t_i, t_j, flow=flow)
-                matrix[(id_i, id_j)] = ev.score
+                t_j = tracks_map[valid_ids[j]]
+                ev = evaluate_transition(
+                    t_i,
+                    t_j,
+                    audio_similarity=_pair_audio_similarity(t_i, t_j),
+                    flow=flow,
+                )
+                score_matrix[i][j] = ev.score
 
-        # Multi-start nearest-neighbor construction
-        start_candidates = [valid_ids[0]] if lock_first else valid_ids
-        best_path: list[str] = []
-        best_total_score = -1.0
+        if n == 2 and lock_first:
+            order_indices: tuple[int, ...] = (0, 1)
+        elif self._sequence_optimizer is not None:
+            order_indices = tuple(
+                await asyncio.to_thread(
+                    self._sequence_optimizer.optimize,
+                    score_matrix,
+                    lock_first=lock_first,
+                )
+            )
+        else:
+            order_indices = _greedy_sequence_fallback(
+                score_matrix, lock_first=lock_first
+            )
 
-        for start_id in start_candidates:
-            current_path = [start_id]
-            remaining = set(valid_ids)
-            remaining.remove(start_id)
+        if len(order_indices) != n or set(order_indices) != set(range(n)):
+            order_indices = _greedy_sequence_fallback(
+                score_matrix, lock_first=lock_first
+            )
+        elif lock_first and order_indices[0] != 0:
+            order_indices = _greedy_sequence_fallback(
+                score_matrix, lock_first=True
+            )
 
-            while remaining:
-                curr = current_path[-1]
-                next_id = max(remaining, key=lambda cand: matrix.get((curr, cand), 0.0))
-                current_path.append(next_id)
-                remaining.remove(next_id)
-
-            score = sum(
-                matrix.get((current_path[k], current_path[k + 1]), 0.0)
+        ordered_ids = tuple(valid_ids[idx] for idx in order_indices)
+        avg_score = round(
+            sum(
+                score_matrix[order_indices[k]][order_indices[k + 1]]
                 for k in range(n - 1)
             )
-            if score > best_total_score:
-                best_total_score = score
-                best_path = current_path
-
-        # 2-opt local search optimization (bounded to 200 swaps)
-        path = list(best_path)
-        start_idx = 1 if lock_first else 0
-        swaps = 0
-        improved = True
-
-        while improved and swaps < 200:
-            improved = False
-            for i in range(start_idx, n - 2):
-                for j in range(i + 1, n - 1):
-                    # Check if reversing path[i+1 : j+1] improves total score
-                    before_cost = 0.0
-                    after_cost = 0.0
-
-                    if i >= 0:
-                        before_cost += matrix.get((path[i], path[i + 1]), 0.0)
-                        after_cost += matrix.get((path[i], path[j]), 0.0)
-
-                    if j + 1 < n:
-                        before_cost += matrix.get((path[j], path[j + 1]), 0.0)
-                        after_cost += matrix.get((path[i + 1], path[j + 1]), 0.0)
-
-                    # Transitions inside the reversed section
-                    for k in range(i + 1, j):
-                        before_cost += matrix.get((path[k], path[k + 1]), 0.0)
-                        after_cost += matrix.get((path[k + 1], path[k]), 0.0)
-
-                    if after_cost - before_cost > 0.01:
-                        path[i + 1 : j + 1] = reversed(path[i + 1 : j + 1])
-                        improved = True
-                        swaps += 1
-                        break
-                if improved:
-                    break
-
-        avg_score = round(
-            sum(matrix.get((path[k], path[k + 1]), 0.0) for k in range(n - 1))
             / max(1, n - 1),
             1,
         )
-        return (tuple(path), avg_score)
+        return (ordered_ids, avg_score)
 
     async def evaluate_sequence(
         self,
@@ -418,7 +466,7 @@ class DJSetHelper:
             return ()
 
         tracks = await self._track_repo.get_many(track_ids)
-        tracks_map: dict[str, Track] = {t.id: t for t in tracks}
+        tracks_map = await self._hydrate_embeddings(tracks)
 
         evaluations: list[TransitionEvaluation] = []
         for i in range(len(track_ids) - 1):
@@ -436,7 +484,14 @@ class DJSetHelper:
                     )
                 )
             else:
-                evaluations.append(evaluate_transition(t1, t2, flow=flow))
+                evaluations.append(
+                    evaluate_transition(
+                        t1,
+                        t2,
+                        audio_similarity=_pair_audio_similarity(t1, t2),
+                        flow=flow,
+                    )
+                )
 
         return tuple(evaluations)
 
@@ -445,7 +500,7 @@ class DJSetHelper:
         tracks = await self._track_repo.get_many(track_ids)
         tracks_map: dict[str, Track] = {t.id: t for t in tracks}
 
-        clean_name = name.strip() or "DJ Set Plan"
+        clean_name = _strip_crlf(name).strip() or "DJ Set Plan"
         lines = [
             "#EXTM3U",
             f"#PLAYLIST:{clean_name}",
@@ -458,8 +513,10 @@ class DJSetHelper:
             dur = 30
             if t.duration_seconds:
                 dur = round(t.duration_seconds)
-            lines.append(f"#EXTINF:{dur},{t.artist} - {t.title}")
-            file_ref = t.local_path or t.preview_url or f"track:{t.id}"
-            lines.append(file_ref)
+            clean_artist = _strip_crlf(t.artist).strip()
+            clean_title = _strip_crlf(t.title).strip()
+            lines.append(f"#EXTINF:{dur},{clean_artist} - {clean_title}")
+            raw_ref = t.local_path or t.preview_url or f"track:{t.id}"
+            lines.append(_strip_crlf(raw_ref).strip())
 
         return "\n".join(lines) + "\n"

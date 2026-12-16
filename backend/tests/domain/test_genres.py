@@ -231,3 +231,38 @@ def test_name_junk_patterns() -> None:
         "Some Artist", ("Track (Slowed + Reverb)",), "slowed_slop"
     )
     assert artist_matches_name_pattern("Bad) [Name", (), "all_junk")
+
+
+def test_trusted_seed_sources_include_graph_liked_related_and_dj_set() -> None:
+    for src in ("deezer-graph", "liked-related", "dj-set", "deezer"):
+        assert src in TRUSTED_SEED_SOURCES
+        assert is_trusted_seed_source(src) is True
+    assert is_trusted_seed_source("deezer-chart:electronic") is False
+
+
+def test_indie_dance_accepted_while_plain_indie_stays_blocked() -> None:
+    assert "indie dance" in ELECTRONIC_ALLOWED_GENRE_TOKENS
+    assert (
+        classify_fetched_track(
+            "Solomun",
+            "Track",
+            "Indie Dance",
+            2023,
+            trusted_artist=True,
+            electronic_only=True,
+        )
+        == ("accept", "accepted")
+    )
+    assert track_matches_genre_guard("Indie Dance", electronic_only=True) is True
+    assert (
+        classify_fetched_track(
+            "Band",
+            "Song",
+            "Indie Rock",
+            2023,
+            trusted_artist=True,
+            electronic_only=True,
+        )
+        == ("reject", "blocked_genre")
+    )
+

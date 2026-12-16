@@ -205,6 +205,7 @@ class TrackReference:
     title: str
     timestamp: TimeRange | None = None
     confidence: float = 1.0
+    start_seconds: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))
@@ -215,6 +216,13 @@ class TrackReference:
         if not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be between 0.0 and 1.0")
         object.__setattr__(self, "confidence", confidence)
+        if self.start_seconds is not None:
+            start = require_float(self.start_seconds, "start_seconds")
+            if start < 0.0:
+                raise ValueError("start_seconds must not be negative")
+            object.__setattr__(self, "start_seconds", start)
+        elif self.timestamp is not None:
+            object.__setattr__(self, "start_seconds", self.timestamp.start_seconds)
 
     @property
     def display_name(self) -> str:

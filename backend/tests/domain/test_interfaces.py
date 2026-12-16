@@ -194,3 +194,95 @@ def test_track_repository_inherits_segregated_parent_abcs() -> None:
     assert hasattr(ITrackAnalyticsStore, "find_taste_matches")
     assert hasattr(ITrackCleanupStore, "delete_by_artists")
     assert "get_dashboard_counts" not in ISeedRepository.__abstractmethods__
+
+
+def test_wave_1b_algorithmic_abcs_and_non_abstract_repository_defaults() -> None:
+    import asyncio
+
+    from domain.entities import IndexQueuePreviewResult, MalformedSeedsPurgeResult
+    from domain.entities.track import Track
+    from domain.interfaces import (
+        ISequenceOptimizer,
+        ITrackAnalyticsStore,
+        ITracklistAligner,
+    )
+
+    assert issubclass(ISequenceOptimizer, ABC)
+    assert "optimize" in ISequenceOptimizer.__abstractmethods__
+    assert issubclass(ITracklistAligner, ABC)
+    assert "align" in ITracklistAligner.__abstractmethods__
+    assert hasattr(ITracklistAligner, "are_same_track")
+
+    assert "list_related_artists" not in ISeedDiscovery.__abstractmethods__
+    assert hasattr(ISeedDiscovery, "list_related_artists")
+
+    sig_summary = inspect.signature(ITrackAnalyticsStore.list_artists_summary)
+    for param in ("genres", "genre_mode", "max_year", "include_unknown_year"):
+        assert param in sig_summary.parameters
+
+    for fn in (
+        ITrackAnalyticsStore.get_track_taste_ranking,
+        ITrackAnalyticsStore.find_taste_matches,
+    ):
+        sig = inspect.signature(fn)
+        assert sig.parameters["exclude_liked_artists"].default is False
+        assert sig.parameters["diversity"].default == 0.0
+
+    for non_abs in (
+        "find_similar_artists_by_seed_keys",
+        "preview_index_queue",
+        "resolve_canonical_ids",
+        "resolve_index_candidate_ids",
+    ):
+        assert hasattr(ITrackRepository, non_abs)
+        assert non_abs not in ITrackRepository.__abstractmethods__
+
+    assert "purge_malformed_seeds_report" not in ISeedRepository.__abstractmethods__
+
+    class DummyAnalytics(ITrackAnalyticsStore):
+        async def get_track_taste_ranking(self, **kwargs):  # type: ignore[override]
+            # Deliberately non-descending insertion order to prove MMR diversity order is kept
+            return {"mmr-1": 82.0, "mmr-2": 95.0, "mmr-3": 88.0}
+
+    analytics = DummyAnalytics()
+    assert asyncio.run(
+        analytics.find_similar_artists_by_seed_keys(frozenset({"solomun"}))
+    ) == (0, ())
+    assert asyncio.run(analytics.preview_index_queue()) == IndexQueuePreviewResult(
+        0, 0, ()
+    )
+    mmr_matches = asyncio.run(analytics.find_taste_matches(diversity=0.15, limit=2))
+    assert mmr_matches == (("mmr-1", 82.0), ("mmr-2", 95.0))
+    std_matches = asyncio.run(analytics.find_taste_matches(diversity=0.0, limit=2))
+    assert std_matches == (("mmr-2", 95.0), ("mmr-3", 88.0))
+
+    class DummySeedRepo(ISeedRepository):
+        async def upsert_many(self, seeds):
+            return 0
+
+        async def record_discovery(self, seeds, *, priority_increment=0.05):
+            return 0
+
+        async def get_by_name(self, name):
+            return None
+
+        async def list_by_status(self, status, limit=100, **kwargs):
+            return ()
+
+        async def update_status(self, name, status):
+            return None
+
+        async def count_by_category(self, category):
+            return 0
+
+        async def count_by_status(self, status):
+            return 0
+
+        async def count(self):
+            return 0
+
+    assert asyncio.run(
+        DummySeedRepo().purge_malformed_seeds_report()
+    ) == MalformedSeedsPurgeResult(0, 0, ())
+    _ = Track
+

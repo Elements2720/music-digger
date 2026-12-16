@@ -451,3 +451,88 @@ async def test_import_local_library_skips_matched_file_embedded_at_same_path() -
     assert reindexed.scanned == 1
     assert reindexed.embedded == 1
     assert embedder.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_import_local_library_runs_concurrently_pins_initializer_and_preserves_id3_bpm_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    import domain.use_cases.import_local_library as import_mod
+
+    init_seen: list[Any] = []
+    shutdown_waits: list[bool] = []
+
+    class SpyPool(ThreadPoolExecutor):
+        def __init__(self, *, max_workers: int = 1, initializer: Any = None, **kwargs: Any) -> None:
+            init_seen.append(initializer)
+            super().__init__(max_workers=max_workers)
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_waits.append(wait)
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(import_mod, "ProcessPoolExecutor", SpyPool)
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class ConcurrentDecoder(FakeDecoder):
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: TimeRange,
+            *,
+            sample_rate: int = 48000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.03)
+            in_flight -= 1
+            return AudioBuffer(pcm_bytes=b"\x00" * 4800, sample_rate=sample_rate)
+
+    class EmptyFeatureExtractor(IFeatureExtractor):
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            return AudioFeatures(bpm=None, key=None)
+
+    tracks = [
+        Track(
+            id=f"local:c{i}",
+            title=f"Track {i}",
+            artist="Solomun",
+            duration_seconds=240.0,
+            bpm=BPM(123.0),
+            key=CamelotKey("9A"),
+            source="local",
+            local_path=f"/music/t{i}.mp3",
+        )
+        for i in range(4)
+    ]
+    repo = FakeTrackRepo()
+
+    def worker_init() -> None:
+        return None
+
+    uc = ImportLocalLibrary(
+        scanner=FakeScanner(tracks),
+        audio_decoder=ConcurrentDecoder(),
+        feature_extractor=EmptyFeatureExtractor(),
+        audio_embedder=FakeEmbedder(),
+        track_repository=repo,
+        seed_repository=FakeSeedRepo(),
+        cpu_workers=3,
+        worker_initializer=worker_init,
+    )
+    res = await uc.execute("/music", batch_size=4, seed_artists=False)
+    assert res.imported == 4
+    assert max_in_flight >= 2
+    assert init_seen == [worker_init]
+    assert shutdown_waits == [True]
+    for saved in repo.saved:
+        assert saved.bpm == BPM(123.0)
+        assert saved.key == CamelotKey("9A")
+

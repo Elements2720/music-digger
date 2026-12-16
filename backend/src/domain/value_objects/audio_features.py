@@ -10,6 +10,7 @@ import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Literal
 
 from .._validation import require_float, require_int
 
@@ -50,6 +51,23 @@ class BPM:
 
 
 _CAMELOT_PATTERN = re.compile(r"^(?P<number>[1-9]|1[0-2])(?P<letter>[AB])$")
+_MAJOR_CAMELOT_BY_PITCH_CLASS: tuple[str, ...] = (
+    "8B",  # 0: C
+    "3B",  # 1: C#/Db
+    "10B",  # 2: D
+    "5B",  # 3: D#/Eb
+    "12B",  # 4: E
+    "7B",  # 5: F
+    "2B",  # 6: F#/Gb
+    "9B",  # 7: G
+    "4B",  # 8: G#/Ab
+    "11B",  # 9: A
+    "6B",  # 10: A#/Bb
+    "1B",  # 11: B
+)
+_MINOR_CAMELOT_BY_PITCH_CLASS: tuple[str, ...] = tuple(
+    f"{_MAJOR_CAMELOT_BY_PITCH_CLASS[(root + 3) % 12][:-1]}A" for root in range(12)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +85,25 @@ class CamelotKey:
                 f"Camelot key must use notation 1A-12A or 1B-12B, got {self.notation!r}"
             )
         object.__setattr__(self, "notation", normalized)
+
+    @classmethod
+    def from_pitch_class(
+        cls,
+        pitch_class: int,
+        mode: Literal["major", "minor"],
+    ) -> CamelotKey:
+        """Map a pitch-class root ``0..11`` (``0 = C``) and mode to a CamelotKey."""
+        pc = require_int(pitch_class, "pitch_class")
+        if not 0 <= pc <= 11:
+            raise ValueError(f"pitch_class must be between 0 and 11, got {pc}")
+        if not isinstance(mode, str):
+            raise TypeError("mode must be a string")
+        normalized_mode = mode.strip().lower()
+        if normalized_mode == "major":
+            return cls(_MAJOR_CAMELOT_BY_PITCH_CLASS[pc])
+        if normalized_mode == "minor":
+            return cls(_MINOR_CAMELOT_BY_PITCH_CLASS[pc])
+        raise ValueError(f"mode must be 'major' or 'minor', got {mode!r}")
 
     @property
     def number(self) -> int:
@@ -233,9 +270,9 @@ class EmbeddingVector:
                 "cannot compare embeddings with different dimensions: "
                 f"{self.dimension} != {other.dimension}"
             )
-        dot_product = math.fsum(a * b for a, b in zip(self.values, other.values))
-        self_norm = math.sqrt(math.fsum(value * value for value in self.values))
-        other_norm = math.sqrt(math.fsum(value * value for value in other.values))
+        dot_product = math.sumprod(self.values, other.values)
+        self_norm = math.hypot(*self.values)
+        other_norm = math.hypot(*other.values)
         if self_norm == 0.0 or other_norm == 0.0:
             raise ValueError("cosine similarity is undefined for a zero vector")
         score = dot_product / (self_norm * other_norm)

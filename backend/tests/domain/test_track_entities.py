@@ -315,3 +315,161 @@ def test_track_vibe_rejects_bad_types() -> None:
         TrackVibe(tags=(), mood="Dark", energy="0.5")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="description"):
         TrackVibe(tags=(), mood="Dark", energy=0.5, description=1)  # type: ignore[arg-type]
+
+
+def test_track_reference_supports_point_start_seconds_and_derives_from_timestamp() -> None:
+    point_ref = TrackReference(
+        artist="Solomun",
+        title="Eternity",
+        start_seconds=270.0,
+    )
+    assert point_ref.timestamp is None
+    assert point_ref.start_seconds == 270.0
+    assert point_ref.confidence == 1.0
+
+    # Positional 4-arg and 5-arg backwards compatibility
+    pos4 = TrackReference("Solomun", "Eternity", None, 0.75)
+    assert pos4.confidence == 0.75
+    assert pos4.start_seconds is None
+    pos5 = TrackReference("Solomun", "Eternity", None, 0.75, 185.5)
+    assert pos5.start_seconds == 185.5
+
+    # Auto-derived from TimeRange when start_seconds is omitted
+    ranged = TrackReference("Bicep", "Glue", timestamp=TimeRange(120.0, 180.0))
+    assert ranged.start_seconds == 120.0
+
+    with pytest.raises(ValueError, match="start_seconds"):
+        TrackReference("A", "T", start_seconds=-0.1)
+    with pytest.raises(ValueError, match="start_seconds"):
+        TrackReference("A", "T", start_seconds=float("nan"))
+    with pytest.raises(TypeError, match="start_seconds"):
+        TrackReference("A", "T", start_seconds="120")  # type: ignore[arg-type]
+
+
+def test_nordic_and_latin_ligature_normalization() -> None:
+    from domain._validation import normalize_artist_key, normalize_track_key
+
+    assert normalize_artist_key("SØNIN") == "sonin"
+    assert normalize_artist_key("Øostil") == "oostil"
+    assert normalize_artist_key("Łukasz") == "lukasz"
+    assert normalize_artist_key("Æ:THER") == "ae ther"
+    assert normalize_artist_key("Œuvre") == "oeuvre"
+    assert normalize_artist_key("Đorđe") == "dorde"
+    assert normalize_artist_key("Ðorðe") == "dorde"
+    assert normalize_artist_key("Þór") == "thor"
+    assert normalize_artist_key("Straße") == "strasse"
+    assert normalize_track_key("SØNIN", "Æ:THER") == "sonin|ae ther"
+
+
+def test_similar_artist_match_and_new_analytics_entities_and_errors() -> None:
+    import data.errors as data_errors
+    import domain.errors as domain_errors
+    from domain.entities import (
+        ArtistLivePreviewResult,
+        ArtistPreviewTrack,
+        ArtistSummary,
+        IndexQueueArtistItem,
+        IndexQueuePreviewResult,
+        MalformedSeedsPurgeResult,
+        RelatedArtistCandidate,
+        SimilarArtistMatch,
+        SimilarArtistsResult,
+    )
+
+    match = SimilarArtistMatch(
+        artist="Stephan Bodzin",
+        similarity_percent=91.4,
+        track_count=12,
+        embedded_count=10,
+        genres=("Melodic Techno",),
+        bpm_min=122.0,
+        bpm_max=126.0,
+        year_min=2019,
+        year_max=2024,
+        is_liked=True,
+    )
+    assert match.artist == "Stephan Bodzin"
+    assert match.similarity_percent == 91.4
+
+    sim_res = SimilarArtistsResult(
+        seed_artists=("Solomun",),
+        seed_tracks_used=8,
+        items=(match,),
+    )
+    assert sim_res.seed_tracks_used == 8
+    assert sim_res.items == (match,)
+
+    with pytest.raises(ValueError, match="artwork_url"):
+        ArtistSummary(
+            artist="A",
+            track_count=1,
+            embedded_count=1,
+            genres=(),
+            sources=(),
+            artwork_url="   ",
+        )
+    with pytest.raises(ValueError, match="unknown_year_count"):
+        ArtistSummary(
+            artist="A",
+            track_count=1,
+            embedded_count=1,
+            genres=(),
+            sources=(),
+            unknown_year_count=-1,
+        )
+    with pytest.raises(ValueError, match="unknown_genre_count"):
+        ArtistSummary(
+            artist="A",
+            track_count=1,
+            embedded_count=1,
+            genres=(),
+            sources=(),
+            unknown_genre_count=-1,
+        )
+
+    purge_res = MalformedSeedsPurgeResult(10, 3, ("Bad) [1",))
+    assert purge_res.scanned == 10
+    assert purge_res.removed_seeds == 3
+    assert purge_res.purged == 3
+    assert purge_res.sample_names == ("Bad) [1",)
+
+    prev_track = ArtistPreviewTrack(
+        id="itunes:100",
+        title="Eternity",
+        artist="Solomun",
+        disposition="accept",
+        reason="accepted",
+        genre="Melodic Techno",
+        release_year=2024,
+        preview_url="https://cdn.test/eternity.m4a",
+    )
+    live_prev = ArtistLivePreviewResult(
+        artist="Solomun",
+        tracks=(prev_track,),
+        accepted_count=1,
+        review_count=0,
+        rejected_count=0,
+        related_artists=("Adriatique",),
+    )
+    assert live_prev.tracks[0].preview_url == "https://cdn.test/eternity.m4a"
+    assert live_prev.related_artists == ("Adriatique",)
+
+    cand = RelatedArtistCandidate(
+        artist="Adriatique",
+        priority_score=0.92,
+        matched_roots=("Solomun",),
+        source="liked-related",
+    )
+    assert cand.artist == "Adriatique"
+    assert cand.matched_roots == ("Solomun",)
+
+    q_item = IndexQueueArtistItem(artist="Solomun", track_count=4, is_liked=True)
+    q_prev = IndexQueuePreviewResult(4, 1, (q_item,))
+    assert q_prev.total_tracks == 4
+    assert q_prev.total_artists == 1
+    assert q_prev.artists == (q_item,)
+
+    assert issubclass(domain_errors.ArtistBlacklistedError, ValueError)
+    assert issubclass(domain_errors.ProviderNotFoundError, domain_errors.ProviderError)
+    assert data_errors.ProviderNotFoundError is domain_errors.ProviderNotFoundError
+

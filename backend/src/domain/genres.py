@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Literal
+
+from ._validation import fold_ligatures
 
 TECHNO_SUBGENRE_PRESETS: tuple[str, ...] = (
     "Techno",
@@ -72,6 +75,7 @@ ELECTRONIC_ALLOWED_GENRE_TOKENS: frozenset[str] = frozenset(
         "idm",
         "ebm",
         "synthwave",
+        "indie dance",
     }
 )
 
@@ -155,15 +159,19 @@ _CORE_ELECTRONIC_TERMS: tuple[str, ...] = (
     "hardstyle",
     "psytrance",
     "schranz",
+    "indie dance",
 )
 
 TRUSTED_SEED_SOURCES: frozenset[str] = frozenset(
     {
         "user",
         "liked-artist",
+        "liked-related",
         "local-library",
         "llm",
         "deezer",
+        "deezer-graph",
+        "dj-set",
         "user-approved-review",
     }
 )
@@ -230,6 +238,23 @@ _FEAT_TAIL_RE = re.compile(
 )
 
 
+def _compile_token_alternation(tokens: Iterable[str]) -> re.Pattern[str]:
+    ordered = sorted((tok for tok in tokens if tok), key=len, reverse=True)
+    joined = "|".join(re.escape(tok) for tok in ordered)
+    return re.compile(rf"(?<![a-z0-9])(?:{joined})(?![a-z0-9])")
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_target_pattern(target: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(target)}(?![a-z0-9])")
+
+
+_BLOCKED_GENRE_RE = _compile_token_alternation(NON_ELECTRONIC_BLOCKED_GENRE_TOKENS)
+_ELECTRONIC_GENRE_RE = _compile_token_alternation(ELECTRONIC_ALLOWED_GENRE_TOKENS)
+_CORE_ELECTRONIC_RE = _compile_token_alternation(_CORE_ELECTRONIC_TERMS)
+_NON_CLUB_ARTIST_RE = _compile_token_alternation(NON_CLUB_ARTIST_KEYWORDS)
+
+
 def is_trusted_seed_source(source: str | None) -> bool:
     """Return True only for explicitly trusted seed origins; unknown fails closed."""
     if not source or not isinstance(source, str):
@@ -238,7 +263,7 @@ def is_trusted_seed_source(source: str | None) -> bool:
 
 
 def _normalize_text(value: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", value)
+    decomposed = unicodedata.normalize("NFKD", fold_ligatures(value))
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return " ".join(stripped.strip().casefold().split())
 
@@ -257,24 +282,15 @@ def is_broad_electronic_only(genre: str | None) -> bool:
 
 
 def _has_blocked_genre_token(genre_low: str) -> bool:
-    for tok in NON_ELECTRONIC_BLOCKED_GENRE_TOKENS:
-        if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", genre_low):
-            return True
-    return False
+    return bool(_BLOCKED_GENRE_RE.search(genre_low))
 
 
 def _has_electronic_token(genre_low: str) -> bool:
-    for tok in ELECTRONIC_ALLOWED_GENRE_TOKENS:
-        if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", genre_low):
-            return True
-    return False
+    return bool(_ELECTRONIC_GENRE_RE.search(genre_low))
 
 
 def _has_core_electronic_override(genre_low: str) -> bool:
-    for core in _CORE_ELECTRONIC_TERMS:
-        if re.search(rf"(?<![a-z0-9]){re.escape(core)}(?![a-z0-9])", genre_low):
-            return True
-    return False
+    return bool(_CORE_ELECTRONIC_RE.search(genre_low))
 
 
 def genre_matches_token_or_family(
@@ -304,8 +320,7 @@ def genre_matches_token_or_family(
             if genre_low == target or any(seg == target for seg in segments):
                 return True
             continue
-        pattern = re.compile(rf"(?<![a-z0-9]){re.escape(target)}(?![a-z0-9])")
-        if pattern.search(genre_low):
+        if _compile_target_pattern(target).search(genre_low):
             return True
     return False
 
@@ -432,10 +447,7 @@ def artist_matches_name_pattern(
     if preset == "corrupted":
         return corrupted
     artist_low = _normalize_text(artist)
-    non_club = any(
-        re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", artist_low)
-        for kw in NON_CLUB_ARTIST_KEYWORDS
-    )
+    non_club = bool(_NON_CLUB_ARTIST_RE.search(artist_low))
     if preset == "non_club_keywords":
         return non_club
     titles_low = " | ".join(_normalize_text(t) for t in titles if t)
@@ -524,9 +536,12 @@ def classify_fetched_track(
             return ("accept", "accepted")
         return ("reject", "off_allowlist_genre")
 
-    if electronic_only and clean_genre is not None:
-        if not _has_electronic_token(g_low):
-            return ("reject", "non_electronic_genre")
+    if (
+        electronic_only
+        and clean_genre is not None
+        and not _has_electronic_token(g_low)
+    ):
+        return ("reject", "non_electronic_genre")
 
     return ("accept", "accepted")
 

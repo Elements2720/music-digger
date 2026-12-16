@@ -26,12 +26,13 @@ import asyncio
 import hashlib
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .._validation import normalize_artist_key, normalize_key
 from ..entities.dj_set import DJSet, DownloadedSet, Passage, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.track import SeedArtist, TrackReference
@@ -44,6 +45,7 @@ from ..interfaces.audio_engine import (
     ISetDownloader,
 )
 from ..interfaces.llm import ILLMService
+from ..interfaces.ml_algorithms import ITracklistAligner
 from ..interfaces.repositories import ISeedRepository, ISetRepository, ITrackRepository
 from ..value_objects.audio_features import (
     BPM,
@@ -94,8 +96,10 @@ class AnalyzeDJSet:
         seed_repository: ISeedRepository,
         fingerprinter: IFingerprinter | None = None,
         llm_service: ILLMService | None = None,
+        tracklist_aligner: ITracklistAligner | None = None,
         cpu_executor: Executor | None = None,
         cpu_workers: int = 4,
+        worker_initializer: Callable[[], Any] | None = None,
         embed_batch_size: int = MAX_EMBED_BATCH,
         core_window_seconds: float = DEFAULT_CORE_WINDOW_SECONDS,
         snippet_seconds: float = DEFAULT_SNIPPET_SECONDS,
@@ -121,8 +125,10 @@ class AnalyzeDJSet:
         self._seed_repository = seed_repository
         self._fingerprinter = fingerprinter
         self._llm_service = llm_service
+        self._tracklist_aligner = tracklist_aligner
         self._cpu_executor = cpu_executor
         self._cpu_workers = cpu_workers
+        self._worker_initializer = worker_initializer
         self._embed_batch_size = embed_batch_size
         self._core_window_seconds = core_window_seconds
         self._snippet_seconds = snippet_seconds
@@ -175,10 +181,16 @@ class AnalyzeDJSet:
             )
 
             own_executor = self._cpu_executor is None
-            executor = self._cpu_executor or ProcessPoolExecutor(
-                max_workers=self._cpu_workers
-            )
+            executor: Executor | None = self._cpu_executor
             try:
+                if own_executor:
+                    executor_kwargs: dict[str, Any] = {
+                        "max_workers": self._cpu_workers
+                    }
+                    if self._worker_initializer is not None:
+                        executor_kwargs["initializer"] = self._worker_initializer
+                    executor = ProcessPoolExecutor(**executor_kwargs)
+                assert executor is not None
                 passages = await self._analyze_passages(
                     downloaded, ranges, executor, progress
                 )
@@ -192,8 +204,8 @@ class AnalyzeDJSet:
                 )
                 passages = self._merge_duplicate_passages(passages, duration)
             finally:
-                if own_executor:
-                    executor.shutdown(wait=True)
+                if own_executor and executor is not None:
+                    await asyncio.to_thread(executor.shutdown, True)
 
             dj_set = self._build_set(source, downloaded, passages)
             await self._set_repository.save(dj_set)
@@ -265,10 +277,10 @@ class AnalyzeDJSet:
                 for b in buffers
             ]
             features: list[Any] = []
-            for p_range, fut in zip(chunk, tasks):
+            for p_range, fut in zip(chunk, tasks, strict=True):
                 try:
                     feature = await fut
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     feature = exc
                 features.append(feature)
                 extract_completed += 1
@@ -288,7 +300,7 @@ class AnalyzeDJSet:
             buffers.clear()
 
             chunk_passages: list[Passage] = []
-            for p_range, feature, vector in zip(chunk, features, vectors):
+            for p_range, feature, vector in zip(chunk, features, vectors, strict=True):
                 extracted = _coerce_features(feature)
                 passage = Passage(
                     time_range=p_range,
@@ -388,17 +400,47 @@ class AnalyzeDJSet:
                         downloaded.comments, context=downloaded.title
                     )
                 )
-            except Exception as exc:  # noqa: BLE001 - LLM failure must not kill analysis
+            except Exception as exc:
                 # An unconfigured or overloaded LLM must never kill an analysis.
                 LOGGER.warning("LLM tracklist extraction skipped: %s", exc)
+
+        aligned_comments: Mapping[int, TrackReference] = {}
+        if comment_references and passages:
+            lead_tol = (
+                30.0
+                if self._id_tolerance == DEFAULT_ID_MATCH_TOLERANCE_SECONDS
+                else self._id_tolerance
+            )
+            if self._tracklist_aligner is not None:
+                aligned_comments = await asyncio.to_thread(
+                    self._tracklist_aligner.align,
+                    [p.time_range for p in passages],
+                    comment_references,
+                    lead_tolerance_seconds=lead_tol,
+                )
+            else:
+                aligned_comments = self._align_comments_fallback(
+                    [p.time_range for p in passages],
+                    comment_references,
+                    lead_tolerance_seconds=lead_tol,
+                )
 
         total_passages = len(passages)
         identified: list[Passage] = []
         failed_count = 0
 
         for idx, passage in enumerate(passages, start=1):
-            identified_passage = self._match_comment_reference(
-                passage, comment_references
+            matched_ref = aligned_comments.get(idx - 1)
+            identified_passage = (
+                replace(
+                    passage,
+                    exact_id_match=True,
+                    exact_id_title=matched_ref.title,
+                    exact_id_artist=matched_ref.artist,
+                    exact_id_source="comments",
+                )
+                if matched_ref is not None
+                else passage
             )
             msg = ""
             if identified_passage.exact_id_match:
@@ -432,26 +474,59 @@ class AnalyzeDJSet:
 
         return identified
 
+    @staticmethod
+    def _align_comments_fallback(
+        passages: Sequence[TimeRange],
+        references: Sequence[TrackReference],
+        *,
+        lead_tolerance_seconds: float = 30.0,
+    ) -> dict[int, TrackReference]:
+        """Pure-stdlib start-anchored 1-to-1 comment aligner when ``ITracklistAligner`` is uninjected."""
+        candidates: list[tuple[float, float, int, int]] = []
+        for p_idx, p_range in enumerate(passages):
+            for r_idx, ref in enumerate(references):
+                ref_start = (
+                    ref.start_seconds
+                    if ref.start_seconds is not None
+                    else (
+                        ref.timestamp.start_seconds
+                        if ref.timestamp is not None
+                        else None
+                    )
+                )
+                if ref_start is None:
+                    continue
+                delta = ref_start - p_range.start_seconds
+                if -lead_tolerance_seconds <= delta < p_range.duration_seconds:
+                    candidates.append((abs(delta), -ref.confidence, p_idx, r_idx))
+
+        candidates.sort()
+        assigned_passages: set[int] = set()
+        assigned_refs: set[int] = set()
+        mapping: dict[int, TrackReference] = {}
+        for _, _, p_idx, r_idx in candidates:
+            if p_idx in assigned_passages or r_idx in assigned_refs:
+                continue
+            assigned_passages.add(p_idx)
+            assigned_refs.add(r_idx)
+            mapping[p_idx] = references[r_idx]
+        return mapping
+
     def _match_comment_reference(
         self, passage: Passage, references: Sequence[TrackReference]
     ) -> Passage:
-        """Attach the best comment reference within ±45 s of the passage."""
-        middle = (
-            passage.time_range.start_seconds + passage.time_range.duration_seconds / 2.0
+        """Attach the best start-anchored comment reference for a single passage."""
+        lead_tol = (
+            30.0
+            if self._id_tolerance == DEFAULT_ID_MATCH_TOLERANCE_SECONDS
+            else self._id_tolerance
         )
-        best: TrackReference | None = None
-        for reference in references:
-            start = (
-                reference.timestamp.start_seconds
-                if reference.timestamp is not None
-                else None
-            )
-            if start is None:
-                continue
-            if abs(start - middle) > self._id_tolerance:
-                continue
-            if best is None or reference.confidence > best.confidence:
-                best = reference
+        aligned = self._align_comments_fallback(
+            (passage.time_range,),
+            references,
+            lead_tolerance_seconds=lead_tol,
+        )
+        best = aligned.get(0)
         if best is None:
             return passage
         return replace(
@@ -501,7 +576,7 @@ class AnalyzeDJSet:
                 reference = await self._fingerprinter.identify_async(snippet)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - fingerprinting is best-effort
+            except Exception as exc:
                 LOGGER.warning(
                     "Shazam identification failed for %s: %s", passage.time_range, exc
                 )
@@ -529,28 +604,62 @@ class AnalyzeDJSet:
         current = passages[0]
 
         for nxt in passages[1:]:
-            is_same_exact = (
+            is_same_exact = False
+            if (
                 current.exact_id_match
                 and nxt.exact_id_match
                 and current.exact_id_title is not None
                 and nxt.exact_id_title is not None
-                and current.exact_id_title.casefold() == nxt.exact_id_title.casefold()
-                and (
-                    (current.exact_id_artist or "").casefold()
-                    == (nxt.exact_id_artist or "").casefold()
-                )
-            )
+            ):
+                cur_artist = current.exact_id_artist or ""
+                nxt_artist = nxt.exact_id_artist or ""
+                if self._tracklist_aligner is not None:
+                    is_same_exact = self._tracklist_aligner.are_same_track(
+                        cur_artist,
+                        current.exact_id_title,
+                        nxt_artist,
+                        nxt.exact_id_title,
+                    )
+                else:
+                    norm_cur_title = (
+                        normalize_key(current.exact_id_title)
+                        if current.exact_id_title.strip()
+                        else ""
+                    )
+                    norm_nxt_title = (
+                        normalize_key(nxt.exact_id_title)
+                        if nxt.exact_id_title.strip()
+                        else ""
+                    )
+                    norm_cur_artist = (
+                        normalize_artist_key(cur_artist) if cur_artist.strip() else ""
+                    )
+                    norm_nxt_artist = (
+                        normalize_artist_key(nxt_artist) if nxt_artist.strip() else ""
+                    )
+                    is_same_exact = bool(
+                        norm_cur_title
+                        and norm_cur_title == norm_nxt_title
+                        and norm_cur_artist == norm_nxt_artist
+                    )
 
             if is_same_exact:
                 end_sec = nxt.time_range.end_seconds
                 if total_duration_seconds is not None:
                     end_sec = min(end_sec, total_duration_seconds)
                 new_range = TimeRange(current.time_range.start_seconds, end_sec)
+                pooled_embedding = _weighted_mean_embedding(
+                    (
+                        (current.embedding, current.time_range.duration_seconds),
+                        (nxt.embedding, nxt.time_range.duration_seconds),
+                    )
+                )
                 current = replace(
                     current,
                     time_range=new_range,
                     bpm=current.bpm or nxt.bpm,
                     key=current.key or nxt.key,
+                    embedding=pooled_embedding,
                     closest_matches=current.closest_matches or nxt.closest_matches,
                 )
             else:
@@ -656,26 +765,38 @@ def _range_label(passage_range: TimeRange) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
+def _weighted_mean_embedding(
+    weighted_vectors: Sequence[tuple[EmbeddingVector | None, float]],
+) -> EmbeddingVector | None:
+    """Duration-weighted L2-normalized mean of non-null passage embeddings."""
+    present = [
+        (vec, max(1e-6, float(weight)))
+        for vec, weight in weighted_vectors
+        if vec is not None
+    ]
+    if not present:
+        return None
+    dimension = len(present[0][0].values)
+    acc = [0.0] * dimension
+    for vec, weight in present:
+        if len(vec.values) != dimension:
+            raise ValueError("passage embeddings have mixed dimensions")
+        for idx, val in enumerate(vec.values):
+            acc[idx] += val * weight
+    norm = math.hypot(*acc)
+    if norm <= 0.0:
+        return None
+    return EmbeddingVector(
+        values=tuple(val / norm for val in acc),
+        dimension=dimension,
+    )
+
+
 def _mean_embedding(
     vectors: Sequence[EmbeddingVector | None],
 ) -> EmbeddingVector | None:
     """L2-normalized mean of the given vectors (None when there are none)."""
-    present = [vector for vector in vectors if vector is not None]
-    if not present:
-        return None
-    dimension = len(present[0].values)
-    mean = [0.0] * dimension
-    for vector in present:
-        if len(vector.values) != dimension:
-            raise ValueError("passage embeddings have mixed dimensions")
-        for index, value in enumerate(vector.values):
-            mean[index] += value
-    count = float(len(present))
-    norm = math.sqrt(math.fsum(value * value / (count * count) for value in mean))
-    if norm <= 0.0:
-        return None
-    normalized = tuple(value / count / norm for value in mean)
-    return EmbeddingVector(values=normalized, dimension=dimension)
+    return _weighted_mean_embedding([(vec, 1.0) for vec in vectors])
 
 
 __all__ = ["MAX_EMBED_BATCH", "AnalyzeDJSet", "AnalyzeEvent"]

@@ -151,3 +151,19 @@ def test_cosine_similarity_rejects_zero_vectors() -> None:
 def test_cosine_similarity_rejects_non_vector() -> None:
     with pytest.raises(TypeError, match="other must be an EmbeddingVector"):
         EmbeddingVector((1.0, 2.0)).cosine_similarity((1.0, 2.0))  # type: ignore[arg-type]
+
+
+def test_cosine_similarity_uses_c_accelerated_sumprod_and_hypot() -> None:
+    import ast
+    import inspect
+
+    src = inspect.getsource(EmbeddingVector.cosine_similarity)
+    attrs = {
+        node.attr
+        for node in ast.walk(ast.parse(src.lstrip()))
+        if isinstance(node, ast.Attribute)
+    }
+    assert "sumprod" in attrs
+    assert "hypot" in attrs
+    assert "fsum" not in attrs
+

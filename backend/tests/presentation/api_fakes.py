@@ -191,9 +191,12 @@ class FakeTrackRepository(ITrackRepository):
         bpm_min: float | None = None,
         bpm_max: float | None = None,
         seed_artist: str | None = None,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> dict[str, float]:
         from domain._validation import normalize_artist_key
 
+        del diversity
         if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
             raise ValueError("bpm_min must be <= bpm_max")
 
@@ -222,10 +225,16 @@ class FakeTrackRepository(ITrackRepository):
                 continue
             if hide_heard and t.id in self.heard:
                 continue
-            if exclude_local and t.source == "local":
+            if exclude_local and (
+                t.source == "local" or (t.local_path is not None and bool(t.local_path.strip()))
+            ):
+                continue
+            if exclude_liked_artists and normalize_artist_key(t.artist) in liked_norm:
                 continue
             if seed_norm is None:
-                is_local = t.source == "local"
+                is_local = t.source == "local" or (
+                    t.local_path is not None and bool(t.local_path.strip())
+                )
                 is_liked = normalize_artist_key(t.artist) in liked_norm
                 if mode == "local" and not is_local:
                     continue
@@ -266,6 +275,8 @@ class FakeTrackRepository(ITrackRepository):
         bpm_min: float | None = None,
         bpm_max: float | None = None,
         seed_artist: str | None = None,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> dict[str, float]:
         self.taste_kwargs = {
             "mode": mode,
@@ -280,6 +291,10 @@ class FakeTrackRepository(ITrackRepository):
             "bpm_max": bpm_max,
             "seed_artist": seed_artist,
         }
+        if exclude_liked_artists:
+            self.taste_kwargs["exclude_liked_artists"] = True
+        if diversity != 0.0:
+            self.taste_kwargs["diversity"] = diversity
         return self._score_taste_tracks(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
@@ -291,6 +306,8 @@ class FakeTrackRepository(ITrackRepository):
             bpm_min=bpm_min,
             bpm_max=bpm_max,
             seed_artist=seed_artist,
+            exclude_liked_artists=exclude_liked_artists,
+            diversity=diversity,
         )
 
     async def find_taste_matches(
@@ -310,7 +327,25 @@ class FakeTrackRepository(ITrackRepository):
         seed_artist: str | None = None,
         limit: int = 50,
         approx: bool = False,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> Sequence[tuple[str, float]]:
+        del liked_weight, local_weight, approx
+        self.taste_kwargs = {
+            "mode": mode,
+            "genre": genre,
+            "source": source,
+            "max_per_artist": max_per_artist,
+            "hide_heard": hide_heard,
+            "exclude_local": exclude_local,
+            "bpm_min": bpm_min,
+            "bpm_max": bpm_max,
+            "seed_artist": seed_artist,
+        }
+        if exclude_liked_artists:
+            self.taste_kwargs["exclude_liked_artists"] = True
+        if diversity != 0.0:
+            self.taste_kwargs["diversity"] = diversity
         scores = self._score_taste_tracks(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
@@ -322,7 +357,11 @@ class FakeTrackRepository(ITrackRepository):
             bpm_min=bpm_min,
             bpm_max=bpm_max,
             seed_artist=seed_artist,
+            exclude_liked_artists=exclude_liked_artists,
+            diversity=diversity,
         )
+        if diversity > 0.0:
+            return tuple(list(scores.items())[:limit])
         ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
         return tuple(ordered[:limit])
 
@@ -460,8 +499,12 @@ class FakeTrackRepository(ITrackRepository):
         *,
         query: str | None = None,
         genre: str | None = None,
+        genres: Sequence[str] = (),
+        genre_mode: str = "any",
         source: str | None = None,
         min_year: int | None = None,
+        max_year: int | None = None,
+        include_unknown_year: bool = False,
         sort: str = "tracks_desc",
         limit: int = 50,
         offset: int = 0,
@@ -472,8 +515,17 @@ class FakeTrackRepository(ITrackRepository):
         include_artwork: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         from domain._validation import normalize_artist_key
+        from domain.genres import genre_matches_token_or_family
 
+        del taste_mode, include_artwork
         self.last_include_taste = include_taste
+        wanted_genres = tuple(
+            dict.fromkeys(
+                g.strip()
+                for g in ([genre] if genre and genre.strip() else []) + list(genres)
+                if g and g.strip()
+            )
+        )
 
         by_artist: dict[str, list[Track]] = {}
         for t in self.tracks.values():
@@ -487,32 +539,56 @@ class FakeTrackRepository(ITrackRepository):
                 continue
             if query and query.casefold() not in artist.casefold():
                 continue
-            if genre and not any(
-                t.genre and t.genre.casefold() == genre.casefold() for t in trks
-            ):
-                continue
+            art_genres = tuple({t.genre for t in trks if t.genre})
+            unk_genres = sum(1 for t in trks if t.genre is None)
+            if wanted_genres:
+                if not art_genres:
+                    continue
+                if genre_mode == "only":
+                    if unk_genres > 0 or not all(
+                        genre_matches_token_or_family(ag, wanted_genres)
+                        for ag in art_genres
+                    ):
+                        continue
+                elif genre_mode == "none":
+                    if unk_genres > 0 or any(
+                        genre_matches_token_or_family(ag, wanted_genres)
+                        for ag in art_genres
+                    ):
+                        continue
+                elif not any(
+                    genre_matches_token_or_family(ag, wanted_genres)
+                    for ag in art_genres
+                ):
+                    continue
             if source and not any(t.source == source for t in trks):
                 continue
-            if min_year and not any(
-                t.release_year is not None and t.release_year >= min_year for t in trks
-            ):
-                continue
-            genres = tuple({t.genre for t in trks if t.genre})
-            sources = tuple({t.source for t in trks if t.source})
             years = [t.release_year for t in trks if t.release_year is not None]
+            unk_years = sum(1 for t in trks if t.release_year is None)
+            if min_year is not None or max_year is not None:
+                if (not years or unk_years > 0) and not include_unknown_year:
+                    continue
+                if years:
+                    if min_year is not None and not any(y >= min_year for y in years):
+                        continue
+                    if max_year is not None and not any(y <= max_year for y in years):
+                        continue
+            sources = tuple({t.source for t in trks if t.source})
             emb_cnt = sum(1 for t in trks if t.embedding is not None)
             summaries.append(
                 ArtistSummary(
                     artist=artist,
                     track_count=len(trks),
                     embedded_count=emb_cnt,
-                    genres=genres,
+                    genres=art_genres,
                     sources=sources,
                     sample_track_id=trks[0].id if trks else None,
                     sample_track_title=trks[0].title if trks else None,
                     year_min=min(years) if years else None,
                     year_max=max(years) if years else None,
                     is_liked=is_liked,
+                    unknown_year_count=unk_years,
+                    unknown_genre_count=unk_genres,
                 )
             )
 

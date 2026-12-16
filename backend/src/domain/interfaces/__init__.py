@@ -13,6 +13,7 @@ from .downloader import ITrackDownloader, TrackDownloadResult
 from .hardware import IHardwareProbe
 from .llm import ILLMService
 from .local_library import ILocalLibraryScanner
+from .ml_algorithms import ISequenceOptimizer, ITracklistAligner
 from .repositories import (
     IBlacklistRepository,
     ILikedArtistRepository,
@@ -43,6 +44,7 @@ __all__ = [
     "ISeedCrawler",
     "ISeedDiscovery",
     "ISeedRepository",
+    "ISequenceOptimizer",
     "ISetDownloader",
     "ISetRepository",
     "ITrackAnalyticsStore",
@@ -51,6 +53,7 @@ __all__ = [
     "ITrackReadStore",
     "ITrackRepository",
     "ITrackWriteStore",
+    "ITracklistAligner",
     "TrackDownloadResult",
     "TrackFeatureRepairResult",
 ]
