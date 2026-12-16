@@ -1,6 +1,6 @@
 # Post-Audit Remediation & Backend Tier 1 Modernization — Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use `subagent-driven-development` (recommended) or `executing-plans` + strict RED→GREEN `test-driven-development` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use **`subagent-driven-development`** (owner-selected execution mode: fresh implementer subagent + independent reviewer subagent per task, plus final whole-branch review) + strict RED→GREEN `test-driven-development` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve all 45 Must-Fix bugs and key Should-Fix performance/correctness issues from the 2026-12-15 full codebase audit while replacing brittle hand-rolled backend infrastructure with Backend Tier 1 libraries (`filelock>=4.0`, `fastapi.sse`, Pydantic v2 discriminated unions, `mutagen`, `tenacity`, `cachetools`, `psutil`, plus direct `threadpoolctl` declaration).
 
@@ -34,33 +34,39 @@
 
 **Files:**
 - Modify: `backend/src/domain/entities/analytics.py:109-205`
+- Modify: `backend/src/domain/entities/track.py:200-224`
 - Modify: `backend/src/domain/entities/__init__.py`
 - Modify: `backend/src/domain/errors.py`
+- Modify: `backend/src/data/errors.py`
 - Modify: `backend/src/domain/genres.py:78-169,259-307,435-485`
 - Modify: `backend/src/domain/interfaces/repositories.py:261-355,680-695,988-995`
+- Modify: `backend/src/domain/use_cases/analyze_dj_set.py:435-464`
 - Modify: `backend/src/domain/use_cases/manage_catalog.py:370-395,630-755`
 - Modify: `backend/src/domain/use_cases/dj_set_helper.py:135-295,321-465`
 - Modify: `backend/src/domain/use_cases/index_catalog.py:166-199,420-425,534-555,706-770`
 - Modify: `backend/src/container.py:252-313,365-425,650-675`
-- Test: `backend/tests/domain/test_analytics.py` (or existing entity tests), `backend/tests/domain/test_genres.py`, `backend/tests/domain/test_interfaces.py`, `backend/tests/domain/test_manage_catalog.py`, `backend/tests/domain/test_dj_set_helper.py`, `backend/tests/domain/test_index_catalog.py`, `backend/tests/test_container.py`
+- Modify: `backend/tests/presentation/api_fakes.py:458-518` (sync `FakeTrackRepository.list_artists_summary` kwargs `genres`, `genre_mode`, `max_year`, `include_unknown_year` + `unknown_year_count`/`unknown_genre_count` so full `pytest -m "not browser"` stays green after Task 1A)
+- Test: `backend/tests/domain/test_analytics.py` (or existing entity tests), `backend/tests/domain/test_analyze_dj_set.py`, `backend/tests/domain/test_genres.py`, `backend/tests/domain/test_interfaces.py`, `backend/tests/domain/test_manage_catalog.py`, `backend/tests/domain/test_dj_set_helper.py`, `backend/tests/domain/test_index_catalog.py`, `backend/tests/test_container.py`
 
 **Interfaces:**
 - Produces:
   - `SimilarArtistsResult(seed_artists: tuple[str, ...], seed_tracks_used: int, items: tuple[SimilarArtistMatch, ...])`
   - `MalformedSeedsPurgeResult(scanned: int, removed_seeds: int, sample_names: tuple[str, ...])`
-  - `ArtistBlacklistedError(ValueError)` in `domain/errors.py`
-  - `ITrackAnalyticsStore.list_artists_summary(..., max_year: int | None = None, include_unknown_year: bool = True)`
-  - `ITrackAnalyticsStore.find_similar_artists_by_seed_keys(seed_keys: frozenset[str], *, liked_keys: frozenset[str], min_year: int | None = None, limit: int = 24) -> tuple[int, tuple[SimilarArtistMatch, ...]]`
-  - `ISeedRepository.purge_malformed_seeds_report(*, status: str | None = "pending", dry_run: bool = False, sample_limit: int = 20) -> MalformedSeedsPurgeResult` (keeping `purge_malformed_seeds(...) -> int` intact)
+  - `TrackReference(artist: str, title: str, timestamp: TimeRange | None = None, confidence: float = 1.0, start_seconds: float | None = None)` (`start_seconds` placed **after** `confidence` to preserve 4-arg positional callers; auto-derives `start_seconds` from `timestamp.start_seconds` when `timestamp` is set; allows start-only point timestamps without fake `TimeRange` end times)
+  - `ArtistBlacklistedError(ValueError)` and `ProviderNotFoundError(ProviderError)` in `domain/errors.py` (with `ProviderNotFoundError` re-exported in `data/errors.py`)
+  - `ITrackAnalyticsStore.list_artists_summary(..., genres: Sequence[str] = (), genre_mode: Literal["any", "only", "none"] = "any", max_year: int | None = None, include_unknown_year: bool = False)` (`False` default matching `TrackAnalyticsQueriesMixin` & `_artist_having_clauses`)
+  - **Non-abstract** `ITrackAnalyticsStore.find_similar_artists_by_seed_keys(seed_keys: frozenset[str], *, liked_keys: frozenset[str], min_year: int | None = None, limit: int = 24) -> tuple[int, tuple[SimilarArtistMatch, ...]]` (default `return (0, ())`)
+  - **Non-abstract** `ISeedRepository.purge_malformed_seeds_report(*, status: str | None = "pending", dry_run: bool = False, sample_limit: int = 20) -> MalformedSeedsPurgeResult` (default `return MalformedSeedsPurgeResult(scanned=0, removed_seeds=0, sample_names=())`, keeping `purge_malformed_seeds(...) -> int` intact)
   - `ManageCatalog.get_similar_liked_artists(artist: str | None = None, *, min_year: int | None = None, limit: int = 24) -> SimilarArtistsResult`
   - `CleanupRunRecord.status` includes `"preparing"`
   - `set_local_path` remains **non-abstract** on `ITrackWriteStore` / `ITrackRepository` (`test_interfaces.py:160-163` stays green); `IStagedReviewRepository.approve_tracks` and `dismiss_tracks` remain intact.
 
 - [ ] **Step 1: Write failing RED tests for every Task 1A bug**
   - `SimilarArtistMatch(artist="Solomun", similarity_percent=88.5, track_count=10, embedded_count=8, genres=("Melodic Techno",))` constructs without `AttributeError`; `ArtistSummary` rejects negative `unknown_year_count`/`unknown_genre_count`.
-  - `TRUSTED_SEED_SOURCES` contains `"liked-related"` and `"dj-set"`; `classify_fetched_track(title="Track", artist="Solomun", genre="Indie Dance", trusted_artist=True, electronic_only=True)` returns `("accept", ...)`.
-  - `ManageCatalog` preview combining `max_taste_percent` + `include_unknown_year=False` preserves `unknown_year_count` and excludes untagged artists; `protected_planned_set_tracks` counts only distinct protected tracks belonging to skipped artists; `like_artist` / `unlike_artist` invoke `track_repository.invalidate_all_caches()` and raise `ArtistBlacklistedError` for blacklisted artists.
-  - `DJSetHelper.auto_sequence(["t1", "t2", "t1"])` does not raise `IndexError`; 2-opt improves last track placement when beneficial; `suggest_next(..., local_only=True)` and `find_bridge(..., local_only=True)` pass `SearchFilter.source_filter == "local"`; `export_m3u8` strips `\r`/`\n` from names and `#EXTINF`.
+  - `TrackReference(artist="Solomun", title="Tuk Tuk", start_seconds=270.0)` constructs with `timestamp is None` and matches in `AnalyzeDJSet._match_comment_reference` without fake `TimeRange` end times; `TrackReference(..., timestamp=TimeRange(10.0, 20.0))` sets `start_seconds == 10.0`.
+  - `TRUSTED_SEED_SOURCES` contains `"deezer-graph"`, `"liked-related"`, and `"dj-set"`; `classify_fetched_track("Solomun", "Track", "Indie Dance", 2023, trusted_artist=True, electronic_only=True)` returns `("accept", ...)`.
+  - `ManageCatalog` preview combining `max_taste_percent` + `include_unknown_year=False` preserves `unknown_year_count` and excludes untagged artists (passing `max_year` and `include_unknown_year` directly without `inspect.signature`); `protected_planned_set_tracks` counts only distinct protected tracks belonging to skipped artists; `like_artist` / `unlike_artist` invoke `track_repository.invalidate_all_caches()` and raise `ArtistBlacklistedError` for blacklisted artists.
+  - `DJSetHelper.auto_sequence(["t1", "t2", "t1"])` does not raise `IndexError`, optimizes last track placement via 2-opt, and offloads the synchronous matrix + 2-opt computation via `asyncio.to_thread` after `get_many`; `suggest_next(..., local_only=True)` and `find_bridge(..., local_only=True)` pass `SearchFilter.source_filter == "local"`; `export_m3u8` strips `\r`/`\n` from names and `#EXTINF`.
   - `IndexCatalog.execute`: `CancelledError` arriving during `finally` cleanup is re-raised; `ProcessPoolExecutor` init `OSError` does not leak `embed_executor`; `BrokenProcessPool` triggers immediate `IndexRunAbortedError`; `_CandidateSource.feed` uses full `page_size` when backlog gates are active.
   - `Settings.from_env` treats `SQLITE_PATH=""` and `ANALYSIS_MAX_WORKERS=""` as unset; `Container.open_track_repository` closes `vectors` even if `sqlite.close()` raises; `Container.close()` calls `track_downloader.close(shutting_down=True)` and `clap_embedder.release_cache()`.
 - [ ] **Step 2: Run targeted pytest and verify all new tests FAIL**
@@ -95,13 +101,13 @@
 - Consumes: `ITrackAnalyticsStore.find_similar_artists_by_seed_keys`, `ISeedRepository.purge_malformed_seeds_report`, `MalformedSeedsPurgeResult` from Task 1A
 - Produces:
   - Revision-synced `SQLiteLikedArtistRepository`, `BEGIN IMMEDIATE` `SQLiteClient.transaction`, NaN-safe & maintenance-serialized `LanceDBClient`, `COALESCE`-preserving & self-healing `HybridTrackRepository`, `SQLiteSeedRepository.purge_malformed_seeds_report`
-  - `bundle.import_results_bundle_to_repo(..., raw_bytes: bytes | IO[bytes], ..., upload_bytes: bytes | IO[bytes] | None = None)` supporting seekable `SpooledTemporaryFile` without full-body RAM copies (replacing `len(raw_bytes)` / `len(upload_bytes)` at `bundle.py:1811, 1815` with `_source_byte_length(src)` and keeping `_prepare_and_validate_bundle_sync(raw_bytes, upload_bytes, ...)` compatible with `test_api_routes.py:1704`)
+  - `bundle.import_results_bundle_to_repo(..., raw_bytes: bytes | IO[bytes], ..., upload_bytes: bytes | IO[bytes] | None = None)` initializing `extracted = None` and running `_extract_raw_bundle_inputs_sync` once off-loop inside `if colab_tracker is not None:` -> `await colab_tracker.resolve_export_attribution(...)` -> `_prepare_and_validate_bundle_sync(..., pre_extracted=extracted)` (keeping `pre_extracted=None` fallback compatible with `test_api_routes.py:1704`, and replacing `len(raw_bytes)` / `len(upload_bytes)` at `bundle.py:1811, 1815` with `_source_byte_length(src)`)
 
 - [ ] **Step 1: Write failing RED tests for every Task 1B bug**
   - `SQLiteLikedArtistRepository.get_liked_keys()` reflects direct SQLite delete/insert (simulating bulk cleanup or CLI) via `cache_revisions('liked_artists')`.
   - `SQLiteClient.transaction()` starts `BEGIN IMMEDIATE` and preserves original exception when `rollback()` raises.
-  - `LanceDBClient` returns `None`/skips rows on `NaN` vectors instead of scoring `100.0%`; pure reads do not create `track_vectors.lance/` on disk; concurrent `_ensure_table()` and maintenance + `clear_all` serialize cleanly.
-  - `HybridTrackRepository`: reindexing with `bpm=None, key=None` preserves existing SQLite `bpm`/`camelot_key`; `is_embedded=1` track missing from LanceDB self-heals on upsert; cold-start `get_catalog_analytics()` and `_get_or_compute_taste_vector()` cache on the **first** call; `row_to_track` and `_row_to_staged` accept legacy `""` strings without crashing; `find_similar_artists_by_seed_keys` preserves comma-containing genres.
+  - `LanceDBClient` rejects `NaN`/`Inf` vectors at write/query time (`upsert_many` and `search` raise `ValueError` before touching disk), and on read (`_compute_taste_vector_sync`, `_score_track_ids_sync`, `_scan_similarity_sync`) skips pre-existing corrupt non-finite rows with an explicit `LOGGER.warning` instead of scoring `100.0%`; pure reads do not create `track_vectors.lance/` on disk; concurrent `_ensure_table()` and maintenance + `clear_all` serialize cleanly.
+  - `HybridTrackRepository`: syncs `_sync_catalog_revision()` before `tx1` (detecting external cross-process writes) and adopts post-commit revision without redundant per-batch `refresh()`; reindexing with `bpm=None, key=None` preserves existing SQLite `bpm`/`camelot_key`; `is_embedded=1` track missing from LanceDB resets `is_embedded=0` in `tx1`, self-heals on `tx2` commit, and properly rolls back LanceDB via `tx_outcome["committed"]` if `tx2` fails/cancels; cold-start `get_catalog_analytics()` and `_get_or_compute_taste_vector()` cache on the **first** call; `row_to_track` and `_row_to_staged` accept legacy `""` strings without crashing; `find_similar_artists_by_seed_keys` preserves comma-containing genres.
   - `SQLiteSeedRepository.purge_malformed_seeds_report(dry_run=True)` returns `MalformedSeedsPurgeResult(scanned, removed_seeds, sample_names)` without deleting rows; `dry_run=False` deletes malformed rows while existing `purge_malformed_seeds(...) -> int` stays unchanged.
   - `storage_guard.refuse_live_storage` refuses paths under custom `.env` `STORAGE_DIR`; `worker.PreviewDecoder._download` blocks 302 redirect to `http://169.254.169.254/...` and aborts streaming over `_max_payload_bytes` before buffering; `bundle.py` parses ZIP once off the event loop from seekable `SpooledTemporaryFile` handles and uses unique temp files; `importer.py` finishes `ensure_vector_index(wait=True)` before releasing `write_lock`.
 - [ ] **Step 2: Run targeted pytest and verify all new tests FAIL**
@@ -124,9 +130,9 @@
 - Produces: Sample-accurate streaming `SetSegmenter` (bounded RAM, drained stderr, `-threads 1`), `< 0.5 s` AAC micro-tail trimming + `>= 0.5 s` duration-weighted pooling + fixed `CLAP_BATCH_SIZE=auto` warmup in `ClapAudioEmbedder`, streaming/single-timeout `FFmpegAudioDecoder`
 
 - [ ] **Step 1: Write failing RED tests for every Task 1C bug**
-  - `SetSegmenter._semantic_stream_features`: feed 600 s synthetic stream in 1 MiB chunks (`window=10s`, `hop=15s`), assert exact timestamps `[0.0, 15.0, 30.0, ..., 585.0]` (zero drift) and assert `embed_batch` is invoked incrementally in batches `<= 16` instead of once at EOF; assert `default_stream_factory` drains >16 KiB stderr without deadlocking, calls `wait()` after `kill()`, and includes `"-threads", "1"`.
-  - `ClapAudioEmbedder` & `WorkerClapEmbedder`: `30.03 s` (`1_441_440` samples) or `MAX_WINDOW_SAMPLES + 480` drops the `< 0.5 s` micro-tail (producing 3 or 1 windows respectively), while `MAX_WINDOW_SAMPLES + 48_000` (`1.0 s` genuine tail) is retained and weighted `[480_000.0, 48_000.0]` (updating `test_clap_embedder.py:751` and `test_colab_pilot.py:1998` to assert both invariants); non-48 kHz `sample_rate` raises `ValueError`; slow first cuDNN-warmup sample at `N=32` does not permanently lock `CLAP_BATCH_SIZE=auto` at 24.
-  - `FFmpegAudioDecoder`: streaming HTTP response over `_max_payload_bytes` aborts without full buffering; total timeout stays within `1×` budget (not `4×`); `ProcessLookupError` during timeout kill raises `AudioDecodeError` (not `ProcessLookupError`); `decode(..., channels=2)` uses `4 * channels`; `decode_segment` passes `stdin=DEVNULL`.
+  - `SetSegmenter._semantic_stream_features`: feed 600 s synthetic stream in odd non-4-byte chunks (e.g. `1_048_573` B) for both `window=10s, hop=15s` and overlapping `window=10s, hop=5s`, assert exact sample-aligned timestamps (`bytes_consumed_total / (sample_rate * 4)`, zero drift) and assert `embed_batch` is invoked incrementally in batches `<= 16` instead of once at EOF; assert `default_stream_factory` drains >16 KiB stderr without deadlocking, calls `wait()` after `kill()`, and includes `"-threads", "1"`.
+  - `ClapAudioEmbedder` & `WorkerClapEmbedder`: `30.03 s` (`1_441_440` samples) or `MAX_WINDOW_SAMPLES + 480` drops the `< 0.5 s` micro-tail (producing 3 or 1 windows respectively), while `MAX_WINDOW_SAMPLES + 48_000` (`1.0 s` genuine tail) is retained and weighted `[480_000.0, 48_000.0]` (updating `test_clap_embedder.py:751` and `test_colab_pilot.py:1998` to assert both invariants); mixed sample rates `[48_000, 44_100]` still raise `EmbeddingError` (`test_clap_embedder.py:541-549`) while uniform non-48 kHz `sample_rate` raises `ValueError`; slow first cuDNN-warmup sample at `N=32` does not permanently lock `CLAP_BATCH_SIZE=auto` at 24.
+  - `FFmpegAudioDecoder`: streaming HTTP response over `_max_payload_bytes` aborts without full buffering; `-t 45` and `max_stdout_bytes = int(45 * sample_rate * channels * 4)` apply **only** to `decode_url` (never truncating `decode(BinaryIO)` or `decode_segment(Path, TimeRange)` and keeping 3-arg `FFmpegRunner` DI intact); total timeout stays within `1×` budget (not `4×`); `ProcessLookupError` during timeout kill raises `AudioDecodeError`; `decode(..., channels=2)` uses `4 * channels`; `_run_ffmpeg` passes `stdin=DEVNULL` whenever `not payload`.
 - [ ] **Step 2: Run targeted pytest and verify FAIL**
 - [ ] **Step 3: Implement Task 1C fixes (including `worker.py` + regenerated Colab notebook for `MIN_TAIL_SAMPLES` parity)**
 - [ ] **Step 4: Run targeted pytest and verify PASS**
@@ -143,11 +149,11 @@
 - Modify: `backend/src/data/datasources/remote/ytdlp_downloader.py:216-309`
 - Modify: `backend/src/data/datasources/remote/amdl_http_downloader.py:38-41,164,292-450,636-785`
 - Modify: `backend/scripts/bench_index_pipeline.py:168-179,550-565`
-- Test: `backend/tests/data/test_multi_llm_client.py`, `backend/tests/data/test_deezer_seed_crawler.py`, `backend/tests/data/test_shazam_client.py`, `backend/tests/data/test_ytdlp_downloader.py`, `backend/tests/data/test_amdl_downloader.py`
+- Test: `backend/tests/data/test_llm_client.py`, `backend/tests/data/test_deezer_crawler.py`, `backend/tests/data/test_shazam_client.py`, `backend/tests/data/test_ytdlp_downloader.py`, `backend/tests/data/test_amdl_downloader.py`
 
 - [ ] **Step 1: Write failing RED tests for every Task 1D bug**
-  - `MultiLLMClient.extract_tracklist_from_comments` preserves `TimeRange` when `end_seconds` is `null` or `<= start_seconds`; parses JSON wrapped in `<think>[1]</think>` prose; falls back from unsupported `response_format` even with `max_retries=0`.
-  - `DeezerSeedCrawler`: `code=800` ("no data") does not raise `ProviderRateLimitError` or abort `_discover_electronic`; non-Deezer `seed.external_id` is not interpolated into `/artist/{id}/top`.
+  - `MultiLLMClient.extract_tracklist_from_comments` populates `TrackReference.start_seconds` (with `timestamp=None` rather than fake `+ 1.0` `TimeRange`) when `end_seconds` is `null` or `<= start_seconds`; parses JSON wrapped in `<think>[1]</think>` prose; falls back from unsupported `response_format` even with `max_retries=0`.
+  - `DeezerSeedCrawler`: `_get_json` raises `ProviderNotFoundError` (never returning `{}` and never raising `ProviderRateLimitError`) on `code=800` ("no data"), raises `ProviderRateLimitError` on `code=4`, and raises `ProviderError` on other error codes (`500`/`700`); `_get_related_artists`, `_resolve_artist_id`, `_get_chart_artists`, and `crawl` catch only `ProviderNotFoundError` with a warning log while propagating `ProviderRateLimitError`/`ProviderError`; `crawl` reuses `seed.external_id` only when `seed.source in {"deezer", "liked-related"} or seed.source.startswith("deezer-")` with ASCII numeric ID (`isascii() and isdigit()`).
   - `ShazamFingerprinter`: `pcm_to_wav` handles `NaN`/`Inf` samples cleanly without raising; `_circuit_open` re-checked inside semaphore; `jitter_seconds=0.01` does not sleep `0.05s`.
   - `YtDlpSetDownloader`: sets YouTube `max_comments` extractor arg; unwraps dict playlists `{"entries": [...]}`; falls back to `_probe_duration` when `info["duration"]` is `None`/invalid; ignores `.part`/`.info.json` in fallback glob.
   - `AmdlHttpTrackDownloader`: awaits cancelled `_startup_tasks` in `close(shutting_down=True)`; concurrent downloads with colliding sanitized names never overwrite each other; `sanitize_filename` truncates below Windows `MAX_PATH` and guards reserved device names (`CON`, `NUL`); enforces 65% preview guard for `120s` tracks; validates `urlparse(store_url).hostname`.
@@ -183,8 +189,8 @@
 
 - [ ] **Step 1: Write failing RED tests for every Task 1E fix**
   - `app.py` returns `503` (never serves `frontend/package.json` or `.env`) when `frontend/dist/index.html` is absent.
-  - `resolve_local_api_policy`: rejects `*`, `*.ts.net`, `host:8000`, `https://host` with `ValueError`; normalizes uppercase/trailing-slash origins; includes `http://[::1]:5173`, portless origins on port 80, and port 8000 default when `serve_port is None`; `TrustedHostMiddleware` sets `www_redirect=False`; `OriginEnforcementMiddleware` is pure ASGI (not `BaseHTTPMiddleware`).
-  - `POST /api/jobs`: `index` with `cpu_workers=5000` -> `422`; `seed-itunes` preserves `strict_review_broad_electronic=False`; `analyze-set` rejects non-null `cookies_file`/`cookies_from_browser` (accepting `null` until Wave 3A removes the UI inputs), rejects literal non-global IPs (`http://127.0.0.1:9999/x`, `http://169.254.169.254/...`), `localhost`/`.local`/`.internal`, and UNC paths -> `422`, and asynchronously rejects DNS-resolved private/metadata IPs via injectable `dns_resolver` on `JobManager` without blocking the event loop or breaking offline `.test` URL tests; `import-local` rejects `\\attacker\share` -> `422`. Update `test_job_manager.py:264-286` to assert non-null cookie override rejection (keeping `test_ytdlp_downloader.py` for `.env`/CLI cookies).
+  - `resolve_local_api_policy`: rejects `*`, `*.ts.net`, `host:8000`, `[::1]:8000`, `https://host` with `ValueError` while allowing valid bracketed IPv6 literals (`[::1]`, `[fd7a:115c:a1e0::1]`); normalizes uppercase/trailing-slash origins; includes `http://[::1]:5173`, portless origins on port 80, and port 8000 default when `serve_port is None`; `TrustedHostMiddleware` sets `www_redirect=False`; `OriginEnforcementMiddleware` is pure ASGI (not `BaseHTTPMiddleware`).
+  - `POST /api/jobs`: `index` with `cpu_workers=5000` -> `422` (keeping `@staticmethod def _validate_index(params)` and exact `JobParamError` substrings `"artist must be a non-empty string"`, `"track_ids must be a non-empty list"`, `"track_ids must contain non-empty strings"`); `seed-itunes` preserves `strict_review_broad_electronic=False`; `analyze-set` rejects non-null `cookies_file`/`cookies_from_browser` (accepting `null` until Wave 3A removes the UI inputs), rejects literal non-global IPs (`http://127.0.0.1:9999/x`, `http://169.254.169.254/...`), `localhost`/`.local`/`.internal`, and UNC paths -> `422`, and asynchronously rejects DNS-resolved private/metadata IPs via `self._dns_resolver or getattr(container, "dns_resolver", None) or loop.getaddrinfo` (with a deterministic public-IP fake `dns_resolver` on `FakeContainer` in `api_fakes.py` so offline `https://youtube.test/...` tests pass); `import-local` rejects `\\attacker\share` -> `422`. Update `test_job_manager.py:264-286` to assert non-null cookie override rejection (keeping `test_ytdlp_downloader.py` for `.env`/CLI cookies); sanitize multi-line tracebacks/raw SQL/URL credentials while keeping single-line operational `job.error` messages (`"CUDA out of memory"`, `"not ready"`, `"FFmpeg binary missing on host"`).
   - `POST /api/pilot/import` returns `409` immediately for concurrent second upload without reading body and streams split `upload_file` / `results_file` `SpooledTemporaryFile` handles cleanly closed on error and completion.
   - `GET /api/catalog/liked-artists/similar` delegates to `container.manage_catalog.get_similar_liked_artists` (with `FakeTrackRepository.find_similar_artists_by_seed_keys` in `api_fakes.py`) with zero `container.sqlite`/`container.vectors` access in `routes/catalog.py`.
   - `POST /api/catalog/seeds/purge-malformed?dry_run=true` deletes 0 rows and returns `{purged: 0, scanned, removed_seeds, sample_names}`; `dry_run=false` deletes malformed rows with `purged == removed_seeds`.
@@ -208,8 +214,8 @@
 
 - [ ] **Step 1: Update `backend/pyproject.toml`**
   - Add direct deps: `"filelock>=4.0"`, `"threadpoolctl>=3.5"`, `"mutagen>=1.47"`, `"tenacity>=9.0"`, `"cachetools>=5.5"`, `"psutil>=6.1"`; bump `"fastapi>=0.135"`.
-  - Keep `pytorch-cu124` `[tool.uv.sources]` untouched.
-  - Add `[tool.ruff]` (`src = ["src"]`), `[tool.ruff.lint]` (`select = ["E4", "E7", "E9", "F", "B", "I", "UP", "SIM", "RUF", "ASYNC", "S110", "PLW1510"]`, `ignore = ["ASYNC109", "ASYNC240", "B024", "RUF001", "RUF002", "RUF003"]`), `[tool.ruff.lint.per-file-ignores]` (`"tests/**" = ["ASYNC110", "ASYNC210", "ASYNC220", "ASYNC221", "E402", "S110"]`), and `[tool.ruff.lint.isort]` (`known-first-party = ["domain", "data", "presentation", "container"]`).
+  - Keep `pytorch-cu124` `[tool.uv.sources]` and `[tool.ruff.lint.flake8-bugbear] extend-immutable-calls` untouched.
+  - Add `[tool.ruff]` (`src = ["src"]`), `[tool.ruff.lint]` (`select = ["E4", "E7", "E9", "F", "B", "I", "UP", "SIM", "RUF", "ASYNC", "S110", "PLW1510"]`, `ignore = ["ASYNC109", "ASYNC240", "B024", "RUF001", "RUF002", "RUF003", "SIM118"]`), `[tool.ruff.lint.per-file-ignores]` (`"tests/**" = ["ASYNC110", "ASYNC210", "ASYNC220", "ASYNC221", "E402", "S110"]`), and `[tool.ruff.lint.isort]` (`known-first-party = ["domain", "data", "presentation", "container"]`). (`SIM118` MUST stay ignored so `"col" in row.keys()` on `sqlite3.Row` is never rewritten into value-membership `"col" in row`.)
 - [ ] **Step 2: Sync lockfile & shared `.venv`**
   - Run `uv lock` and sync into `G:\AI\Projects\muisc-digger\backend\.venv` (`UV_PROJECT_ENVIRONMENT=G:\AI\Projects\muisc-digger\backend\.venv uv sync`) and verify `import filelock, mutagen, tenacity, cachetools, psutil, threadpoolctl, fastapi.sse` + `torch.version.cuda` resolves CUDA PyTorch cleanly.
 - [ ] **Step 3: Commit `build(wave-2a): add Backend Tier 1 dependencies and deterministic ruff config`**
@@ -233,7 +239,7 @@
   - Non-busy `OSError` (e.g., `PermissionError`) fails fast without spinning for `wait_seconds`.
   - `analyze-set` job acquires `catalog_write_lock`; `routes/catalog.py:902` retry endpoint acquires `catalog_write_lock` with `operation="cleanup_retry"` (passing dirty-cleanup recovery guard!).
 - [ ] **Step 2: Run targeted pytest and verify FAIL**
-- [ ] **Step 3: Implement `write_lock.py` using a fresh `filelock.AsyncFileLock(str(self._lock_path), thread_local=False, preserve_lock_file=True)` per non-reentrant acquire (creating `self._lock_path.parent` first), task-identity reentrancy, `WeakKeyDictionary` memory locks, nested `finally` release, and consistent API/CLI lock coverage**
+- [ ] **Step 3: Implement `write_lock.py` using a fresh `filelock.AsyncFileLock(str(self._lock_path), thread_local=False, preserve_lock_file=True)` per non-reentrant acquire (creating `self._lock_path.parent` first), task-identity reentrancy, `WeakKeyDictionary` memory locks, nested `finally` awaiting `await lock.release()`, and consistent API/CLI lock coverage**
 - [ ] **Step 4: Run targeted pytest and verify PASS**
 - [ ] **Step 5: Commit `refactor(wave-2b): adopt filelock in CrossProcessCatalogWriteLock and unify write-lock coverage`**
 
@@ -249,13 +255,13 @@
 **Interfaces:**
 - Produces:
   - `JobManager.stream_events(request: Any) -> AsyncIterator[ServerSentEvent]` (yielding `ServerSentEvent(data=payload)` with `event=None`)
-  - `JobManager.stream(request: Any) -> AsyncIterator[str]` (formatted via keyword-only `format_sse_event(data_str=json.dumps(sse.data, ensure_ascii=False), event=sse.event, comment=sse.comment).decode("utf-8")`, preserving all 13 existing `test_job_manager.py` call sites)
+  - `JobManager.stream(request: Any) -> AsyncIterator[str]` (formatted via keyword-only `format_sse_event(data_str=(json.dumps(sse.data, ensure_ascii=False) if sse.data is not None else sse.raw_data), event=sse.event, comment=sse.comment).decode("utf-8")` so comment-only heartbeats emit `: heartbeat\n\n` without bogus `data: null`, preserving all 13 existing `test_job_manager.py` call sites)
   - `@router.get("/stream", response_class=EventSourceResponse)` async generator route in `routes/jobs.py`
 
 - [ ] **Step 1: Write failing RED tests**
   - Wire output of `/api/jobs/stream` starts with `data: ` and emits **no `event:` line** (so browser `EventSource.onmessage` fires!).
   - `JobManager.stream_events` / `stream` never drops a terminal event on heartbeat boundary (single queue sentinel `_STREAM_CLOSE`), broadcasts `"state"` on `start()`, caps subscribers at 32, and for a late joiner connecting to an already-finished job (`status in {"done", "error", "cancelled"}`) yields `"state"` followed by the terminal event (`{"type": status, ...}`) before returning (while keeping idle `self._job is None` connections open for `test_server_shutdown.py:165` and `test_job_manager.py:38-45`).
-  - `JobManager._memory()` never calls `HardwareProbe.probe()` synchronously on the event loop inside `on_progress`.
+  - `JobManager._memory()` primes `self._cached_memory` once via `await asyncio.to_thread(probe.probe)` at the start of `JobManager._run()` before launching the use case (preserving non-`None` `memory` on fast fake jobs, `test_job_manager.py:55`) and never calls `HardwareProbe.probe()` synchronously on the event loop inside `on_progress`.
 - [ ] **Step 2: Run targeted pytest and verify FAIL**
 - [ ] **Step 3: Implement `EventSourceResponse` async generator route, queue-sentinel stream loop, and throttled async `HardwareProbe` memory sampling**
 - [ ] **Step 4: Run targeted pytest including `test_server_shutdown.py` (`test_shutdown_with_open_sse_*`) and verify PASS**
@@ -311,15 +317,16 @@
 - Modify: `backend/src/presentation/cli/pipeline_commands.py:85-120`
 - Modify: `backend/src/presentation/cli/curation_commands.py:570-825`
 - Modify: `backend/src/presentation/cli/pilot_commands.py:515-610`
+- Create: `backend/tests/presentation/test_cli_commands.py`
 - Test: `backend/tests/test_container.py`, `backend/tests/domain/test_import_local_library.py`, `backend/tests/domain/test_analyze_dj_set.py`, `backend/tests/domain/test_download_tracks.py`, `backend/tests/domain/test_fetch_catalog_metadata.py`, `backend/tests/domain/test_crawl_itunes_seeds.py`, `backend/tests/domain/test_build_seed_list.py`, `backend/tests/data/test_track_repository.py`, `backend/tests/data/test_librosa_analyzer.py`, `backend/tests/presentation/test_cli_commands.py`
 
 - [ ] **Step 1: Write failing RED tests**
   - `Container` wires `worker_initializer=configure_analysis_worker_process` on `import_local_library` and `analyze_dj_set`; `ImportLocalLibrary` runs workers concurrently and preserves scanned ID3 `bpm`/`key` when librosa returns `None`; `librosa_analyzer` survives negative FFT autocorrelation (`-1e-5`).
-  - `TrackAnalyticsQueriesMixin`: `list_artists_summary_by_names` honors `source`/`genre`/`min_year`; comma-containing genre `"R&B, Soul"` stays intact; artwork query executes in 1 batched query (not N+1); `_blacklist_exclusion_sql` uses `NOT EXISTS`; `LIKE` queries escape `%` and `_`; `purge_seeds(status="")` raises `ValueError`.
+  - `TrackAnalyticsQueriesMixin`: `list_artists_summary_by_names` aggregates all tracks per artist first (`WHERE artist IN (...) GROUP BY artist`) and applies `source`/`min_year` via post-`GROUP BY` `HAVING` + Python `_genres_match_artist` (preserving mixed-catalog `"local" in artist.sources` protection & `unknown_year_count`); comma-containing genre `"R&B, Soul"` stays intact; artwork query executes in 1 batched query (not N+1); `_blacklist_exclusion_sql` uses `NOT EXISTS`; `LIKE` queries escape `%` and `_`; `purge_seeds(status="")` raises `ValueError`.
   - `DownloadTracks.download_many` skips/reports blank track ID without crashing remaining tracks; `FetchCatalogMetadata.artists_skipped` counts actual skipped seeds; `CrawlITunesSeeds` stops on `ProviderRateLimitError` and deduplicates via `normalize_artist_key`; `BuildSeedList` merges explicit `seed_artists` with `local_seeds`.
   - CLI: `dig index` does not mutate `os.environ`; `dig like-artist` exits `1` on blacklisted artist; `dig blacklist-list -q` shows filtered count; `dig seeds-purge --malformed` prompt matches actual parameters.
 - [ ] **Step 2: Run targeted pytest and verify FAIL**
-- [ ] **Step 3: Implement Task 2E fixes + clean up `E402` in `track_repository.py:97` and unused `# noqa: BLE001` (`ruff check --fix --select RUF100`) + resolve all remaining `ruff check --config backend/pyproject.toml backend/src backend/tests` errors**
+- [ ] **Step 3: Implement Task 2E fixes + clean up `E402` in `track_repository.py:97` and unused `# noqa: BLE001` (`ruff check --fix --select RUF100`) + resolve all remaining `ruff check --config backend/pyproject.toml backend/src backend/tests` errors (if `backend/src/data/colab_pilot/worker.py` is modified during lint cleanup, regenerate `notebooks/digdeeper_colab_index_pilot.ipynb` via `notebook_builder.py`!)**
 - [ ] **Step 4: Run full Wave 2 verification (`ruff check --config backend/pyproject.toml backend/src backend/tests`, `pytest tests/domain/test_domain_purity.py -q`, `pytest -m "not browser" -q`)**
 - [ ] **Step 5: Commit `perf(wave-2e): pin pools, batch SQL analytics, fix CLI bugs, and clear ruff lint`**
 
@@ -330,7 +337,7 @@
 ### Task 3A: Frontend Broken Contracts, Views & Async Race Fixes
 
 **Files:**
-- Modify: `frontend/src/api/client.ts:81-155,305-378`
+- Modify: `frontend/src/api/client.ts:81-155,305-378,615-627` (also widen `streamJobs` `onError?: (closed?: boolean) => void` passing `source.readyState === EventSource.CLOSED` for Task 3B `jobsStore.ts`)
 - Modify: `frontend/src/lib/format.ts:10-25`
 - Modify: `frontend/src/views/Library.tsx:80-135,435-635,895-925,1225-1360`
 - Modify: `frontend/src/components/ArtistCleanupPanel.tsx:95-105,195-205,510-520`
@@ -348,7 +355,7 @@
   - `purgeMalformedSeeds(true)` sends `dry_run: true` and returns `{ purged, scanned, removed_seeds, sample_names }`.
   - Builder score helper formats `82.5` as `"83%"` (not `"8250%"`), and export helper exports active crate locally when dirty.
 - [ ] **Step 2: Run `npm --prefix frontend test` and verify new tests FAIL**
-- [ ] **Step 3: Implement Task 3A fixes across `client.ts`, `format.ts`, `Library.tsx`, `ArtistCleanupPanel.tsx`, `Builder.tsx`, `Dig.tsx`, `DigSeedPanel.tsx`, `Mix.tsx` (also removing dead HTTP cookie fields + adding `.env`/CLI note), `Pipeline.tsx`, and `pipelineParams.ts`**
+- [ ] **Step 3: Implement Task 3A fixes across `client.ts`, `format.ts`, `Library.tsx` (including `.density-row` on artist list rows and narrow `usePlayerStore` selector on `ArtistsHub`), `ArtistCleanupPanel.tsx` (also `.badge` -> `.pill`), `Builder.tsx`, `Dig.tsx`, `DigSeedPanel.tsx`, `Mix.tsx` (also removing dead HTTP cookie fields + adding `.env`/CLI note), `Pipeline.tsx` (also `*-err` -> `*-danger` at `L841, 872`), and `pipelineParams.ts`**
 - [ ] **Step 4: Run `npm --prefix frontend run typecheck` and `npm --prefix frontend test` and verify PASS**
 - [ ] **Step 5: Commit `fix(wave-3a): fix frontend API contracts, Builder/Dig/Library/Mix/Pipeline bugs and async races`**
 
@@ -361,7 +368,9 @@
 - Modify: `frontend/src/components/PlayerDock.tsx:60-75,280-300`
 - Modify: `frontend/src/stores/jobsStore.ts:110-260`
 - Modify: `frontend/src/stores/downloadActivityStore.ts:1-60`
+- Modify: `frontend/src/stores/bulkHeard.ts` (or `Create: frontend/src/stores/likesHelpers.ts` for pure import-free token/rollback logic)
 - Modify: `frontend/src/stores/likesStore.ts:20-125`
+- Modify: `frontend/src/stores/settingsHelpers.ts`
 - Modify: `frontend/src/stores/settingsStore.ts:265-380`
 - Modify: `frontend/src/stores/persistGuard.ts:1-75`
 - Modify: `frontend/src/components/Shell.tsx:35-55,255-295`
@@ -369,14 +378,14 @@
 - Modify: `frontend/src/components/ui.tsx:17-70,240-260,400-445`
 - Modify: `frontend/src/index.css:15-65`
 - Modify: `frontend/src/views/Settings.tsx:270-285,720-805`
-- Test: `frontend/tests/likesStore.test.ts`, `frontend/tests/persistGuard.test.ts`, `frontend/tests/settingsHelpers.test.ts`
+- Test: `frontend/tests/likesStore.test.ts`, `frontend/tests/persistGuard.test.ts`, `frontend/tests/settingsStore.test.ts`
 
-- [ ] **Step 1: Write failing RED tests**
+- [ ] **Step 1: Write failing RED tests (importing only pure Node-loadable modules `persistGuard.ts`, `settingsHelpers.ts`, `bulkHeard.ts`/`likesHelpers.ts` so `node --experimental-strip-types` never hits Vite extensionless store imports)**
   - `swallowStorageErrors(skipUnchangedWrites(base))` catches throwing `Storage.setItem` / `getItem` without crashing callers while existing `skipUnchangedWrites` retry-on-throw tests (`persistGuard.test.ts:120-137`) remain untouched and passing.
-  - `settingsStore` export/import round-trips `artistsPerPage` and clamps out-of-range numeric settings (`seekStepSec`, `introJumpPercent`, `defaultBpmTolerance`).
-  - `likesStore` double-toggle request token prevents Request 1 failure from clobbering Request 2; `bulkHeard` deduplicates IDs.
+  - `settingsHelpers` export/import round-trips `artistsPerPage` and clamps out-of-range numeric settings (`seekStepSec`, `introJumpPercent`, `defaultBpmTolerance`) in `frontend/tests/settingsStore.test.ts`.
+  - Pure likes token helper prevents Request 1 failure from clobbering Request 2 while `likesStore` maintains derived `pendingIds: Set<string>` (for `playerStore.ts:225`); `bulkHeard` deduplicates IDs.
 - [ ] **Step 2: Run `npm --prefix frontend test` and verify FAIL**
-- [ ] **Step 3: Implement Task 3B fixes (4 `playerStore` audio bugs, `PlayerDock` scrubber, `jobsStore` SSE CLOSED recovery + close on terminal `"state"` + validate-before-clear, `downloadActivityStore` global `LOCAL` sync, CSS `*-danger`/`.pill`, `.density-row`/`.density-hide`, `App.tsx` `Space` guard, `useModalFocusTrap`, narrow Zustand selectors, single `<ApiStatus />` poll)**
+- [ ] **Step 3: Implement Task 3B fixes (4 `playerStore` audio bugs, `PlayerDock` scrubber, `jobsStore` SSE `onError(closed)` recovery + close on terminal `"state"` + validate-before-clear, `downloadActivityStore` global `LOCAL` sync, `App.tsx` `*-danger` tokens + `if (e.defaultPrevented) return;` + `el instanceof Element` (covering SVG `<g role="link">`) before `el.closest('button, a[href], summary, [role="button"], [role="checkbox"], [role="switch"], [role="link"], [role="slider"], [role="tab"], [role="menuitem"]')` `Space` guard, `.density-row`/`.density-hide`, `useModalFocusTrap`, narrow Zustand selectors, single `<ApiStatus />` poll)**
 - [ ] **Step 4: Run `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, `npm --prefix frontend run build` and verify PASS**
 - [ ] **Step 5: Commit `fix(wave-3b): fix PlayerDock/stores/SSE/CSS tokens, wire Row Density, and tighten selectors`**
 
@@ -403,6 +412,6 @@
   - `npm --prefix frontend run typecheck`
   - `npm --prefix frontend test`
   - `npm --prefix frontend run build`
-  - `G:\AI\Projects\muisc-digger\backend\.venv\Scripts\python.exe -m pytest -m browser -q` (from `<worktree>\backend`)
+  - `G:\AI\Projects\muisc-digger\backend\.venv\Scripts\python.exe -m pytest -m browser -q` (from `<worktree>\backend`, plus Playwright UI verification screenshots of the Wave 3 visual fixes — `Library` track-blacklist `track_title` & row density, `Builder` `0–100%` score & bridge notes, `Dig` Vibe BPM error recovery, `Pipeline`/`ArtistCleanupPanel` danger tokens — saved for review/walkthrough; skip screenshots in non-visual Waves 1–2)
 - [ ] **Step 3: Dispatch fresh independent branch reviewer and record verdict in `docs/superpowers/reviews/2026-12-16-post-audit-remediation-review.md`**
 - [ ] **Step 4: Commit `docs(wave-3c): sync documentation and record post-audit remediation review`**
