@@ -4,9 +4,8 @@ Each passage contributes a ~12 s snippet; recognition runs under a semaphore
 (default 3) with small jitter so Shazam's public endpoint is never hammered.
 Unreleased IDs, unknown tracks, and network hiccups all degrade gracefully to
 ``None`` — "no match" must never abort an analysis. ``shazamio`` is imported
-lazily inside the recognition path and snippets are wrapped into a WAV
-container in memory (stdlib ``wave``) because raw PCM has no recognizable
-container header.
+lazily inside the recognition path and snippets are wrapped into a 16-bit WAV
+container in memory via ``soundfile``.
 """
 
 from __future__ import annotations
@@ -16,10 +15,11 @@ import hashlib
 import io
 import logging
 import random
-import struct
-import wave
 from collections.abc import Callable
 from typing import Any
+
+import numpy as np
+import soundfile as sf
 
 from domain.entities.track import AudioBuffer, TrackReference
 from domain.interfaces.audio_engine import IFingerprinter
@@ -83,12 +83,7 @@ class ShazamFingerprinter(IFingerprinter):
         return hashlib.sha256(audio.pcm_bytes).hexdigest()
 
     def identify(self, audio: AudioBuffer) -> Any | None:
-        """Sync seam: unsupported — Shazam recognition is async-only.
-
-        The interface's :meth:`identify_async` is the real entry point; the
-        sync variant returns ``None`` (documented "unidentified") instead of
-        blocking or raising inside a running event loop.
-        """
+        """Sync seam: unsupported — Shazam recognition is async-only."""
         LOGGER.debug(
             "ShazamFingerprinter.identify is sync-unsupported; use identify_async"
         )
@@ -104,12 +99,18 @@ class ShazamFingerprinter(IFingerprinter):
             recognizer = self._ensure_recognizer()
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - missing shazamio degrades to None
+        except Exception as exc:
             LOGGER.warning("Shazam recognizer unavailable: %s", exc)
             return None
 
-        wav_bytes = pcm_to_wav(audio)
         async with self._semaphore:
+            if self._circuit_open:
+                LOGGER.warning(
+                    "Shazam circuit breaker opened while queued; skipping recognition call"
+                )
+                return None
+
+            wav_bytes = pcm_to_wav(audio)
             if self._jitter_seconds:
                 await asyncio.sleep(random.uniform(0.05, self._jitter_seconds))
             try:
@@ -134,7 +135,7 @@ class ShazamFingerprinter(IFingerprinter):
                         self._consecutive_failures,
                     )
                 return None
-            except Exception as exc:  # noqa: BLE001 - one bad snippet must not fail the set
+            except Exception as exc:
                 self._consecutive_failures += 1
                 LOGGER.debug(
                     "Shazam recognition failed (failure %d/%d): %s",
@@ -179,7 +180,7 @@ class ShazamFingerprinter(IFingerprinter):
             return None
         track = result.get("track")
         if not isinstance(track, dict):
-            return None  # unrecognized or unreleased: Shazam found no track
+            return None
         title = str(track.get("title") or "").strip()
         subtitle = str(track.get("subtitle") or "").strip()
         if not title or not subtitle:
@@ -195,21 +196,18 @@ class ShazamFingerprinter(IFingerprinter):
 
 
 def pcm_to_wav(audio: AudioBuffer) -> bytes:
-    """Wrap mono float32 PCM into a 16-bit WAV container in memory."""
+    """Wrap mono float32 PCM into a 16-bit WAV container in memory via ``soundfile``."""
     if audio.sample_rate <= 0:
         raise FingerprintError("audio sample rate must be positive")
     count = len(audio.pcm_bytes) // 4
-    samples = struct.unpack(f"<{count}f", audio.pcm_bytes[: count * 4])
-    int16 = b"".join(
-        struct.pack("<h", max(-32768, min(32767, int(sample * 32767.0))))
-        for sample in samples
+    samples = np.frombuffer(audio.pcm_bytes[: count * 4], dtype="<f4")
+    clean = np.clip(
+        np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0),
+        -1.0,
+        1.0,
     )
     buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(audio.sample_rate)
-        handle.writeframes(int16)
+    sf.write(buffer, clean, audio.sample_rate, format="WAV", subtype="PCM_16")
     return buffer.getvalue()
 
 

@@ -3,32 +3,15 @@
 The model is **lazy-loaded on first use** so fast CLI commands (``dig stats``,
 ``dig list-tracks``) never pay the load cost. Inference runs under
 ``torch.inference_mode()`` with ``torch.amp.autocast("cuda", dtype=float16)``
-whenever CUDA is available, vectors are L2-normalized, cast to ``float16`` and
-returned as domain :class:`EmbeddingVector` objects. If CUDA is requested but
-unavailable (CI, CPU-only machine) the embedder falls back to CPU.
-
-The checkpoint truncates longer audio to a *random* 10 s crop
-(``truncation="rand_trunc"``). To keep embeddings deterministic and
-representative of the full 30 s preview, audio is sliced into fixed
-non-overlapping 10 s windows (up to 3 for a 30 s preview); the window
-embeddings are averaged per track and re-normalized.
-
-Checkpoint note: ``laion/clap-htsat-unfused`` is the default because the
-``laion/larger_clap_music`` checkpoint on the Hugging Face hub ships an
-**untrained audio tower** (verified 2026-11: all 151 audio-side biases and the
-whole projection MLP are at their initial values, logit_scale=0.027, and real
-techno previews score ~0.0 cosine against "techno music"). ``htsat-unfused``
-is the canonical checkpoint used throughout the transformers docs: 48 kHz,
-512-dim, trained, and its zero-shot audio-text discrimination and audio-audio
-spread (0.3-0.8 for unrelated music) are healthy.
-
-torch and transformers are imported *inside* the load path only: importing
-this module must stay cheap.
+whenever CUDA is available, window embeddings are pooled directly in PyTorch
+(with RMS energy-gated core-audio pooling for full tracks ``> 45.0 s``),
+L2-normalized, cast to ``float16``, and returned as :class:`EmbeddingVector`.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -43,15 +26,19 @@ from ..errors import EmbeddingError
 LOGGER = logging.getLogger(__name__)
 
 # The canonical trained CLAP checkpoint. Do NOT use `laion/larger_clap_music`:
-# its hub checkpoint contains an untrained audio tower (see module docstring).
+# its hub checkpoint contains an untrained audio tower.
 DEFAULT_CLAP_MODEL_ID = "laion/clap-htsat-unfused"
 CLAP_EMBEDDING_DIMENSION = 512
 CLAP_SAMPLE_RATE = 48_000
 DEFAULT_AUTO_START_WINDOWS = 24
 _AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
-#: The model's native input length (``max_length_s=10`` at 48 kHz). Longer
-#: audio is split into deterministic non-overlapping windows of this size.
+#: The model's native input length (``max_length_s=10`` at 48 kHz).
 MAX_WINDOW_SAMPLES = 480_000
+#: Drop trailing AAC priming micro-tails shorter than 0.5 s (24,000 samples).
+MIN_TAIL_SAMPLES = 24_000
+#: Full-length tracks (> 45.0 s) apply RMS core-audio energy gating to down-weight
+#: sparse DJ intro/outro drum tails while leaving <= 45.0 s previews untouched.
+FULL_TRACK_ENERGY_GATE_SAMPLES = int(45.0 * CLAP_SAMPLE_RATE)
 
 
 def _validate_window_batch_size(value: Any) -> int | Literal["auto"]:
@@ -85,7 +72,6 @@ class ClapAudioEmbedder(IAudioEmbedder):
         self._batch_size: int | Literal["auto"] = _validate_window_batch_size(batch_size)
         self._embedding_dimension = embedding_dimension
         self._model_factory = model_factory
-        # Test seam: None defers to torch.cuda.is_available() at load time.
         self._cuda_available = cuda_available
         self._clock: Callable[[], float] = clock or time.monotonic
         self._lock = threading.Lock()
@@ -97,6 +83,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
 
         self._auto_window_size: int = DEFAULT_AUTO_START_WINDOWS
         self._best_window_throughput: float = 0.0
+        self._auto_non_improving_probes: int = 0
         self._auto_ceiling_locked: bool = False
         self._working_window_cap: int | None = None
         self._last_proven_windows: int | None = None
@@ -134,6 +121,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
             self._batch_size = validated
             self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
             self._best_window_throughput = 0.0
+            self._auto_non_improving_probes = 0
             self._auto_ceiling_locked = False
             self._working_window_cap = None
             self._last_proven_windows = None
@@ -143,6 +131,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
         with self._infer_lock:
             self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
             self._best_window_throughput = 0.0
+            self._auto_non_improving_probes = 0
             self._auto_ceiling_locked = False
             self._working_window_cap = None
             self._last_proven_windows = None
@@ -192,9 +181,21 @@ class ClapAudioEmbedder(IAudioEmbedder):
         return None
 
     def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
-        """Embed a batch, averaging deterministic 10 s windows per track."""
+        """Embed a batch, pooling deterministic 10 s windows per track in PyTorch."""
         if not audios:
             return ()
+
+        # Validate mixed sample rates (EmbeddingError) BEFORE non-48kHz (ValueError).
+        sample_rates = {audio.sample_rate for audio in audios}
+        if len(sample_rates) > 1:
+            raise EmbeddingError(
+                f"batch mixes sample rates {sorted(sample_rates)}; resample first"
+            )
+        sample_rate = sample_rates.pop()
+        if sample_rate != CLAP_SAMPLE_RATE:
+            raise ValueError(
+                f"CLAP requires {CLAP_SAMPLE_RATE} Hz audio, got {sample_rate} Hz"
+            )
 
         with self._infer_lock:
             torch, model, processor, device = self._ensure_loaded()
@@ -203,15 +204,9 @@ class ClapAudioEmbedder(IAudioEmbedder):
             waveforms = [
                 np.frombuffer(audio.pcm_bytes, dtype=np.float32) for audio in audios
             ]
-            sample_rates = {audio.sample_rate for audio in audios}
-            if len(sample_rates) > 1:
-                raise EmbeddingError(
-                    f"batch mixes sample rates {sorted(sample_rates)}; resample first"
-                )
-            sample_rate = sample_rates.pop()
 
             windows, window_counts, window_weights = self._split_into_windows(waveforms)
-            window_vectors: list[EmbeddingVector] = []
+            window_tensors: list[Any] = []
             cursor = 0
 
             with torch.inference_mode():
@@ -244,12 +239,12 @@ class ClapAudioEmbedder(IAudioEmbedder):
                     oom_before = self._oom_retries
                     device_before = self._device
                     t0 = self._clock()
-                    chunk_vecs = self._embed_chunk_backoff(
+                    chunk_tensor = self._embed_chunk_backoff(
                         torch, model, processor, device, chunk, sample_rate
                     )
                     t1 = self._clock()
                     device = self._device
-                    window_vectors.extend(chunk_vecs)
+                    window_tensors.append(chunk_tensor)
                     cursor += chunk_len
 
                     if (
@@ -270,25 +265,45 @@ class ClapAudioEmbedder(IAudioEmbedder):
                                 ):
                                     self._auto_window_size = chunk_len
                                     self._best_window_throughput = throughput
+                                    self._auto_non_improving_probes = 0
                                 else:
-                                    self._auto_ceiling_locked = True
+                                    # Require >= 2 non-improving probes before locking so
+                                    # cudnn.benchmark's first-pass autotune overhead does not
+                                    # permanently freeze auto-batching at 24 windows.
+                                    self._auto_non_improving_probes += 1
+                                    if self._auto_non_improving_probes >= 2:
+                                        self._auto_ceiling_locked = True
                             elif (
                                 chunk_len == self._auto_window_size
                                 and throughput > self._best_window_throughput
                             ):
                                 self._best_window_throughput = throughput
 
-            return self._average_windows(window_vectors, window_counts, window_weights)
+                all_windows_tensor = (
+                    window_tensors[0]
+                    if len(window_tensors) == 1
+                    else torch.cat(window_tensors, dim=0)
+                )
+                return self._pool_window_tensors(
+                    torch,
+                    all_windows_tensor,
+                    window_counts,
+                    window_weights,
+                )
 
     @staticmethod
     def _split_into_windows(
         waveforms: Sequence[Any],
     ) -> tuple[list[Any], list[int], list[float]]:
-        """Slice each waveform into non-overlapping 10 s windows.
+        """Slice each waveform into deterministic non-overlapping 10 s windows.
 
-        Returns the flat window list, per-track window counts, and per-window
-        sample counts for duration-weighted pooling.
+        Drops trailing ``< 0.5 s`` AAC priming micro-tails while keeping ``>= 0.5 s``
+        tails duration-weighted. For full-length tracks ``> 45.0 s``, modulates
+        window duration weights by an RMS energy gate to suppress sparse DJ
+        intro/outro drum tails without touching ``<= 45.0 s`` previews.
         """
+        import numpy as np
+
         windows: list[Any] = []
         counts: list[int] = []
         weights: list[float] = []
@@ -299,14 +314,95 @@ class ClapAudioEmbedder(IAudioEmbedder):
                 counts.append(1)
                 weights.append(float(max(1, total)))
                 continue
+
             slices = [
                 waveform[start : start + MAX_WINDOW_SAMPLES]
                 for start in range(0, total, MAX_WINDOW_SAMPLES)
             ]
+            if len(slices) > 1 and len(slices[-1]) < MIN_TAIL_SAMPLES:
+                slices.pop()
+
             windows.extend(slices)
             counts.append(len(slices))
-            weights.extend(float(max(1, len(s))) for s in slices)
+
+            if total <= FULL_TRACK_ENERGY_GATE_SAMPLES:
+                weights.extend(float(max(1, len(s))) for s in slices)
+                continue
+
+            rms_list: list[float] = []
+            for s in slices:
+                if len(s) == 0:
+                    rms_list.append(0.0)
+                else:
+                    clean_s = np.nan_to_num(
+                        np.asarray(s, dtype=np.float64),
+                        nan=0.0,
+                        posinf=1.0,
+                        neginf=-1.0,
+                    )
+                    rms_list.append(float(np.sqrt(np.mean(clean_s * clean_s))))
+            median_rms = float(np.median(np.asarray(rms_list, dtype=np.float64)))
+            if not math.isfinite(median_rms) or median_rms <= 1e-6:
+                weights.extend(float(max(1, len(s))) for s in slices)
+            else:
+                for s, rms in zip(slices, rms_list, strict=True):
+                    gate = (
+                        0.1
+                        if rms < 0.35 * median_rms
+                        else min(2.0, rms / median_rms)
+                    )
+                    weights.append(float(max(1, len(s))) * gate)
+
         return windows, counts, weights
+
+    def _pool_window_tensors(
+        self,
+        torch: Any,
+        window_tensor: Any,
+        counts: Sequence[int],
+        weights: Sequence[float] | None = None,
+    ) -> list[EmbeddingVector]:
+        """Pool window tensors directly in PyTorch before constructing ``EmbeddingVector``s."""
+        total_windows = int(window_tensor.shape[0])
+        if total_windows != sum(counts):
+            raise EmbeddingError(
+                f"got {total_windows} window embeddings for {sum(counts)} windows"
+            )
+        if weights is not None and len(weights) != total_windows:
+            raise EmbeddingError(
+                f"got {len(weights)} window weights for {total_windows} windows"
+            )
+
+        pooled_tensors: list[Any] = []
+        offset = 0
+        for count in counts:
+            if count == 1:
+                pooled_tensors.append(window_tensor[offset])
+                offset += 1
+                continue
+
+            block = window_tensor[offset : offset + count].to(torch.float32)
+            block_weights = (
+                weights[offset : offset + count] if weights is not None else None
+            )
+            offset += count
+
+            if block_weights is not None and sum(block_weights) > 0.0:
+                w = torch.tensor(block_weights, dtype=torch.float32)
+                mean = (block * w.unsqueeze(1)).sum(dim=0) / w.sum()
+            else:
+                mean = block.mean(dim=0)
+
+            norm = float(torch.linalg.vector_norm(mean).item())
+            if norm <= 0.0 or not math.isfinite(norm):
+                raise EmbeddingError("window embeddings cancelled out to zero")
+            pooled_tensors.append((mean / norm).to(torch.float16))
+
+        stacked = torch.stack(pooled_tensors, dim=0)
+        return [
+            EmbeddingVector(values=tuple(row), dimension=self._embedding_dimension)
+            for row in stacked.tolist()
+        ]
 
     @staticmethod
     def _average_windows(
@@ -314,8 +410,8 @@ class ClapAudioEmbedder(IAudioEmbedder):
         counts: Sequence[int],
         weights: Sequence[float] | None = None,
     ) -> list[EmbeddingVector]:
-        """Duration-weighted mean-pool each track's window vectors and L2-normalize."""
-        import numpy as np
+        """Pool ``EmbeddingVector`` slices directly in PyTorch (compatibility helper)."""
+        import torch
 
         if len(vectors) != sum(counts):
             raise EmbeddingError(
@@ -325,35 +421,34 @@ class ClapAudioEmbedder(IAudioEmbedder):
             raise EmbeddingError(
                 f"got {len(weights)} window weights for {len(vectors)} windows"
             )
+        if not vectors:
+            return []
+
+        dim = vectors[0].dimension or len(vectors[0].values)
+        tensor = torch.tensor([v.values for v in vectors], dtype=torch.float16)
         averaged: list[EmbeddingVector] = []
         offset = 0
         for count in counts:
-            block = vectors[offset : offset + count]
+            if count == 1:
+                averaged.append(vectors[offset])
+                offset += 1
+                continue
+            block = tensor[offset : offset + count].to(torch.float32)
             block_weights = (
                 weights[offset : offset + count] if weights is not None else None
             )
             offset += count
-            if count == 1:
-                averaged.append(block[0])
-                continue
-            stack = np.asarray([v.values for v in block], dtype=np.float32)
             if block_weights is not None and sum(block_weights) > 0.0:
-                mean = np.average(
-                    stack,
-                    axis=0,
-                    weights=np.asarray(block_weights, dtype=np.float32),
-                ).astype(np.float32)
+                w = torch.tensor(block_weights, dtype=torch.float32)
+                mean = (block * w.unsqueeze(1)).sum(dim=0) / w.sum()
             else:
-                mean = stack.mean(axis=0)
-            norm = float(np.linalg.norm(mean))
-            if norm <= 0.0:
+                mean = block.mean(dim=0)
+            norm = float(torch.linalg.vector_norm(mean).item())
+            if norm <= 0.0 or not math.isfinite(norm):
                 raise EmbeddingError("window embeddings cancelled out to zero")
-            mean = (mean / norm).astype(np.float16)
+            out_fp16 = (mean / norm).to(torch.float16)
             averaged.append(
-                EmbeddingVector(
-                    values=tuple(float(x) for x in mean),
-                    dimension=len(mean),
-                )
+                EmbeddingVector(values=tuple(out_fp16.tolist()), dimension=dim)
             )
         return averaged
 
@@ -367,7 +462,9 @@ class ClapAudioEmbedder(IAudioEmbedder):
             try:
                 inputs = processor(text=query.strip(), return_tensors="pt", padding=True)
             except TypeError:
-                inputs = processor(texts=[query.strip()], return_tensors="pt", padding=True)
+                inputs = processor(
+                    texts=[query.strip()], return_tensors="pt", padding=True
+                )
             inputs = {key: value.to(active_device) for key, value in inputs.items()}
             with torch.inference_mode():
                 if active_device.type == "cuda":
@@ -386,13 +483,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
     # ------------------------------------------------------------------ infra
 
     def _extract_projection(self, torch: Any, features: Any, *, batch_size: int) -> Any:
-        """Pull the projected ``(batch, dim)`` tensor out of a CLAP output.
-
-        ``ClapModel.get_audio_features``/``get_text_features`` return either a
-        bare tensor or a ``BaseModelOutputWithPooling`` whose ``pooler_output``
-        holds the projected features (transformers >= 4.x behaviour, and the
-        default in transformers 5.x). Accept both, plus tuple-shaped returns.
-        """
+        """Pull the projected ``(batch, dim)`` tensor out of a CLAP output."""
         tensor = features
         if not isinstance(tensor, torch.Tensor):
             tensor = getattr(tensor, "pooler_output", None)
@@ -420,7 +511,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
         active_device: Any,
         subchunk: Sequence[Any],
         sample_rate: int,
-    ) -> list[EmbeddingVector] | None:
+    ) -> Any | None:
         try:
             return self._embed_chunk(
                 torch, model, processor, active_device, subchunk, sample_rate
@@ -438,9 +529,9 @@ class ClapAudioEmbedder(IAudioEmbedder):
         device: Any,
         chunk: Sequence[Any],
         sample_rate: int,
-    ) -> list[EmbeddingVector]:
+    ) -> Any:
         """Embed one chunk with iterative OOM backoff outside exception tracebacks."""
-        results: list[EmbeddingVector] = []
+        results: list[Any] = []
         pending: list[Any] = list(chunk)
         offset = 0
 
@@ -453,30 +544,28 @@ class ClapAudioEmbedder(IAudioEmbedder):
             subchunk = pending[offset : offset + limit]
             failed_len = len(subchunk)
 
-            chunk_vecs = self._try_embed_subchunk(
+            chunk_tensor = self._try_embed_subchunk(
                 torch, model, processor, active_device, subchunk, sample_rate
             )
             del subchunk
-            if chunk_vecs is not None:
-                results.extend(chunk_vecs)
+            if chunk_tensor is not None:
+                results.append(chunk_tensor)
                 offset += failed_len
                 continue
 
-            # All recovery runs outside any `except` frame so failed CUDA tensors release first.
             self._oom_retries += 1
             torch.cuda.empty_cache()
             self._auto_ceiling_locked = True
 
-            if failed_len <= 1:
-                if getattr(active_device, "type", "cpu") == "cuda":
-                    LOGGER.warning(
-                        "CUDA OOM at 1-window floor; falling back to CPU for remainder of run"
-                    )
-                    cpu_device = torch.device("cpu")
-                    model.to(cpu_device)
-                    self._device = cpu_device
-                    self._cpu_fallbacks += 1
-                    continue
+            if failed_len <= 1 and getattr(active_device, "type", "cpu") == "cuda":
+                LOGGER.warning(
+                    "CUDA OOM at 1-window floor; falling back to CPU for remainder of run"
+                )
+                cpu_device = torch.device("cpu")
+                model.to(cpu_device)
+                self._device = cpu_device
+                self._cpu_fallbacks += 1
+                continue
 
             midpoint = failed_len // 2
             proven = self._last_proven_windows
@@ -500,7 +589,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
                 self._working_window_cap,
             )
 
-        return results
+        return results[0] if len(results) == 1 else torch.cat(results, dim=0)
 
     def _embed_chunk(
         self,
@@ -510,7 +599,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
         device: Any,
         chunk: Sequence[Any],
         sample_rate: int,
-    ) -> list[EmbeddingVector]:
+    ) -> Any:
         inputs = self._prepare_inputs(processor, chunk, sample_rate)
         inputs = {key: value.to(device) for key, value in inputs.items()}
         if device.type == "cuda":
@@ -522,10 +611,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
         features = torch.nn.functional.normalize(features, p=2, dim=-1)
         features = features.to(torch.float16).cpu()
         self._window_batch_sizes.append(len(chunk))
-        return [
-            EmbeddingVector(values=tuple(row), dimension=self._embedding_dimension)
-            for row in features.tolist()
-        ]
+        return features
 
     @staticmethod
     def _prepare_inputs(
@@ -549,7 +635,7 @@ class ClapAudioEmbedder(IAudioEmbedder):
                 padding=True,
             )
         if not hasattr(inputs, "items"):
-            inputs = inputs.data  # BatchEncoding → dict-like
+            inputs = inputs.data
         return dict(inputs)
 
     def _ensure_loaded(self) -> tuple[Any, Any, Any, Any]:
@@ -575,7 +661,6 @@ class ClapAudioEmbedder(IAudioEmbedder):
             model = model.to(device)
             model.eval()
             if device.type == "cuda":
-                # Fixed shapes every batch: let cuDNN pick the fastest kernels.
                 torch.backends.cudnn.benchmark = True
             self._torch = torch
             self._model = model
@@ -606,6 +691,8 @@ __all__ = [
     "CLAP_SAMPLE_RATE",
     "DEFAULT_AUTO_START_WINDOWS",
     "DEFAULT_CLAP_MODEL_ID",
+    "FULL_TRACK_ENERGY_GATE_SAMPLES",
     "MAX_WINDOW_SAMPLES",
+    "MIN_TAIL_SAMPLES",
     "ClapAudioEmbedder",
 ]

@@ -275,3 +275,56 @@ def test_worker_initializer_limits_already_loaded_blas_threads() -> None:
     infos = threadpoolctl.threadpool_info()
     assert infos, "expected threadpoolctl to inspect loaded BLAS runtime"
     assert all(info["num_threads"] == 1 for info in infos)
+
+
+def test_detect_key_from_chroma_returns_none_for_constant_nonzero_chroma() -> None:
+    """Zero-variance non-zero chroma ([1.0]*12) must return None, never NaN or false 8B."""
+    from data.ml import librosa_analyzer
+
+    assert librosa_analyzer._detect_key_from_chroma([1.0] * 12) is None
+    assert librosa_analyzer._detect_key_from_chroma([0.5] * 12) is None
+    assert not hasattr(librosa_analyzer, "_pearson"), "custom _pearson must be deleted in favor of scipy"
+    assert not hasattr(librosa_analyzer, "_parabolic_offset"), (
+        "custom _parabolic_offset must be deleted in favor of CubicSpline"
+    )
+
+
+def test_tempo_detection_survives_negative_autocorrelation_and_inf_neighbor_lags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative tempogram lags must not poison log1p with NaN, and -inf neighbor lags must not crash CubicSpline."""
+    import librosa
+    import numpy as np
+
+    from data.ml import librosa_analyzer
+
+    def fake_onset_strength(*_args: object, **_kwargs: object) -> np.ndarray:
+        return np.ones(512, dtype=np.float32)
+
+    def fake_tempogram(*_args: object, **kwargs: object) -> np.ndarray:
+        win_length = int(kwargs["win_length"])
+        # Fill with negative values (-0.05) that previously caused log1p(-50000) -> NaN!
+        tg = np.full((win_length, 10), -0.05, dtype=np.float64)
+        # Put a clean symmetric peak right next to the >= 250 BPM -inf cutoff!
+        bpms = librosa.tempo_frequencies(
+            win_length,
+            hop_length=librosa_analyzer.TEMPO_HOP_LENGTH,
+            sr=librosa_analyzer.ANALYSIS_SAMPLE_RATE,
+        )
+        first_valid = int(np.argmax(bpms < 250.0))
+        # Peak at first_valid + 1 has score[first_valid - 1] == -inf inside [best-2 : best+3]!
+        peak_idx = first_valid + 1
+        tg[peak_idx - 1, :] = 0.40
+        tg[peak_idx, :] = 0.85
+        tg[peak_idx + 1, :] = 0.55
+        tg[peak_idx + 2, :] = 0.20
+        return tg
+
+    monkeypatch.setattr(librosa.onset, "onset_strength", fake_onset_strength)
+    monkeypatch.setattr(librosa.feature, "tempogram", fake_tempogram)
+
+    raw = librosa_analyzer._detect_raw_tempo(
+        np.ones(22_050 * 8, dtype=np.float32), librosa_analyzer.ANALYSIS_SAMPLE_RATE
+    )
+    assert raw is not None
+    assert math.isfinite(raw) and 100.0 < raw < 250.0

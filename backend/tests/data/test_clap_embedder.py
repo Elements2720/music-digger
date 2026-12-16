@@ -242,7 +242,7 @@ def test_window_embeddings_are_averaged_and_renormalized() -> None:
         raw = [math.cos(angle), math.sin(angle)] + [0.1] * (DIMENSION - 2)
         norm = math.sqrt(sum(x * x for x in raw))
         rows.append([x / norm for x in raw])
-    mean = [sum(column) / 3 for column in zip(*rows)]
+    mean = [sum(column) / 3 for column in zip(*rows, strict=True)]
     mean_norm = math.sqrt(sum(x * x for x in mean))
     expected = [x / mean_norm for x in mean]
 
@@ -781,30 +781,50 @@ def test_embed_batch_weights_short_tail_window_by_duration() -> None:
             )
             return {"input_features": torch.from_numpy(feats)}
 
+    # 1. Micro-tail < 0.5 s (480 samples) MUST be dropped completely (counts == [1])
+    model = DirectionalModel()
     embedder = ClapAudioEmbedder(
         model_factory=lambda: FakeBundle(
-            model=DirectionalModel(), processor=MeanEncodingProcessor()
+            model=model, processor=MeanEncodingProcessor()
         ),
         batch_size=8,
         device="cpu",
     )
 
-    # 10s positive window (480_000) + 0.01s negative tail (480)
-    tail_samples = np.concatenate(
+    micro_tail_samples = np.concatenate(
         [
             np.full(MAX_WINDOW_SAMPLES, 1.0, dtype=np.float32),
             np.full(480, -1.0, dtype=np.float32),
         ]
     )
+    micro_buf = AudioBuffer(
+        pcm_bytes=micro_tail_samples.tobytes(),
+        sample_rate=48_000,
+    )
+    micro_vec = embedder.embed(micro_buf)
+    assert embedder.inference_stats()["window_batch_sizes"] == (1,), (
+        "micro-tail < 0.5 s must be dropped before forward pass"
+    )
+    assert micro_vec.values[0] > 0.99
+    assert micro_vec.values[1] == 0.0
+
+    # 2. Tail >= 0.5 s (48_000 samples = 1.0 s) is kept and duration-weighted (10:1)
+    valid_tail_samples = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 1.0, dtype=np.float32),
+            np.full(48_000, -1.0, dtype=np.float32),
+        ]
+    )
     tail_buf = AudioBuffer(
-        pcm_bytes=tail_samples.tobytes(),
+        pcm_bytes=valid_tail_samples.tobytes(),
         sample_rate=48_000,
     )
     vec = embedder.embed(tail_buf)
+    assert embedder.inference_stats()["window_batch_sizes"] == (1, 2)
     assert vec.values[0] > 0.99
-    assert abs(vec.values[1]) < 0.02
+    assert 0.05 < vec.values[1] < 0.15
 
-    # Two equal 10s windows stay 50/50 -> 1/sqrt(2) each
+    # 3. Two equal 10s windows stay 50/50 -> 1/sqrt(2) each
     equal_samples = np.concatenate(
         [
             np.full(MAX_WINDOW_SAMPLES, 1.0, dtype=np.float32),
@@ -817,3 +837,108 @@ def test_embed_batch_weights_short_tail_window_by_duration() -> None:
     )
     eq_vec = embedder.embed(eq_buf)
     assert eq_vec.values[0] == pytest.approx(eq_vec.values[1], abs=1e-2)
+
+
+def test_full_tracks_over_45s_downweight_sparse_intro_outro_while_30s_previews_stay_untouched() -> None:
+    """Full tracks (>45.0s) apply RMS energy gate (<0.35 * median_rms -> 0.1x), leaving <=45s previews untouched."""
+    import numpy as np
+
+    from data.ml.clap_embedder import MAX_WINDOW_SAMPLES
+
+    class SignModel(FakeModel):
+        def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+            batch = inputs["input_features"]
+            rows = []
+            for row in batch:
+                vec = np.zeros(DIMENSION, dtype=np.float32)
+                if float(row.mean().item()) < 0.0:
+                    vec[1] = 1.0  # sparse intro/outro marker (negative mean)
+                else:
+                    vec[0] = 1.0  # core melodic marker (positive mean)
+                rows.append(vec)
+            return torch.from_numpy(np.stack(rows))
+
+    class MeanProc:
+        def __call__(self, audio: Any = None, audios: Any = None, **_kw: Any) -> dict[str, Any]:
+            waves = audio if audio is not None else audios
+            feats = np.stack([np.asarray([float(np.mean(a))], dtype=np.float32) for a in waves])
+            return {"input_features": torch.from_numpy(feats)}
+
+    embedder = ClapAudioEmbedder(
+        model_factory=lambda: FakeBundle(model=SignModel(), processor=MeanProc()),
+        batch_size=16,
+        device="cpu",
+    )
+
+    # 30s preview (<= 45s): 1 quiet negative window (-0.05) + 2 loud positive windows (+0.50)
+    # Must stay purely duration-weighted (1:2 -> vec[0]/vec[1] == 2.0)!
+    preview_30s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+        ]
+    )
+    prev_vec = embedder.embed(AudioBuffer(pcm_bytes=preview_30s.tobytes(), sample_rate=48_000))
+    assert prev_vec.values[0] / prev_vec.values[1] == pytest.approx(2.0, rel=0.03)
+
+    # 60s full track (> 45s): 2 sparse intro/outro windows (-0.05, RMS 0.05 < 0.35 * 0.50)
+    # + 4 core windows (+0.50, RMS 0.50 == median_rms) -> 4.0 vs 2 * 0.1 = 0.2 (20:1 ratio!)
+    full_60s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
+        ]
+    )
+    full_vec = embedder.embed(AudioBuffer(pcm_bytes=full_60s.tobytes(), sample_rate=48_000))
+    assert full_vec.values[0] / full_vec.values[1] > 15.0
+
+
+def test_mixed_sample_rates_raise_embedding_error_before_non_48khz_raises_value_error() -> None:
+    embedder, _, _ = make_embedder()
+
+    # Mixed rates (neither 48k, or mixed 22.05k/44.1k) MUST raise EmbeddingError first
+    with pytest.raises(EmbeddingError, match="sample rates"):
+        embedder.embed_batch(
+            [
+                AudioBuffer(pcm_bytes=bytes(64), sample_rate=22_050),
+                AudioBuffer(pcm_bytes=bytes(64), sample_rate=44_100),
+            ]
+        )
+
+    # Uniform non-48kHz MUST raise ValueError
+    with pytest.raises(ValueError, match="48000"):
+        embedder.embed_batch([AudioBuffer(pcm_bytes=bytes(64), sample_rate=44_100)])
+
+
+def test_auto_batching_survives_single_cudnn_warmup_probe_without_locking_at_24() -> None:
+    """First slow N=32 probe (cuDNN autotune warmup) must NOT lock auto batching at 24."""
+    # Schedule:
+    # Call 1 (N=24): dt = 0.24s (100 win/s)
+    # Call 2 (N=32 probe #1, cuDNN warmup): dt = 0.50s (64 win/s -> slower!)
+    # Call 3 (N=32 probe #2, post-warmup): dt = 0.20s (160 win/s -> >2% faster -> promotes to 32!)
+    deltas = iter([0.24, 0.50, 0.20, 0.20])
+    now = [0.0]
+    in_call = [False]
+
+    def scripted_clock() -> float:
+        if not in_call[0]:
+            in_call[0] = True
+            return now[0]
+        in_call[0] = False
+        now[0] += next(deltas, 0.20)
+        return now[0]
+
+    embedder, model, _ = make_embedder(batch_size="auto", clock=scripted_clock)
+    embedder.embed_batch([make_buffer(i) for i in range(24)])
+    embedder.embed_batch([make_buffer(i) for i in range(32)])
+    assert embedder.inference_stats()["auto_window_size"] == 24
+
+    # Because 1 slow probe did NOT lock the ceiling, next 32-window batch probes 32 again and promotes!
+    embedder.embed_batch([make_buffer(i) for i in range(32)])
+    assert embedder.inference_stats()["auto_window_size"] == 32
+    assert 32 in model.batch_sizes

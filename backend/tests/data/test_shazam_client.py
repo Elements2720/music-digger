@@ -130,7 +130,21 @@ def test_pcm_to_wav_wraps_int16_frames() -> None:
         assert handle.getsampwidth() == 2
         assert handle.getframerate() == 8000
         frames = handle.readframes(3)
-    assert struct.unpack("<3h", frames) == (0, 32767, -32767)
+    assert struct.unpack("<3h", frames) == (0, 32767, -32768)
+
+
+def test_pcm_to_wav_sanitizes_nan_and_inf_via_soundfile() -> None:
+    pcm = struct.pack("<4f", float("nan"), float("inf"), float("-inf"), 0.5)
+    audio = AudioBuffer(pcm_bytes=pcm, sample_rate=16_000)
+
+    wav_bytes = pcm_to_wav(audio)
+
+    with wave.open(io.BytesIO(wav_bytes), "rb") as handle:
+        frames = struct.unpack("<4h", handle.readframes(4))
+    assert frames[0] == 0
+    assert frames[1] == 32767
+    assert frames[2] == -32768
+    assert frames[3] > 16000
 
 
 def test_pcm_to_wav_rejects_bad_sample_rate() -> None:
@@ -253,3 +267,28 @@ async def test_cancelled_error_is_never_swallowed() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await fingerprinter.identify_async(_buffer())
+
+
+async def test_circuit_breaker_rechecked_inside_semaphore_for_queued_waiters() -> None:
+    """Waiters queued on _semaphore before breaker opens must skip recognition once inside."""
+    calls = 0
+
+    class SlowFailingRecognizer:
+        async def recognize(self, wav_bytes: bytes) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            raise RuntimeError("upstream unavailable")
+
+    fingerprinter = ShazamFingerprinter(
+        recognizer_factory=SlowFailingRecognizer,
+        max_concurrency=1,
+        jitter_seconds=0.0,
+        timeout_seconds=1.0,
+        max_consecutive_failures=2,
+    )
+
+    results = await asyncio.gather(*(fingerprinter.identify_async(_buffer()) for _ in range(4)))
+    assert results == [None, None, None, None]
+    assert fingerprinter.is_circuit_open is True
+    assert calls == 2, f"expected queued tasks 3 & 4 to abort inside semaphore, got {calls} calls"

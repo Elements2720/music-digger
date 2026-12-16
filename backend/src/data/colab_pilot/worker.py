@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import io
 import ipaddress
@@ -45,6 +46,7 @@ CLAP_EMBEDDING_DIMENSION = 512
 CLAP_SAMPLE_RATE = 48_000
 CLAP_CHANNELS = 1
 MAX_WINDOW_SAMPLES = 480_000
+MIN_TAIL_SAMPLES = 24_000
 DEFAULT_AUTO_START_WINDOWS = 24
 _AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
 _MAX_PAYLOAD_BYTES = 33_554_432
@@ -308,7 +310,7 @@ def check_gpu_preflight() -> dict[str, Any]:
 
 def _collect_dependency_versions(ffmpeg_bin: str = "ffmpeg") -> dict[str, str | None]:
     versions: dict[str, str | None] = {"python": platform.python_version()}
-    for pkg_name in ("torch", "transformers", "librosa", "numpy", "httpx"):
+    for pkg_name in ("torch", "transformers", "librosa", "scipy", "numpy", "httpx"):
         try:
             mod = __import__(pkg_name)
             versions[pkg_name] = str(getattr(mod, "__version__", "unknown"))
@@ -371,52 +373,78 @@ def fold_tempo(
     return min(hard_max, max(hard_min, tempo))
 
 
-def _parabolic_offset(curve: Any, index: int) -> float:
-    if index <= 0 or index >= len(curve) - 1:
-        return 0.0
-    left = float(curve[index - 1])
-    center = float(curve[index])
-    right = float(curve[index + 1])
-    denominator = left - 2.0 * center + right
-    if denominator == 0.0 or not math.isfinite(denominator):
-        return 0.0
-    offset = 0.5 * (left - right) / denominator
-    return max(-0.5, min(0.5, offset))
+_WORKER_KEY_TEMPLATES_CACHE: Any = None
 
 
-def _pearson(left: Any, right: Any) -> float:
+def _refine_peak_lag_spline(score: Any, best: int) -> float:
     import numpy as np
+    from scipy.interpolate import CubicSpline
+    from scipy.optimize import minimize_scalar
 
-    left_arr = np.asarray(left, dtype=np.float64)
-    right_arr = np.asarray(right, dtype=np.float64)
-    left_c = left_arr - left_arr.mean()
-    right_c = right_arr - right_arr.mean()
-    denom = math.sqrt(float(np.dot(left_c, left_c)) * float(np.dot(right_c, right_c)))
-    if denom == 0.0:
-        return float("nan")
-    return float(np.dot(left_c, right_c)) / denom
+    n = len(score)
+    if best <= 0 or best >= n - 1:
+        return float(best)
+    if not (
+        math.isfinite(float(score[best - 1]))
+        and math.isfinite(float(score[best]))
+        and math.isfinite(float(score[best + 1]))
+    ):
+        return float(best)
+
+    lo = (
+        best - 2
+        if (best - 2 >= 0 and math.isfinite(float(score[best - 2])))
+        else best - 1
+    )
+    hi = (
+        best + 3
+        if (best + 2 < n and math.isfinite(float(score[best + 2])))
+        else best + 2
+    )
+    xs = np.arange(lo, hi, dtype=np.float64)
+    ys = np.asarray(score[lo:hi], dtype=np.float64)
+    spline = CubicSpline(xs, ys)
+    result = minimize_scalar(
+        lambda x: -float(spline(x)),
+        bounds=(best - 0.5, best + 0.5),
+        method="bounded",
+    )
+    refined = float(result.x)
+    return refined if result.success and math.isfinite(refined) else float(best)
+
+
+def _get_worker_key_templates() -> Any:
+    global _WORKER_KEY_TEMPLATES_CACHE
+    if _WORKER_KEY_TEMPLATES_CACHE is None:
+        import numpy as np
+        from scipy.linalg import circulant
+
+        major = circulant(np.asarray(_KRUMHANSL_MAJOR, dtype=np.float64)).T
+        minor = circulant(np.asarray(_KRUMHANSL_MINOR, dtype=np.float64)).T
+        _WORKER_KEY_TEMPLATES_CACHE = np.vstack((major, minor))
+    return _WORKER_KEY_TEMPLATES_CACHE
 
 
 def _detect_key_from_chroma(chroma: Sequence[float]) -> str | None:
     import numpy as np
+    from scipy.spatial.distance import cdist
 
     chroma_mean = np.asarray(chroma, dtype=np.float64)
-    if chroma_mean.shape != (12,) or not np.any(chroma_mean):
+    if (
+        chroma_mean.shape != (12,)
+        or not np.all(np.isfinite(chroma_mean))
+        or not np.any(chroma_mean)
+        or float(np.std(chroma_mean)) <= 1e-12
+    ):
         return None
-    best_score = -2.0
-    best_root = 0
-    best_mode = "major"
-    for root in range(12):
-        rotated = np.array([chroma_mean[(root + step) % 12] for step in range(12)])
-        for mode, profile in (("major", _KRUMHANSL_MAJOR), ("minor", _KRUMHANSL_MINOR)):
-            score = _pearson(rotated, np.array(profile))
-            if score > best_score:
-                best_score = score
-                best_root = root
-                best_mode = mode
-    if not math.isfinite(best_score):
+    templates = _get_worker_key_templates()
+    scores = 1.0 - cdist(chroma_mean[None, :], templates, metric="correlation")[0]
+    if not np.all(np.isfinite(scores)):
         return None
-    return _MAJOR_CAMELOT[best_root] if best_mode == "major" else _MINOR_CAMELOT[best_root]
+    best_idx = int(np.argmax(scores))
+    if best_idx < 12:
+        return _MAJOR_CAMELOT[best_idx]
+    return _MINOR_CAMELOT[best_idx - 12]
 
 
 def analyze_pcm(
@@ -427,7 +455,7 @@ def analyze_pcm(
     tempo_high: float = TEMPO_FOLD_HIGH,
     min_duration_seconds: float = MIN_ANALYSIS_SECONDS,
 ) -> tuple[float | None, str | None]:
-    """Extract ``(bpm, camelot_key)`` from mono float32 PCM using librosa."""
+    """Extract ``(bpm, camelot_key)`` from mono float32 PCM using librosa + scipy."""
     import librosa
     import numpy as np
 
@@ -469,31 +497,38 @@ def analyze_pcm(
                 hop_length=hop,
                 win_length=win_length,
             )
-            curve = np.median(tempogram, axis=-1)
+            curve = np.maximum(0.0, np.median(tempogram, axis=-1))
             bpms = librosa.tempo_frequencies(
                 win_length, hop_length=hop, sr=ANALYSIS_SAMPLE_RATE
             )
-            logprior = -0.5 * ((np.log2(bpms) - np.log2(120.0)) / 1.0) ** 2
-            above_max = int(np.argmax(bpms < 250.0))
-            logprior[:above_max] = -np.inf
+            with np.errstate(divide="ignore", invalid="ignore"):
+                logprior = -0.5 * ((np.log2(bpms) - np.log2(120.0)) / 1.0) ** 2
             score = np.log1p(1e6 * curve) + logprior
-            best = int(np.argmax(score))
-            if math.isfinite(score[best]):
-                lag = best + _parabolic_offset(score, best)
-                if lag > 0:
-                    raw = 60.0 * (ANALYSIS_SAMPLE_RATE / hop) / lag
-                    if math.isfinite(raw) and raw > 0:
-                        bpm = round(fold_tempo(raw, low=tempo_low, high=tempo_high), 1)
+            score[bpms >= 250.0] = -np.inf
+            score[~np.isfinite(bpms)] = -np.inf
+            if np.any(np.isfinite(score)):
+                best = int(np.argmax(score))
+                if math.isfinite(float(score[best])):
+                    lag = _refine_peak_lag_spline(score, best)
+                    if lag > 0:
+                        raw = 60.0 * (ANALYSIS_SAMPLE_RATE / hop) / lag
+                        if math.isfinite(raw) and raw > 0:
+                            bpm = round(
+                                fold_tempo(raw, low=tempo_low, high=tempo_high), 1
+                            )
     except Exception:
         LOGGER.debug("Tempo detection failed", exc_info=True)
 
     try:
-        chroma = librosa.feature.chroma_cqt(
-            y=analysis_samples, sr=ANALYSIS_SAMPLE_RATE, hop_length=KEY_HOP_LENGTH
-        )
-        if chroma.size > 0:
-            chroma_mean = [float(value) for value in chroma.mean(axis=1)]
-            key = _detect_key_from_chroma(chroma_mean)
+        if np.any(analysis_samples):
+            chroma = librosa.feature.chroma_cqt(
+                y=analysis_samples,
+                sr=ANALYSIS_SAMPLE_RATE,
+                hop_length=KEY_HOP_LENGTH,
+            )
+            if chroma.size > 0:
+                chroma_mean = [float(value) for value in chroma.mean(axis=1)]
+                key = _detect_key_from_chroma(chroma_mean)
     except Exception:
         LOGGER.debug("Key detection failed", exc_info=True)
 
@@ -652,10 +687,8 @@ class PreviewDecoder:
             return pcm
         except BaseException:
             if process.returncode is None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     process.kill()
-                except ProcessLookupError:
-                    pass
             for task in (stdout_task, stderr_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -704,6 +737,7 @@ class WorkerClapEmbedder:
 
         self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
         self._best_window_throughput = 0.0
+        self._auto_non_improving_probes = 0
         self._auto_ceiling_locked = False
         self._working_window_cap: int | None = None
         self._last_proven_windows: int | None = None
@@ -808,6 +842,15 @@ class WorkerClapEmbedder:
     def embed_batch(self, audios: Sequence[WorkerAudioBuffer]) -> list[list[float]]:
         if not audios:
             return []
+        sample_rates = {audio.sample_rate for audio in audios}
+        if len(sample_rates) > 1:
+            raise RuntimeError(f"batch mixes sample rates {sorted(sample_rates)}")
+        sample_rate = sample_rates.pop()
+        if sample_rate != CLAP_SAMPLE_RATE:
+            raise ValueError(
+                f"CLAP requires {CLAP_SAMPLE_RATE} Hz audio, got {sample_rate} Hz"
+            )
+
         with self._infer_lock:
             torch, model, processor, device = self.ensure_loaded()
             import numpy as np
@@ -815,10 +858,6 @@ class WorkerClapEmbedder:
             waveforms = [
                 np.frombuffer(audio.pcm_bytes, dtype=np.float32) for audio in audios
             ]
-            sample_rates = {audio.sample_rate for audio in audios}
-            if len(sample_rates) > 1:
-                raise RuntimeError(f"batch mixes sample rates {sorted(sample_rates)}")
-            sample_rate = sample_rates.pop()
 
             windows, counts, weights = self._split_into_windows(waveforms)
             window_vectors: list[list[float]] = []
@@ -880,8 +919,11 @@ class WorkerClapEmbedder:
                                 ):
                                     self._auto_window_size = chunk_len
                                     self._best_window_throughput = throughput
+                                    self._auto_non_improving_probes = 0
                                 else:
-                                    self._auto_ceiling_locked = True
+                                    self._auto_non_improving_probes += 1
+                                    if self._auto_non_improving_probes >= 2:
+                                        self._auto_ceiling_locked = True
                             elif (
                                 chunk_len == self._auto_window_size
                                 and throughput > self._best_window_throughput
@@ -908,6 +950,8 @@ class WorkerClapEmbedder:
                 waveform[start : start + MAX_WINDOW_SAMPLES]
                 for start in range(0, total, MAX_WINDOW_SAMPLES)
             ]
+            if len(slices) > 1 and len(slices[-1]) < MIN_TAIL_SAMPLES:
+                slices.pop()
             windows.extend(slices)
             counts.append(len(slices))
             weights.extend(float(max(1, len(s))) for s in slices)

@@ -76,7 +76,7 @@ def build_colab_notebook_dict(worker_source: str) -> dict[str, Any]:
                 "    subprocess.run(['apt-get', 'install', '-y', '-qq', 'ffmpeg'], check=True)",
                 "",
                 "missing = []",
-                "for pkg in ('httpx', 'threadpoolctl', 'librosa', 'transformers', 'soundfile'):",
+                "for pkg in ('httpx', 'threadpoolctl', 'librosa', 'scipy', 'transformers', 'soundfile'):",
                 "    try:",
                 "        importlib.import_module(pkg)",
                 "    except ImportError:",

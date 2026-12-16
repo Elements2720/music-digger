@@ -507,7 +507,7 @@ async def test_importer_rejects_malformed_and_mismatched_results_before_writes(
     for label, mutated in bad_cases:
         bad_path = tmp_path / f"bad_{label}.json"
         bad_path.write_text(json.dumps(mutated), encoding="utf-8")
-        with pytest.raises(ValueError, match="."):
+        with pytest.raises(ValueError, match=r"."):
             await import_results_to_catalog(
                 manifest_path, bad_path, target_dir, apply=True
             )
@@ -1380,7 +1380,7 @@ async def test_import_bundle_progress_stages_committed_counts_rate_and_already_i
         )
         assert rep.imported == 3
         assert rep.failed == 1
-        assert [ev.stage for ev in events][0] == "Checking results"
+        assert events[0].stage == "Checking results"
         assert events[0].total is None
         saving = [ev for ev in events if ev.stage == "Saving tracks"]
         assert saving[0].processed == 0
@@ -1990,9 +1990,11 @@ def test_zip_member_read_enforces_decompressed_size_caps(
         bundle_mod._extract_result_payloads(multi_buf.getvalue())
 
     monkeypatch.setattr(worker_mod, "_MAX_ZIP_MEMBER_BYTES", 128)
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        with pytest.raises(ValueError, match="uncompressed size"):
-            worker_mod._read_zip_member_bounded(zf, "batch_001.json")
+    with (
+        zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf,
+        pytest.raises(ValueError, match="uncompressed size"),
+    ):
+        worker_mod._read_zip_member_bounded(zf, "batch_001.json")
 
 
 def test_worker_average_windows_weights_short_tail_proportionally() -> None:
@@ -2001,12 +2003,23 @@ def test_worker_average_windows_weights_short_tail_proportionally() -> None:
     import data.colab_pilot.worker as worker_mod
 
     w1 = np.ones(worker_mod.MAX_WINDOW_SAMPLES, dtype=np.float32)
-    w2 = np.ones(480, dtype=np.float32)
-    windows, counts, weights = worker_mod.WorkerClapEmbedder._split_into_windows(
+
+    # 1. Micro-tail < 0.5 s (480 samples < MIN_TAIL_SAMPLES = 24_000) is dropped
+    micro_tail = np.ones(480, dtype=np.float32)
+    _, micro_counts, micro_weights = worker_mod.WorkerClapEmbedder._split_into_windows(
+        [np.concatenate([w1, micro_tail])]
+    )
+    assert worker_mod.MIN_TAIL_SAMPLES == 24_000
+    assert micro_counts == [1]
+    assert micro_weights == [float(worker_mod.MAX_WINDOW_SAMPLES)]
+
+    # 2. Valid tail >= 0.5 s (48_000 samples = 1.0 s) is kept and duration-weighted
+    w2 = np.ones(48_000, dtype=np.float32)
+    _, counts, weights = worker_mod.WorkerClapEmbedder._split_into_windows(
         [np.concatenate([w1, w2])]
     )
     assert counts == [2]
-    assert weights == [float(worker_mod.MAX_WINDOW_SAMPLES), 480.0]
+    assert weights == [float(worker_mod.MAX_WINDOW_SAMPLES), 48_000.0]
 
     v1 = [1.0] + [0.0] * 511
     v2 = [0.0, 1.0] + [0.0] * 510
@@ -2014,7 +2027,12 @@ def test_worker_average_windows_weights_short_tail_proportionally() -> None:
         [v1, v2], counts, weights
     )
     assert pooled[0][0] > 0.99
-    assert abs(pooled[0][1]) < 0.02
+    assert 0.05 < pooled[0][1] < 0.15
+
+    # 3. Worker scipy key detector guards constant chroma -> None (parity with librosa_analyzer)
+    assert worker_mod._detect_key_from_chroma([1.0] * 12) is None
+    assert not hasattr(worker_mod, "_pearson")
+    assert not hasattr(worker_mod, "_parabolic_offset")
 
 
 def test_extract_result_payloads_tolerates_malformed_index_and_propagates_zip_cap(

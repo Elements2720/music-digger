@@ -302,69 +302,160 @@ async def test_set_concurrency_swaps_the_bound_and_validates() -> None:
         decoder.set_concurrency(True)  # type: ignore[arg-type]
 
 
-async def test_run_ffmpeg_cancellation_kills_and_reaps_subprocess(
+async def test_pyav_decodes_in_memory_wav_m4a_and_ogg_without_subprocesses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling an in-flight decode must terminate and await the child ffmpeg process."""
-    started = asyncio.Event()
+    """Default PyAV path decodes .wav, .m4a, and .ogg bytes strictly in RAM with 0 subprocesses."""
+    import av
+    import numpy as np
 
-    class FakePipe:
-        def __init__(self) -> None:
-            self.closed = False
+    async def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("PyAV decoder must not spawn ffmpeg subprocesses")
 
-        def write(self, _data: bytes) -> None:
-            pass
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_subprocess)
 
-        async def drain(self) -> None:
-            pass
+    def _encode_container(fmt: str, codec: str, sr: int = 48_000, sec: float = 1.0) -> bytes:
+        import soundfile as sf
 
-        def close(self) -> None:
-            self.closed = True
+        buf = io.BytesIO()
+        t = np.arange(int(sr * sec), dtype=np.float32) / sr
+        tone = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        if fmt == "ogg":
+            sf.write(buf, tone, sr, format="OGG", subtype="VORBIS")
+            return buf.getvalue()
+        with av.open(buf, mode="w", format=fmt) as container:
+            stream = container.add_stream(codec, rate=sr)
+            stream.codec_context.layout = "mono"
+            frame_fmt = "s16" if codec == "pcm_s16le" else "fltp"
+            arr = (
+                (tone * 32767.0).astype(np.int16)[None, :]
+                if frame_fmt == "s16"
+                else tone[None, :]
+            )
+            frame = av.AudioFrame.from_ndarray(arr, format=frame_fmt, layout="mono")
+            frame.sample_rate = sr
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+        return buf.getvalue()
 
-        async def wait_closed(self) -> None:
-            pass
-
-        async def read(self) -> bytes:
-            await asyncio.sleep(10)
-            return b""
-
-    class FakeProcess:
-        def __init__(self) -> None:
-            self.stdin = FakePipe()
-            self.stdout = FakePipe()
-            self.stderr = FakePipe()
-            self.returncode: int | None = None
-            self.killed = False
-            self.waited = False
-
-        def kill(self) -> None:
-            self.killed = True
-            self.returncode = -9
-
-        async def wait(self) -> int:
-            self.waited = True
-            if not self.killed:
-                await asyncio.sleep(10)
-            return self.returncode if self.returncode is not None else -9
-
-    proc = FakeProcess()
-
-    async def fake_exec(*_args, **_kwargs):  # type: ignore[no-untyped-def]
-        started.set()
-        return proc
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     decoder = FFmpegAudioDecoder()
-    task = asyncio.create_task(decoder._run_ffmpeg("ffmpeg", ["-i", "pipe:0"], FAKE_PREVIEW))
-    await started.wait()
-    await asyncio.sleep(0.01)
+    for fmt, codec in (("wav", "pcm_s16le"), ("ipod", "aac"), ("ogg", "flac")):
+        raw = _encode_container(fmt, codec, sr=48_000, sec=1.0)
+        audio = await decoder.decode(io.BytesIO(raw), sample_rate=48_000)
+        samples = np.frombuffer(audio.pcm_bytes, dtype=np.float32)
+        assert audio.sample_rate == 48_000
+        # AAC priming adds ~1024-2048 samples; WAV/FLAC match 48_000 closely
+        assert 46_000 <= samples.size <= 51_000
+        assert float(np.sqrt(np.mean(samples**2))) > 0.15
 
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
 
-    assert proc.killed is True
-    assert proc.waited is True
+async def test_pyav_maps_corrupt_bytes_to_audio_decode_error() -> None:
+    decoder = FFmpegAudioDecoder()
+    with pytest.raises(AudioDecodeError):
+        await decoder.decode(io.BytesIO(b"not-a-valid-audio-container-payload"))
+
+
+async def test_pyav_decode_segment_seeks_and_trims_preroll_pts_samples(
+    tmp_path,  # type: ignore[no-untyped-def]
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """decode_segment uses container.seek(..., backward=True) and trims pre-roll PTS accurately."""
+    import numpy as np
+    import soundfile as sf
+
+    async def _forbid_subprocess(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("PyAV decode_segment must not spawn ffmpeg subprocesses")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_subprocess)
+
+    sr = 48_000
+    # [0.0, 2.0s) = silence (0.0), [2.0, 5.0s) = loud 880 Hz tone (amplitude 0.6)
+    silence = np.zeros(2 * sr, dtype=np.float32)
+    t = np.arange(3 * sr, dtype=np.float32) / sr
+    loud_tone = (0.6 * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
+    full = np.concatenate([silence, loud_tone])
+
+    media_path = tmp_path / "two_part_set.ogg"
+    sf.write(str(media_path), full, sr, format="OGG", subtype="VORBIS")
+
+    decoder = FFmpegAudioDecoder()
+    seg = await decoder.decode_segment(
+        media_path, TimeRange(2.35, 3.35), sample_rate=sr, channels=1
+    )
+    seg_samples = np.frombuffer(seg.pcm_bytes, dtype=np.float32)
+    assert seg_samples.size == sr  # exact 1.0 s slice
+    # First 50 ms of the extracted [2.35, 3.35) slice must ALREADY be inside the loud tone (no pre-roll silence!)
+    head_rms = float(np.sqrt(np.mean(seg_samples[: int(0.05 * sr)] ** 2)))
+    assert head_rms > 0.35
+
+
+async def test_45s_cap_applies_only_to_decode_url_leaving_decode_and_segment_untruncated(
+    tmp_path,  # type: ignore[no-untyped-def]
+) -> None:
+    import struct
+    import wave
+
+    sr = 8_000
+    total_sec = 52
+    pcm_s16 = struct.pack(f"<{sr * total_sec}h", *([4000] * (sr * total_sec)))
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_s16)
+    wav_bytes = wav_buf.getvalue()
+
+    wav_file = tmp_path / "long_track.wav"
+    wav_file.write_bytes(wav_bytes)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=wav_bytes)
+
+    decoder = FFmpegAudioDecoder(
+        http_client=make_client(httpx.MockTransport(handler)),
+    )
+
+    # 1. decode_url caps preview duration strictly at 45.0 s
+    url_audio = await decoder.decode_url("https://example.test/52s.wav", sample_rate=sr)
+    assert len(url_audio.pcm_bytes) == 45 * sr * 4
+
+    # 2. decode(BinaryIO) stays completely untruncated (full 52.0 s)
+    mem_audio = await decoder.decode(io.BytesIO(wav_bytes), sample_rate=sr)
+    assert len(mem_audio.pcm_bytes) == 52 * sr * 4
+
+    # 3. decode_segment(Path, TimeRange(0, 50)) stays untruncated (full 50.0 s > 45.0 s)
+    seg_audio = await decoder.decode_segment(
+        wav_file, TimeRange(0.0, 50.0), sample_rate=sr
+    )
+    assert len(seg_audio.pcm_bytes) == 50 * sr * 4
+
+
+async def test_streaming_http_byte_limit_aborts_oversized_chunked_response() -> None:
+    chunks_yielded = 0
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            nonlocal chunks_yielded
+            for _ in range(20):
+                chunks_yielded += 1
+                yield b"X" * 1024
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=OversizedStream())
+
+    decoder = FFmpegAudioDecoder(
+        http_client=make_client(httpx.MockTransport(handler)),
+        max_payload_bytes=4096,
+    )
+
+    with pytest.raises(PreviewDownloadError, match="too large"):
+        await decoder.decode_url("https://example.test/bomb.m4a")
+
+    # Must abort streaming as soon as cumulative bytes exceed 4096, not drain all 20 chunks!
+    assert chunks_yielded <= 6
 
 
 async def test_ffmpeg_decoder_threads_flag_before_input(tmp_path) -> None:

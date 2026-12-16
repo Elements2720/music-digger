@@ -251,3 +251,152 @@ def test_semantic_segmentation_with_embedder() -> None:
     assert passages[-1].end_seconds <= 120.0
     assert len(embedder.received_buffers) >= 4
     assert all(b.sample_rate == 48_000 for b in embedder.received_buffers)
+
+
+def test_single_stft_per_block_passes_log_mel_to_mfcc_and_onset_strength(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_block_features computes one STFT S, passing S to chroma_stft and log_mel to mfcc + onset_strength."""
+    import librosa
+
+    stft_calls = 0
+    orig_stft = librosa.stft
+    orig_chroma = librosa.feature.chroma_stft
+    orig_mfcc = librosa.feature.mfcc
+    orig_onset = librosa.onset.onset_strength
+    seen_kwargs: dict[str, dict[str, object]] = {}
+
+    def spy_stft(*args: object, **kwargs: object) -> np.ndarray:
+        nonlocal stft_calls
+        stft_calls += 1
+        return orig_stft(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_chroma(*args: object, **kwargs: object) -> np.ndarray:
+        seen_kwargs["chroma"] = dict(kwargs)
+        return orig_chroma(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_mfcc(*args: object, **kwargs: object) -> np.ndarray:
+        seen_kwargs["mfcc"] = dict(kwargs)
+        return orig_mfcc(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_onset(*args: object, **kwargs: object) -> np.ndarray:
+        seen_kwargs["onset"] = dict(kwargs)
+        return orig_onset(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(librosa, "stft", spy_stft)
+    monkeypatch.setattr(librosa.feature, "chroma_stft", spy_chroma)
+    monkeypatch.setattr(librosa.feature, "mfcc", spy_mfcc)
+    monkeypatch.setattr(librosa.onset, "onset_strength", spy_onset)
+
+    segmenter = _segmenter()
+    frames, times = segmenter._block_features(_tone(4.0, 220.0))
+
+    assert frames.shape[0] == times.shape[0] > 0
+    assert stft_calls == 1
+    assert "S" in seen_kwargs["chroma"] and "y" not in seen_kwargs["chroma"]
+    assert "S" in seen_kwargs["mfcc"] and "y" not in seen_kwargs["mfcc"]
+    assert "S" in seen_kwargs["onset"] and "y" not in seen_kwargs["onset"]
+    assert seen_kwargs["onset"].get("center") is False
+    # MFCC and onset_strength must receive log_mel (128 mel bins, negative dB values), NOT linear S (1025 bins)!
+    mfcc_s = np.asarray(seen_kwargs["mfcc"]["S"])
+    onset_s = np.asarray(seen_kwargs["onset"]["S"])
+    chroma_s = np.asarray(seen_kwargs["chroma"]["S"])
+    assert chroma_s.shape[0] == 1025
+    assert mfcc_s.shape[0] == 128
+    assert np.shares_memory(mfcc_s, onset_s) or np.array_equal(mfcc_s, onset_s)
+
+
+def test_semantic_streaming_batches_at_most_16_and_has_zero_drift_across_odd_chunks() -> None:
+    """Semantic streaming embeds incrementally in batches <= 16 with 0 drift across odd chunks and hop > window."""
+    from domain.entities.track import AudioBuffer
+    from domain.interfaces.audio_engine import IAudioEmbedder
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    class BatchSpyEmbedder(IAudioEmbedder):
+        model_id = "spy-clap"
+        embedding_dimension = 512
+
+        def __init__(self) -> None:
+            self.batch_lengths: list[int] = []
+            self.window_first_values: list[float] = []
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return self.embed_batch([audio])[0]
+
+        def embed_batch(self, batch: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            assert 1 <= len(batch) <= 16
+            self.batch_lengths.append(len(batch))
+            out: list[EmbeddingVector] = []
+            for buf in batch:
+                arr = np.frombuffer(buf.pcm_bytes, dtype=np.float32)
+                assert arr.size == 480_000
+                val = float(arr[0])
+                self.window_first_values.append(val)
+                if val < 150.0:
+                    out.append(EmbeddingVector(tuple([1.0] + [0.0] * 511)))
+                else:
+                    out.append(EmbeddingVector(tuple([0.0, 1.0] + [0.0] * 510)))
+            return out
+
+    # 300 seconds at 48 kHz: 20 windows at 15s hop (0, 15, ..., 285 -> batches of 16 and 4).
+    # Fill each second s with float(s) so window k starting at 15*k MUST have arr[0] == 15.0 * k!
+    sr = 48_000
+    total_sec = 300
+    per_sec = np.repeat(np.arange(total_sec, dtype=np.float32), sr)
+    raw_bytes = per_sec.tobytes()
+
+    def odd_chunk_stream(_args: Sequence[str]) -> Iterator[bytes]:
+        # 777-byte chunks (not even divisible by 4-byte float32!)
+        for pos in range(0, len(raw_bytes), 777):
+            yield raw_bytes[pos : pos + 777]
+
+    spy = BatchSpyEmbedder()
+    segmenter = SetSegmenter(
+        stream_factory=odd_chunk_stream,
+        embedder=spy,
+        min_passage_seconds=30.0,
+        max_passage_seconds=200.0,
+    )
+    passages = segmenter.detect_passages(Path("fake.m4a"), float(total_sec))
+
+    # Zero drift: window k MUST start at sample 15 * k * 48_000 -> value 15.0 * k!
+    assert spy.batch_lengths == [16, 4]
+    assert spy.window_first_values == [float(15 * k) for k in range(20)]
+    boundaries = [p.end_seconds for p in passages[:-1]]
+    assert any(abs(b - 150.0) <= 15.0 for b in boundaries), f"expected cut near 150s, got {boundaries}"
+
+
+def test_pyav_default_segmenter_streams_real_audio_file_without_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When stream_factory is omitted, SetSegmenter streams directly via PyAV with 0 subprocesses."""
+    import subprocess
+
+    def _forbid_popen(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("SetSegmenter must use PyAV instead of subprocess.Popen")
+
+    monkeypatch.setattr(subprocess, "Popen", _forbid_popen)
+
+    # Synthesize 24s OGG/FLAC file: 8s C-major chord, 8s F#-minor chord, 8s A-major chord
+    def _chord(sec: float, freqs: tuple[float, ...]) -> np.ndarray:
+        return sum(_tone(sec, f) for f in freqs) / len(freqs)  # type: ignore[return-value]
+
+    audio = np.concatenate(
+        [
+            _chord(8.0, (261.63, 329.63, 392.00)),
+            _chord(8.0, (185.00, 220.00, 277.18)),
+            _chord(8.0, (220.00, 277.18, 329.63)),
+        ]
+    )
+    import soundfile as sf
+
+    ogg_path = tmp_path / "dj_mix.ogg"
+    sf.write(str(ogg_path), np.clip(audio, -1.0, 1.0), _SAMPLE_RATE, format="OGG", subtype="VORBIS")
+
+    segmenter = SetSegmenter(min_passage_seconds=2.0, max_passage_seconds=10.0)
+    passages = segmenter.detect_passages(ogg_path, 24.0)
+    boundaries = [p.end_seconds for p in passages[:-1]]
+    assert len(passages) >= 3
+    for expected_cut in (8.0, 16.0):
+        assert any(abs(b - expected_cut) <= 2.0 for b in boundaries)
