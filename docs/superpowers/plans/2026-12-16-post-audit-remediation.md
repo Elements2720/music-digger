@@ -37,14 +37,14 @@
 - Modify: `backend/pyproject.toml`
 - Modify: `backend/uv.lock`
 
-- [ ] **Step 1: Update `backend/pyproject.toml`**
+- [x] **Step 1: Update `backend/pyproject.toml`**
   - Add/promote runtime dependencies (preserving `pytorch-cu124` `[tool.uv.sources]` and `[tool.ruff.lint.flake8-bugbear] extend-immutable-calls` verbatim):
     `"av>=14.0"`, `"cachetools>=5.5"`, `"fastapi>=0.135"`, `"filelock>=4.0"`, `"ftfy>=6.2"`, `"json-repair>=0.35"`, `"mutagen>=1.47"`, `"networkx>=3.3"`, `"openai>=1.60"`, `"orjson>=3.10"`, `"pathvalidate>=3.2"`, `"psutil>=6.1"`, `"pydantic-settings>=2.7"`, `"python-multipart>=0.0.20"`, `"rapidfuzz>=3.10"`, `"ruptures>=1.1.9"`, `"scikit-learn>=1.6"`, `"scipy>=1.14"`, `"soundfile>=0.12"`, `"soxr>=0.5"`, `"tenacity>=9.0"`, `"threadpoolctl>=3.5"`.
   - Add `[tool.ruff]` (`src = ["src"]`), `[tool.ruff.lint]` (`select = ["E4", "E7", "E9", "F", "B", "I", "UP", "SIM", "RUF", "ASYNC", "S110", "PLW1510"]`, `ignore = ["ASYNC109", "ASYNC240", "B024", "RUF001", "RUF002", "RUF003", "SIM118"]`), `[tool.ruff.lint.per-file-ignores]` (`"tests/**" = ["ASYNC110", "ASYNC210", "ASYNC220", "ASYNC221", "E402", "S110"]`), and `[tool.ruff.lint.isort]` (`known-first-party = ["domain", "data", "presentation", "container"]`).
-- [ ] **Step 2: Lock & sync into shared `.venv` and verify imports**
+- [x] **Step 2: Lock & sync into shared `.venv` and verify imports**
   - Run `uv lock` and `UV_PROJECT_ENVIRONMENT=G:\AI\Projects\muisc-digger\backend\.venv uv sync`.
   - Verify `python -c "import av, ruptures, sklearn, soxr, scipy, networkx, soundfile, filelock, mutagen, psutil, openai, json_repair, orjson, multipart, pydantic_settings, tenacity, cachetools, pathvalidate, ftfy, rapidfuzz, threadpoolctl, fastapi.sse, torch; assert torch.version.cuda"`.
-- [ ] **Step 3: Commit `build(wave-1a): add Pillar 1 & 2 backend libraries and deterministic ruff config`**
+- [x] **Step 3: Commit `build(wave-1a): add Pillar 1 & 2 backend libraries and deterministic ruff config`**
 
 ---
 
