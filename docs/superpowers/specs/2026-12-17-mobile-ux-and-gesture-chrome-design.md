@@ -84,8 +84,8 @@ Live testing on a mobile phone over Tailscale (`https://shreef.tail9922f9.ts.net
     - Compact active-workspace expand chip (`h-7 rounded-pill px-2 font-mono text-[9px] text-accent`, e.g. `<ActiveIcon size={12} /> DIG <ChevronUp size={11} />`, `aria-label="Expand navigation bar"`) that sets `setCollapsed(false)`.
   - **When `current == null` (no audio loaded):** Centered mini workspace capsule (`mx-auto flex h-9 items-center gap-1.5 rounded-pill border border-white/14 px-3.5 shadow-lg`, `aria-label="Expand navigation bar"`) showing `<ActiveIcon size={13} className="text-accent" /> <span className="font-mono text-[10px] text-heading">{activeShortLabel}</span> <ChevronUp size={12} className="text-ink-faint" />` — tapping expands the full navigation bar.
 - **`MobileDeckSheet` Gesture & Viewport Polish (`MobileChrome.tsx`):**
-  - `Dialog.Content asChild` -> `<motion.div drag="y" dragConstraints={{ top: 0, bottom: 0 }} dragElastic={{ top: 0.04, bottom: 0.6 }} onDragEnd={(_, info) => { if (info.offset.y > 110 || info.velocity.y > 500) onClose(); }}>` with a subtle top grab handle pill.
-  - Wrap `ConsoleSlider` rows (`Seek` and `Volume`) in `onPointerDownCapture={(e) => e.stopPropagation()}` so horizontal slider scrubbing never triggers sheet vertical drag.
+  - `Dialog.Content asChild` -> `<motion.div drag="y" dragListener={false} dragControls={deckDragControls} dragConstraints={{ top: 0, bottom: 0 }} dragElastic={{ top: 0.04, bottom: 0.6 }} onDragEnd={(_, info) => { if (info.offset.y > 110 || info.velocity.y > 500) onClose(); }}>` with a subtle top grab handle pill.
+  - Wrap `ConsoleSlider` rows (`Seek` and `Volume`) in `data-slider-guard` with bubble-phase `onPointerDown={(e) => e.stopPropagation()}` so horizontal slider scrubbing remains fully interactive without triggering sheet vertical drag.
   - Add `window.matchMedia("(min-width: 1024px)")` listener while `open === true` to call `onClose()` automatically if resized to desktop.
 
 ### 4.3 Test & Verification Strategy
