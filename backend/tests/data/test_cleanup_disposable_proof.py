@@ -371,7 +371,8 @@ async def main():
 
 asyncio.run(main())
 """
-        proc = subprocess.Popen(
+        proc = await asyncio.to_thread(
+            subprocess.Popen,
             [sys.executable, "-c", holder_code],
             env=env,
             stdout=subprocess.PIPE,
@@ -423,7 +424,9 @@ async def main():
 
 asyncio.run(main())
 """
-        proc2 = subprocess.Popen([sys.executable, "-c", kill_code], env=env)
+        proc2 = await asyncio.to_thread(
+            subprocess.Popen, [sys.executable, "-c", kill_code], env=env
+        )
         deadline = time.monotonic() + 10.0
         while not ready_flag.exists():
             assert time.monotonic() < deadline
@@ -469,12 +472,14 @@ async def main():
 
 asyncio.run(main())
 """
-        res_bl = subprocess.run(
+        res_bl = await asyncio.to_thread(
+            subprocess.run,
             [sys.executable, "-c", bl_proc_code],
             env=env,
             capture_output=True,
             text=True,
             timeout=15,
+            check=False,
         )
         assert res_bl.returncode == 0, res_bl.stderr
 

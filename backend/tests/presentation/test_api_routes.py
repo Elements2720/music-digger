@@ -21,7 +21,7 @@ async def client() -> AsyncIterator[httpx.AsyncClient]:
     app = create_app(container=make_container())
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
+        transport=transport, base_url="http://127.0.0.1"
     ) as http_client:
         yield http_client
 
@@ -168,7 +168,7 @@ async def test_set_similar_sets_view_excludes_itself() -> None:
         )
     )
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.get("/api/sets/set:1", params={"view": "sets"})
     assert response.status_code == 200
     similar = response.json()["sets"]
@@ -229,7 +229,7 @@ async def test_get_track_audio_endpoint_and_preview_url(
     container = make_container(tracks=[local_track])
     app = create_app(container=container)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
         # Check track payload preview_url is rewritten to local audio endpoint
         search_res = await c.get("/api/tracks/search", params={"q": "Local"})
         assert search_res.status_code == 200
@@ -707,7 +707,7 @@ async def test_staging_review_and_pilot_exports_discard_routes() -> None:
     )
     app = create_app(container=container)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as c:
         st_list = await c.get("/api/catalog/staging")
         assert st_list.status_code == 200
@@ -752,7 +752,7 @@ async def test_explicit_empty_selection_422_and_reset_embeddings_colab_409() -> 
     container.colab_work_tracker.list_outstanding_track_ids = _outstanding
     app = create_app(container=container)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as c:
         # explicit_artists: [] with min_year: 2019 MUST return 422
         empty_sel = await c.post(
@@ -870,7 +870,7 @@ async def test_lookup_tracks_returns_metadata_and_local_status() -> None:
 
     app = create_app(container=container)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as local_client:
         resp = await local_client.post(
             "/api/catalog/tracks/lookup",
@@ -927,7 +927,7 @@ async def test_download_track_and_audio_use_metadata_only_repo_methods(
 
     app = create_app(container=container)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as local_client:
         dl_resp = await local_client.post("/api/catalog/tracks/itunes:1/download")
         assert dl_resp.status_code == 200
@@ -964,7 +964,7 @@ async def test_taste_ranking_unknown_mode_falls_back_to_both(
 async def test_taste_ranking_forwards_tuning_params() -> None:
     container = make_container()
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.get(
             "/api/catalog/taste-ranking",
             params={
@@ -1002,7 +1002,7 @@ async def test_taste_ranking_forwards_bpm_and_artist_seed() -> None:
         ]
     )
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         response = await client.get(
             "/api/catalog/taste-ranking",
             params={
@@ -1049,7 +1049,7 @@ async def test_filter_catalog_local_source_applies_before_limit() -> None:
         ]
     )
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         res_local = await client.get(
             "/api/catalog/filter", params={"source": "local", "limit": 1}
         )
@@ -1075,7 +1075,7 @@ async def _taste_client() -> AsyncIterator[httpx.AsyncClient]:
     container = make_container(tracks=_taste_tracks())
     transport = httpx.ASGITransport(app=create_app(container=container))
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
+        transport=transport, base_url="http://127.0.0.1"
     ) as http_client:
         yield http_client
 
@@ -1146,7 +1146,7 @@ async def test_dig_passes_max_key_distance_to_the_key_allow_list() -> None:
     app = create_app(container=container)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         same_key_only = await client.get(
             "/api/dig/itunes:1", params={"harmonic": "true", "max_key_distance": 0}
@@ -1179,7 +1179,7 @@ async def test_dig_passes_include_unknown_key_to_the_search_filter() -> None:
     app = create_app(container=container)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         relaxed = await client.get(
             "/api/dig/itunes:1",
@@ -1204,7 +1204,7 @@ async def test_dashboard_summary_genres_and_cold_artists_endpoints() -> None:
         ]
     )
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         summary_res = await client.get("/api/catalog/dashboard/summary")
         assert summary_res.status_code == 200
         body = summary_res.json()
@@ -1251,7 +1251,7 @@ async def test_taste_ranking_approx_flag_uses_ann_only_when_requested(
         container.track_repository, "get_track_taste_ranking", fail_exact
     )
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         approx_res = await client.get(
             "/api/catalog/taste-ranking",
             params={"mode": "both", "limit": 16, "approx": "true"},
@@ -1285,7 +1285,7 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
     container.settings = type("S", (), {"storage_dir": tmp_path})()
 
     transport = httpx.ASGITransport(app=create_app(container=container))
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         status_res = await client.get("/api/pilot/status")
         assert status_res.status_code == 200
         assert status_res.json()["eligible_pending"] == 1
@@ -1404,7 +1404,7 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         container2.track_repository.upsert_many = slow_upsert2  # type: ignore[method-assign]
         app2 = create_app(container=container2)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app2), base_url="http://testserver"
+            transport=httpx.ASGITransport(app=app2), base_url="http://127.0.0.1"
         ) as client2:
             exp2 = await client2.post("/api/pilot/export")
             with zipfile.ZipFile(io.BytesIO(exp2.content), "r") as zf:
@@ -1450,7 +1450,7 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         fresh_container.settings = type("S", (), {"storage_dir": fresh_dir})()
         fresh_transport = httpx.ASGITransport(app=create_app(container=fresh_container))
         async with httpx.AsyncClient(
-            transport=fresh_transport, base_url="http://testserver"
+            transport=fresh_transport, base_url="http://127.0.0.1"
         ) as fresh_client:
             unk_res = await fresh_client.post("/api/pilot/import", content=buf.getvalue())
             assert unk_res.status_code == 202
@@ -1581,7 +1581,7 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
     c_stall.track_repository.upsert_many = fast_then_stall  # type: ignore[method-assign]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(container=c_stall)),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client_s:
         exp_s = await client_s.post("/api/pilot/export")
         with zipfile.ZipFile(io.BytesIO(exp_s.content), "r") as zf:
@@ -1608,7 +1608,7 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
     c_blk.settings.storage_dir.mkdir(parents=True, exist_ok=True)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(container=c_blk)),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client_b:
         exp_b = await client_b.post("/api/pilot/export")
         with zipfile.ZipFile(io.BytesIO(exp_b.content), "r") as zf:
@@ -1668,7 +1668,7 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
         c_dup.settings.storage_dir.mkdir(parents=True, exist_ok=True)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=create_app(container=c_dup)),
-            base_url="http://testserver",
+            base_url="http://127.0.0.1",
         ) as client_d:
             exp_d = await client_d.post("/api/pilot/export")
             with zipfile.ZipFile(io.BytesIO(exp_d.content), "r") as zf:
@@ -1709,12 +1709,11 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
     monkeypatch.setattr(bundle_mod, "_prepare_and_validate_bundle_sync", blocked_prepare)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(container=c_val)),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client_v:
         start_v = await client_v.post("/api/pilot/import", content=b"placeholder")
         assert start_v.status_code == 202
-        while not val_entered.is_set():
-            await asyncio.sleep(0.01)
+        assert await asyncio.to_thread(val_entered.wait, 5.0)
 
         cancel_task = asyncio.create_task(client_v.post("/api/jobs/cancel"))
         await asyncio.sleep(0.05)
@@ -1767,7 +1766,7 @@ async def test_purge_malformed_seeds_and_comma_safe_fetch_artist_job() -> None:
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         purge_res = await client.post("/api/catalog/seeds/purge-malformed")
         assert purge_res.status_code == 200
@@ -1801,7 +1800,7 @@ async def test_planned_set_detail_loads_tracks_with_get_many() -> None:
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         res = await client.get(f"/api/set-helper/sets/{pset.id}")
 
@@ -1827,7 +1826,7 @@ async def test_heard_toggle_and_audio_stream_never_call_get_by_id(
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         heard = await client.patch("/api/tracks/local:abc/heard", json={"heard": True})
         assert heard.status_code == 200
@@ -1903,7 +1902,7 @@ async def test_list_routes_never_fetch_all_heard_ids(
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         res = await client.request(method, path, json=json_body)
 
@@ -1937,7 +1936,7 @@ async def test_dig_marks_reference_and_matches_heard() -> None:
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         res = await client.get("/api/dig/itunes:1")
 
@@ -1965,7 +1964,7 @@ async def test_set_detail_tracklist_marks_passage_matches_heard() -> None:
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         res = await client.get("/api/sets/set:1?view=tracklist")
 
@@ -1998,7 +1997,7 @@ async def test_interactive_write_route_waits_for_catalog_write_lock_until_deadli
         app = create_app(container=container)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
-            base_url="http://testserver",
+            base_url="http://127.0.0.1",
         ) as local_client:
             # 1. Held briefly (< wait_seconds) -> PATCH /heard waits and returns 200
             entered = asyncio.Event()
@@ -2050,7 +2049,7 @@ async def test_add_blacklist_artist_response_includes_purged_tracks() -> None:
     app = create_app(container=c)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as local_client:
         res = await local_client.post(
             "/api/catalog/blacklist",
@@ -2097,7 +2096,7 @@ async def test_dig_and_sets_return_422_on_invalid_filter_inputs() -> None:
     app = create_app(container=container)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         r_year = await client.get(
             "/api/dig/itunes:1",
@@ -2144,7 +2143,7 @@ async def test_export_m3u8_supports_non_ascii_set_names() -> None:
     app = create_app(container=container)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         resp = await client.get(f"/api/set-helper/sets/{saved.id}/export.m3u8")
         assert resp.status_code == 200
@@ -2173,7 +2172,7 @@ async def test_blacklist_total_matches_search_query() -> None:
     app = create_app(container=container)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         resp = await client.get("/api/catalog/blacklist", params={"q": "spam"})
         assert resp.status_code == 200
@@ -2202,7 +2201,7 @@ async def test_pilot_import_streams_and_rejects_oversized_upload_early(
     app = create_app(container=container)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         hdr_resp = await client.post(
             "/api/pilot/import",
@@ -2252,6 +2251,302 @@ def test_presentation_modules_respect_layer_boundaries() -> None:
         assert "_invalidate_taste_cache" not in source, (
             f"{rel_path} still references private _invalidate_taste_cache"
         )
+
+
+async def test_task_2c_multipart_pilot_sse_discovery_taste_mmr_and_complete_openapi(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import io
+    import json
+    import subprocess
+    import sys
+    import zipfile
+
+    from api_fakes import make_container, make_track
+
+    from domain.entities.track import SeedArtist
+    from domain.errors import (
+        ArtistBlacklistedError,
+        ProviderError,
+        ProviderNotFoundError,
+        ProviderRateLimitError,
+    )
+
+    # 1. OpenAPI completeness: zero untyped {} application/json responses + api_catch_all hidden
+    base_container = make_container()
+    app = create_app(container=base_container)
+    openapi = app.openapi()
+    assert "/api/{full_path}" not in openapi["paths"]
+
+    untyped_json_routes: list[str] = []
+    for path, methods in openapi["paths"].items():
+        for method, op in methods.items():
+            if not isinstance(op, dict):
+                continue
+            for status_code, resp_spec in op.get("responses", {}).items():
+                if not str(status_code).startswith("2"):
+                    continue
+                content = resp_spec.get("content", {})
+                if "application/json" in content:
+                    schema = content["application/json"].get("schema", {})
+                    if not schema or schema == {}:
+                        untyped_json_routes.append(f"{method.upper()} {path}")
+    assert untyped_json_routes == [], f"Untyped JSON routes: {untyped_json_routes}"
+
+    # Binary/text/SSE media types explicitly declared
+    assert (
+        "application/zip"
+        in openapi["paths"]["/api/pilot/export"]["post"]["responses"]["200"]["content"]
+    )
+    assert (
+        "audio/x-mpegurl"
+        in openapi["paths"]["/api/set-helper/sets/{set_id}/export.m3u8"]["get"][
+            "responses"
+        ]["200"]["content"]
+    )
+    assert (
+        "text/event-stream"
+        in openapi["paths"]["/api/jobs/stream"]["get"]["responses"]["200"]["content"]
+    )
+
+    # export_openapi.py script runs offline and writes deterministic valid OpenAPI JSON
+    export_script = (
+        Path(__file__).resolve().parents[2] / "scripts" / "export_openapi.py"
+    )
+    out_json = tmp_path / "openapi.json"
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, str(export_script), "--output", str(out_json)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    exported_spec = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "HealthResponse" in exported_spec["components"]["schemas"]
+    assert "JobStartResponse" in exported_spec["components"]["schemas"]
+
+    # 2. Multipart UploadFile POST /api/pilot/import + 0-byte 422 + pre-read 409 lock
+    tracks_p = [
+        make_track(
+            "itunes:mp1",
+            embedding=None,
+            preview_url="https://audio-ssl.itunes.apple.com/mp1.m4a",
+        )
+    ]
+    c_pilot = make_container(tracks=tracks_p)
+    c_pilot.settings = type("S", (), {"storage_dir": tmp_path / "pilot_mp"})()
+    c_pilot.settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    pilot_app = create_app(container=c_pilot)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=pilot_app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        exp_res = await client.post("/api/pilot/export")
+        assert exp_res.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(exp_res.content), "r") as zf:
+            sha = json.loads(zf.read("batches_index.json").decode("utf-8"))["batches"][
+                0
+            ]["manifest_sha256"]
+
+        # 0-byte results_file -> 422
+        empty_mp = await client.post(
+            "/api/pilot/import",
+            files={"results_file": ("empty.zip", b"", "application/zip")},
+        )
+        assert empty_mp.status_code == 422
+
+        # Pre-read 409 lock when upload lock is held
+        await pilot_app.state.job_manager.pilot_upload_lock.acquire()
+        try:
+            locked_mp = await client.post(
+                "/api/pilot/import",
+                files={"results_file": ("res.zip", b"abc", "application/zip")},
+            )
+            assert locked_mp.status_code == 409
+        finally:
+            pilot_app.state.job_manager.pilot_upload_lock.release()
+
+        # Full multipart import with results_file + upload_file
+        from data.colab_pilot.results_format import (
+            EXPECTED_DTYPE,
+            EXPECTED_EMBEDDING_DIMENSION,
+            EXPECTED_MODEL_ID,
+            EXPECTED_MODEL_REVISION,
+            EXPECTED_PREPROCESSING,
+            RESULT_FORMAT_VERSION,
+        )
+
+        unit_v = 1.0 / (512**0.5)
+        res_payload = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "manifest_sha256": sha,
+            "manifest_track_count": 1,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"counts": {"succeeded": 1, "failed": 0, "skipped": 0}},
+            "outcomes": [
+                {
+                    "track_id": "itunes:mp1",
+                    "status": "ok",
+                    "bpm": 128.0,
+                    "camelot_key": "8A",
+                    "embedding": [unit_v] * 512,
+                }
+            ],
+        }
+        ok_mp = await client.post(
+            "/api/pilot/import",
+            files={
+                "results_file": (
+                    "results.json",
+                    json.dumps(res_payload).encode("utf-8"),
+                    "application/json",
+                ),
+                "upload_file": ("upload.zip", exp_res.content, "application/zip"),
+            },
+        )
+        assert ok_mp.status_code == 202
+        await pilot_app.state.job_manager.wait()
+        cur = (await client.get("/api/jobs/current")).json()
+        assert cur["job"]["status"] == "done"
+        assert cur["job"]["result"]["imported"] == 1
+
+    # 3. Preview-artist, discover-related, index-preview, error mappings, lock rules, purge-malformed, taste MMR
+    c_disc = make_container(
+        tracks=[
+            make_track("itunes:s1", title="Drive", artist="Solomun", embedding=(1.0, 0.0)),
+            make_track("itunes:t1", title="Sky", artist="Tale Of Us", embedding=(0.9, 0.1)),
+            make_track("itunes:u1", title="Pending", artist="ARTBAT", embedding=None),
+        ]
+    )
+    c_disc.sqlite = None
+    c_disc.vectors = None
+    await c_disc.liked_artist_repository.like("Solomun")
+    c_disc.seed_repository.seeds.append(
+        SeedArtist("Malformed [Seed]", 0.8, "electronic", status="pending", source="user")
+    )
+
+    lock_ops: list[str] = []
+
+    class _SpyLock:
+        def acquire(self, op: str, **_kwargs: Any):
+            class _Ctx:
+                async def __aenter__(self_inner) -> None:
+                    lock_ops.append(op)
+
+                async def __aexit__(self_inner, *exc: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    c_disc.catalog_write_lock = _SpyLock()
+    disc_app = create_app(container=c_disc)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=disc_app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        # GET /api/catalog/liked-artists/similar uses ManageCatalog (works even with sqlite=None, vectors=None)
+        sim_res = await client.get("/api/catalog/liked-artists/similar")
+        assert sim_res.status_code == 200
+        assert "Solomun" in sim_res.json()["seed_artists"]
+
+        # GET /api/catalog/preview-artist (no write lock)
+        lock_ops.clear()
+        prev_res = await client.get(
+            "/api/catalog/preview-artist", params={"artist": "Anyma", "limit": 5}
+        )
+        assert prev_res.status_code == 200
+        assert prev_res.json()["artist"] == "Anyma"
+        assert prev_res.json()["tracks"][0]["preview_url"]
+        assert lock_ops == []
+
+        # POST /api/catalog/liked-artists/discover-related (no write lock when save_as_pending_seeds=False; lock when True)
+        rel_ro = await client.post(
+            "/api/catalog/liked-artists/discover-related",
+            json={"source_mode": "liked", "save_as_pending_seeds": False},
+        )
+        assert rel_ro.status_code == 200
+        assert lock_ops == []
+
+        rel_save = await client.post(
+            "/api/catalog/liked-artists/discover-related",
+            json={"source_mode": "liked", "save_as_pending_seeds": True},
+        )
+        assert rel_save.status_code == 200
+        assert "discover_related_seeds" in lock_ops
+
+        # POST /api/catalog/index-preview (no write lock)
+        lock_ops.clear()
+        idx_prev = await client.post(
+            "/api/catalog/index-preview",
+            json={"artists": ["ARTBAT"], "limit": 10},
+        )
+        assert idx_prev.status_code == 200
+        assert idx_prev.json()["total_tracks"] == 1
+        assert lock_ops == []
+
+        # Error mappings 409 / 404 / 429 / 502
+        orig_preview = c_disc.manage_catalog.preview_remote_artist
+        for exc_to_raise, expected_code in (
+            (ArtistBlacklistedError("blocked"), 409),
+            (ProviderNotFoundError("not found"), 404),
+            (ProviderRateLimitError("429"), 429),
+            (ProviderError("upstream down"), 502),
+        ):
+
+            async def _raise_exc(*_a: Any, _e: Exception = exc_to_raise, **_kw: Any) -> Any:
+                raise _e
+
+            c_disc.manage_catalog.preview_remote_artist = _raise_exc  # type: ignore[method-assign]
+            err_r = await client.get(
+                "/api/catalog/preview-artist", params={"artist": "X"}
+            )
+            assert err_r.status_code == expected_code
+        c_disc.manage_catalog.preview_remote_artist = orig_preview  # type: ignore[method-assign]
+
+        # Taste ranking exclude_liked_artists & diversity MMR order preservation (no re-sort by taste_percent)
+        async def _mmr_ranking(**kwargs: Any) -> dict[str, float]:
+            c_disc.track_repository.taste_kwargs = kwargs
+            return {"itunes:t1": 81.0, "itunes:s1": 96.0}
+
+        c_disc.track_repository.get_track_taste_ranking = _mmr_ranking  # type: ignore[method-assign]
+        mmr_res = await client.get(
+            "/api/catalog/taste-ranking",
+            params={"exclude_liked_artists": "true", "diversity": 0.3},
+        )
+        assert mmr_res.status_code == 200
+        assert [m["id"] for m in mmr_res.json()["matches"]] == [
+            "itunes:t1",
+            "itunes:s1",
+        ]
+        assert c_disc.track_repository.taste_kwargs["exclude_liked_artists"] is True
+        assert c_disc.track_repository.taste_kwargs["diversity"] == 0.3
+
+        # POST /api/catalog/seeds/purge-malformed?dry_run=true vs false
+        dry_purge = await client.post(
+            "/api/catalog/seeds/purge-malformed", params={"dry_run": "true"}
+        )
+        assert dry_purge.status_code == 200
+        dry_body = dry_purge.json()
+        assert dry_body["purged"] == 0
+        assert dry_body["removed_seeds"] == 1
+        assert "Malformed [Seed]" in dry_body["sample_names"]
+
+        real_purge = await client.post(
+            "/api/catalog/seeds/purge-malformed", params={"dry_run": "false"}
+        )
+        assert real_purge.status_code == 200
+        assert real_purge.json()["purged"] == 1
+
 
 
 

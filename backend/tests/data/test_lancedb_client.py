@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,8 +55,7 @@ async def test_auto_index_on_upsert_disabled_skips_batch_maintenance_and_close_w
 
 def _isolated_settings(isolated_root: Path) -> Settings:
     storage_dir = (isolated_root / "storage").resolve()
-    return replace(
-        Settings.from_env(isolated_root),
+    return Settings.from_env(isolated_root).replace(
         storage_dir=storage_dir,
         sqlite_path=(storage_dir / "app.db").resolve(),
         lancedb_path=(storage_dir / "lancedb").resolve(),

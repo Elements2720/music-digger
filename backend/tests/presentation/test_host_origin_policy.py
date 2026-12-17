@@ -22,7 +22,7 @@ from presentation.cli.commands import app as cli_app
 def test_resolve_local_api_policy_defaults_and_serve_port() -> None:
     policy = resolve_local_api_policy(env={})
     assert isinstance(policy, LocalApiPolicy)
-    assert policy.allowed_hosts == ("127.0.0.1", "localhost", "[::1]", "testserver")
+    assert policy.allowed_hosts == ("127.0.0.1", "localhost", "[::1]")
     assert policy.allowed_origins == frozenset(
         {"http://127.0.0.1:5173", "http://localhost:5173"}
     )
@@ -31,6 +31,60 @@ def test_resolve_local_api_policy_defaults_and_serve_port() -> None:
     assert "http://127.0.0.1:8000" in served.allowed_origins
     assert "http://localhost:8000" in served.allowed_origins
     assert "http://[::1]:8000" in served.allowed_origins
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "*",
+        "*.example.com",
+        "0.0.0.0",
+        "[::]",
+        "example.com:8000",
+        "[::1]:8000",
+        "http://example.com",
+        "example.com/api",
+    ],
+)
+def test_resolve_local_api_policy_rejects_wildcards_ports_and_schemes(
+    bad_host: str,
+) -> None:
+    with pytest.raises(ValueError):
+        resolve_local_api_policy(env={"LOCAL_API_ALLOWED_HOSTS": bad_host})
+
+
+async def test_app_uses_pure_asgi_origin_middleware_and_503_when_dist_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    import presentation.api.app as app_mod
+
+    unbuilt_frontend = tmp_path / "frontend"
+    unbuilt_frontend.mkdir()
+    (unbuilt_frontend / "package.json").write_text('{"secret": true}', encoding="utf-8")
+    monkeypatch.setattr(app_mod, "FRONTEND_DIR", unbuilt_frontend)
+
+    app = create_app(container=make_container())
+    assert all(
+        not issubclass(m.cls, BaseHTTPMiddleware) for m in app.user_middleware
+    )
+    trusted = next(
+        m for m in app.user_middleware if m.cls.__name__ == "TrustedHostMiddleware"
+    )
+    assert trusted.kwargs.get("www_redirect") is False
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        root_res = await client.get("/")
+        assert root_res.status_code == 503
+        pkg_res = await client.get("/package.json")
+        assert pkg_res.status_code == 503
+        health_res = await client.get("/api/health")
+        assert health_res.status_code == 200
 
 
 def test_resolve_local_api_policy_reads_temp_dotenv_and_os_environ_precedence(
@@ -84,7 +138,7 @@ async def test_host_and_origin_middleware_enforcement() -> None:
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
+        base_url="http://127.0.0.1",
     ) as client:
         # Hostile Host -> 400
         bad_get = await client.get("/api/health", headers={"Host": "evil.example"})

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+import orjson
 
 from data.datasources.local.lancedb_client import LanceDBClient
 from data.datasources.local.sqlite_client import SQLiteClient
@@ -80,8 +81,8 @@ async def import_results_to_catalog(
     results_bytes = resolved_results.stat().st_size
     total_transfer_bytes = manifest_bytes + results_bytes
     try:
-        raw_payload = json.loads(resolved_results.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw_payload = orjson.loads(resolved_results.read_bytes())
+    except (OSError, orjson.JSONDecodeError) as exc:
         raise ValueError(f"Invalid JSON in results file {resolved_results}: {exc}") from exc
 
     validated = validate_results_payload(
@@ -218,7 +219,7 @@ async def import_results_to_catalog(
                 newly_committed += await repo.upsert_many(chunk)
 
             if newly_committed > 0:
-                await repo.ensure_vector_index(wait=False)
+                await repo.ensure_vector_index(wait=True)
             embedded_after = await repo.count_embedded()
         actual_mb_per_1k = (
             round((total_transfer_bytes / (1024 * 1024)) * 1000.0 / newly_committed, 3)

@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -27,8 +28,6 @@ from typing import Any
 import httpx
 import pytest
 import torch
-
-_HAS_CUDA = bool(torch.cuda.is_available())
 
 from container import Settings
 from data.colab_pilot.benchmark import (
@@ -86,6 +85,7 @@ from domain.value_objects.audio_features import (
     EmbeddingVector,
 )
 
+_HAS_CUDA = bool(torch.cuda.is_available())
 SAMPLE_RATE = 48_000
 
 
@@ -712,7 +712,8 @@ async def test_compare_rejects_junction_existing_work_dir_and_stale_snapshot_bef
     junction_parent.mkdir()
     junction_child = junction_parent / "copy_a_local"
     if os.name == "nt":
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             ["cmd", "/c", "mklink", "/J", str(junction_child), str(snapshot_dir)],
             check=True,
             capture_output=True,
@@ -2099,5 +2100,177 @@ async def test_disk_io_psutil_and_bench_index_pipeline_sim_and_pipe_drain(
     assert "BENCH_OK" in stdout_text
     assert len(stderr_text) == 300_000
     assert peak_ram >= 0.0
+
+
+async def test_colab_orjson_pydantic_spooled_temp_storage_guard_and_worker_ssrf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import zipfile
+    from tempfile import SpooledTemporaryFile
+
+    import data.colab_pilot.bundle as bundle_mod
+    from data.colab_pilot.bundle import ColabExportLedgerStore
+    from data.colab_pilot.results_format import (
+        EXPECTED_DTYPE,
+        EXPECTED_EMBEDDING_DIMENSION,
+        EXPECTED_MODEL_ID,
+        EXPECTED_PREPROCESSING,
+        validate_results_payload,
+    )
+    from data.colab_pilot.storage_guard import refuse_live_storage
+    from data.colab_pilot.worker import PreviewDecoder
+
+    # 1. validate_results_payload rejects NaN/Inf JSON bytes and accepts valid JSON bytes
+    unit_val = 1.0 / math.sqrt(512.0)
+    base_payload = {
+        "format_version": RESULT_FORMAT_VERSION,
+        "manifest_sha256": "a" * 64,
+        "manifest_track_count": 1,
+        "model": {
+            "model_id": EXPECTED_MODEL_ID,
+            "model_revision": EXPECTED_MODEL_REVISION,
+            "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+            "dtype": EXPECTED_DTYPE,
+        },
+        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "runtime": {"counts": {"succeeded": 1, "failed": 0, "skipped": 0}},
+        "outcomes": [
+            {
+                "track_id": "t1",
+                "status": "ok",
+                "bpm": 126.0,
+                "camelot_key": "8A",
+                "embedding": [unit_val] * 512,
+            }
+        ],
+    }
+    raw_valid_bytes = json.dumps(base_payload).encode("utf-8")
+    validated = validate_results_payload(
+        raw_valid_bytes, expected_manifest_sha256="a" * 64, expected_track_ids=["t1"]
+    )
+    assert validated.outcomes[0].track_id == "t1"
+
+    nan_json_bytes = raw_valid_bytes.replace(b"126.0", b"NaN")
+    with pytest.raises(ValueError):
+        validate_results_payload(nan_json_bytes)
+
+    # 2. SpooledTemporaryFile support + single-pass _extract_raw_bundle_inputs_sync
+    db_path = tmp_path / "spool_app.db"
+    lance_path = tmp_path / "spool_lancedb"
+    sqlite = SQLiteClient(db_path)
+    vectors = LanceDBClient(lance_path, auto_index_on_upsert=False)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        tracker = ColabExportLedgerStore(sqlite, tmp_path / "spool_ledger.json")
+        await repo.upsert_many(
+            [
+                Track(
+                    id="sp_1",
+                    title="Spool One",
+                    artist="Artist",
+                    genre="Techno",
+                    release_year=2023,
+                    preview_url="https://example.com/sp1.m4a",
+                    source="itunes",
+                )
+            ]
+        )
+        exported = await export_upload_bundle_from_repo(
+            repo, total_limit=1, batch_size=1, colab_tracker=tracker
+        )
+        b_sha = exported.batch_shas[0]
+        res_payload = copy.deepcopy(base_payload)
+        res_payload["manifest_sha256"] = b_sha
+        res_payload["outcomes"][0]["track_id"] = "sp_1"
+        res_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(res_zip_buf, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(res_payload))
+
+        extract_calls = 0
+        orig_extract = bundle_mod._extract_raw_bundle_inputs_sync
+
+        def spy_extract(*args: Any, **kwargs: Any) -> Any:
+            nonlocal extract_calls
+            extract_calls += 1
+            return orig_extract(*args, **kwargs)
+
+        monkeypatch.setattr(bundle_mod, "_extract_raw_bundle_inputs_sync", spy_extract)
+
+        with (
+            SpooledTemporaryFile(max_size=1024, mode="w+b") as res_spool,
+            SpooledTemporaryFile(max_size=1024, mode="w+b") as up_spool,
+        ):
+            res_spool.write(res_zip_buf.getvalue())
+            res_spool.seek(0)
+            up_spool.write(exported.zip_bytes)
+            up_spool.seek(0)
+            report = await import_results_bundle_to_repo(
+                repo,
+                res_spool,
+                upload_bytes=up_spool,
+                colab_tracker=tracker,
+            )
+            assert report.imported == 1
+            assert report.results_bytes == len(res_zip_buf.getvalue())
+            assert extract_calls == 1
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+    # 3. storage_guard protects custom STORAGE_DIR / SQLITE_PATH / LANCEDB_PATH
+    custom_live = tmp_path / "custom_live_storage"
+    custom_sqlite = tmp_path / "external_db" / "prod.db"
+    monkeypatch.setenv("STORAGE_DIR", str(custom_live))
+    monkeypatch.setenv("SQLITE_PATH", str(custom_sqlite))
+    with pytest.raises(ValueError, match="Refusing live storage"):
+        refuse_live_storage(custom_live / "sub", repo_root=tmp_path)
+    with pytest.raises(ValueError, match="Refusing live storage"):
+        refuse_live_storage(custom_sqlite, repo_root=tmp_path)
+
+    # 4. worker.PreviewDecoder._download blocks redirect SSRF and aborts streaming bombs
+    chunks_sent = 0
+
+    def ssrf_and_bomb_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal chunks_sent
+        if str(req.url) == "https://cdn.example.com/redir_local.m4a":
+            return httpx.Response(
+                302, headers={"Location": "https://127.0.0.1/secret.m4a"}
+            )
+        if str(req.url) == "https://cdn.example.com/redir_loop.m4a":
+            return httpx.Response(
+                302, headers={"Location": "https://cdn.example.com/redir_loop.m4a"}
+            )
+        if str(req.url) == "https://cdn.example.com/bomb.m4a":
+
+            class _BombStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    nonlocal chunks_sent
+                    for _ in range(20):
+                        chunks_sent += 1
+                        yield b"X" * 64
+
+            return httpx.Response(200, stream=_BombStream())
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(ssrf_and_bomb_handler)
+    ) as client:
+        decoder = PreviewDecoder(
+            http_client=client,
+            max_payload_bytes=128,
+            max_retries=0,
+        )
+        with pytest.raises(RuntimeError, match=r"non-public|blocked"):
+            await decoder._download("https://cdn.example.com/redir_local.m4a")
+        with pytest.raises(RuntimeError, match="redirect"):
+            await decoder._download("https://cdn.example.com/redir_loop.m4a")
+        with pytest.raises(RuntimeError, match="too large"):
+            await decoder._download("https://cdn.example.com/bomb.m4a")
+        assert chunks_sent <= 4
+
 
 

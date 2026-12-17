@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,8 @@ from .shared import _run, console, pilot_app
 def _pilot_guard(fn: Any) -> Any:
     try:
         return fn()
+    except (typer.Exit, typer.Abort):
+        raise
     except Exception as exc:
         console.print(f"[red]Error:[/] {exc}")
         raise typer.Exit(1) from exc
@@ -142,7 +144,7 @@ def pilot_export(
         table.add_row("Manifest SHA-256", report.manifest_sha256)
         console.print(table)
 
-    _run(run())
+    _pilot_guard(lambda: _run(run()))
 
 
 @pilot_app.command("export-batches")
@@ -225,7 +227,7 @@ def pilot_export_batches(
         table.add_row("Batch index file", str(report.index_path))
         console.print(table)
 
-    _run(run())
+    _pilot_guard(lambda: _run(run()))
 
 
 @pilot_app.command("export-failed")
@@ -293,7 +295,7 @@ def pilot_export_failed(
         table.add_row("Manifest SHA-256", str(report.manifest_sha256))
         console.print(table)
 
-    _run(run())
+    _pilot_guard(lambda: _run(run()))
 
 
 @pilot_app.command("clone-snapshot")
@@ -381,7 +383,7 @@ def pilot_verify_search(
         )
         _print_search_verification_report(report)
 
-    _run(run())
+    _pilot_guard(lambda: _run(run()))
 
 
 @pilot_app.command("import")
@@ -486,7 +488,7 @@ def pilot_import(
             )
             _print_search_verification_report(s_report)
 
-    _run(run())
+    _pilot_guard(lambda: _run(run()))
 
 
 @pilot_app.command("record-timings")
@@ -504,8 +506,6 @@ def pilot_record_timings(
     ),
 ) -> None:
     """Save continuous Colab Connect-to-download stopwatch time for `dig pilot compare`."""
-    import json
-
     def _resolve() -> Path:
         return Container.pilot_refuse_protected_output(output, label="timings output")
 
@@ -530,8 +530,11 @@ def pilot_record_timings(
         "colab_elapsed_seconds": round(float(elapsed_s), 3),
     }
 
-    resolved_out.parent.mkdir(parents=True, exist_ok=True)
-    resolved_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    def _write_timings() -> None:
+        resolved_out.parent.mkdir(parents=True, exist_ok=True)
+        resolved_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    _pilot_guard(_write_timings)
     console.print(f"[green]Saved manual timing:[/] {payload}")
 
 
@@ -570,8 +573,6 @@ def pilot_compare(
     ),
 ) -> None:
     """Run matched 500-track Copy A (local) vs Copy B (Colab import) benchmark and parity check."""
-    import json
-
     def _resolve() -> tuple[Path, Path, Path, Path, Path, Path]:
         r_man = manifest.expanduser().resolve()
         r_res = results.expanduser().resolve()
@@ -602,7 +603,9 @@ def pilot_compare(
             )
         )
         console.print(f"[dim]Timings file:[/] {resolved_timings}", soft_wrap=True)
-        raw_t = json.loads(resolved_timings.read_text(encoding="utf-8"))
+        raw_t = _pilot_guard(
+            lambda: json.loads(resolved_timings.read_text(encoding="utf-8"))
+        )
         if raw_t.get("colab_elapsed_seconds") is not None:
             elapsed_s = float(raw_t["colab_elapsed_seconds"])
 
@@ -626,7 +629,7 @@ def pilot_compare(
         )
         _print_compare_report(report)
 
-    _run(run())
+    _pilot_guard(lambda: _run(run()))
 
 
 def _print_compare_report(report: dict[str, Any]) -> None:
@@ -738,8 +741,7 @@ def pilot_discard(
     resolved_dir, sqlite_path, lancedb_path = _pilot_guard(
         lambda: Container.pilot_resolve_storage(storage_dir)
     )
-    settings = replace(
-        Settings.from_env(),
+    settings = Settings.from_env().replace(
         storage_dir=resolved_dir,
         sqlite_path=sqlite_path,
         lancedb_path=lancedb_path,
@@ -756,6 +758,6 @@ def pilot_discard(
                 raise typer.Exit(1)
             console.print(f"[green]Discarded Colab export {export_id}.[/]")
 
-    _run(_exec())
+    _pilot_guard(lambda: _run(_exec()))
 
 

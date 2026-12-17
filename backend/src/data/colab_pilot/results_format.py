@@ -1,11 +1,23 @@
-"""Versioned Colab result schema and strict pre-write validation."""
+"""Versioned Colab result schema and strict pre-write validation via Pydantic v2 + orjson."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+import orjson
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+)
 
 from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 
@@ -25,6 +37,8 @@ EXPECTED_PREPROCESSING: dict[str, Any] = {
     "tempo_fold_high": 175.0,
 }
 NORM_TOLERANCE = 0.02
+
+_StrictFiniteNumber = Annotated[StrictFloat | StrictInt, Field(allow_inf_nan=False)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,9 +64,47 @@ class ValidatedResults:
     runtime: Mapping[str, Any]
 
 
-def _validate_model_block(model: Any) -> Mapping[str, Any]:
-    if not isinstance(model, Mapping):
-        raise ValueError("Results 'model' section must be a JSON object")
+class _OutcomeSchema(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    track_id: StrictStr
+    status: Literal["ok", "error", "skipped"]
+    bpm: _StrictFiniteNumber | None = None
+    camelot_key: StrictStr | None = None
+    embedding: (
+        Annotated[
+            list[_StrictFiniteNumber],
+            Field(
+                min_length=EXPECTED_EMBEDDING_DIMENSION,
+                max_length=EXPECTED_EMBEDDING_DIMENSION,
+            ),
+        ]
+        | None
+    ) = None
+    error: StrictStr | None = None
+    reason: StrictStr | None = None
+
+    @field_validator("track_id")
+    @classmethod
+    def _non_blank_track_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Outcome has invalid track_id")
+        return value
+
+
+class _ResultsRootSchema(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    format_version: StrictStr
+    manifest_sha256: StrictStr
+    manifest_track_count: StrictInt = Field(ge=1)
+    model: dict[str, Any]
+    preprocessing: dict[str, Any]
+    runtime: dict[str, Any]
+    outcomes: list[_OutcomeSchema]
+
+
+def _validate_model_block(model: Mapping[str, Any]) -> Mapping[str, Any]:
     if model.get("model_id") != EXPECTED_MODEL_ID:
         raise ValueError(
             f"Unexpected model_id {model.get('model_id')!r}; expected {EXPECTED_MODEL_ID!r}"
@@ -62,7 +114,10 @@ def _validate_model_block(model: Any) -> Mapping[str, Any]:
             f"Unexpected model_revision {model.get('model_revision')!r}; "
             f"expected {EXPECTED_MODEL_REVISION!r}"
         )
-    if model.get("embedding_dimension") != EXPECTED_EMBEDDING_DIMENSION:
+    if (
+        isinstance(model.get("embedding_dimension"), bool)
+        or model.get("embedding_dimension") != EXPECTED_EMBEDDING_DIMENSION
+    ):
         raise ValueError(
             f"Unexpected embedding_dimension {model.get('embedding_dimension')!r}; "
             f"expected {EXPECTED_EMBEDDING_DIMENSION}"
@@ -74,9 +129,7 @@ def _validate_model_block(model: Any) -> Mapping[str, Any]:
     return dict(model)
 
 
-def _validate_preprocessing_block(pre: Any) -> Mapping[str, Any]:
-    if not isinstance(pre, Mapping):
-        raise ValueError("Results 'preprocessing' section must be a JSON object")
+def _validate_preprocessing_block(pre: Mapping[str, Any]) -> Mapping[str, Any]:
     for key, expected in EXPECTED_PREPROCESSING.items():
         actual = pre.get(key)
         if isinstance(expected, float):
@@ -95,43 +148,27 @@ def _validate_preprocessing_block(pre: Any) -> Mapping[str, Any]:
     return dict(pre)
 
 
-def _validate_embedding(raw_vec: Any, track_id: str) -> EmbeddingVector:
-    if not isinstance(raw_vec, list):
+def _build_embedding_vector(
+    raw_vec: list[float | int] | None, track_id: str
+) -> EmbeddingVector:
+    if raw_vec is None:
         raise ValueError(f"Track {track_id!r} embedding must be a list")
-    if len(raw_vec) != EXPECTED_EMBEDDING_DIMENSION:
-        raise ValueError(
-            f"Track {track_id!r} embedding length {len(raw_vec)} != {EXPECTED_EMBEDDING_DIMENSION}"
-        )
-    values: list[float] = []
-    sq_sum = 0.0
-    for idx, item in enumerate(raw_vec):
-        if isinstance(item, bool) or not isinstance(item, (int, float)):
-            raise ValueError(
-                f"Track {track_id!r} embedding[{idx}] must be a finite number"
-            )
-        val = float(item)
-        if not math.isfinite(val):
-            raise ValueError(f"Track {track_id!r} embedding[{idx}] is not finite")
-        values.append(val)
-        sq_sum += val * val
-    norm = math.sqrt(sq_sum)
-    if norm <= 0.0:
+    floats = tuple(float(v) for v in raw_vec)
+    norm = math.hypot(*floats)
+    if not math.isfinite(norm) or norm <= 0.0:
         raise ValueError(f"Track {track_id!r} embedding has zero norm")
     if abs(norm - 1.0) > NORM_TOLERANCE:
         raise ValueError(
             f"Track {track_id!r} embedding is not L2-normalized (norm={norm:.6f})"
         )
-    return EmbeddingVector(values=tuple(values), dimension=EXPECTED_EMBEDDING_DIMENSION)
+    return EmbeddingVector(values=floats, dimension=EXPECTED_EMBEDDING_DIMENSION)
 
 
-def _validate_outcomes(
-    raw_outcomes: Any,
+def _convert_outcomes(
+    parsed_outcomes: Sequence[_OutcomeSchema],
     *,
     expected_track_ids: Sequence[str] | None,
 ) -> tuple[ValidatedOutcome, ...]:
-    if not isinstance(raw_outcomes, list):
-        raise ValueError("Results 'outcomes' must be a list")
-
     expected_set: set[str] | None = None
     if expected_track_ids is not None:
         expected_set = set(expected_track_ids)
@@ -140,35 +177,22 @@ def _validate_outcomes(
 
     seen_ids: set[str] = set()
     validated: list[ValidatedOutcome] = []
-    for idx, entry in enumerate(raw_outcomes):
-        if not isinstance(entry, Mapping):
-            raise ValueError(f"Outcome at index {idx} must be a JSON object")
-        track_id = entry.get("track_id")
-        if not isinstance(track_id, str) or not track_id.strip():
-            raise ValueError(f"Outcome at index {idx} has invalid track_id")
+    for entry in parsed_outcomes:
+        track_id = entry.track_id
         if track_id in seen_ids:
             raise ValueError(f"Duplicate track_id {track_id!r} in results outcomes")
         if expected_set is not None and track_id not in expected_set:
             raise ValueError(f"Unknown track_id {track_id!r} not present in manifest")
         seen_ids.add(track_id)
 
-        status = entry.get("status")
-        if status == "ok":
-            raw_bpm = entry.get("bpm")
-            bpm_obj: BPM | None = None
-            if raw_bpm is not None:
-                if isinstance(raw_bpm, bool) or not isinstance(raw_bpm, (int, float)):
-                    raise ValueError(
-                        f"Track {track_id!r} has non-numeric bpm {raw_bpm!r}"
-                    )
-                bpm_obj = BPM(float(raw_bpm))
-
-            raw_key = entry.get("camelot_key")
-            key_obj: CamelotKey | None = None
-            if raw_key is not None:
-                key_obj = CamelotKey(raw_key)
-
-            emb = _validate_embedding(entry.get("embedding"), track_id)
+        if entry.status == "ok":
+            bpm_obj = BPM(float(entry.bpm)) if entry.bpm is not None else None
+            key_obj = (
+                CamelotKey(entry.camelot_key)
+                if entry.camelot_key is not None
+                else None
+            )
+            emb = _build_embedding_vector(entry.embedding, track_id)
             validated.append(
                 ValidatedOutcome(
                     track_id=track_id,
@@ -178,22 +202,18 @@ def _validate_outcomes(
                     embedding=emb,
                 )
             )
-        elif status in ("error", "skipped"):
-            err = entry.get("error") or entry.get("reason")
+        else:
+            err = entry.error or entry.reason
             if not isinstance(err, str) or not err.strip():
                 raise ValueError(
-                    f"Outcome ({status}) for {track_id!r} must include a non-empty error/reason string"
+                    f"Outcome ({entry.status}) for {track_id!r} must include a non-empty error/reason string"
                 )
             validated.append(
                 ValidatedOutcome(
                     track_id=track_id,
-                    status=status,
+                    status=entry.status,
                     error=err.strip(),
                 )
-            )
-        else:
-            raise ValueError(
-                f"Track {track_id!r} has invalid status {status!r}; expected 'ok', 'error', or 'skipped'"
             )
 
     if expected_track_ids is not None:
@@ -213,18 +233,35 @@ def validate_results_payload(
     expected_manifest_sha256: str | None = None,
     expected_track_ids: Sequence[str] | None = None,
 ) -> ValidatedResults:
-    """Validate an entire Colab result payload before any local database access."""
-    if not isinstance(payload, Mapping):
+    """Validate an entire Colab result payload (raw JSON bytes/str or Mapping) before DB access."""
+    raw_obj: Any = payload
+    if isinstance(payload, (bytes, bytearray, memoryview, str)):
+        raw_bytes = (
+            payload.encode("utf-8")
+            if isinstance(payload, str)
+            else bytes(payload)
+        )
+        try:
+            raw_obj = orjson.loads(raw_bytes)
+        except orjson.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in results payload: {exc}") from exc
+
+    if not isinstance(raw_obj, Mapping):
         raise ValueError("Results file root must be a JSON object")
 
-    fmt = payload.get("format_version")
-    if fmt != RESULT_FORMAT_VERSION:
+    try:
+        parsed = _ResultsRootSchema.model_validate(raw_obj)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid Colab results schema: {exc}") from exc
+
+    if parsed.format_version != RESULT_FORMAT_VERSION:
         raise ValueError(
-            f"Unsupported results format_version {fmt!r}; expected {RESULT_FORMAT_VERSION!r}"
+            f"Unsupported results format_version {parsed.format_version!r}; "
+            f"expected {RESULT_FORMAT_VERSION!r}"
         )
 
-    actual_sha = payload.get("manifest_sha256")
-    if not isinstance(actual_sha, str) or len(actual_sha) != 64:
+    actual_sha = parsed.manifest_sha256
+    if len(actual_sha) != 64:
         raise ValueError(f"Invalid manifest_sha256 {actual_sha!r}")
     if expected_manifest_sha256 is not None and actual_sha != expected_manifest_sha256:
         raise ValueError(
@@ -232,28 +269,25 @@ def validate_results_payload(
             f"manifest has {expected_manifest_sha256!r}"
         )
 
-    manifest_count = payload.get("manifest_track_count")
-    if isinstance(manifest_count, bool) or not isinstance(manifest_count, int) or manifest_count < 1:
-        raise ValueError(f"Invalid manifest_track_count {manifest_count!r}")
-    if expected_track_ids is not None and manifest_count != len(expected_track_ids):
+    if (
+        expected_track_ids is not None
+        and parsed.manifest_track_count != len(expected_track_ids)
+    ):
         raise ValueError(
-            f"manifest_track_count mismatch: results have {manifest_count!r}, "
+            f"manifest_track_count mismatch: results have {parsed.manifest_track_count!r}, "
             f"manifest has {len(expected_track_ids)}"
         )
 
-    model = _validate_model_block(payload.get("model"))
-    preprocessing = _validate_preprocessing_block(payload.get("preprocessing"))
-    runtime = payload.get("runtime")
-    if not isinstance(runtime, Mapping):
-        raise ValueError("Results 'runtime' section must be a JSON object")
-
-    validated = _validate_outcomes(
-        payload.get("outcomes"),
+    model = _validate_model_block(parsed.model)
+    preprocessing = _validate_preprocessing_block(parsed.preprocessing)
+    validated = _convert_outcomes(
+        parsed.outcomes,
         expected_track_ids=expected_track_ids,
     )
-    if expected_track_ids is None and len(validated) != manifest_count:
+    if expected_track_ids is None and len(validated) != parsed.manifest_track_count:
         raise ValueError(
-            f"manifest_track_count ({manifest_count}) does not match outcome count ({len(validated)})"
+            f"manifest_track_count ({parsed.manifest_track_count}) does not match "
+            f"outcome count ({len(validated)})"
         )
 
     return ValidatedResults(
@@ -261,7 +295,7 @@ def validate_results_payload(
         outcomes=validated,
         model=model,
         preprocessing=preprocessing,
-        runtime=dict(runtime),
+        runtime=dict(parsed.runtime),
     )
 
 

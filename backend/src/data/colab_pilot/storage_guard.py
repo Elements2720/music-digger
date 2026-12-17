@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from dotenv import dotenv_values
 
 if TYPE_CHECKING:
     from container import Settings
@@ -49,19 +50,60 @@ def is_within_dir(candidate: Path, protected_dir: Path) -> bool:
     )
 
 
+def _protected_live_targets(repo_root: Path | None = None) -> tuple[Path, ...]:
+    """Return canonical ``storage/`` plus any configured live ``STORAGE_DIR`` / DB paths."""
+    root = (repo_root or DEFAULT_REPO_ROOT).resolve()
+    targets: list[Path] = [live_storage_dir(root)]
+
+    def _add(p: Path) -> None:
+        if p not in targets:
+            targets.append(p)
+
+    try:
+        from container import Settings
+
+        settings = Settings.from_env(root)
+        for p in (
+            settings.storage_dir,
+            settings.sqlite_path,
+            settings.lancedb_path,
+            settings.set_cache_dir,
+            settings.download_dir,
+            settings.playwright_storage_dir,
+        ):
+            _add(p)
+    except Exception:
+        dotenv_map: dict[str, str] = {}
+        env_file = root / ".env"
+        if env_file.is_file():
+            dotenv_map = {
+                k: v for k, v in dotenv_values(env_file).items() if v is not None
+            }
+        for key in ("STORAGE_DIR", "SQLITE_PATH", "LANCEDB_PATH"):
+            raw = os.environ.get(key, "").strip() or dotenv_map.get(key, "").strip()
+            if raw:
+                candidate = Path(raw).expanduser()
+                if not candidate.is_absolute():
+                    candidate = root / candidate
+                _add(candidate.resolve())
+
+    return tuple(targets)
+
+
 def refuse_live_storage(
     *paths: Path,
     repo_root: Path | None = None,
     label: str = "path",
 ) -> None:
-    """Reject any path targeting or nested inside live ``storage/``."""
-    protected = live_storage_dir(repo_root)
+    """Reject any path targeting or nested inside live ``storage/`` or custom live storage paths."""
+    protected_targets = _protected_live_targets(repo_root)
     for raw_path in paths:
-        if is_within_dir(raw_path, protected):
-            resolved = raw_path.expanduser().resolve()
-            raise ValueError(
-                f"Refusing live storage {label}: {resolved} is inside protected {protected}"
-            )
+        for protected in protected_targets:
+            if is_within_dir(raw_path, protected):
+                resolved = raw_path.expanduser().resolve()
+                raise ValueError(
+                    f"Refusing live storage {label}: {resolved} is inside protected {protected}"
+                )
 
 
 def _has_catalog_ancestor(path: Path) -> Path | None:
@@ -166,8 +208,7 @@ def build_isolated_settings(
         storage_dir, repo_root=repo_root
     )
     base = Settings.from_env(repo_root)
-    return replace(
-        base,
+    return base.replace(
         storage_dir=resolved_dir,
         sqlite_path=sqlite_path,
         lancedb_path=lancedb_path,

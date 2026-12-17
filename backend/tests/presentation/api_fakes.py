@@ -14,9 +14,13 @@ from domain.entities.analytics import (
     BpmBucketStat,
     CatalogAnalytics,
     GenreStat,
+    IndexQueueArtistItem,
+    IndexQueuePreviewResult,
     KeyStat,
+    MalformedSeedsPurgeResult,
     SeedBreakdown,
     SeedSourceStat,
+    SimilarArtistMatch,
     SourceStat,
 )
 from domain.entities.dj_set import DJSet, Passage, SetMatch, TrackMatch
@@ -693,7 +697,7 @@ class FakeTrackRepository(ITrackRepository):
     async def count_tracks_by_normalized_keys(
         self, norm_keys: Sequence[str]
     ) -> dict[str, int]:
-        from data.normalization import normalize_artist_key
+        from domain.normalization import normalize_artist_key
 
         wanted = set(norm_keys)
         counts: dict[str, int] = {k: 0 for k in wanted}
@@ -702,6 +706,125 @@ class FakeTrackRepository(ITrackRepository):
             if nk in counts:
                 counts[nk] += 1
         return counts
+
+    async def find_similar_artists_by_seed_keys(
+        self,
+        seed_artist_keys: frozenset[str],
+        *,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        limit: int = 24,
+    ) -> tuple[int, Sequence[SimilarArtistMatch]]:
+        from domain.normalization import normalize_artist_key
+
+        seed_tracks = [
+            t
+            for t in self.tracks.values()
+            if t.embedding is not None
+            and normalize_artist_key(t.artist) in seed_artist_keys
+        ]
+        if not seed_tracks:
+            return (0, ())
+
+        by_artist: dict[str, list[Track]] = {}
+        for t in self.tracks.values():
+            by_artist.setdefault(t.artist, []).append(t)
+
+        matches: list[SimilarArtistMatch] = []
+        for artist, trks in by_artist.items():
+            norm_k = normalize_artist_key(artist)
+            if norm_k in seed_artist_keys:
+                continue
+            emb_trks = [t for t in trks if t.embedding is not None]
+            if not emb_trks:
+                continue
+            years = [t.release_year for t in emb_trks if t.release_year is not None]
+            y_min = min(years) if years else None
+            y_max = max(years) if years else None
+            if min_year is not None and (y_max is None or y_max < min_year):
+                continue
+            sims = [
+                max(
+                    st.embedding.cosine_similarity(et.embedding)
+                    for st in seed_tracks
+                    if st.embedding is not None and et.embedding is not None
+                )
+                for et in emb_trks
+            ]
+            avg_pct = round(
+                max(0.0, min(100.0, (sum(sims) / len(sims)) * 100.0)), 1
+            )
+            bpms = [t.bpm.value for t in emb_trks if t.bpm is not None]
+            genres = tuple(dict.fromkeys(t.genre for t in emb_trks if t.genre))
+            matches.append(
+                SimilarArtistMatch(
+                    artist=artist,
+                    similarity_percent=avg_pct,
+                    track_count=len(trks),
+                    embedded_count=len(emb_trks),
+                    genres=genres,
+                    bpm_min=min(bpms) if bpms else None,
+                    bpm_max=max(bpms) if bpms else None,
+                    year_min=y_min,
+                    year_max=y_max,
+                    is_liked=norm_k in liked_artist_keys,
+                )
+            )
+        matches.sort(
+            key=lambda m: (m.similarity_percent, m.track_count), reverse=True
+        )
+        return (len(seed_tracks), tuple(matches[: max(0, limit)]))
+
+    async def preview_index_queue(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        artist_limit: int = 50,
+    ) -> IndexQueuePreviewResult:
+        from domain.normalization import normalize_artist_key
+
+        candidate_ids = await self.resolve_index_candidate_ids(
+            limit=limit,
+            max_failures=max_failures,
+            reindex=reindex,
+            artists=artists,
+            liked_only=liked_only,
+            prioritize_liked=prioritize_liked,
+            liked_artist_keys=liked_artist_keys,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
+        )
+        counts: dict[str, int] = {}
+        for tid in candidate_ids:
+            trk = self.tracks.get(tid)
+            if trk is not None:
+                counts[trk.artist] = counts.get(trk.artist, 0) + 1
+        items = [
+            IndexQueueArtistItem(
+                artist=artist,
+                track_count=cnt,
+                is_liked=normalize_artist_key(artist) in liked_artist_keys,
+            )
+            for artist, cnt in counts.items()
+        ]
+        items.sort(key=lambda item: (-item.track_count, item.artist.casefold()))
+        return IndexQueuePreviewResult(
+            total_tracks=len(candidate_ids),
+            total_artists=len(counts),
+            artists=tuple(items[: max(0, artist_limit)]),
+        )
 
     async def count_tracks_by_artists(self, artists: Sequence[str]) -> dict[str, int]:
         wanted = set(artists)
@@ -924,17 +1047,56 @@ class FakeSeedRepository:
         self.seeds = [s for s in self.seeds if s.name.lower() not in names_lower]
         return before - len(self.seeds)
 
+    async def get_by_name(self, name: str) -> SeedArtist | None:
+        from domain.normalization import normalize_artist_key
+
+        needle = normalize_artist_key(name)
+        for s in self.seeds:
+            if normalize_artist_key(s.name) == needle:
+                return s
+        return None
+
     async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
-        before = len(self.seeds)
-        self.seeds = [
-            s
-            for s in self.seeds
-            if not (
-                (status is None or s.status == status)
-                and any(ch in s.name for ch in ("(", ")", "[", "]"))
-            )
+        report = await self.purge_malformed_seeds_report(
+            status=status, dry_run=False, sample_limit=0
+        )
+        return int(report.purged or 0)
+
+    async def purge_malformed_seeds_report(
+        self,
+        *,
+        status: str | None = "pending",
+        dry_run: bool = False,
+        sample_limit: int = 25,
+    ) -> MalformedSeedsPurgeResult:
+        scoped = [
+            s for s in self.seeds if status is None or s.status == status
         ]
-        return before - len(self.seeds)
+        malformed = [
+            s
+            for s in scoped
+            if any(ch in s.name for ch in ("(", ")", "[", "]"))
+        ]
+        samples = (
+            tuple(s.name for s in malformed[:sample_limit])
+            if sample_limit > 0
+            else ()
+        )
+        if dry_run or not malformed:
+            return MalformedSeedsPurgeResult(
+                scanned=len(scoped),
+                removed_seeds=len(malformed),
+                sample_names=samples,
+                purged=0,
+            )
+        malformed_set = {id(s) for s in malformed}
+        self.seeds = [s for s in self.seeds if id(s) not in malformed_set]
+        return MalformedSeedsPurgeResult(
+            scanned=len(scoped),
+            removed_seeds=len(malformed),
+            sample_names=samples,
+            purged=len(malformed),
+        )
 
     async def list_seeds(
         self,
@@ -1365,17 +1527,23 @@ class FakeBuildSeedList:
 
 
 class FakeFetchMetadata:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
     async def execute(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
         progress = kwargs.get("progress")
         if progress is not None:
             progress(SimpleNamespace(name="Tale Of Us"), 1, 2)
             progress(SimpleNamespace(name="ARTBAT"), 2, 2)
+        auto_index = bool(kwargs.get("auto_index", False))
         return SimpleNamespace(
             artists_processed=2,
             artists_failed=0,
             artists_skipped=0,
             tracks_found=20,
             tracks_saved=18,
+            tracks_indexed=18 if auto_index else 0,
         )
 
 
@@ -1831,6 +1999,55 @@ def make_container(
                     return True
             return False
 
+    class _FakeCatalogProvider:
+        async def list_artist_tracks(
+            self, artist_name: str, limit: int = 25
+        ) -> Sequence[Track]:
+            return tuple(
+                Track(
+                    id=f"itunes:preview-{idx}",
+                    title=f"{artist_name} Preview {idx}",
+                    artist=artist_name,
+                    genre="Melodic Techno",
+                    release_year=2024,
+                    duration_seconds=360.0,
+                    preview_url=f"https://cdn.test/{idx}.m4a",
+                    artwork_url="https://cdn.test/art.jpg",
+                    store_url="https://music.apple.test/track",
+                    source="itunes",
+                )
+                for idx in range(1, min(limit, 3) + 1)
+            )
+
+    class _FakeSeedDiscovery:
+        async def list_related_artists(
+            self, artist_name: str, limit: int = 10
+        ) -> Sequence[SeedArtist]:
+            return (
+                SeedArtist(
+                    f"{artist_name} Collective",
+                    0.88,
+                    "electronic",
+                    status="pending",
+                    source="deezer",
+                    external_id="dz:101",
+                ),
+            )[:limit]
+
+    ns_holder: dict[str, SimpleNamespace] = {}
+
+    class _DelegatingWriteLock:
+        def acquire(self, operation: str, **kwargs: Any) -> Any:
+            import contextlib
+
+            ns = ns_holder.get("ns")
+            lock = getattr(ns, "catalog_write_lock", None) if ns is not None else None
+            if lock is None:
+                return contextlib.nullcontext()
+            return lock.acquire(operation, **kwargs)
+
+    catalog_provider = _FakeCatalogProvider()
+    seed_discovery = _FakeSeedDiscovery()
     cleanup_run_repository = _FakeCleanupRunRepo()
     staged_review_repository = _FakeStagedReviewRepo()
     colab_work_tracker = _FakeColabTracker()
@@ -1842,6 +2059,9 @@ def make_container(
         cleanup_run_repository=cleanup_run_repository,
         colab_work_tracker=colab_work_tracker,
         staged_review_repository=staged_review_repository,
+        catalog_provider=catalog_provider,
+        seed_discovery=seed_discovery,
+        write_lock=_DelegatingWriteLock(),
     )
     dj_set_helper = DJSetHelper(
         track_repository=track_repository,
@@ -1870,13 +2090,17 @@ def make_container(
 
         return await import_results_bundle_to_repo(*args, **kwargs)
 
-    return SimpleNamespace(
+    async def _fake_dns_resolver(_host: str) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    ns = SimpleNamespace(
         settings=SimpleNamespace(
             clap_batch_size="auto",
             track_batch_size=16,
             cpu_workers=6,
             preview_concurrency=16,
             index_queue_maxsize=64,
+            seed_crawl_max_depth=2,
             set_cache_dir=Path("cache"),
             download_dir=Path("storage/downloads"),
             amdl_base_url="https://am-dl.pages.dev",
@@ -1894,6 +2118,8 @@ def make_container(
         cleanup_run_repository=cleanup_run_repository,
         staged_review_repository=staged_review_repository,
         colab_work_tracker=colab_work_tracker,
+        itunes_provider=catalog_provider,
+        deezer_crawler=seed_discovery,
         manage_catalog=manage_catalog,
         dj_set_helper=dj_set_helper,
         track_downloader=track_downloader,
@@ -1920,5 +2146,8 @@ def make_container(
         feature_extractor=object(),
         hardware_probe=FakeHardwareProbe(),
         worker_initializer=lambda: None,
+        dns_resolver=_fake_dns_resolver,
         clock=lambda: 0.0,
     )
+    ns_holder["ns"] = ns
+    return ns

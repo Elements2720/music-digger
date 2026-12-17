@@ -58,12 +58,12 @@ class _LocalAmdlHandler(http.server.BaseHTTPRequestHandler):
     valid_audio: bytes = b""
     short_audio: bytes = b""
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: Any) -> None:
         return None
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         if self.path == "/" or self.path.startswith("/?"):
-            html = """<!doctype html>
+            html = b"""<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Local AMDL Bench</title></head>
 <body>
@@ -82,7 +82,7 @@ class _LocalAmdlHandler(http.server.BaseHTTPRequestHandler):
     });
   </script>
 </body>
-</html>""".encode("utf-8")
+</html>"""
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))

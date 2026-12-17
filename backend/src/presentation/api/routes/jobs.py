@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from ..job_manager import JobConflictError, JobParamError
-from ..schemas import JobRequest
+from ..schemas import (
+    JobCancelResponse,
+    JobCurrentResponse,
+    JobRequest,
+    JobStartResponse,
+)
 from . import get_job_manager
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
-@router.post("")
+@router.post("", response_model=JobStartResponse)
 async def start_job(
     payload: JobRequest,
     manager: Any = Depends(get_job_manager),
@@ -29,32 +35,25 @@ async def start_job(
     return {"job": job}
 
 
-@router.get("/current")
+@router.get("/current", response_model=JobCurrentResponse)
 async def current_job(manager: Any = Depends(get_job_manager)) -> dict[str, Any]:
     return {"job": manager.snapshot(), "active": manager.active}
 
 
-@router.post("/cancel")
+@router.post("/cancel", response_model=JobCancelResponse)
 async def cancel_job(manager: Any = Depends(get_job_manager)) -> dict[str, Any]:
     """Cancel the active task; reports False when nothing is running."""
     return {"cancelled": await manager.cancel()}
 
 
-@router.get("/stream")
+@router.get("/stream", response_class=EventSourceResponse)
 async def stream_job(
     request: Request,
     manager: Any = Depends(get_job_manager),
-) -> StreamingResponse:
+) -> AsyncIterable[ServerSentEvent]:
     """Server-Sent Events: state snapshot, progress, terminal event."""
-    return StreamingResponse(
-        manager.stream(request),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    async for event in manager.stream_events(request):
+        yield event
 
 
 __all__ = ["router"]

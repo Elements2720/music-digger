@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import threading
 import time
@@ -76,12 +77,13 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
     thread.start()
 
     deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        try:
-            if httpx.get(f"{base_url}/api/health", timeout=0.5).status_code == 200:
-                break
-        except Exception:
-            await asyncio.sleep(0.05)
+    async with httpx.AsyncClient() as hc:
+        while time.monotonic() < deadline:
+            try:
+                if (await hc.get(f"{base_url}/api/health", timeout=0.5)).status_code == 200:
+                    break
+            except Exception:
+                await asyncio.sleep(0.05)
 
     try:
         async with async_playwright() as p:
@@ -108,10 +110,8 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
                 if "offset=50" in url and "genre=Techno" not in url and not delayed_unfiltered["hit"]:
                     delayed_unfiltered["hit"] = True
                     await asyncio.sleep(0.5)
-                try:
+                with contextlib.suppress(Exception):
                     await route.continue_()
-                except Exception:
-                    pass
 
             await page.route("**/api/catalog/artists**", delay_unfiltered_p2)
             await page.get_by_role("button", name="Next ›").click()
@@ -142,10 +142,8 @@ async def test_library_pagination_guards_both_filter_and_load_more_orders() -> N
                 if "genre=Techno" in url and ("offset=0" in url or "offset=" not in url):
                     techno_p1_started.set()
                     await release_techno_p1.wait()
-                try:
+                with contextlib.suppress(Exception):
                     await route.continue_()
-                except Exception:
-                    pass
 
             await page.route("**/api/catalog/artists**", hold_techno_p1)
             await page.locator('select[aria-label="Genre filter"]').select_option("Techno")

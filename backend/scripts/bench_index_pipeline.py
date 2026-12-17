@@ -363,13 +363,11 @@ src_dir = payload["src_dir"]
 sys.path.insert(0, src_dir)
 
 from container import Container, Settings
-from dataclasses import replace
 from typing import Any
 
 async def main() -> None:
     root = Path(payload["storage_root"]).resolve()
-    settings = replace(
-        Settings.from_env(root),
+    settings = Settings.from_env(root).replace(
         storage_dir=root,
         sqlite_path=root / "app.db",
         lancedb_path=root / "lancedb",

@@ -8,7 +8,7 @@ import shutil
 import statistics
 import time
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -398,8 +398,7 @@ async def run_matched_benchmark(
     # ------------------------------------------------------------------
     # Copy A: Existing local indexer (6 CPU workers, Auto GPU batching)
     # ------------------------------------------------------------------
-    settings_a = replace(
-        build_isolated_settings(copy_a_dir, repo_root=repo_root),
+    settings_a = build_isolated_settings(copy_a_dir, repo_root=repo_root).replace(
         cpu_workers=6,
         clap_batch_size="auto",
         track_batch_size=16,

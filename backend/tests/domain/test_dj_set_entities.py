@@ -112,9 +112,9 @@ def test_passage_accepts_list_of_matches_and_freezes_it() -> None:
 def test_passage_rejects_bad_types() -> None:
     with pytest.raises(TypeError, match="time_range"):
         Passage(time_range=(0.0, 30.0))  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="BPM|bpm"):
+    with pytest.raises(TypeError, match=r"BPM|bpm"):
         Passage(time_range=TimeRange(0.0, 30.0), bpm="128")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="Camelot|key"):
+    with pytest.raises(TypeError, match=r"Camelot|key"):
         Passage(time_range=TimeRange(0.0, 30.0), key=8)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="exact_id_match"):
         Passage(time_range=TimeRange(0.0, 30.0), exact_id_match=1)  # type: ignore[arg-type]

@@ -6,18 +6,25 @@ The CLI and a future API layer depend on the wired interfaces exposed here.
 
 from __future__ import annotations
 
+import inspect
+import io
 import logging
+import math
 import os
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import IO, Any, Literal, Self
 
 import httpx
-from dotenv import dotenv_values
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from data.colab_pilot.bundle import ColabExportLedgerStore
 from data.datasources.local.lancedb_client import SET_VECTOR_SCHEMA, LanceDBClient
@@ -37,7 +44,9 @@ from data.ml.librosa_analyzer import (
     LibrosaFeatureExtractor,
     configure_analysis_worker_process,
 )
+from data.ml.sequence_optimizer import SciPySequenceOptimizer
 from data.ml.set_segmenter import SetSegmenter
+from data.ml.tracklist_aligner import HungarianTracklistAligner
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository
 from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
 from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
@@ -68,248 +77,293 @@ LOGGER = logging.getLogger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
-@dataclass(frozen=True, slots=True)
-class Settings:
-    """Runtime configuration resolved from environment variables."""
-
-    repo_root: Path
-    storage_dir: Path
-    sqlite_path: Path
-    lancedb_path: Path
-    llm_base_url: str
-    llm_api_key: str
-    llm_fast_model: str
-    llm_timeout_seconds: float
-    itunes_country: str
-    itunes_rate_limit_per_minute: int
-    itunes_timeout_seconds: float
-    deezer_rate_limit_per_second: float
-    deezer_timeout_seconds: float
-    seed_crawl_max_depth: int
-    device: str
-    clap_model_id: str
-    clap_batch_size: int | Literal["auto"]
-    cpu_workers: int
-    preview_concurrency: int
-    preview_timeout_seconds: float
-    ffmpeg_timeout_seconds: float
-    index_queue_maxsize: int
-    set_cache_dir: Path
-    download_dir: Path
-    amdl_base_url: str
-    amdl_timeout_seconds: float
-    playwright_storage_dir: Path
-    playwright_idle_timeout_seconds: float
-    ytdlp_cookies_file: Path | None
-    ytdlp_cookies_from_browser: str | None
-    track_batch_size: int = 16
-    catalog_write_lock_wait_seconds: float = 10.0
-    playwright_no_sandbox: bool = False
-
-    @classmethod
-    def from_env(cls, repo_root: Path | None = None) -> Settings:
-        """Load ``.env`` from the repository root without mutating ``os.environ``."""
-        root = (repo_root or REPOSITORY_ROOT).resolve()
-        raw_dotenv = dotenv_values(root / ".env")
-        dotenv_map: dict[str, str] = {
-            key: value for key, value in raw_dotenv.items() if value is not None
-        }
-        storage_dir_explicit = "STORAGE_DIR" in os.environ
-
-        storage_dir = _resolve_path(
-            root,
-            _read_env("STORAGE_DIR", dotenv_map, "./storage") or "./storage",
-        )
-        sqlite_path = _resolve_storage_child(
-            root,
-            "SQLITE_PATH",
-            storage_dir / "app.db",
-            storage_dir_explicit=storage_dir_explicit,
-            dotenv_map=dotenv_map,
-        )
-        lancedb_path = _resolve_storage_child(
-            root,
-            "LANCEDB_PATH",
-            storage_dir / "lancedb",
-            storage_dir_explicit=storage_dir_explicit,
-            dotenv_map=dotenv_map,
-        )
-        rate_limit = _env_int("ITUNES_RATE_LIMIT_PER_MINUTE", 18, dotenv_map)
-        if rate_limit > 18:
-            LOGGER.warning(
-                "ITUNES_RATE_LIMIT_PER_MINUTE=%s exceeds the hard 18/min ceiling; "
-                "clamping",
-                rate_limit,
-            )
-        deezer_rate = _env_float("DEEZER_RATE_LIMIT_PER_SEC", 8.0, dotenv_map)
-        if deezer_rate > 8.0:
-            LOGGER.warning(
-                "DEEZER_RATE_LIMIT_PER_SEC=%s exceeds the hard 8/sec ceiling; clamping",
-                deezer_rate,
-            )
-        raw_clap_batch = (
-            (_read_env("CLAP_BATCH_SIZE", dotenv_map, "auto") or "auto").strip().lower()
-        )
-        clap_batch_size: int | Literal["auto"]
-        if not raw_clap_batch or raw_clap_batch == "auto":
-            clap_batch_size = "auto"
-        else:
-            try:
-                clap_batch_size = max(1, int(raw_clap_batch))
-            except ValueError:
-                LOGGER.warning(
-                    "Invalid CLAP_BATCH_SIZE=%r; falling back to 'auto'",
-                    raw_clap_batch,
-                )
-                clap_batch_size = "auto"
-        cpu_workers = max(1, _env_int("ANALYSIS_MAX_WORKERS", 6, dotenv_map))
-        preview_concurrency = max(1, _env_int("PREVIEW_CONCURRENCY", 16, dotenv_map))
-        track_batch_size = max(1, _env_int("INDEX_TRACK_BATCH_SIZE", 16, dotenv_map))
-        # YouTube bot-gate bypass: a Netscape cookies.txt wins over the
-        # browser name (mirrors yt-dlp's own --cookies precedence).
-        cookies_file_raw = _read_env("YTDLP_COOKIES_FILE", dotenv_map)
-        cookies_browser_raw = _read_env("YTDLP_COOKIES_FROM_BROWSER", dotenv_map)
-        return cls(
-            repo_root=root,
-            storage_dir=storage_dir,
-            sqlite_path=sqlite_path,
-            lancedb_path=lancedb_path,
-            llm_base_url=(
-                _read_env("LLM_BASE_URL", dotenv_map, "http://127.0.0.1:11434/v1")
-                or "http://127.0.0.1:11434/v1"
-            ),
-            llm_api_key=_read_env("LLM_API_KEY", dotenv_map, "local") or "local",
-            llm_fast_model=(
-                _read_env("LLM_FAST_MODEL", dotenv_map, "qwen2.5:7b-instruct")
-                or "qwen2.5:7b-instruct"
-            ),
-            llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 120.0, dotenv_map),
-            itunes_country=(_read_env("ITUNES_COUNTRY", dotenv_map, "US") or "US").upper(),
-            itunes_rate_limit_per_minute=max(1, min(18, rate_limit)),
-            itunes_timeout_seconds=_env_float("ITUNES_TIMEOUT_SECONDS", 30.0, dotenv_map),
-            deezer_rate_limit_per_second=max(0.1, min(8.0, deezer_rate)),
-            deezer_timeout_seconds=_env_float("DEEZER_TIMEOUT_SECONDS", 30.0, dotenv_map),
-            seed_crawl_max_depth=_env_int("SEED_CRAWL_MAX_DEPTH", 2, dotenv_map),
-            device=_read_env("DEVICE", dotenv_map, "cuda") or "cuda",
-            clap_model_id=(
-                _read_env("CLAP_MODEL_ID", dotenv_map, "laion/clap-htsat-unfused")
-                or "laion/clap-htsat-unfused"
-            ),
-            clap_batch_size=clap_batch_size,
-            cpu_workers=cpu_workers,
-            preview_concurrency=preview_concurrency,
-            preview_timeout_seconds=_env_float("PREVIEW_TIMEOUT_SECONDS", 30.0, dotenv_map),
-            ffmpeg_timeout_seconds=_env_float("FFMPEG_TIMEOUT_SECONDS", 60.0, dotenv_map),
-            index_queue_maxsize=max(1, _env_int("INDEX_QUEUE_MAXSIZE", 64, dotenv_map)),
-            set_cache_dir=_resolve_storage_child(
-                root,
-                "SET_CACHE_DIR",
-                storage_dir / "cache",
-                storage_dir_explicit=storage_dir_explicit,
-                dotenv_map=dotenv_map,
-            ),
-            download_dir=_resolve_storage_child(
-                root,
-                "DOWNLOAD_DIR",
-                storage_dir / "downloads",
-                storage_dir_explicit=storage_dir_explicit,
-                dotenv_map=dotenv_map,
-            ),
-            amdl_base_url=(
-                _read_env("AMDL_BASE_URL", dotenv_map, "https://am-dl.pages.dev")
-                or "https://am-dl.pages.dev"
-            ).rstrip("/"),
-            amdl_timeout_seconds=_env_float("AMDL_TIMEOUT_SECONDS", 60.0, dotenv_map),
-            playwright_storage_dir=_resolve_storage_child(
-                root,
-                "PLAYWRIGHT_STORAGE_DIR",
-                storage_dir / "playwright_amdl",
-                storage_dir_explicit=storage_dir_explicit,
-                dotenv_map=dotenv_map,
-            ),
-            playwright_idle_timeout_seconds=_env_float(
-                "PLAYWRIGHT_IDLE_TIMEOUT_SECONDS", 120.0, dotenv_map
-            ),
-            ytdlp_cookies_file=(
-                _resolve_path(root, cookies_file_raw) if cookies_file_raw else None
-            ),
-            ytdlp_cookies_from_browser=(
-                cookies_browser_raw if cookies_browser_raw else None
-            ),
-            track_batch_size=track_batch_size,
-            catalog_write_lock_wait_seconds=max(
-                0.0, _env_float("CATALOG_WRITE_LOCK_WAIT_SECONDS", 10.0, dotenv_map)
-            ),
-            playwright_no_sandbox=(
-                (_read_env("PLAYWRIGHT_NO_SANDBOX", dotenv_map, "") or "")
-                .strip()
-                .lower()
-                in {"1", "true", "yes", "on"}
-            ),
-        )
+_STORAGE_CHILD_FIELDS: frozenset[str] = frozenset(
+    {
+        "sqlite_path",
+        "lancedb_path",
+        "set_cache_dir",
+        "download_dir",
+        "playwright_storage_dir",
+        "SQLITE_PATH",
+        "LANCEDB_PATH",
+        "SET_CACHE_DIR",
+        "DOWNLOAD_DIR",
+        "PLAYWRIGHT_STORAGE_DIR",
+    }
+)
 
 
-def _read_env(
-    name: str,
-    dotenv_map: Mapping[str, str],
-    default: str | None = None,
-) -> str | None:
-    if name in os.environ:
-        return os.environ[name]
-    if name in dotenv_map:
-        return dotenv_map[name]
-    return default
-
-
-def _resolve_storage_child(
-    root: Path,
-    env_name: str,
-    default_path: Path,
-    *,
-    storage_dir_explicit: bool,
-    dotenv_map: Mapping[str, str],
-) -> Path:
-    if env_name in os.environ:
-        return _resolve_path(root, os.environ[env_name])
-    if storage_dir_explicit:
-        return _resolve_path(root, str(default_path))
-    raw = dotenv_map.get(env_name)
-    return _resolve_path(root, raw if raw is not None else str(default_path))
-
-
-def _resolve_path(root: Path, value: str) -> Path:
+def _resolve_path(root: Path, value: str | Path) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = root / path
     return path.resolve()
 
 
-def _env_int(
-    name: str,
-    default: int,
-    dotenv_map: Mapping[str, str] | None = None,
-) -> int:
-    raw = _read_env(name, dotenv_map or {})
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+def _strip_blank_mapping(raw: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: val
+        for key, val in raw.items()
+        if not (isinstance(val, str) and not val.strip())
+    }
 
 
-def _env_float(
-    name: str,
-    default: float,
-    dotenv_map: Mapping[str, str] | None = None,
-) -> float:
-    raw = _read_env(name, dotenv_map or {})
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+class _FilteredSettingsSource(PydanticBaseSettingsSource):
+    """Wraps a pydantic-settings source to drop whitespace-only env strings."""
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        inner: PydanticBaseSettingsSource,
+        *,
+        drop_keys: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(settings_cls)
+        self._inner = inner
+        self._drop_keys = drop_keys
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return self._inner.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        cleaned = _strip_blank_mapping(self._inner())
+        if self._drop_keys:
+            for key in tuple(cleaned):
+                if key in self._drop_keys:
+                    cleaned.pop(key, None)
+        return cleaned
+
+
+class Settings(BaseSettings):
+    """Runtime configuration resolved via ``pydantic-settings`` without mutating ``os.environ``."""
+
+    model_config = SettingsConfigDict(
+        extra="ignore",
+        frozen=True,
+        populate_by_name=True,
+        env_ignore_empty=True,
+    )
+
+    repo_root: Path = Field(default_factory=lambda: REPOSITORY_ROOT.resolve())
+    storage_dir: Path
+    sqlite_path: Path
+    lancedb_path: Path
+    llm_base_url: str = "http://127.0.0.1:11434/v1"
+    llm_api_key: str = "local"
+    llm_fast_model: str = "qwen2.5:7b-instruct"
+    llm_timeout_seconds: float = 120.0
+    itunes_country: str = "US"
+    itunes_rate_limit_per_minute: int = 18
+    itunes_timeout_seconds: float = 30.0
+    deezer_rate_limit_per_second: float = Field(
+        default=8.0,
+        validation_alias=AliasChoices(
+            "deezer_rate_limit_per_second", "DEEZER_RATE_LIMIT_PER_SEC"
+        ),
+    )
+    deezer_timeout_seconds: float = 30.0
+    seed_crawl_max_depth: int = Field(default=2, ge=0)
+    device: str = "cuda"
+    clap_model_id: str = "laion/clap-htsat-unfused"
+    clap_batch_size: int | Literal["auto"] = "auto"
+    cpu_workers: int = Field(
+        default=6,
+        validation_alias=AliasChoices("cpu_workers", "ANALYSIS_MAX_WORKERS"),
+    )
+    preview_concurrency: int = 16
+    preview_timeout_seconds: float = 30.0
+    ffmpeg_timeout_seconds: float = 60.0
+    index_queue_maxsize: int = 64
+    set_cache_dir: Path
+    download_dir: Path
+    amdl_base_url: str = "https://am-dl.pages.dev"
+    amdl_timeout_seconds: float = 60.0
+    playwright_storage_dir: Path
+    playwright_idle_timeout_seconds: float = 120.0
+    ytdlp_cookies_file: Path | None = None
+    ytdlp_cookies_from_browser: str | None = None
+    track_batch_size: int = Field(
+        default=16,
+        validation_alias=AliasChoices("track_batch_size", "INDEX_TRACK_BATCH_SIZE"),
+    )
+    catalog_write_lock_wait_seconds: float = 10.0
+    playwright_no_sandbox: bool = False
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        init_clean = _FilteredSettingsSource(settings_cls, init_settings)
+        env_clean = _FilteredSettingsSource(settings_cls, env_settings)
+        init_vals = init_clean()
+        env_vals = env_clean()
+        storage_explicit = (
+            "storage_dir" in init_vals
+            or "STORAGE_DIR" in init_vals
+            or "storage_dir" in env_vals
+            or "STORAGE_DIR" in env_vals
+            or bool(os.environ.get("STORAGE_DIR", "").strip())
+        )
+        drop_from_dotenv = _STORAGE_CHILD_FIELDS if storage_explicit else frozenset()
+        dotenv_clean = _FilteredSettingsSource(
+            settings_cls, dotenv_settings, drop_keys=drop_from_dotenv
+        )
+        return (init_clean, env_clean, dotenv_clean, file_secret_settings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_all_paths(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        merged = _strip_blank_mapping(data)
+        raw_root = merged.get("repo_root")
+        root = (
+            Path(raw_root).expanduser().resolve()
+            if raw_root is not None
+            else REPOSITORY_ROOT.resolve()
+        )
+        merged["repo_root"] = root
+
+        raw_storage = merged.get("storage_dir") or merged.get("STORAGE_DIR") or "./storage"
+        storage_dir = _resolve_path(root, raw_storage)
+        merged["storage_dir"] = storage_dir
+
+        defaults_by_field: tuple[tuple[str, str, Path], ...] = (
+            ("sqlite_path", "SQLITE_PATH", storage_dir / "app.db"),
+            ("lancedb_path", "LANCEDB_PATH", storage_dir / "lancedb"),
+            ("set_cache_dir", "SET_CACHE_DIR", storage_dir / "cache"),
+            ("download_dir", "DOWNLOAD_DIR", storage_dir / "downloads"),
+            (
+                "playwright_storage_dir",
+                "PLAYWRIGHT_STORAGE_DIR",
+                storage_dir / "playwright_amdl",
+            ),
+        )
+        for field_name, env_name, default_child in defaults_by_field:
+            raw_child = merged.get(field_name)
+            if raw_child is None:
+                raw_child = merged.get(env_name)
+            merged[field_name] = (
+                _resolve_path(root, raw_child)
+                if raw_child is not None
+                else default_child.resolve()
+            )
+
+        raw_cookies = merged.get("ytdlp_cookies_file")
+        if raw_cookies is None:
+            raw_cookies = merged.get("YTDLP_COOKIES_FILE")
+        merged["ytdlp_cookies_file"] = (
+            _resolve_path(root, raw_cookies) if raw_cookies else None
+        )
+        return merged
+
+    @field_validator(
+        "llm_timeout_seconds",
+        "itunes_timeout_seconds",
+        "deezer_timeout_seconds",
+        "preview_timeout_seconds",
+        "ffmpeg_timeout_seconds",
+        "amdl_timeout_seconds",
+        "playwright_idle_timeout_seconds",
+    )
+    @classmethod
+    def _validate_positive_finite_timeout(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"Timeout must be a positive finite number, got {value!r}")
+        return value
+
+    @field_validator("catalog_write_lock_wait_seconds")
+    @classmethod
+    def _validate_non_negative_finite_wait(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(
+                f"catalog_write_lock_wait_seconds must be a finite number >= 0, got {value!r}"
+            )
+        return value
+
+    @field_validator("itunes_rate_limit_per_minute")
+    @classmethod
+    def _clamp_itunes_rate(cls, value: int) -> int:
+        if value > 18:
+            LOGGER.warning(
+                "ITUNES_RATE_LIMIT_PER_MINUTE=%s exceeds the hard 18/min ceiling; clamping",
+                value,
+            )
+        return max(1, min(18, value))
+
+    @field_validator("deezer_rate_limit_per_second")
+    @classmethod
+    def _clamp_deezer_rate(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("DEEZER_RATE_LIMIT_PER_SEC must be finite")
+        if value > 8.0:
+            LOGGER.warning(
+                "DEEZER_RATE_LIMIT_PER_SEC=%s exceeds the hard 8/sec ceiling; clamping",
+                value,
+            )
+        return max(0.1, min(8.0, value))
+
+    @field_validator("clap_batch_size", mode="before")
+    @classmethod
+    def _parse_clap_batch_size(cls, value: Any) -> int | Literal["auto"]:
+        if value is None:
+            return "auto"
+        if isinstance(value, int) and not isinstance(value, bool):
+            return max(1, value)
+        raw = str(value).strip().lower()
+        if not raw or raw == "auto":
+            return "auto"
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            LOGGER.warning(
+                "Invalid CLAP_BATCH_SIZE=%r; falling back to 'auto'",
+                raw,
+            )
+            return "auto"
+
+    @field_validator(
+        "cpu_workers",
+        "preview_concurrency",
+        "index_queue_maxsize",
+        "track_batch_size",
+    )
+    @classmethod
+    def _clamp_at_least_one(cls, value: int) -> int:
+        return max(1, value)
+
+    @field_validator("itunes_country")
+    @classmethod
+    def _normalize_country(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        return cleaned or "US"
+
+    @field_validator("amdl_base_url")
+    @classmethod
+    def _normalize_amdl_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        return cleaned or "https://am-dl.pages.dev"
+
+    @classmethod
+    def from_env(cls, repo_root: Path | None = None, **overrides: Any) -> Settings:
+        """Load ``.env`` from the repository root without mutating ``os.environ``."""
+        root = (repo_root or REPOSITORY_ROOT).resolve()
+        env_path = root / ".env"
+        env_file: Path | None = env_path if env_path.is_file() else None
+        return cls(repo_root=root, _env_file=env_file, **overrides)  # type: ignore[call-arg]
+
+    def replace(self, **changes: Any) -> Settings:
+        """Return a frozen copy of ``Settings`` with ``changes`` applied."""
+        unknown = set(changes) - set(type(self).model_fields)
+        if unknown:
+            bad = ", ".join(sorted(unknown))
+            raise TypeError(f"Unexpected Settings field(s): {bad}")
+        return self.model_copy(update=changes)
 
 
 class Container:
@@ -352,6 +406,8 @@ class Container:
         self.download_tracks: DownloadTracks | None = None
         self.dig_similar_tracks: DigSimilarTracks | None = None
         self.vibe_search: VibeSearch | None = None
+        self.sequence_optimizer: SciPySequenceOptimizer | None = None
+        self.tracklist_aligner: HungarianTracklistAligner | None = None
         self._started = False
 
     async def __aenter__(self) -> Self:
@@ -401,21 +457,18 @@ class Container:
             initialize_schema=False,
             required_tracks_columns=required_columns,
         )
-        await vectors.connect()
-        try:
+        async with AsyncExitStack() as stack:
+            await vectors.connect()
+            stack.push_async_callback(vectors.close)
             await sqlite.connect()
+            stack.push_async_callback(sqlite.close)
             repo = HybridTrackRepository(sqlite, vectors)
             if acquire_write_lock and not read_only:
                 lock = CrossProcessCatalogWriteLock(
                     sqlite, settings.storage_dir / "catalog.write.lock"
                 )
-                async with lock.acquire(lock_operation):
-                    yield repo
-            else:
-                yield repo
-        finally:
-            await sqlite.close()
-            await vectors.close()
+                await stack.enter_async_context(lock.acquire(lock_operation))
+            yield repo
 
     async def start(self) -> None:
         """Open storage, build adapters, and wire use cases."""
@@ -520,24 +573,26 @@ class Container:
             seed_repository=seed_repository,
             staged_review_repository=staged_review_repository,
         )
+        self.index_catalog = IndexCatalog(
+            track_repository=track_repository,
+            audio_decoder=audio_decoder,
+            feature_extractor=feature_extractor,
+            audio_embedder=clap_embedder,
+            liked_artist_repository=liked_artist_repository,
+            cpu_workers=settings.cpu_workers,
+            decode_workers=settings.preview_concurrency,
+            queue_maxsize=settings.index_queue_maxsize,
+            worker_initializer=configure_analysis_worker_process,
+            clock=time.monotonic,
+        )
         self.fetch_catalog_metadata = FetchCatalogMetadata(
             seed_repository=seed_repository,
             catalog_provider=itunes_provider,
             track_repository=track_repository,
             blacklist_repository=blacklist_repository,
             staged_review_repository=staged_review_repository,
+            index_catalog=self.index_catalog,
             collaborator_extractor=parse_collaborators,
-        )
-        self.index_catalog = IndexCatalog(
-            track_repository=track_repository,
-            audio_decoder=audio_decoder,
-            feature_extractor=feature_extractor,
-            audio_embedder=clap_embedder,
-            cpu_workers=settings.cpu_workers,
-            decode_workers=settings.preview_concurrency,
-            queue_maxsize=settings.index_queue_maxsize,
-            worker_initializer=configure_analysis_worker_process,
-            clock=time.monotonic,
         )
         self.fetch_artist_tracks = FetchArtistTracks(
             catalog_provider=itunes_provider,
@@ -556,16 +611,20 @@ class Container:
             cleanup_run_repository=self.cleanup_run_repository,
             colab_work_tracker=self.colab_work_tracker,
             staged_review_repository=staged_review_repository,
+            catalog_provider=itunes_provider,
+            seed_discovery=deezer_crawler,
             write_lock=self.catalog_write_lock,
             run_id_factory=lambda: f"cleanup_{uuid.uuid4().hex[:16]}",
         )
         self.dig_similar_tracks = DigSimilarTracks(
             track_repository=track_repository,
         )
+        self.sequence_optimizer = SciPySequenceOptimizer()
         self.dj_set_helper = DJSetHelper(
             track_repository=track_repository,
             planned_set_repository=planned_set_repository,
             blacklist_repository=blacklist_repository,
+            sequence_optimizer=self.sequence_optimizer,
         )
         self.vibe_search = VibeSearch(
             embedder=clap_embedder,
@@ -581,6 +640,7 @@ class Container:
             seed_repository=seed_repository,
             artist_parser=parse_collaborators,
             cpu_workers=settings.cpu_workers,
+            worker_initializer=configure_analysis_worker_process,
         )
         self.local_library_scanner = local_library_scanner
         self.import_local_library = import_local_library
@@ -624,6 +684,7 @@ class Container:
         self.set_downloader = set_downloader
         self.set_segmenter = set_segmenter
         self.shazam_fingerprinter = shazam_fingerprinter
+        self.tracklist_aligner = HungarianTracklistAligner()
         self.analyze_dj_set = AnalyzeDJSet(
             set_downloader=set_downloader,
             audio_segmenter=set_segmenter,
@@ -635,9 +696,11 @@ class Container:
             seed_repository=seed_repository,
             fingerprinter=shazam_fingerprinter,
             llm_service=llm_service,
+            tracklist_aligner=self.tracklist_aligner,
             # `cpu_executor` stays None: AnalyzeDJSet spins up a bounded
             # ProcessPoolExecutor per run and shuts it down afterwards.
             cpu_workers=settings.cpu_workers,
+            worker_initializer=configure_analysis_worker_process,
             embed_batch_size=(
                 min(settings.clap_batch_size, 16)
                 if isinstance(settings.clap_batch_size, int)
@@ -651,10 +714,42 @@ class Container:
         self._started = True
 
     async def close(self) -> None:
-        """Close HTTP and storage resources in reverse order, isolating partial failures."""
+        """Close HTTP, ML, and storage resources in reverse order, isolating partial failures."""
         try:
+            downloader = getattr(self, "track_downloader", None)
+            self.track_downloader = None
+            if downloader is not None:
+                try:
+                    close_fn = getattr(downloader, "close", None)
+                    if close_fn is not None:
+                        sig = inspect.signature(close_fn)
+                        if "shutting_down" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            await close_fn(shutting_down=True)
+                        else:
+                            await close_fn()
+                except Exception:
+                    LOGGER.warning(
+                        "Failed closing container resource track_downloader",
+                        exc_info=True,
+                    )
+
+            embedder = getattr(self, "clap_embedder", None)
+            self.clap_embedder = None
+            if embedder is not None:
+                try:
+                    release_fn = getattr(embedder, "release_cache", None)
+                    if callable(release_fn):
+                        release_fn()
+                except Exception:
+                    LOGGER.warning(
+                        "Failed releasing container CLAP cache",
+                        exc_info=True,
+                    )
+
             for attr, method_name in (
-                ("track_downloader", "close"),
                 ("http_client", "aclose"),
                 ("set_vectors", "close"),
                 ("vectors", "close"),
@@ -844,8 +939,8 @@ class Container:
     async def pilot_import_results_bundle(
         track_repository: Any,
         *,
-        raw_bytes: bytes,
-        upload_bytes: bytes | None = None,
+        raw_bytes: bytes | IO[bytes] | io.BufferedIOBase,
+        upload_bytes: bytes | IO[bytes] | io.BufferedIOBase | None = None,
         apply: bool = True,
         batch_size: int = 16,
         manifest_ledger_path: Path | None = None,

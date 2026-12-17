@@ -178,10 +178,7 @@ class SearchFilter:
             return False
         if self.has_local is False and track.local_path:
             return False
-        if (
+        return not (
             self.source_filter is not None
             and track.source.casefold() != self.source_filter.casefold()
-        ):
-            return False
-
-        return True
+        )

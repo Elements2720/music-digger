@@ -38,7 +38,7 @@ def _format_memory(probe: Any) -> str:
             used = info.vram_total_mb - info.vram_free_mb
             parts.append(f"VRAM {used / 1024:.1f}/{info.vram_total_mb / 1024:.1f} GB")
         return f"[dim]{' | '.join(parts)}[/]" if parts else ""
-    except Exception:  # noqa: BLE001 - memory display must never break indexing
+    except Exception:  # memory display must never break indexing
         return ""
 
 

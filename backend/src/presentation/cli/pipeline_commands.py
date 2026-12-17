@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -81,22 +79,39 @@ def index(
         "--electronic-only/--all-genres",
         help="Restrict preview indexing to electronic/club genres (default: all genres).",
     ),
+    artists: str | None = typer.Option(
+        None,
+        "--artists",
+        help="Comma-separated artist names to scope indexing to.",
+    ),
+    liked_only: bool = typer.Option(
+        False,
+        "--liked-only",
+        help="Only index pending tracks belonging to liked artists.",
+    ),
+    prioritize_liked: bool = typer.Option(
+        False,
+        "--prioritize-liked",
+        help="Order liked artists' tracks ahead of the remaining backlog.",
+    ),
 ) -> None:
     """Download previews, extract BPM/key, embed with CLAP, and persist."""
-
+    overrides: dict[str, Any] = {}
     if turbo:
-        # Must be set before Container() builds Settings, which reads env at
-        # instantiation time (.env values never override the process env).
-        os.environ["ANALYSIS_MAX_WORKERS"] = "8"
-        os.environ["CLAP_BATCH_SIZE"] = "auto"
-        os.environ["INDEX_TRACK_BATCH_SIZE"] = "32"
-        os.environ["PREVIEW_CONCURRENCY"] = "24"
-        os.environ["INDEX_QUEUE_MAXSIZE"] = "128"
+        overrides.update(
+            {
+                "cpu_workers": 8,
+                "clap_batch_size": "auto",
+                "track_batch_size": 32,
+                "preview_concurrency": 24,
+                "index_queue_maxsize": 128,
+            }
+        )
 
     if batch_size is not None:
         raw_bs = batch_size.strip().lower()
         if raw_bs == "auto":
-            os.environ["CLAP_BATCH_SIZE"] = "auto"
+            overrides["clap_batch_size"] = "auto"
         else:
             try:
                 parsed_bs = int(raw_bs)
@@ -106,25 +121,51 @@ def index(
                 ) from exc
             if parsed_bs < 1:
                 raise typer.BadParameter("--batch-size must be at least 1")
-            os.environ["CLAP_BATCH_SIZE"] = str(parsed_bs)
+            overrides["clap_batch_size"] = parsed_bs
     if track_batch_size is not None:
-        os.environ["INDEX_TRACK_BATCH_SIZE"] = str(track_batch_size)
+        overrides["track_batch_size"] = track_batch_size
     if workers is not None:
-        os.environ["ANALYSIS_MAX_WORKERS"] = str(workers)
+        overrides["cpu_workers"] = workers
     if download_concurrency is not None:
-        os.environ["PREVIEW_CONCURRENCY"] = str(download_concurrency)
+        overrides["preview_concurrency"] = download_concurrency
+
+    base_settings = Settings.from_env()
+    settings = base_settings.replace(**overrides) if overrides else base_settings
+    parsed_artists = (
+        tuple(dict.fromkeys(p.strip() for p in artists.split(",") if p.strip()))
+        if artists
+        else ()
+    )
 
     async def run() -> None:
-        async with Container() as container:
+        async with Container(settings) as container:
             assert container.index_catalog is not None
             assert container.track_repository is not None
             assert container.hardware_probe is not None
-            if reindex:
+            max_failures_val = 10**9 if retry_failed else 3
+            if parsed_artists or liked_only:
+                liked_keys = (
+                    await container.liked_artist_repository.get_liked_keys()
+                    if getattr(container, "liked_artist_repository", None) is not None
+                    else frozenset()
+                )
+                preview = await container.track_repository.preview_index_queue(
+                    limit=limit or 10**9,
+                    max_failures=max_failures_val,
+                    reindex=reindex,
+                    artists=parsed_artists,
+                    liked_only=liked_only,
+                    prioritize_liked=prioritize_liked,
+                    liked_artist_keys=liked_keys,
+                    electronic_only=electronic_only,
+                )
+                total_estimate = preview.total_tracks
+            elif reindex:
                 # Re-embedding touches every catalog track with a preview.
                 total_estimate = await container.track_repository.count()
             else:
                 total_estimate = await container.track_repository.count_indexable_pending(
-                    max_failures=10**9 if retry_failed else 3,
+                    max_failures=max_failures_val,
                     electronic_only=electronic_only,
                 )
             total = min(total_estimate, limit) if limit else total_estimate
@@ -166,6 +207,13 @@ def index(
                     )
 
                 assert container.catalog_write_lock is not None
+                selective_kwargs: dict[str, Any] = {}
+                if parsed_artists:
+                    selective_kwargs["artists"] = parsed_artists
+                if liked_only:
+                    selective_kwargs["liked_only"] = True
+                if prioritize_liked:
+                    selective_kwargs["prioritize_liked"] = True
                 try:
                     async with container.catalog_write_lock.acquire("index"):
                         result = await container.index_catalog.execute(
@@ -178,6 +226,7 @@ def index(
                             reindex=reindex,
                             electronic_only=electronic_only,
                             progress=on_progress,
+                            **selective_kwargs,
                         )
                 except IndexRunAbortedError as exc:
                     console.print(f"[red]Index run aborted:[/] {exc}")
@@ -354,8 +403,7 @@ def repair_features(
     settings = Settings.from_env()
     if storage_dir is not None:
         resolved_dir = storage_dir.expanduser().resolve()
-        settings = replace(
-            settings,
+        settings = settings.replace(
             storage_dir=resolved_dir,
             sqlite_path=resolved_dir / "app.db",
             lancedb_path=resolved_dir / "lancedb",
@@ -462,15 +510,17 @@ def seed_crawl(
                     if max_depth is not None
                     else container.settings.seed_crawl_max_depth
                 )
-                result = await container.build_seed_list.execute(
-                    electronic_limit=electronic_limit,
-                    general_limit=general_limit,
-                    max_depth=effective_depth,
-                    use_deezer=True,
-                    progress=on_progress,
-                    use_local_seeds=use_local_seeds,
-                    use_liked_seeds=use_liked_seeds,
-                )
+                assert container.catalog_write_lock is not None
+                async with container.catalog_write_lock.acquire("seed_crawl"):
+                    result = await container.build_seed_list.execute(
+                        electronic_limit=electronic_limit,
+                        general_limit=general_limit,
+                        max_depth=effective_depth,
+                        use_deezer=True,
+                        progress=on_progress,
+                        use_local_seeds=use_local_seeds,
+                        use_liked_seeds=use_liked_seeds,
+                    )
             _print_seed_result(result)
 
     _run(run())
@@ -496,12 +546,14 @@ def seed_llm(
     async def run() -> None:
         async with Container() as container:
             assert container.build_seed_list is not None
+            assert container.catalog_write_lock is not None
             genres = tuple(part.strip() for part in genre.split(",") if part.strip())
-            result = await container.build_seed_list.execute(
-                use_deezer=False,
-                llm_genres=genres,
-                llm_count=count,
-            )
+            async with container.catalog_write_lock.acquire("seed_llm"):
+                result = await container.build_seed_list.execute(
+                    use_deezer=False,
+                    llm_genres=genres,
+                    llm_count=count,
+                )
             _print_seed_result(result)
 
     _run(run())

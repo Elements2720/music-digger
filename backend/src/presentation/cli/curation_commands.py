@@ -571,7 +571,9 @@ def blacklist_list(
             entries = await container.manage_catalog.list_blacklist(
                 kind=kind, query=query, limit=limit
             )
-            total = await container.manage_catalog.count_blacklist(kind=kind)
+            total = await container.manage_catalog.count_blacklist(
+                kind=kind, query=query
+            )
 
         if not entries:
             console.print("[yellow]No blacklist entries found.[/]")
@@ -627,13 +629,16 @@ def like_artist_cmd(
     async def run() -> None:
         async with Container() as container:
             clean = name.strip()
+            if not clean:
+                console.print("[red]Error:[/] Artist name must not be empty.")
+                raise typer.Exit(1)
             if container.blacklist_repository:
                 norm_key = normalize_artist_key(clean)
                 if await container.blacklist_repository.is_artist_blocked(norm_key):
                     console.print(
                         f"[red]Cannot like '{clean}': artist is blacklisted. Unblock first.[/]"
                     )
-                    return
+                    raise typer.Exit(1)
             assert container.liked_artist_repository is not None
             assert container.catalog_write_lock is not None
             async with container.catalog_write_lock.acquire("like_artist"):
@@ -788,6 +793,11 @@ def seeds_purge(
         "--malformed",
         help="Purge only malformed bracketed seed names.",
     ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview malformed seeds without deleting rows (requires --malformed).",
+    ),
     force: bool = typer.Option(
         False,
         "--force",
@@ -795,28 +805,61 @@ def seeds_purge(
     ),
 ) -> None:
     """Purge seeds matching criteria from the database."""
+    if malformed and (source is not None or category is not None):
+        console.print(
+            "[red]Error:[/] --malformed cannot be combined with --source or --category."
+        )
+        raise typer.Exit(1)
+    if dry_run and not malformed:
+        console.print(
+            "[red]Error:[/] --dry-run is only supported together with --malformed."
+        )
+        raise typer.Exit(1)
 
     async def run() -> None:
         async with Container() as container:
             assert container.seed_repository is not None
-            if not force:
-                prompt_msg = f"Purge seeds (status={status}, source={source}, category={category}, malformed={malformed})?"
+            if not force and not dry_run:
+                prompt_msg = (
+                    f"Purge seeds (status={status}, source={source}, "
+                    f"category={category}, malformed={malformed})?"
+                )
                 if not typer.confirm(prompt_msg):
                     raise typer.Abort()
-            if malformed:
-                assert container.catalog_write_lock is not None
-                async with container.catalog_write_lock.acquire("purge_seeds"):
-                    purged = await container.seed_repository.purge_malformed_seeds(
-                        status=status or "pending"
-                    )
-            else:
-                assert container.catalog_write_lock is not None
-                async with container.catalog_write_lock.acquire("purge_seeds"):
-                    purged = await container.seed_repository.purge_seeds(
-                        status=status or "pending",
-                        source=source,
-                        category=category,
-                    )
+            try:
+                if malformed:
+                    if dry_run:
+                        report = await container.seed_repository.purge_malformed_seeds_report(
+                            status=status or "pending",
+                            dry_run=True,
+                        )
+                        console.print(
+                            f"[yellow]Dry-run:[/] scanned {report.scanned} seed(s), "
+                            f"{report.removed_seeds} malformed match(es)."
+                        )
+                        if report.sample_names:
+                            console.print(
+                                f"[dim]Sample:[/] {', '.join(report.sample_names)}"
+                            )
+                        return
+                    assert container.catalog_write_lock is not None
+                    async with container.catalog_write_lock.acquire("purge_seeds"):
+                        report = await container.seed_repository.purge_malformed_seeds_report(
+                            status=status or "pending",
+                            dry_run=False,
+                        )
+                    purged = int(report.purged or 0)
+                else:
+                    assert container.catalog_write_lock is not None
+                    async with container.catalog_write_lock.acquire("purge_seeds"):
+                        purged = await container.seed_repository.purge_seeds(
+                            status=status or "pending",
+                            source=source,
+                            category=category,
+                        )
+            except ValueError as exc:
+                console.print(f"[red]Error:[/] {exc}")
+                raise typer.Exit(1) from exc
             console.print(f"[green]Purged {purged} seed(s).[/]")
 
     _run(run())
@@ -844,10 +887,12 @@ def download(
             console.print(
                 f"[cyan]Downloading:[/] {track.artist} - {track.title} ({track.id})"
             )
-            result = await container.download_tracks.download_one(
-                track_id,
-                force=force,
-            )
+            assert container.catalog_write_lock is not None
+            async with container.catalog_write_lock.acquire("download_track"):
+                result = await container.download_tracks.download_one(
+                    track_id,
+                    force=force,
+                )
             console.print(f"[green]Saved ({result.format}):[/] {result.file_path}")
 
     _run(run())

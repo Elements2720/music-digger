@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import orjson
 
 from data.datasources.local.sqlite_client import SQLiteClient
 
@@ -304,7 +305,9 @@ async def export_batches_from_snapshot(
             for e in entries
         ],
     }
-    index_path.write_text(json.dumps(index_payload, indent=2) + "\n", encoding="utf-8")
+    index_path.write_bytes(
+        orjson.dumps(index_payload, option=orjson.OPT_INDENT_2) + b"\n"
+    )
 
     return BatchExportReport(
         snapshot_dir=resolved_snapshot,
@@ -374,8 +377,8 @@ async def export_failed_manifest(
         if not r_path.is_file():
             raise FileNotFoundError(f"Results file not found: {r_path}")
         try:
-            raw_payload = json.loads(r_path.read_text(encoding="utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raw_payload = orjson.loads(r_path.read_bytes())
+        except (OSError, orjson.JSONDecodeError) as exc:
             raise ValueError(f"Invalid JSON in results file {r_path}: {exc}") from exc
 
         if len(manifests_by_sha) == 1 and len(resolved_results) == 1:

@@ -1,4 +1,4 @@
-"""Catalog endpoints: stats, search, dig, vibe search, and heard state."""
+"""Catalog endpoints: stats, search, dig, vibe search, discovery, and heard state."""
 
 from __future__ import annotations
 
@@ -10,9 +10,14 @@ from typing import Any, Final, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from domain.entities.analytics import SimilarArtistMatch
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
+from domain.errors import (
+    ArtistBlacklistedError,
+    ProviderError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+)
 from domain.genres import ELECTRONIC_ALLOWED_GENRE_TOKENS, TECHNO_SUBGENRE_PRESETS
 from domain.interfaces.repositories import (
     CatalogWriteBusyError,
@@ -30,24 +35,71 @@ from domain.use_cases import (
 )
 
 from ..schemas import (
+    ArtistLivePreviewResponse,
+    ArtistsSummaryResponse,
     ArtistTasteBadgesRequest,
+    ArtistTasteBadgesResponse,
+    ArtistTracksResponse,
+    BlacklistAddResponse,
     BlacklistCreateRequest,
+    BlacklistRemoveResponse,
+    BlacklistResponse,
     BulkCleanupCriteriaRequest,
     BulkCleanupExecuteRequest,
+    BulkCleanupPreviewResponse,
     BulkDeleteArtistsRequest,
+    BulkDeleteArtistsResponse,
+    CatalogAnalyticsDTO,
+    CleanupPreviewTracksResponse,
+    DashboardResponse,
+    DashboardSummaryResponse,
+    DeleteArtistResponse,
+    DeleteTrackResponse,
+    DigResponse,
+    DiscoverRelatedRequest,
+    DiscoverRelatedResponse,
+    FilterCatalogResponse,
+    GenrePresetsResponse,
+    GenresResponse,
     HeardRequest,
+    HeardToggleResponse,
+    IndexQueuePreviewRequest,
+    IndexQueuePreviewResponse,
+    LatestCleanupRunResponse,
+    LikeArtistResponse,
+    LikedArtistsResponse,
+    PurgeMalformedSeedsResponse,
+    RecentTracksResponse,
     ResetEmbeddingsRequest,
+    ResetEmbeddingsResponse,
+    SearchTracksResponse,
+    SeedDeleteResponse,
     SeedPurgeRequest,
+    SeedPurgeResponse,
+    SeedsResponse,
+    SimilarArtistsResponse,
+    StagedReviewResponse,
+    StagingApproveResponse,
     StagingDecisionRequest,
+    StagingDismissResponse,
+    StatsResponse,
+    TasteRankingResponse,
+    TrackDTO,
     TrackLookupRequest,
+    TrackLookupResponse,
+    UnlikeArtistResponse,
     VibeSearchRequest,
+    VibeSearchResponse,
+    artist_live_preview_payload,
     artist_summary_payload,
     blacklist_entry_payload,
     bulk_delete_artists_result_payload,
     catalog_analytics_payload,
     genre_stat_payload,
+    index_queue_preview_payload,
     liked_artist_payload,
     match_payload,
+    related_artist_candidate_payload,
     seed_breakdown_payload,
     seed_payload,
     similar_artist_payload,
@@ -58,8 +110,37 @@ from . import acquire_catalog_write_lock, get_container
 router = APIRouter(prefix="/api", tags=["catalog"])
 LOGGER = logging.getLogger(__name__)
 
+_AUDIO_STREAM_RESPONSES: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "Local audio file stream.",
+        "content": {
+            "audio/*": {
+                "schema": {"type": "string", "format": "binary"},
+            }
+        },
+    }
+}
 
-@router.get("/stats")
+
+def _raise_discovery_http_error(err: Exception) -> None:
+    if isinstance(err, ArtistBlacklistedError):
+        raise HTTPException(status_code=409, detail=str(err)) from err
+    if isinstance(err, CatalogWriteBusyError):
+        raise HTTPException(status_code=409, detail=str(err)) from err
+    if isinstance(err, ProviderNotFoundError):
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    if isinstance(err, ProviderRateLimitError):
+        raise HTTPException(status_code=429, detail=str(err)) from err
+    if isinstance(err, ProviderError):
+        raise HTTPException(status_code=502, detail=str(err)) from err
+    if isinstance(err, ValueError):
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    if isinstance(err, RuntimeError):
+        raise HTTPException(status_code=503, detail=str(err)) from err
+    raise err
+
+
+@router.get("/stats", response_model=StatsResponse)
 async def stats(container: Any = Depends(get_container)) -> dict[str, Any]:
     """Seed, track, and DJ-set counts (the CLI ``dig stats``)."""
     seeds = container.seed_repository
@@ -83,7 +164,7 @@ async def stats(container: Any = Depends(get_container)) -> dict[str, Any]:
     }
 
 
-@router.get("/tracks/search")
+@router.get("/tracks/search", response_model=SearchTracksResponse)
 async def search_tracks(
     q: str = Query(..., min_length=1, max_length=200),
     limit: int = Query(30, ge=1, le=30),
@@ -91,14 +172,16 @@ async def search_tracks(
 ) -> dict[str, Any]:
     """Case-insensitive title/artist search, capped at 30 rows."""
     tracks = await container.track_repository.search_tracks(q, limit)
-    heard = await container.track_repository.get_heard_ids_for([track.id for track in tracks])
+    heard = await container.track_repository.get_heard_ids_for(
+        [track.id for track in tracks]
+    )
     return {
         "tracks": [track_payload(track, heard=heard) for track in tracks],
         "query": q,
     }
 
 
-@router.get("/catalog/filter")
+@router.get("/catalog/filter", response_model=FilterCatalogResponse)
 async def filter_catalog(
     q: str | None = Query(None, max_length=200),
     key: str | None = Query(None, description="Exact Camelot key, e.g. 12A"),
@@ -141,7 +224,7 @@ async def filter_catalog(
     return {"tracks": [track_payload(t, heard=heard) for t in tracks]}
 
 
-@router.get("/tracks/recent")
+@router.get("/tracks/recent", response_model=RecentTracksResponse)
 async def recent_tracks(
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -151,15 +234,17 @@ async def recent_tracks(
     tracks = await container.track_repository.list_embedded(
         limit, offset=offset, features_first=True
     )
-    heard = await container.track_repository.get_heard_ids_for([track.id for track in tracks])
+    heard = await container.track_repository.get_heard_ids_for(
+        [track.id for track in tracks]
+    )
     return {
         "tracks": [track_payload(track, heard=heard) for track in tracks],
         "embedded_total": await container.track_repository.count_embedded(),
     }
 
 
-@router.get("/catalog/genre-presets")
-@router.get("/genre-presets")
+@router.get("/catalog/genre-presets", response_model=GenrePresetsResponse)
+@router.get("/genre-presets", response_model=GenrePresetsResponse)
 async def get_genre_presets() -> dict[str, Any]:
     """Curated Techno subgenre presets and electronic tokens."""
     return {
@@ -168,7 +253,7 @@ async def get_genre_presets() -> dict[str, Any]:
     }
 
 
-@router.get("/dig/{track_id}")
+@router.get("/dig/{track_id}", response_model=DigResponse)
 async def dig(
     track_id: str,
     limit: int = Query(10, ge=1, le=500),
@@ -233,7 +318,7 @@ async def dig(
     }
 
 
-@router.post("/vibe-search")
+@router.post("/vibe-search", response_model=VibeSearchResponse)
 async def vibe_search(
     payload: VibeSearchRequest,
     container: Any = Depends(get_container),
@@ -261,7 +346,7 @@ async def vibe_search(
     }
 
 
-@router.patch("/tracks/{track_id}/heard")
+@router.patch("/tracks/{track_id}/heard", response_model=HeardToggleResponse)
 async def set_heard(
     track_id: str,
     payload: HeardRequest,
@@ -276,7 +361,7 @@ async def set_heard(
     return {"id": track_id, "is_heard": payload.heard}
 
 
-@router.post("/reset-embeddings")
+@router.post("/reset-embeddings", response_model=ResetEmbeddingsResponse)
 async def reset_embeddings(
     payload: ResetEmbeddingsRequest,
     container: Any = Depends(get_container),
@@ -312,8 +397,16 @@ AUDIO_MEDIA_TYPES: Final[dict[str, str]] = {
 }
 
 
-@router.get("/catalog/tracks/{track_id}/audio")
-@router.get("/tracks/{track_id}/audio")
+@router.get(
+    "/catalog/tracks/{track_id}/audio",
+    response_class=FileResponse,
+    responses=_AUDIO_STREAM_RESPONSES,
+)
+@router.get(
+    "/tracks/{track_id}/audio",
+    response_class=FileResponse,
+    responses=_AUDIO_STREAM_RESPONSES,
+)
 async def get_track_audio(
     track_id: str,
     container: Any = Depends(get_container),
@@ -338,8 +431,8 @@ async def get_track_audio(
     )
 
 
-@router.post("/catalog/tracks/{track_id}/download")
-@router.post("/tracks/{track_id}/download")
+@router.post("/catalog/tracks/{track_id}/download", response_model=TrackDTO)
+@router.post("/tracks/{track_id}/download", response_model=TrackDTO)
 async def download_track(
     track_id: str,
     force: bool = Query(False),
@@ -364,12 +457,14 @@ async def download_track(
         raise HTTPException(
             status_code=404, detail=f"Track {track_id!r} not found after download"
         )
-    LOGGER.info("Single-track download completed: %s (%s)", track_id, track.display_name)
+    LOGGER.info(
+        "Single-track download completed: %s (%s)", track_id, track.display_name
+    )
     heard = await container.track_repository.get_heard_ids_for([track_id])
     return track_payload(track, heard=heard)
 
 
-@router.post("/catalog/tracks/lookup")
+@router.post("/catalog/tracks/lookup", response_model=TrackLookupResponse)
 async def lookup_tracks(
     req: TrackLookupRequest,
     container: Any = Depends(get_container),
@@ -385,7 +480,7 @@ async def lookup_tracks(
     return {"tracks": [track_payload(t, heard=heard) for t in ordered]}
 
 
-@router.get("/catalog/analytics")
+@router.get("/catalog/analytics", response_model=CatalogAnalyticsDTO)
 async def get_catalog_analytics(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
@@ -394,7 +489,7 @@ async def get_catalog_analytics(
     return catalog_analytics_payload(analytics)
 
 
-@router.get("/catalog/genres")
+@router.get("/catalog/genres", response_model=GenresResponse)
 async def get_catalog_genres(
     limit: int = Query(50, ge=1, le=200),
     container: Any = Depends(get_container),
@@ -446,7 +541,7 @@ async def _dashboard_summary_payload(container: Any) -> dict[str, Any]:
     }
 
 
-@router.get("/catalog/dashboard/summary")
+@router.get("/catalog/dashboard/summary", response_model=DashboardSummaryResponse)
 async def get_catalog_dashboard_summary(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
@@ -494,7 +589,7 @@ async def _dashboard_sections(container: Any) -> dict[str, Any]:
     }
 
 
-@router.get("/catalog/dashboard")
+@router.get("/catalog/dashboard", response_model=DashboardResponse)
 async def get_catalog_dashboard(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
@@ -502,7 +597,7 @@ async def get_catalog_dashboard(
     return await _dashboard_sections(container)
 
 
-@router.get("/catalog/artists")
+@router.get("/catalog/artists", response_model=ArtistsSummaryResponse)
 async def get_artists_summary(
     q: str | None = Query(None),
     genre: str | None = Query(None),
@@ -555,7 +650,7 @@ async def get_artists_summary(
     }
 
 
-@router.post("/catalog/artists/taste-badges")
+@router.post("/catalog/artists/taste-badges", response_model=ArtistTasteBadgesResponse)
 async def get_artist_taste_badges(
     req: ArtistTasteBadgesRequest,
     container: Any = Depends(get_container),
@@ -574,7 +669,7 @@ async def get_artist_taste_badges(
     return {"scores": scores}
 
 
-@router.get("/catalog/taste-ranking")
+@router.get("/catalog/taste-ranking", response_model=TasteRankingResponse)
 async def get_taste_ranking(
     mode: str = Query("both"),
     genre: str | None = Query(None),
@@ -585,6 +680,8 @@ async def get_taste_ranking(
     max_per_artist: int = Query(0, ge=0, le=50),
     hide_heard: bool = Query(False),
     exclude_local: bool = Query(False),
+    exclude_liked_artists: bool = Query(False),
+    diversity: float = Query(0.0, ge=0.0, le=0.5),
     bpm_min: float | None = Query(None, ge=20.0, le=300.0),
     bpm_max: float | None = Query(None, ge=20.0, le=300.0),
     artist: str | None = Query(None),
@@ -605,6 +702,12 @@ async def get_taste_ranking(
         else frozenset()
     )
     taste_mode = mode if mode in ("local", "liked", "both") else "both"
+    extra_kwargs: dict[str, Any] = {}
+    if exclude_liked_artists:
+        extra_kwargs["exclude_liked_artists"] = True
+    if diversity > 0.0:
+        extra_kwargs["diversity"] = diversity
+
     try:
         if approx:
             ordered = list(
@@ -623,6 +726,7 @@ async def get_taste_ranking(
                     seed_artist=artist,
                     limit=limit,
                     approx=True,
+                    **extra_kwargs,
                 )
             )
         else:
@@ -639,23 +743,28 @@ async def get_taste_ranking(
                 bpm_min=bpm_min,
                 bpm_max=bpm_max,
                 seed_artist=artist,
+                **extra_kwargs,
             )
-            ordered = sorted(ranking.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+            if diversity > 0.0:
+                ordered = list(ranking.items())[:limit]
+            else:
+                ordered = sorted(
+                    ranking.items(), key=lambda kv: kv[1], reverse=True
+                )[:limit]
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     tracks = await container.track_repository.get_many([tid for tid, _ in ordered])
-    scores = dict(ordered)
+    by_id = {t.id: t for t in tracks}
     heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     matches = [
-        {**track_payload(t, heard=heard), "taste_percent": scores[t.id]}
-        for t in tracks
-        if t.id in scores
+        {**track_payload(by_id[tid], heard=heard), "taste_percent": score}
+        for tid, score in ordered
+        if tid in by_id
     ]
-    matches.sort(key=lambda m: m["taste_percent"], reverse=True)
     return {"matches": matches, "total": len(matches), "mode": taste_mode}
 
 
-@router.get("/catalog/artists/{artist_name}/tracks")
+@router.get("/catalog/artists/{artist_name}/tracks", response_model=ArtistTracksResponse)
 async def get_artist_tracks(
     artist_name: str,
     limit: int = Query(200, ge=1, le=1000),
@@ -673,7 +782,7 @@ async def get_artist_tracks(
     }
 
 
-@router.delete("/catalog/tracks/{track_id}")
+@router.delete("/catalog/tracks/{track_id}", response_model=DeleteTrackResponse)
 async def delete_track(
     track_id: str,
     blacklist: bool = Query(False),
@@ -740,7 +849,7 @@ def _raise_cleanup_http_error(err: Exception) -> None:
     raise err
 
 
-@router.post("/catalog/artists/bulk-delete")
+@router.post("/catalog/artists/bulk-delete", response_model=BulkDeleteArtistsResponse)
 async def bulk_delete_artists_endpoint(
     req: BulkDeleteArtistsRequest,
     container: Any = Depends(get_container),
@@ -751,7 +860,12 @@ async def bulk_delete_artists_endpoint(
     ``POST /api/catalog/artists/bulk-cleanup/preview``. Never deletes or
     previews directly from raw ``artist_names``.
     """
-    if not req.preview_id or not req.preview_id.strip() or not req.preview_digest or not req.preview_digest.strip():
+    if (
+        not req.preview_id
+        or not req.preview_id.strip()
+        or not req.preview_digest
+        or not req.preview_digest.strip()
+    ):
         raise HTTPException(
             status_code=422,
             detail="Preview required: call POST /api/catalog/artists/bulk-cleanup/preview first and pass preview_id and preview_digest.",
@@ -768,14 +882,19 @@ async def bulk_delete_artists_endpoint(
     return bulk_delete_artists_result_payload(res)
 
 
-@router.post("/catalog/artists/bulk-cleanup/preview")
+@router.post(
+    "/catalog/artists/bulk-cleanup/preview",
+    response_model=BulkCleanupPreviewResponse,
+)
 async def preview_bulk_cleanup_endpoint(
     req: BulkCleanupCriteriaRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Preview catalog artists matching cleanup rules or explicit selection."""
     if req.explicit_artists is not None:
-        cleaned_explicit = tuple(a.strip() for a in req.explicit_artists if a and a.strip())
+        cleaned_explicit = tuple(
+            a.strip() for a in req.explicit_artists if a and a.strip()
+        )
         if not cleaned_explicit:
             raise HTTPException(
                 status_code=422,
@@ -830,7 +949,7 @@ async def preview_bulk_cleanup_endpoint(
     }
 
 
-@router.post("/catalog/artists/bulk-cleanup")
+@router.post("/catalog/artists/bulk-cleanup", response_model=BulkDeleteArtistsResponse)
 async def execute_bulk_cleanup_endpoint(
     req: BulkCleanupExecuteRequest,
     container: Any = Depends(get_container),
@@ -848,7 +967,10 @@ async def execute_bulk_cleanup_endpoint(
     return bulk_delete_artists_result_payload(res)
 
 
-@router.get("/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks")
+@router.get(
+    "/catalog/artists/bulk-cleanup/previews/{preview_id}/tracks",
+    response_model=CleanupPreviewTracksResponse,
+)
 async def list_cleanup_preview_tracks(
     preview_id: str,
     limit: int = Query(100, ge=1, le=500),
@@ -858,7 +980,9 @@ async def list_cleanup_preview_tracks(
     """List exact track IDs queued in a persisted cleanup preview."""
     run_repo = getattr(container, "cleanup_run_repository", None)
     if run_repo is None:
-        raise HTTPException(status_code=503, detail="Cleanup run repository unavailable")
+        raise HTTPException(
+            status_code=503, detail="Cleanup run repository unavailable"
+        )
     run = await run_repo.get_run(preview_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Preview '{preview_id}' not found")
@@ -880,7 +1004,10 @@ async def list_cleanup_preview_tracks(
     }
 
 
-@router.get("/catalog/artists/bulk-cleanup/runs/latest")
+@router.get(
+    "/catalog/artists/bulk-cleanup/runs/latest",
+    response_model=LatestCleanupRunResponse,
+)
 async def get_latest_cleanup_run(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
@@ -892,7 +1019,10 @@ async def get_latest_cleanup_run(
     return {"run": _cleanup_run_payload(run) if run is not None else None}
 
 
-@router.post("/catalog/artists/bulk-cleanup/runs/{run_id}/retry")
+@router.post(
+    "/catalog/artists/bulk-cleanup/runs/{run_id}/retry",
+    response_model=BulkDeleteArtistsResponse,
+)
 async def retry_cleanup_run_endpoint(
     run_id: str,
     container: Any = Depends(get_container),
@@ -906,7 +1036,7 @@ async def retry_cleanup_run_endpoint(
     return bulk_delete_artists_result_payload(res)
 
 
-@router.get("/catalog/staging")
+@router.get("/catalog/staging", response_model=StagedReviewResponse)
 async def list_staged_review_tracks(
     reason: str | None = Query(None),
     artist_query: str | None = Query(None),
@@ -935,7 +1065,7 @@ async def list_staged_review_tracks(
     }
 
 
-@router.post("/catalog/staging/approve")
+@router.post("/catalog/staging/approve", response_model=StagingApproveResponse)
 async def approve_staged_review_tracks(
     req: StagingDecisionRequest,
     container: Any = Depends(get_container),
@@ -954,7 +1084,7 @@ async def approve_staged_review_tracks(
     return res
 
 
-@router.post("/catalog/staging/dismiss")
+@router.post("/catalog/staging/dismiss", response_model=StagingDismissResponse)
 async def dismiss_staged_review_tracks(
     req: StagingDecisionRequest,
     container: Any = Depends(get_container),
@@ -974,7 +1104,7 @@ async def dismiss_staged_review_tracks(
     return res
 
 
-@router.delete("/catalog/artists/{artist_name}")
+@router.delete("/catalog/artists/{artist_name}", response_model=DeleteArtistResponse)
 async def delete_artist(
     artist_name: str,
     blacklist: bool = Query(False),
@@ -1002,7 +1132,7 @@ async def delete_artist(
     }
 
 
-@router.get("/catalog/blacklist")
+@router.get("/catalog/blacklist", response_model=BlacklistResponse)
 async def get_blacklist(
     kind: str | None = Query(None),
     q: str | None = Query(None),
@@ -1021,7 +1151,7 @@ async def get_blacklist(
     }
 
 
-@router.post("/catalog/blacklist")
+@router.post("/catalog/blacklist", response_model=BlacklistAddResponse)
 async def add_blacklist(
     payload: BlacklistCreateRequest,
     container: Any = Depends(get_container),
@@ -1045,7 +1175,7 @@ async def add_blacklist(
     return result
 
 
-@router.delete("/catalog/blacklist/{entry_id}")
+@router.delete("/catalog/blacklist/{entry_id}", response_model=BlacklistRemoveResponse)
 async def remove_blacklist(
     entry_id: int,
     container: Any = Depends(get_container),
@@ -1060,7 +1190,7 @@ async def remove_blacklist(
     return {"success": True, "id": entry_id}
 
 
-@router.get("/catalog/seeds")
+@router.get("/catalog/seeds", response_model=SeedsResponse)
 async def list_seeds(
     status: str | None = Query(None),
     source: str | None = Query(None),
@@ -1087,18 +1217,7 @@ async def list_seeds(
     }
 
 
-@router.delete("/catalog/seeds/{name:path}")
-async def delete_seed(
-    name: str,
-    container: Any = Depends(get_container),
-) -> dict[str, Any]:
-    """Delete a seed by artist name."""
-    async with acquire_catalog_write_lock(container, "delete_seed"):
-        deleted = await container.seed_repository.delete_by_name(name)
-    return {"name": name, "deleted": deleted}
-
-
-@router.post("/catalog/seeds/purge")
+@router.post("/catalog/seeds/purge", response_model=SeedPurgeResponse)
 async def purge_seeds(
     payload: SeedPurgeRequest,
     container: Any = Depends(get_container),
@@ -1114,18 +1233,117 @@ async def purge_seeds(
     return {"purged": purged}
 
 
-@router.post("/catalog/seeds/purge-malformed")
+@router.post(
+    "/catalog/seeds/purge-malformed",
+    response_model=PurgeMalformedSeedsResponse,
+)
 async def purge_malformed_seeds(
     status: str | None = Query("pending"),
+    dry_run: bool = Query(False),
+    sample_limit: int = Query(25, ge=0, le=200),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Purge only malformed bracketed seed names (never aliases /purge)."""
-    async with acquire_catalog_write_lock(container, "seeds_purge_malformed"):
-        purged = await container.seed_repository.purge_malformed_seeds(status=status)
-    return {"purged": purged}
+    """Scan or purge only malformed bracketed seed names (never aliases /purge)."""
+    try:
+        if dry_run:
+            report = await container.seed_repository.purge_malformed_seeds_report(
+                status=status,
+                dry_run=True,
+                sample_limit=sample_limit,
+            )
+        else:
+            async with acquire_catalog_write_lock(container, "seeds_purge_malformed"):
+                report = await container.seed_repository.purge_malformed_seeds_report(
+                    status=status,
+                    dry_run=False,
+                    sample_limit=sample_limit,
+                )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "purged": int(report.purged or 0),
+        "scanned": report.scanned,
+        "removed_seeds": report.removed_seeds,
+        "sample_names": list(report.sample_names),
+    }
 
 
-@router.get("/catalog/liked-artists")
+@router.delete("/catalog/seeds/{name:path}", response_model=SeedDeleteResponse)
+async def delete_seed(
+    name: str,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Delete a seed by artist name."""
+    async with acquire_catalog_write_lock(container, "delete_seed"):
+        deleted = await container.seed_repository.delete_by_name(name)
+    return {"name": name, "deleted": deleted}
+
+
+@router.get("/catalog/preview-artist", response_model=ArtistLivePreviewResponse)
+async def preview_remote_artist(
+    artist: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(10, ge=1, le=50),
+    min_year: int | None = Query(None, ge=1900, le=2100),
+    electronic_only: bool = Query(True),
+    include_related: bool = Query(True),
+    allowed_genres: str | None = Query(None),
+    strict_review_broad_electronic: bool = Query(True),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Fetch a read-only live preview of a remote artist with playable 30s audio previews."""
+    genres_tuple = (
+        tuple(g.strip() for g in allowed_genres.split(",") if g.strip())
+        if allowed_genres
+        else None
+    )
+    try:
+        preview = await container.manage_catalog.preview_remote_artist(
+            artist,
+            limit=limit,
+            min_year=min_year,
+            electronic_only=electronic_only,
+            include_related=include_related,
+            allowed_genres=genres_tuple,
+            strict_review_broad_electronic=strict_review_broad_electronic,
+        )
+    except Exception as exc:
+        _raise_discovery_http_error(exc)
+        raise
+    return artist_live_preview_payload(preview)
+
+
+@router.post("/catalog/index-preview", response_model=IndexQueuePreviewResponse)
+async def preview_index_queue(
+    req: IndexQueuePreviewRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Return a read-only dry-run count and per-artist breakdown for selective indexing."""
+    liked_keys = (
+        await container.liked_artist_repository.get_liked_keys()
+        if getattr(container, "liked_artist_repository", None)
+        else frozenset()
+    )
+    try:
+        preview = await container.track_repository.preview_index_queue(
+            limit=req.limit,
+            max_failures=999_999 if req.retry_failed else 3,
+            reindex=req.reindex,
+            artists=tuple(req.artists),
+            liked_only=req.liked_only,
+            prioritize_liked=req.prioritize_liked,
+            liked_artist_keys=liked_keys,
+            min_year=req.min_year,
+            allowed_genres=tuple(req.allowed_genres) if req.allowed_genres else None,
+            electronic_only=req.electronic_only,
+            allow_missing_genre=req.allow_missing_genre,
+            artist_limit=req.artist_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return index_queue_preview_payload(preview)
+
+
+@router.get("/catalog/liked-artists", response_model=LikedArtistsResponse)
 async def list_liked_artists(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
@@ -1139,7 +1357,57 @@ async def list_liked_artists(
     }
 
 
-@router.post("/catalog/liked-artists/{artist_name:path}")
+@router.get("/catalog/liked-artists/similar", response_model=SimilarArtistsResponse)
+async def get_similar_liked_artists(
+    artist: str | None = Query(None),
+    min_year: int | None = Query(None, ge=1900, le=2100),
+    limit: int = Query(24, ge=1, le=100),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Discover other artists in the catalog similar to liked artists or a specific artist."""
+    try:
+        res = await container.manage_catalog.get_similar_liked_artists(
+            artist=artist,
+            min_year=min_year,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "seed_artists": list(res.seed_artists),
+        "seed_tracks_used": res.seed_tracks_used,
+        "items": [similar_artist_payload(m) for m in res.items],
+    }
+
+
+@router.post(
+    "/catalog/liked-artists/discover-related",
+    response_model=DiscoverRelatedResponse,
+)
+async def discover_related_artists(
+    req: DiscoverRelatedRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Expand outward from local-disk and/or liked artists via Deezer graph."""
+    try:
+        candidates = await container.manage_catalog.discover_related_from_taste(
+            source_mode=req.source_mode,
+            max_roots=req.max_roots,
+            related_per_root=req.related_per_root,
+            save_as_pending_seeds=req.save_as_pending_seeds,
+        )
+    except Exception as exc:
+        _raise_discovery_http_error(exc)
+        raise
+    return {
+        "source_mode": req.source_mode,
+        "saved_as_seeds": req.save_as_pending_seeds,
+        "total": len(candidates),
+        "items": [related_artist_candidate_payload(c) for c in candidates],
+    }
+
+
+@router.post("/catalog/liked-artists/{artist_name:path}", response_model=LikeArtistResponse)
 async def like_artist(
     artist_name: str,
     container: Any = Depends(get_container),
@@ -1168,7 +1436,10 @@ async def like_artist(
     return {"liked": True, "artist": liked_artist_payload(liked)}
 
 
-@router.delete("/catalog/liked-artists/{artist_name:path}")
+@router.delete(
+    "/catalog/liked-artists/{artist_name:path}",
+    response_model=UnlikeArtistResponse,
+)
 async def unlike_artist(
     artist_name: str,
     container: Any = Depends(get_container),
@@ -1181,149 +1452,6 @@ async def unlike_artist(
         deleted = await container.liked_artist_repository.unlike(clean_name)
         container.track_repository.invalidate_all_caches()
     return {"deleted": deleted, "unliked": deleted, "artist": clean_name}
-
-
-@router.get("/catalog/liked-artists/similar")
-async def get_similar_liked_artists(
-    artist: str | None = Query(None),
-    min_year: int | None = Query(None, ge=1900, le=2100),
-    limit: int = Query(24, ge=1, le=100),
-    container: Any = Depends(get_container),
-) -> dict[str, Any]:
-    """Discover other artists in the catalog similar to liked artists or a specific artist."""
-    liked_repo = getattr(container, "liked_artist_repository", None)
-    sqlite = getattr(container, "sqlite", None)
-    vectors = getattr(container, "vectors", None)
-    seed_artists = await _resolve_seed_artists(artist, liked_repo)
-
-    if not seed_artists or not sqlite or not vectors:
-        return {"seed_artists": seed_artists, "seed_tracks_used": 0, "items": []}
-
-    normalized_seed_keys = {normalize_artist_key(a) for a in seed_artists}
-    liked_keys = await liked_repo.get_liked_keys() if liked_repo else frozenset()
-
-    all_embedded = await sqlite.fetchall(
-        "SELECT id, artist FROM tracks WHERE is_embedded = 1"
-    )
-    seed_track_ids = _seed_track_ids(all_embedded, normalized_seed_keys)
-    if not seed_track_ids:
-        return {"seed_artists": seed_artists, "seed_tracks_used": 0, "items": []}
-
-    track_sims = await vectors.compute_similarity_to_seed_ids(seed_track_ids)
-    if not track_sims:
-        return {
-            "seed_artists": seed_artists,
-            "seed_tracks_used": len(seed_track_ids),
-            "items": [],
-        }
-
-    artist_rows = await _embedded_artist_rows(sqlite)
-    matches = _score_similar_artists(
-        artist_rows,
-        all_embedded,
-        track_sims,
-        normalized_seed_keys,
-        liked_keys,
-        min_year,
-    )
-    matches.sort(key=lambda m: (m.similarity_percent, m.track_count), reverse=True)
-    sliced = matches[:limit]
-    return {
-        "seed_artists": seed_artists,
-        "seed_tracks_used": len(seed_track_ids),
-        "items": [similar_artist_payload(m) for m in sliced],
-    }
-
-
-async def _resolve_seed_artists(artist: str | None, liked_repo: Any) -> list[str]:
-    """Explicit ``artist`` query param wins; otherwise all liked artists."""
-    if artist and artist.strip():
-        return [artist.strip()]
-    if liked_repo:
-        all_liked = await liked_repo.list_all()
-        return [a.artist_name for a in all_liked]
-    return []
-
-
-def _seed_track_ids(
-    all_embedded: list[Any], normalized_seed_keys: set[str]
-) -> list[str]:
-    return [
-        str(r["id"])
-        for r in all_embedded
-        if normalize_artist_key(str(r["artist"])) in normalized_seed_keys
-    ]
-
-
-async def _embedded_artist_rows(sqlite: Any) -> list[Any]:
-    return await sqlite.fetchall(
-        """
-        SELECT
-            artist,
-            COUNT(*) AS track_count,
-            SUM(is_embedded) AS embedded_count,
-            MIN(bpm) AS bpm_min,
-            MAX(bpm) AS bpm_max,
-            MIN(release_year) AS year_min,
-            MAX(release_year) AS year_max,
-            GROUP_CONCAT(DISTINCT genre) AS genres_concat
-        FROM tracks
-        WHERE is_embedded = 1
-        GROUP BY artist
-        """
-    )
-
-
-def _score_similar_artists(
-    artist_rows: list[Any],
-    all_embedded: list[Any],
-    track_sims: dict[str, float],
-    normalized_seed_keys: set[str],
-    liked_keys: frozenset[str] | set[str],
-    min_year: int | None,
-) -> list[SimilarArtistMatch]:
-    """Average the per-track similarities of every non-seed artist."""
-    artist_scores: dict[str, list[float]] = {}
-    for r in all_embedded:
-        art = str(r["artist"])
-        if normalize_artist_key(art) in normalized_seed_keys:
-            continue
-        tid = str(r["id"])
-        if tid in track_sims:
-            artist_scores.setdefault(art, []).append(track_sims[tid])
-
-    matches = []
-    for row in artist_rows:
-        art = str(row["artist"])
-        norm_k = normalize_artist_key(art)
-        scores = artist_scores.get(art, [])
-        if norm_k in normalized_seed_keys or not scores:
-            continue
-        avg_sim = round(sum(scores) / len(scores), 1)
-        y_min = int(row["year_min"]) if row["year_min"] is not None else None
-        y_max = int(row["year_max"]) if row["year_max"] is not None else None
-        if min_year is not None and (y_max is None or y_max < min_year):
-            continue
-        genres_raw = row["genres_concat"] or ""
-        genres = tuple(g for g in genres_raw.split(",") if g)
-        b_min = float(row["bpm_min"]) if row["bpm_min"] is not None else None
-        b_max = float(row["bpm_max"]) if row["bpm_max"] is not None else None
-
-        matches.append(
-            SimilarArtistMatch(
-                artist=art,
-                similarity_percent=avg_sim,
-                track_count=int(row["track_count"] or 0),
-                embedded_count=int(row["embedded_count"] or 0),
-                genres=genres,
-                bpm_min=b_min,
-                bpm_max=b_max,
-                year_min=y_min,
-                year_max=y_max,
-                is_liked=norm_k in liked_keys,
-            )
-        )
-    return matches
 
 
 __all__ = ["router"]

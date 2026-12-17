@@ -460,3 +460,45 @@ with patch("container.Container", return_value=FakeC()):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=2.0)
+
+
+async def test_graceful_server_detaches_stuck_default_executor_and_closes_container_on_force_exit() -> None:
+    import threading
+
+    from presentation.api.server import create_uvicorn_server
+
+    # 1. force_exit=True still closes owned container within deadline
+    fake_container = _make_fake_container()
+    port = _free_port()
+    with patch("container.Container", return_value=fake_container):
+        app = create_app()
+        server = create_uvicorn_server(
+            app, host="127.0.0.1", port=port, log_level="error", shutdown_deadline=1.5
+        )
+        serve_task = asyncio.create_task(server.serve())
+        await _wait_started(server)
+        server.should_exit = True
+        server.force_exit = True
+        await asyncio.wait_for(serve_task, timeout=2.0)
+    assert fake_container.closed is True
+
+    # 2. _shutdown_loop_resources detaches a stuck _default_executor so Runner.close() does not block
+    release_thread = threading.Event()
+    entered_thread = threading.Event()
+
+    def _stuck_worker() -> None:
+        entered_thread.set()
+        release_thread.wait(timeout=2.0)
+
+    loop = asyncio.get_running_loop()
+    _ = loop.run_in_executor(None, _stuck_worker)
+    assert entered_thread.wait(timeout=1.0)
+    try:
+        t0 = time.monotonic()
+        await server._shutdown_loop_resources(timeout=0.05)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.4
+        assert getattr(loop, "_default_executor", None) is None
+    finally:
+        release_thread.set()
+

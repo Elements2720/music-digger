@@ -137,8 +137,7 @@ async def test_vibe_search_runs_embed_text_off_event_loop_while_lock_held() -> N
         track_repository=FakeTrackRepository(()),
     )
     search_task = asyncio.create_task(use_case.execute("melodic techno"))
-    while not entered.is_set():
-        await asyncio.sleep(0.005)
+    assert await asyncio.to_thread(entered.wait, 2.0)
 
     # If embed_text ran inline on the event loop, this task could never reach here
     # while BlockingTextEmbedder holds the lock, nor could ticker advance.

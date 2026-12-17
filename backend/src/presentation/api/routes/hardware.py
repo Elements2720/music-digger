@@ -7,13 +7,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from ..schemas import hardware_payload
+from ..schemas import HardwareResponse, hardware_payload
 from . import get_container
 
 router = APIRouter(prefix="/api", tags=["hardware"])
 
 
-@router.get("/hardware")
+@router.get("/hardware", response_model=HardwareResponse)
 async def hardware(container: Any = Depends(get_container)) -> dict[str, Any]:
     """Probe torch/CUDA/VRAM/RAM/ffmpeg off the event loop."""
     probe = container.hardware_probe

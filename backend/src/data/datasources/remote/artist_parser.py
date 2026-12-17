@@ -143,9 +143,8 @@ def _clean_name(value: str) -> str:
     cleaned = _TRAILING_ROLE.sub("", cleaned).strip()
     if not cleaned:
         return ""
-    if any(ch in cleaned for ch in "()[]"):
-        if _has_unmatched_brackets(cleaned):
-            return ""
+    if any(ch in cleaned for ch in "()[]") and _has_unmatched_brackets(cleaned):
+        return ""
     if len(cleaned) < 2 or len(cleaned) > 80:
         return ""
     if not any(character.isalnum() for character in cleaned):

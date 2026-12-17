@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import io
-import json
 import logging
+import os
 import time
 import zipfile
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
+from typing import IO, Any
+
+import orjson
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+)
 
 from domain._validation import normalize_artist_key, normalize_track_key
 from domain.entities.track import Track
@@ -182,16 +194,89 @@ class BundleImportReport:
     skipped_locally: int = 0
 
 
+def _source_byte_length(src: bytes | bytearray | memoryview | IO[bytes]) -> int:
+    """Return exact byte length of ``bytes`` or seekable ``IO[bytes]`` without reading into RAM."""
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        return len(src)
+    pos = src.tell()
+    src.seek(0, io.SEEK_END)
+    size = src.tell()
+    src.seek(pos, io.SEEK_SET)
+    return size
+
+
+def _peek_magic(src: bytes | bytearray | memoryview | IO[bytes], n: int = 4) -> bytes:
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        return bytes(src[:n])
+    pos = src.tell()
+    src.seek(0, io.SEEK_SET)
+    head = src.read(n)
+    src.seek(pos, io.SEEK_SET)
+    return head
+
+
+def _read_source_bounded(
+    src: bytes | bytearray | memoryview | IO[bytes],
+    *,
+    max_bytes: int = _MAX_ZIP_MEMBER_BYTES,
+) -> bytes:
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        if len(src) > max_bytes:
+            raise ValueError(f"Payload size ({len(src)} bytes) exceeds limit ({max_bytes} bytes)")
+        return bytes(src)
+    src.seek(0, io.SEEK_SET)
+    data = src.read(max_bytes + 1)
+    src.seek(0, io.SEEK_SET)
+    if len(data) > max_bytes:
+        raise ValueError(f"Payload size exceeds limit ({max_bytes} bytes)")
+    return data
+
+
+def _as_zip_fileobj(src: bytes | bytearray | memoryview | IO[bytes]) -> Any:
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        return io.BytesIO(src)
+    src.seek(0, io.SEEK_SET)
+    return src
+
+
+class _LedgerExportSchema(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    total_selected: int = 0
+    batch_shas: list[str]
+    upload_bytes: int = 0
+
+
+class _UploadBatchEntrySchema(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    batch_index: StrictInt | None = None
+    filename: StrictStr
+    track_count: StrictInt | None = None
+    manifest_sha256: StrictStr | None = None
+
+
+class _UploadBatchesIndexSchema(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    export_id: StrictStr | None = None
+    batches: list[_UploadBatchEntrySchema] = Field(min_length=1)
+
+
+class _ResultsIndexSchema(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    export_id: StrictStr | None = None
+    upload_bundle_bytes: StrictInt | None = None
+    runtime_summary: dict[str, Any] | None = None
+
+
 def _encode_manifest_jsonl(rows: Sequence[tuple[str, str]]) -> tuple[bytes, str]:
     lines = [
-        json.dumps(
-            {"track_id": tid, "preview_url": url},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        orjson.dumps({"track_id": tid, "preview_url": url})
         for tid, url in rows
     ]
-    payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+    payload = b"\n".join(lines) + (b"\n" if lines else b"")
     return payload, hashlib.sha256(payload).hexdigest()
 
 
@@ -203,7 +288,7 @@ def _load_manifest_ledger(
     if ledger_path is None or not ledger_path.is_file():
         return {}, {}
     try:
-        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+        raw = orjson.loads(ledger_path.read_bytes())
     except Exception as exc:
         if strict:
             raise ColabProtectionUnavailableError(
@@ -242,13 +327,19 @@ def _load_manifest_ledger(
             for exp_id, exp_obj in raw["exports"].items():
                 if not isinstance(exp_id, str) or not isinstance(exp_obj, dict):
                     continue
-                shas = exp_obj.get("batch_shas")
-                if not isinstance(shas, list):
+                if not isinstance(exp_obj.get("batch_shas"), list):
                     continue
                 try:
-                    total_sel = int(exp_obj.get("total_selected", 0) or 0)
-                    up_bytes = max(0, int(exp_obj.get("upload_bytes", 0) or 0))
-                except (TypeError, ValueError) as exc:
+                    parsed_exp = _LedgerExportSchema.model_validate(
+                        {
+                            "total_selected": exp_obj.get("total_selected", 0) or 0,
+                            "batch_shas": [str(s) for s in exp_obj["batch_shas"]],
+                            "upload_bytes": max(
+                                0, int(exp_obj.get("upload_bytes", 0) or 0)
+                            ),
+                        }
+                    )
+                except (TypeError, ValueError, ValidationError) as exc:
                     if strict:
                         raise ColabProtectionUnavailableError(
                             f"Colab manifest ledger export {exp_id!r} has invalid numeric field."
@@ -256,9 +347,9 @@ def _load_manifest_ledger(
                     continue
                 exports[exp_id] = _ExportGroupInfo(
                     export_id=exp_id,
-                    total_selected=total_sel,
-                    batch_shas=tuple(str(s) for s in shas),
-                    upload_bytes=up_bytes,
+                    total_selected=parsed_exp.total_selected,
+                    batch_shas=tuple(parsed_exp.batch_shas),
+                    upload_bytes=max(0, parsed_exp.upload_bytes),
                 )
         return manifests, exports
 
@@ -305,14 +396,24 @@ def _save_manifest_ledger(
         },
     }
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = ledger_path.with_suffix(".json.tmp")
-    tmp_path.write_text(
-        json.dumps(serialized, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    import os
-
-    os.replace(tmp_path, ledger_path)
+    payload_bytes = orjson.dumps(serialized)
+    tmp_name: str | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="wb",
+            dir=ledger_path.parent,
+            prefix=f".{ledger_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            tmp_file.write(payload_bytes)
+        os.replace(tmp_name, ledger_path)
+    except BaseException:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
 
 
 class ColabExportLedgerStore(IColabWorkTracker):
@@ -347,7 +448,12 @@ class ColabExportLedgerStore(IColabWorkTracker):
                     )
                     VALUES (?, 'legacy_unattributed', ?, ?, ?, 'v2_legacy')
                     """,
-                    (exp_id, g.total_selected, g.upload_bytes, json.dumps(list(g.batch_shas))),
+                    (
+                        exp_id,
+                        g.total_selected,
+                        g.upload_bytes,
+                        orjson.dumps(list(g.batch_shas)).decode("utf-8"),
+                    ),
                 )
                 for idx, bsha in enumerate(g.batch_shas, start=1):
                     assigned_shas.add(bsha)
@@ -362,15 +468,15 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         """,
                         (exp_id, idx, bsha, len(tids)),
                     )
-                    for tid in tids:
-                        await conn.execute(
+                    if tids:
+                        await conn.executemany(
                             """
                             INSERT OR IGNORE INTO colab_export_tracks (
                                 export_id, manifest_sha256, track_id, outcome
                             )
                             VALUES (?, ?, ?, 'pending')
                             """,
-                            (exp_id, bsha, tid),
+                            [(exp_id, bsha, tid) for tid in tids],
                         )
 
             for sha, entry in manifests.items():
@@ -384,7 +490,11 @@ class ColabExportLedgerStore(IColabWorkTracker):
                     )
                     VALUES (?, 'legacy_unattributed', ?, 0, ?, 'v1_legacy')
                     """,
-                    (synth_id, len(entry.track_ids), json.dumps([sha])),
+                    (
+                        synth_id,
+                        len(entry.track_ids),
+                        orjson.dumps([sha]).decode("utf-8"),
+                    ),
                 )
                 await conn.execute(
                     """
@@ -395,15 +505,15 @@ class ColabExportLedgerStore(IColabWorkTracker):
                     """,
                     (synth_id, sha, len(entry.track_ids)),
                 )
-                for tid in entry.track_ids:
-                    await conn.execute(
+                if entry.track_ids:
+                    await conn.executemany(
                         """
                         INSERT OR IGNORE INTO colab_export_tracks (
                             export_id, manifest_sha256, track_id, outcome
                         )
                         VALUES (?, ?, ?, 'pending')
                         """,
-                        (synth_id, sha, tid),
+                        [(synth_id, sha, tid) for tid in entry.track_ids],
                     )
             await conn.execute(
                 """
@@ -436,7 +546,12 @@ class ColabExportLedgerStore(IColabWorkTracker):
                     batch_shas_json = excluded.batch_shas_json,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (export_id, total_selected, upload_bytes, json.dumps(shas)),
+                (
+                    export_id,
+                    total_selected,
+                    upload_bytes,
+                    orjson.dumps(shas).decode("utf-8"),
+                ),
             )
             for b, (sha, tids) in zip(batches, ledger_entries, strict=True):
                 await conn.execute(
@@ -448,15 +563,15 @@ class ColabExportLedgerStore(IColabWorkTracker):
                     """,
                     (export_id, b.batch_index, sha, len(tids)),
                 )
-                for tid in tids:
-                    await conn.execute(
+                if tids:
+                    await conn.executemany(
                         """
                         INSERT OR IGNORE INTO colab_export_tracks (
                             export_id, manifest_sha256, track_id, outcome
                         )
                         VALUES (?, ?, ?, 'pending')
                         """,
-                        (export_id, sha, tid),
+                        [(export_id, sha, tid) for tid in tids],
                     )
             await conn.execute(
                 """
@@ -534,7 +649,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         (leg_id,),
                     )
                     if leg_row is not None:
-                        shas = tuple(json.loads(str(leg_row["batch_shas_json"])))
+                        shas = tuple(orjson.loads(str(leg_row["batch_shas_json"])))
                         return (
                             leg_id,
                             {},
@@ -554,7 +669,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
             )
             if row is not None:
                 tracks_by_sha = await self._load_export_tracks_by_sha(explicit_export_id)
-                shas = tuple(json.loads(str(row["batch_shas_json"])))
+                shas = tuple(orjson.loads(str(row["batch_shas_json"])))
                 return (
                     explicit_export_id,
                     tracks_by_sha,
@@ -600,7 +715,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
             )
             tracks_by_sha = await self._load_export_tracks_by_sha(exp_id)
             if exp_row is not None:
-                shas = tuple(json.loads(str(exp_row["batch_shas_json"])))
+                shas = tuple(orjson.loads(str(exp_row["batch_shas_json"])))
                 return (
                     exp_id,
                     tracks_by_sha,
@@ -653,7 +768,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         export_id,
                         verified_export.total_selected,
                         verified_export.upload_bytes,
-                        json.dumps(shas),
+                        orjson.dumps(shas).decode("utf-8"),
                     ),
                 )
                 for idx, (sha, entry) in enumerate(verified_upload_manifests.items(), start=1):
@@ -666,15 +781,15 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         """,
                         (export_id, idx, sha, len(entry.track_ids)),
                     )
-                    for tid in entry.track_ids:
-                        await conn.execute(
+                    if entry.track_ids:
+                        await conn.executemany(
                             """
                             INSERT OR IGNORE INTO colab_export_tracks (
                                 export_id, manifest_sha256, track_id, outcome
                             )
                             VALUES (?, ?, ?, 'pending')
                             """,
-                            (export_id, sha, tid),
+                            [(export_id, sha, tid) for tid in entry.track_ids],
                         )
 
             async with conn.execute(
@@ -692,26 +807,30 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 return
 
             if verified_upload_manifests and source_format != "v2_zip":
-                for sha, entry in verified_upload_manifests.items():
-                    for tid in entry.track_ids:
-                        await conn.execute(
-                            """
-                            INSERT OR IGNORE INTO colab_export_tracks (
-                                export_id, manifest_sha256, track_id, outcome
-                            )
-                            VALUES (?, ?, ?, 'pending')
-                            """,
-                            (export_id, sha, tid),
+                legacy_rows = [
+                    (export_id, sha, tid)
+                    for sha, entry in verified_upload_manifests.items()
+                    for tid in entry.track_ids
+                ]
+                if legacy_rows:
+                    await conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO colab_export_tracks (
+                            export_id, manifest_sha256, track_id, outcome
                         )
+                        VALUES (?, ?, ?, 'pending')
+                        """,
+                        legacy_rows,
+                    )
 
-            for tid, outcome in outcomes_by_track:
-                await conn.execute(
+            if outcomes_by_track:
+                await conn.executemany(
                     """
                     UPDATE colab_export_tracks
                     SET outcome = ?
                     WHERE export_id = ? AND track_id = ?
                     """,
-                    (outcome, export_id, tid),
+                    [(outcome, export_id, tid) for tid, outcome in outcomes_by_track],
                 )
 
             async with conn.execute(
@@ -1010,10 +1129,7 @@ async def export_upload_bundle_from_repo(
             for b in batches
         ]
         export_id = hashlib.sha256(
-            json.dumps(
-                {"nonce": time.time_ns(), "batches": batches_meta},
-                separators=(",", ":"),
-            ).encode("utf-8")
+            orjson.dumps({"nonce": time.time_ns(), "batches": batches_meta})
         ).hexdigest()
         index_payload = {
             "bundle_version": UPLOAD_BUNDLE_VERSION,
@@ -1025,7 +1141,7 @@ async def export_upload_bundle_from_repo(
         }
         zf.writestr(
             "batches_index.json",
-            json.dumps(index_payload, indent=2).encode("utf-8"),
+            orjson.dumps(index_payload, option=orjson.OPT_INDENT_2),
         )
 
     zip_bytes = buf.getvalue()
@@ -1061,15 +1177,16 @@ async def export_upload_bundle_from_repo(
 
 
 def _parse_upload_manifests(
-    upload_bytes: bytes,
+    upload_bytes: bytes | IO[bytes],
 ) -> tuple[dict[str, _LedgerManifestEntry], _ExportGroupInfo]:
     """Validate an uploaded ``digdeeper_colab_upload.zip`` or single ``.jsonl`` manifest."""
-    if not upload_bytes:
+    upload_len = _source_byte_length(upload_bytes)
+    if upload_len <= 0:
         raise ValueError("Original upload file is empty")
 
-    if upload_bytes[:4] == b"PK\x03\x04":
+    if _peek_magic(upload_bytes, 4) == b"PK\x03\x04":
         try:
-            zf = zipfile.ZipFile(io.BytesIO(upload_bytes), mode="r")
+            zf = zipfile.ZipFile(_as_zip_fileobj(upload_bytes), mode="r")
         except zipfile.BadZipFile as exc:
             raise ValueError(f"Invalid original upload zip: {exc}") from exc
 
@@ -1078,40 +1195,36 @@ def _parse_upload_manifests(
             names = set(zf.namelist())
             if "batches_index.json" not in names:
                 raise ValueError("Original upload zip is missing batches_index.json")
+            index_bytes = _read_zip_member_bounded(
+                zf, "batches_index.json", total_remaining=remaining_budget
+            )
+            remaining_budget -= len(index_bytes)
             try:
-                index_bytes = _read_zip_member_bounded(
-                    zf, "batches_index.json", total_remaining=remaining_budget
-                )
-                remaining_budget -= len(index_bytes)
-                index_obj = json.loads(index_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                index_obj = orjson.loads(index_bytes)
+            except orjson.JSONDecodeError as exc:
                 raise ValueError(f"Invalid batches_index.json in upload zip: {exc}") from exc
-
-            if not isinstance(index_obj, dict) or not isinstance(
-                index_obj.get("batches"), list
-            ):
+            if not isinstance(index_obj, dict):
                 raise ValueError("Invalid batches_index.json schema in upload zip")
-            raw_batches = index_obj["batches"]
-            if not raw_batches:
-                raise ValueError("Original upload zip lists zero batches")
+            try:
+                parsed_idx = _UploadBatchesIndexSchema.model_validate(index_obj)
+            except ValidationError as exc:
+                if isinstance(index_obj.get("batches"), list) and not index_obj["batches"]:
+                    raise ValueError("Original upload zip lists zero batches") from exc
+                raise ValueError(f"Invalid batches_index.json schema in upload zip: {exc}") from exc
 
             manifests: dict[str, _LedgerManifestEntry] = {}
             batch_shas: list[str] = []
             seen_ids: set[str] = set()
-            raw_export_id = index_obj.get("export_id")
+            raw_export_id = parsed_idx.export_id
             export_id = (
-                raw_export_id
+                raw_export_id.strip()
                 if isinstance(raw_export_id, str) and raw_export_id.strip()
-                else hashlib.sha256(
-                    json.dumps(raw_batches, separators=(",", ":")).encode("utf-8")
-                ).hexdigest()
+                else hashlib.sha256(orjson.dumps(index_obj.get("batches", []))).hexdigest()
             )
-            for entry in raw_batches:
-                if not isinstance(entry, dict):
-                    raise ValueError("Invalid batch entry in batches_index.json")
-                fname = entry.get("filename")
-                expected_sha = entry.get("manifest_sha256")
-                if not isinstance(fname, str) or fname not in names:
+            for entry in parsed_idx.batches:
+                fname = entry.filename
+                expected_sha = entry.manifest_sha256
+                if fname not in names:
                     raise ValueError(f"Missing batch manifest {fname!r} in upload zip")
                 manifest_raw = _read_zip_member_bounded(
                     zf, fname, total_remaining=remaining_budget
@@ -1124,7 +1237,7 @@ def _parse_upload_manifests(
                     raise ValueError(
                         f"Upload zip checksum mismatch for {fname}: expected {expected_sha[:12]}, got {actual_sha[:12]}"
                     )
-                expected_count = entry.get("track_count")
+                expected_count = entry.track_count
                 if isinstance(expected_count, int) and expected_count != len(rows):
                     raise ValueError(
                         f"Upload zip track_count mismatch for {fname}: expected {expected_count}, got {len(rows)}"
@@ -1144,10 +1257,11 @@ def _parse_upload_manifests(
                 export_id=export_id,
                 total_selected=len(seen_ids),
                 batch_shas=tuple(batch_shas),
-                upload_bytes=len(upload_bytes),
+                upload_bytes=upload_len,
             )
 
-    rows, sha = read_manifest_bytes(upload_bytes, source_name="upload_manifest.jsonl")
+    raw_jsonl = _read_source_bounded(upload_bytes)
+    rows, sha = read_manifest_bytes(raw_jsonl, source_name="upload_manifest.jsonl")
     tids = [row.track_id for row in rows]
     return {
         sha: _LedgerManifestEntry(track_ids=tids, export_id=sha)
@@ -1155,25 +1269,26 @@ def _parse_upload_manifests(
         export_id=sha,
         total_selected=len(tids),
         batch_shas=(sha,),
-        upload_bytes=len(upload_bytes),
+        upload_bytes=upload_len,
     )
 
 
-def _extract_result_payloads(
-    raw_bytes: bytes,
-) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
-    """Decode either a single result JSON or a results zip bundle."""
-    if not raw_bytes:
+def _extract_result_payloads_with_export_id(
+    raw_bytes: bytes | IO[bytes],
+) -> tuple[list[dict[str, Any]], int, dict[str, Any], str | None]:
+    """Decode either a single result JSON or a results zip bundle in one pass."""
+    if _source_byte_length(raw_bytes) <= 0:
         raise ValueError("Uploaded results file is empty")
 
-    if raw_bytes[:4] == b"PK\x03\x04":
+    if _peek_magic(raw_bytes, 4) == b"PK\x03\x04":
         try:
-            zf = zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r")
+            zf = zipfile.ZipFile(_as_zip_fileobj(raw_bytes), mode="r")
         except zipfile.BadZipFile as exc:
             raise ValueError(f"Invalid zip results bundle: {exc}") from exc
         payloads: list[dict[str, Any]] = []
         upload_bytes = 0
         runtime_summary: dict[str, Any] = {}
+        index_exp_id: str | None = None
         with zf:
             remaining_budget = _MAX_ZIP_TOTAL_BYTES
             names = sorted(
@@ -1187,15 +1302,22 @@ def _extract_result_payloads(
                 )
                 remaining_budget -= len(idx_bytes)
                 try:
-                    idx_raw = json.loads(idx_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    idx_raw = orjson.loads(idx_bytes)
+                    parsed_ridx = (
+                        _ResultsIndexSchema.model_validate(idx_raw)
+                        if isinstance(idx_raw, dict)
+                        else None
+                    )
+                except (orjson.JSONDecodeError, ValidationError) as exc:
                     LOGGER.debug("Ignoring malformed results_index.json metadata: %s", exc)
-                    idx_raw = None
-                if isinstance(idx_raw, dict):
-                    if isinstance(idx_raw.get("upload_bundle_bytes"), int):
-                        upload_bytes = max(0, int(idx_raw["upload_bundle_bytes"]))
-                    if isinstance(idx_raw.get("runtime_summary"), dict):
-                        runtime_summary = dict(idx_raw["runtime_summary"])
+                    parsed_ridx = None
+                if parsed_ridx is not None:
+                    if parsed_ridx.upload_bundle_bytes is not None:
+                        upload_bytes = max(0, int(parsed_ridx.upload_bundle_bytes))
+                    if parsed_ridx.runtime_summary is not None:
+                        runtime_summary = dict(parsed_ridx.runtime_summary)
+                    if parsed_ridx.export_id and parsed_ridx.export_id.strip():
+                        index_exp_id = parsed_ridx.export_id.strip()
             result_names = [n for n in names if Path(n).name != "results_index.json"]
             if not result_names:
                 raise ValueError("Zip bundle contains no result JSON files")
@@ -1205,20 +1327,31 @@ def _extract_result_payloads(
                 )
                 remaining_budget -= len(member_bytes)
                 try:
-                    obj = json.loads(member_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    obj = orjson.loads(member_bytes)
+                except orjson.JSONDecodeError as exc:
                     raise ValueError(f"Invalid JSON in {name}: {exc}") from exc
                 payloads.append(obj)
-        return payloads, upload_bytes, runtime_summary
+        return payloads, upload_bytes, runtime_summary, index_exp_id
 
+    raw_single = _read_source_bounded(raw_bytes)
     try:
-        obj = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        obj = orjson.loads(raw_single)
+    except orjson.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in results file: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError("Results file root must be a JSON object")
     rt = obj.get("runtime")
-    return [obj], 0, (dict(rt) if isinstance(rt, dict) else {})
+    return [obj], 0, (dict(rt) if isinstance(rt, dict) else {}), None
+
+
+def _extract_result_payloads(
+    raw_bytes: bytes | IO[bytes],
+) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
+    """Decode either a single result JSON or a results zip bundle."""
+    payloads, upload_bytes, runtime_summary, _ = _extract_result_payloads_with_export_id(
+        raw_bytes
+    )
+    return payloads, upload_bytes, runtime_summary
 
 
 async def _get_embedded_ids_chunked(
@@ -1243,31 +1376,26 @@ class _PreparedBundleData:
     export_group: _ExportGroupInfo | None
 
 
-def _extract_explicit_export_id(
+@dataclass(frozen=True, slots=True)
+class _RawBundleInputs:
+    payloads: list[dict[str, Any]]
+    upload_bytes_from_index: int
+    runtime_summary: dict[str, Any]
+    explicit_export_id: str | None
+    verified_upload_manifests: dict[str, _LedgerManifestEntry] | None
+    verified_export: _ExportGroupInfo | None
+
+
+def _resolve_explicit_export_id(
     payloads: Sequence[dict[str, Any]],
-    raw_bytes: bytes,
+    index_exp_id: str | None,
 ) -> str | None:
-    index_exp_id: str | None = None
-    if raw_bytes[:4] == b"PK\x03\x04":
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
-                if "results_index.json" in zf.namelist():
-                    idx_bytes = _read_zip_member_bounded(zf, "results_index.json")
-                    try:
-                        idx_raw = json.loads(idx_bytes.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        LOGGER.debug("Ignoring malformed results_index.json export_id: %s", exc)
-                        idx_raw = None
-                    if isinstance(idx_raw, dict):
-                        exp = idx_raw.get("export_id")
-                        if isinstance(exp, str) and exp.strip():
-                            index_exp_id = exp.strip()
-        except (zipfile.BadZipFile, OSError, KeyError) as exc:
-            LOGGER.debug("Skipping zip results_index.json export_id lookup: %s", exc)
     batch_exp_ids = {
         str(p["export_id"]).strip()
         for p in payloads
-        if isinstance(p, dict) and isinstance(p.get("export_id"), str) and p["export_id"].strip()
+        if isinstance(p, dict)
+        and isinstance(p.get("export_id"), str)
+        and p["export_id"].strip()
     }
     all_exp_ids = set(batch_exp_ids)
     if index_exp_id is not None:
@@ -1281,22 +1409,47 @@ def _extract_explicit_export_id(
     return None
 
 
-def _prepare_and_validate_bundle_sync(
-    raw_bytes: bytes,
-    upload_bytes: bytes | None,
-    manifest_ledger_path: Path | None,
-    *,
-    db_manifests: dict[str, _LedgerManifestEntry] | None = None,
-    db_export_group: _ExportGroupInfo | None = None,
-) -> _PreparedBundleData:
-    payloads, upload_bytes_from_index, runtime_summary = _extract_result_payloads(
-        raw_bytes
+def _extract_raw_bundle_inputs_sync(
+    raw_bytes: bytes | IO[bytes],
+    upload_bytes: bytes | IO[bytes] | None,
+) -> _RawBundleInputs:
+    payloads, upload_bytes_from_index, runtime_summary, index_exp_id = (
+        _extract_result_payloads_with_export_id(raw_bytes)
     )
-
+    explicit_export_id = _resolve_explicit_export_id(payloads, index_exp_id)
     verified_export: _ExportGroupInfo | None = None
     verified_upload_manifests: dict[str, _LedgerManifestEntry] | None = None
     if upload_bytes is not None:
         verified_upload_manifests, verified_export = _parse_upload_manifests(upload_bytes)
+    return _RawBundleInputs(
+        payloads=payloads,
+        upload_bytes_from_index=upload_bytes_from_index,
+        runtime_summary=runtime_summary,
+        explicit_export_id=explicit_export_id,
+        verified_upload_manifests=verified_upload_manifests,
+        verified_export=verified_export,
+    )
+
+
+def _prepare_and_validate_bundle_sync(
+    raw_bytes: bytes | IO[bytes],
+    upload_bytes: bytes | IO[bytes] | None,
+    manifest_ledger_path: Path | None,
+    *,
+    db_manifests: dict[str, _LedgerManifestEntry] | None = None,
+    db_export_group: _ExportGroupInfo | None = None,
+    pre_extracted: _RawBundleInputs | None = None,
+) -> _PreparedBundleData:
+    extracted = (
+        pre_extracted
+        if pre_extracted is not None
+        else _extract_raw_bundle_inputs_sync(raw_bytes, upload_bytes)
+    )
+    payloads = extracted.payloads
+    upload_bytes_from_index = extracted.upload_bytes_from_index
+    runtime_summary = extracted.runtime_summary
+    verified_upload_manifests = extracted.verified_upload_manifests
+    verified_export = extracted.verified_export
 
     if verified_upload_manifests is not None:
         ledger_manifests: dict[str, _LedgerManifestEntry] = {}
@@ -1387,12 +1540,12 @@ def _prepare_and_validate_bundle_sync(
 
 async def import_results_bundle_to_repo(
     track_repository: ITrackRepository,
-    raw_bytes: bytes,
+    raw_bytes: bytes | IO[bytes],
     *,
     apply: bool = True,
     batch_size: int = 16,
     manifest_ledger_path: Path | None = None,
-    upload_bytes: bytes | None = None,
+    upload_bytes: bytes | IO[bytes] | None = None,
     storage_dir: Path | None = None,
     blacklist_repository: IBlacklistRepository | None = None,
     progress: Callable[[BundleImportProgress], None] | None = None,
@@ -1427,22 +1580,21 @@ async def import_results_bundle_to_repo(
     db_manifests: dict[str, _LedgerManifestEntry] | None = None
     db_export_group: _ExportGroupInfo | None = None
     resolved_export_id: str | None = None
+    pre_extracted: _RawBundleInputs | None = None
     if colab_tracker is not None and hasattr(colab_tracker, "resolve_export_attribution"):
-        payloads_preview, _, _ = _extract_result_payloads(raw_bytes)
+        pre_extracted = await asyncio.to_thread(
+            _extract_raw_bundle_inputs_sync, raw_bytes, upload_bytes
+        )
         batch_shas = [
             str(p["manifest_sha256"])
-            for p in payloads_preview
+            for p in pre_extracted.payloads
             if isinstance(p, dict) and isinstance(p.get("manifest_sha256"), str)
         ]
-        explicit_exp = _extract_explicit_export_id(payloads_preview, raw_bytes)
-        pre_verified_export: _ExportGroupInfo | None = None
-        if upload_bytes is not None:
-            _, pre_verified_export = _parse_upload_manifests(upload_bytes)
         resolved_export_id, db_tracks_by_sha, db_export_group = (
             await colab_tracker.resolve_export_attribution(
                 batch_shas,
-                explicit_export_id=explicit_exp,
-                verified_export=pre_verified_export,
+                explicit_export_id=pre_extracted.explicit_export_id,
+                verified_export=pre_extracted.verified_export,
             )
         )
         if db_tracks_by_sha:
@@ -1460,6 +1612,7 @@ async def import_results_bundle_to_repo(
             manifest_ledger_path,
             db_manifests=db_manifests,
             db_export_group=db_export_group,
+            pre_extracted=pre_extracted,
         ),
     )
     cancelled_during_validation = False
@@ -1808,11 +1961,11 @@ async def import_results_bundle_to_repo(
         )
         export_remaining = max(0, len(all_exported_ids) - len(embedded_in_export))
 
-    results_bytes = len(raw_bytes)
+    results_bytes = _source_byte_length(raw_bytes)
     effective_upload_bytes = (
         upload_bytes_from_index
         or (export_group.upload_bytes if export_group is not None else 0)
-        or (len(upload_bytes) if upload_bytes is not None else 0)
+        or (_source_byte_length(upload_bytes) if upload_bytes is not None else 0)
     )
     total_transfer_bytes = results_bytes + effective_upload_bytes
     transfer_mb_per_1k = (

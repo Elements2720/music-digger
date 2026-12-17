@@ -16,11 +16,17 @@ from domain.use_cases.dig_similar_tracks import (
 
 from ..schemas import (
     AutoSequenceRequest,
+    AutoSequenceResponse,
+    BridgeResponse,
     EvaluateSequenceRequest,
+    EvaluateSequenceResponse,
     FindBridgeRequest,
     PlannedSetCreateRequest,
+    PlannedSetDeleteResponse,
+    PlannedSetDTO,
     PlannedSetUpdateRequest,
     SuggestNextRequest,
+    SuggestNextResponse,
     bridge_suggestion_payload,
     next_track_suggestion_payload,
     planned_set_payload,
@@ -30,8 +36,19 @@ from . import acquire_catalog_write_lock, get_container
 
 router = APIRouter(prefix="/api/set-helper", tags=["set-helper"])
 
+_M3U8_EXPORT_RESPONSES: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "UTF-8 M3U8 playlist file.",
+        "content": {
+            "audio/x-mpegurl": {
+                "schema": {"type": "string"},
+            }
+        },
+    }
+}
 
-@router.post("/suggest-next")
+
+@router.post("/suggest-next", response_model=SuggestNextResponse)
 async def suggest_next_track(
     payload: SuggestNextRequest,
     container: Any = Depends(get_container),
@@ -65,7 +82,7 @@ async def suggest_next_track(
     }
 
 
-@router.post("/bridge")
+@router.post("/bridge", response_model=BridgeResponse)
 async def find_bridge_tracks(
     payload: FindBridgeRequest,
     container: Any = Depends(get_container),
@@ -97,7 +114,7 @@ async def find_bridge_tracks(
     }
 
 
-@router.post("/auto-sequence")
+@router.post("/auto-sequence", response_model=AutoSequenceResponse)
 async def auto_sequence_set(
     payload: AutoSequenceRequest,
     container: Any = Depends(get_container),
@@ -118,7 +135,7 @@ async def auto_sequence_set(
     }
 
 
-@router.post("/evaluate")
+@router.post("/evaluate", response_model=EvaluateSequenceResponse)
 async def evaluate_sequence(
     payload: EvaluateSequenceRequest,
     container: Any = Depends(get_container),
@@ -134,7 +151,11 @@ async def evaluate_sequence(
     }
 
 
-@router.get("/sets")
+@router.get(
+    "/sets",
+    response_model=list[PlannedSetDTO],
+    response_model_exclude_unset=True,
+)
 async def list_planned_sets(
     container: Any = Depends(get_container),
 ) -> list[dict[str, Any]]:
@@ -146,7 +167,11 @@ async def list_planned_sets(
     return [planned_set_payload(s) for s in sets]
 
 
-@router.post("/sets")
+@router.post(
+    "/sets",
+    response_model=PlannedSetDTO,
+    response_model_exclude_unset=True,
+)
 async def create_planned_set(
     payload: PlannedSetCreateRequest,
     container: Any = Depends(get_container),
@@ -166,7 +191,11 @@ async def create_planned_set(
     return planned_set_payload(saved)
 
 
-@router.get("/sets/{set_id}")
+@router.get(
+    "/sets/{set_id}",
+    response_model=PlannedSetDTO,
+    response_model_exclude_unset=True,
+)
 async def get_planned_set(
     set_id: int,
     container: Any = Depends(get_container),
@@ -186,7 +215,11 @@ async def get_planned_set(
     return planned_set_payload(pset, tracks=tracks, heard=heard)
 
 
-@router.put("/sets/{set_id}")
+@router.put(
+    "/sets/{set_id}",
+    response_model=PlannedSetDTO,
+    response_model_exclude_unset=True,
+)
 async def update_planned_set(
     set_id: int,
     payload: PlannedSetUpdateRequest,
@@ -220,7 +253,7 @@ async def update_planned_set(
     return planned_set_payload(updated)
 
 
-@router.delete("/sets/{set_id}")
+@router.delete("/sets/{set_id}", response_model=PlannedSetDeleteResponse)
 async def delete_planned_set(
     set_id: int,
     container: Any = Depends(get_container),
@@ -237,7 +270,11 @@ async def delete_planned_set(
     return {"deleted": True, "id": set_id}
 
 
-@router.get("/sets/{set_id}/export.m3u8")
+@router.get(
+    "/sets/{set_id}/export.m3u8",
+    response_class=Response,
+    responses=_M3U8_EXPORT_RESPONSES,
+)
 async def export_planned_set_m3u8(
     set_id: int,
     container: Any = Depends(get_container),

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import orjson
+from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError
 
 MANIFEST_KEYS: frozenset[str] = frozenset({"track_id", "preview_url"})
 
@@ -80,10 +82,17 @@ def compute_manifest_sha256(manifest_path: Path) -> str:
     return compute_bytes_sha256(manifest_path.read_bytes())
 
 
+class _ManifestLineModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    track_id: StrictStr
+    preview_url: StrictStr
+
+
 def write_manifest(rows: Sequence[ManifestRow], output_path: Path) -> str:
     """Write ``rows`` as LF-delimited JSONL containing only ``track_id`` and ``preview_url``."""
     seen: set[str] = set()
-    lines: list[str] = []
+    lines: list[bytes] = []
     for row in rows:
         if not row.track_id or not row.track_id.strip():
             raise ValueError("Manifest row has empty track_id")
@@ -95,13 +104,9 @@ def write_manifest(rows: Sequence[ManifestRow], output_path: Path) -> str:
             )
         seen.add(row.track_id)
         lines.append(
-            json.dumps(
-                {"track_id": row.track_id, "preview_url": row.preview_url},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+            orjson.dumps({"track_id": row.track_id, "preview_url": row.preview_url})
         )
-    payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+    payload = (b"\n".join(lines) + (b"\n" if lines else b""))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(payload)
     return compute_bytes_sha256(payload)
@@ -113,33 +118,35 @@ def read_manifest_bytes(
     """Strictly validate and digest raw frozen JSONL manifest bytes."""
     digest = compute_bytes_sha256(raw_bytes)
     try:
-        text = raw_bytes.decode("utf-8")
+        raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Manifest is not valid UTF-8: {source_name}") from exc
 
     rows: list[ManifestRow] = []
     seen_ids: set[str] = set()
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+    for line_no, raw_line in enumerate(raw_bytes.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             raise ValueError(f"Manifest line {line_no} is empty")
         try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as exc:
+            obj = orjson.loads(line)
+        except orjson.JSONDecodeError as exc:
             raise ValueError(f"Manifest line {line_no} is invalid JSON: {exc}") from exc
         if not isinstance(obj, dict) or set(obj.keys()) != MANIFEST_KEYS:
             raise ValueError(
                 f"Manifest line {line_no} must contain exact keys {sorted(MANIFEST_KEYS)}"
             )
-        track_id = obj["track_id"]
-        preview_url = obj["preview_url"]
-        if not isinstance(track_id, str) or not track_id.strip():
+        try:
+            parsed = _ManifestLineModel.model_validate(obj)
+        except ValidationError as exc:
+            raise ValueError(f"Manifest line {line_no} is invalid: {exc}") from exc
+        track_id = parsed.track_id
+        preview_url = parsed.preview_url
+        if not track_id.strip():
             raise ValueError(f"Manifest line {line_no} has invalid track_id")
         if track_id in seen_ids:
             raise ValueError(f"Duplicate track_id {track_id!r} on line {line_no}")
-        if not isinstance(preview_url, str) or not is_public_https_preview_url(
-            preview_url
-        ):
+        if not is_public_https_preview_url(preview_url):
             raise ValueError(
                 f"Manifest line {line_no} ({track_id!r}) has invalid or non-public HTTPS preview_url"
             )

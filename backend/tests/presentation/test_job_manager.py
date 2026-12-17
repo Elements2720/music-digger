@@ -261,24 +261,37 @@ async def test_index_honors_custom_cpu_workers_large_batch_and_blocks_overlap_du
     await cancel_manager.wait()
 
 
-async def test_analyze_set_cookie_overrides_are_scoped_and_restored() -> None:
+async def test_analyze_set_rejects_non_null_cookies_and_accepts_null_or_blank() -> None:
     container = make_container()
     manager = make_manager(container)
+
+    with pytest.raises(JobParamError, match="cookies_file"):
+        await manager.start(
+            "analyze-set",
+            {
+                "source": "https://youtube.test/watch?v=1",
+                "cookies_file": "C:/secrets/cookies.txt",
+            },
+        )
+    with pytest.raises(JobParamError, match="cookies_from_browser"):
+        await manager.start(
+            "analyze-set",
+            {
+                "source": "https://youtube.test/watch?v=1",
+                "cookies_from_browser": "firefox",
+            },
+        )
 
     await manager.start(
         "analyze-set",
         {
             "source": "https://youtube.test/watch?v=1",
-            "cookies_file": "C:/secrets/cookies.txt",
-            "cookies_from_browser": "firefox",
+            "cookies_file": None,
+            "cookies_from_browser": "",
         },
     )
     await manager.wait()
 
-    assert container.set_downloader.calls == [
-        (Path("C:/secrets/cookies.txt"), "firefox"),
-        (None, None),
-    ]
     snapshot = manager.snapshot()
     assert snapshot is not None
     assert snapshot["status"] == "done"
@@ -814,7 +827,8 @@ async def test_pipeline_turbo_payload_from_frontend_applies_turbo_and_explicit_e
         "const turboEdited = buildJobParams(spec, { ...defaultValuesForSpec(spec), turbo: true, cpu_workers: '10', track_batch_size: '40', batch_size: '64' }, new Set(['turbo', 'cpu_workers', 'track_batch_size', 'batch_size']));"
         "console.log(JSON.stringify({ turboDefault, turboEdited }));"
     )
-    proc = subprocess.run(
+    proc = await asyncio.to_thread(
+        subprocess.run,
         [node_bin, "--input-type=module", "-e", js_script],
         capture_output=True,
         text=True,
@@ -1021,3 +1035,205 @@ async def test_index_job_total_respects_genre_and_year_gates() -> None:
 def test_index_job_defaults_electronic_only_to_false() -> None:
     validated = JobManager._validate_index({})
     assert validated["electronic_only"] is False
+
+
+async def test_job_schemas_bounds_comma_safe_lists_ssrf_unc_selective_scope_and_sse() -> None:
+    from dataclasses import replace
+    from tempfile import SpooledTemporaryFile
+    from types import SimpleNamespace
+
+    from api_fakes import make_track
+    from fastapi.sse import ServerSentEvent
+
+    import presentation.api.job_manager as jm_mod
+    from presentation.api.job_schemas import validate_job_params
+
+    # 1. Discriminated union bounds & comma-preserving list[str] | str validators
+    with pytest.raises(JobParamError):
+        validate_job_params("index", {"cpu_workers": 65})
+
+    idx_list = validate_job_params(
+        "index",
+        {
+            "artists": ["Earth, Wind & Fire", "Solomun"],
+            "liked_only": True,
+            "prioritize_liked": True,
+        },
+    )
+    assert idx_list["artists"] == ["Earth, Wind & Fire", "Solomun"]
+    assert idx_list["liked_only"] is True
+    assert idx_list["prioritize_liked"] is True
+
+    idx_str = validate_job_params("index", {"artists": "Solomun, ARTBAT"})
+    assert idx_str["artists"] == ["Solomun", "ARTBAT"]
+
+    fm_list = validate_job_params(
+        "fetch-metadata",
+        {"seed_names": ["Crosstown, Rebels", "ARTBAT"], "auto_index": True},
+    )
+    assert fm_list["seed_names"] == ["Crosstown, Rebels", "ARTBAT"]
+    assert fm_list["auto_index"] is True
+
+    si_cfg = validate_job_params(
+        "seed-itunes", {"strict_review_broad_electronic": False}
+    )
+    assert si_cfg["strict_review_broad_electronic"] is False
+
+    # 2. UNC & SSRF rejection + FakeContainer.dns_resolver
+    container = make_container()
+    assert callable(getattr(container, "dns_resolver", None))
+    manager = make_manager(container)
+
+    for unc in (r"\\evil-host\share\music", "//evil-host/share/music"):
+        with pytest.raises(JobParamError):
+            await manager.start("import-local", {"folder_path": unc})
+        with pytest.raises(JobParamError):
+            await manager.start("analyze-set", {"source": unc})
+
+    for ssrf_url in (
+        "http://127.0.0.1:8080/mix.mp3",
+        "https://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+        "https://localhost/set.mp3",
+    ):
+        with pytest.raises(JobParamError):
+            await manager.start("analyze-set", {"source": ssrf_url})
+
+    async def _private_dns(_host: str) -> tuple[str, ...]:
+        return ("10.0.0.5",)
+
+    container.dns_resolver = _private_dns
+    with pytest.raises(JobParamError, match=r"private|non-public|blocked"):
+        await manager.start("analyze-set", {"source": "https://rebind.test/set"})
+
+    async def _public_dns(_host: str) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    container.dns_resolver = _public_dns
+
+    # 3. Single-line operational job.error message
+    class MultiLineFailCatalog(FakeIndexCatalog):
+        async def execute(self, **kwargs: Any) -> Any:
+            raise RuntimeError("First line error\nSecond line detail\r\nThird line")
+
+    err_mgr = make_manager(make_container(index_catalog=MultiLineFailCatalog()))
+    await err_mgr.start("index", {"limit": 1})
+    await err_mgr.wait()
+    err_snap = err_mgr.snapshot()
+    assert err_snap is not None
+    assert "\n" not in (err_snap["error"] or "")
+    assert "\r" not in (err_snap["error"] or "")
+    assert "First line error" in (err_snap["error"] or "")
+
+    # 4. Selective index & fetch-metadata forwarding + liked_artist_repository in factory_kwargs
+    recorded_factories: list[dict[str, Any]] = []
+    recorded_execs: list[dict[str, Any]] = []
+
+    class RecordingIndex(FakeIndexCatalog):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            recorded_factories.append(kwargs)
+
+        async def execute(self, **kwargs: Any) -> Any:
+            recorded_execs.append(kwargs)
+            return await super().execute(**kwargs)
+
+    tracks = [
+        replace(
+            make_track("t_ewf", artist="Earth, Wind & Fire", embedding=None),
+            preview_url="https://ex/1.m4a",
+        ),
+        replace(
+            make_track("t_other", artist="Other DJ", embedding=None),
+            preview_url="https://ex/2.m4a",
+        ),
+    ]
+    sel_container = make_container(tracks=tracks)
+    await sel_container.liked_artist_repository.like("Earth, Wind & Fire")
+    sel_mgr = make_manager(sel_container, index_factory=RecordingIndex)
+    await sel_mgr.start(
+        "index",
+        {
+            "limit": 50,
+            "turbo": True,
+            "artists": ["Earth, Wind & Fire"],
+            "liked_only": True,
+            "prioritize_liked": True,
+        },
+    )
+    await sel_mgr.wait()
+    assert (
+        recorded_factories[-1].get("liked_artist_repository")
+        is sel_container.liked_artist_repository
+    )
+    assert recorded_execs[-1]["artists"] == ("Earth, Wind & Fire",)
+    assert recorded_execs[-1]["liked_only"] is True
+    assert recorded_execs[-1]["prioritize_liked"] is True
+    assert sel_mgr.snapshot()["total"] == 1
+
+    fm_calls: list[dict[str, Any]] = []
+
+    class RecordingFetchMeta:
+        async def execute(self, **kwargs: Any) -> Any:
+            fm_calls.append(kwargs)
+            return SimpleNamespace(
+                artists_processed=1,
+                artists_failed=0,
+                artists_skipped=0,
+                tracks_found=5,
+                tracks_saved=4,
+                tracks_indexed=3,
+                rate_limited=False,
+            )
+
+    sel_container.fetch_catalog_metadata = RecordingFetchMeta()
+    await sel_mgr.start(
+        "fetch-metadata",
+        {"seed_names": ["Earth, Wind & Fire"], "auto_index": True, "artists_limit": 50},
+    )
+    await sel_mgr.wait()
+    fm_snap = sel_mgr.snapshot()
+    assert fm_snap is not None
+    assert fm_snap["total"] == 1
+    assert fm_snap["result"]["tracks_indexed"] == 3
+    assert fm_calls[-1]["seed_names"] == ("Earth, Wind & Fire",)
+    assert fm_calls[-1]["auto_index"] is True
+
+    # 5. stream_events ServerSentEvent(event=None), late-joiner state + terminal, & heartbeat
+    late_events = [ev async for ev in sel_mgr.stream_events(FakeRequest())]
+    assert len(late_events) == 2
+    assert all(isinstance(ev, ServerSentEvent) and ev.event is None for ev in late_events)
+    assert late_events[0].data["type"] == "state"
+    assert late_events[1].data["type"] == "done"
+
+    hb_mgr = make_manager(make_container())
+    orig_hb = jm_mod._HEARTBEAT_SECONDS
+    jm_mod._HEARTBEAT_SECONDS = 0.02
+    try:
+        hb_stream = hb_mgr.stream(FakeRequest())
+        _ = await hb_stream.__anext__()  # state
+        hb_frame = await hb_stream.__anext__()
+        assert hb_frame == ": heartbeat\n\n"
+        assert "data: null" not in hb_frame
+        hb_mgr.close_streams()
+        with pytest.raises(StopAsyncIteration):
+            await hb_stream.__anext__()
+    finally:
+        jm_mod._HEARTBEAT_SECONDS = orig_hb
+
+    # 6. start_pilot_import checks _source_byte_length > 0 and closes SpooledTemporaryFile on shutdown
+    with SpooledTemporaryFile(max_size=1024, mode="w+b") as empty_spool, pytest.raises(
+        JobParamError, match="empty"
+    ):
+        await make_manager(make_container()).start_pilot_import(
+            results_bytes=empty_spool
+        )
+
+    with SpooledTemporaryFile(max_size=1024, mode="w+b") as live_spool:
+        live_spool.write(b"{}")
+        live_spool.seek(0)
+        close_mgr = make_manager(make_container())
+        close_mgr._pilot_import_payload = (live_spool, None, 16)
+        close_mgr._close_pilot_import_payload()
+        assert live_spool.closed is True
+

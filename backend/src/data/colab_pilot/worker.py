@@ -600,21 +600,63 @@ class PreviewDecoder:
         return WorkerAudioBuffer(pcm_bytes=pcm, sample_rate=self._sample_rate)
 
     async def _download(self, url: str) -> bytes:
+        from urllib.parse import urljoin
+
         import httpx
 
+        if not is_public_https_url(url):
+            raise RuntimeError(f"blocked non-public preview URL: {url}")
+
+        max_redirects = 5
         attempt = 0
         while True:
             try:
-                response = await self._http.get(url, follow_redirects=True)
-                if response.status_code == 404:
-                    raise RuntimeError("preview not found (404)")
-                response.raise_for_status()
-                payload = response.content
-                if not payload:
-                    raise RuntimeError("empty preview payload")
-                if len(payload) > self._max_payload_bytes:
-                    raise RuntimeError(f"preview payload too large ({len(payload)} bytes)")
-                return payload
+                current_url = url
+                for hop in range(max_redirects + 1):
+                    async with self._http.stream(
+                        "GET", current_url, follow_redirects=False
+                    ) as response:
+                        if response.status_code in (301, 302, 303, 307, 308):
+                            if hop >= max_redirects:
+                                raise RuntimeError(
+                                    f"too many preview redirects (>{max_redirects})"
+                                )
+                            location = (response.headers.get("location") or "").strip()
+                            if not location:
+                                raise RuntimeError("preview redirect missing Location header")
+                            next_url = urljoin(current_url, location)
+                            if not is_public_https_url(next_url):
+                                raise RuntimeError(
+                                    f"blocked non-public preview redirect target: {next_url}"
+                                )
+                            current_url = next_url
+                            continue
+
+                        if response.status_code == 404:
+                            raise RuntimeError("preview not found (404)")
+                        response.raise_for_status()
+
+                        cl_header = response.headers.get("content-length")
+                        if cl_header is not None:
+                            with contextlib.suppress(ValueError):
+                                if int(cl_header) > self._max_payload_bytes:
+                                    raise RuntimeError(
+                                        f"preview payload too large ({cl_header} bytes)"
+                                    )
+
+                        buf = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if len(buf) > self._max_payload_bytes:
+                                raise RuntimeError(
+                                    f"preview payload too large ({len(buf)} bytes)"
+                                )
+                        if not buf:
+                            raise RuntimeError("empty preview payload")
+                        return bytes(buf)
+                raise RuntimeError(f"too many preview redirects (>{max_redirects})")
             except (
                 httpx.TimeoutException,
                 httpx.TransportError,
@@ -1550,8 +1592,9 @@ def _write_results_bundle_zip(
     summary_runtime: dict[str, Any],
     export_id: str | None = None,
 ) -> None:
+    import tempfile
+
     zip_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_zip = zip_path.with_suffix(".zip.tmp")
     index_payload: dict[str, Any] = {
         "bundle_version": "digdeeper.colab_results_bundle.v1",
         "upload_bundle_bytes": upload_bundle_bytes,
@@ -1561,16 +1604,36 @@ def _write_results_bundle_zip(
     }
     if export_id:
         index_payload["export_id"] = export_id
-    with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("results_index.json", json.dumps(index_payload, indent=2).encode("utf-8"))
-        for name, payload in batch_results:
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=zip_path.parent,
+            prefix=f".{zip_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+        with zipfile.ZipFile(
+            tmp_name, mode="w", compression=zipfile.ZIP_DEFLATED
+        ) as zf:
             zf.writestr(
-                f"{name}_results.json",
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-                    "utf-8"
-                ),
+                "results_index.json",
+                json.dumps(index_payload, indent=2).encode("utf-8"),
             )
-    os.replace(tmp_zip, zip_path)
+            for name, payload in batch_results:
+                zf.writestr(
+                    f"{name}_results.json",
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                        "utf-8"
+                    ),
+                )
+        os.replace(tmp_name, zip_path)
+    except BaseException:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
 
 
 def _format_eta(seconds: float | None) -> str:

@@ -21,35 +21,34 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, ORJSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .host_origin_policy import (
-    UNSAFE_HTTP_METHODS,
     LocalApiPolicy,
+    OriginEnforcementMiddleware,
     resolve_local_api_policy,
 )
 from .job_manager import JobManager
 from .routes import catalog, hardware, jobs, pilot, set_helper, sets
+from .schemas import HealthResponse
 
 LOGGER = logging.getLogger(__name__)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 FRONTEND_DIR = REPOSITORY_ROOT / "frontend"
 
+_UNBUILT_FRONTEND_HTML = (
+    "<!doctype html><html><head><meta charset='utf-8'><title>503 Frontend Not Built</title></head>"
+    "<body><h1>503 Frontend Bundle Not Built</h1>"
+    "<p>Run <code>npm --prefix frontend run build</code> before serving the web UI.</p></body></html>"
+)
+
 
 def _install_windows_loop_exception_handler(loop: asyncio.AbstractEventLoop) -> None:
-    """Silence Windows proactor noise from ``206`` audio-range scrubbing.
-
-    When the browser aborts an audio ``Range`` request mid-stream, the
-    ``_ProactorBasePipeTransport`` surfaces ``ConnectionResetError``
-    (winerror 10054) as a stray "Future exception was never retrieved" log.
-    It is expected client behaviour, so drop it; everything else keeps the
-    previous handling.
-    """
-
+    """Silence Windows proactor noise from ``206`` audio-range scrubbing."""
     if sys.platform != "win32":
         return
     previous_handler = loop.get_exception_handler()
@@ -105,7 +104,9 @@ async def shutdown_runtime(app: FastAPI, *, timeout: float = 2.0) -> None:
         manager.close_streams()
 
     tasks: list[Awaitable[Any]] = []
-    downloader = getattr(container, "track_downloader", None) if container is not None else None
+    downloader = (
+        getattr(container, "track_downloader", None) if container is not None else None
+    )
     if downloader is not None:
         close_fn = getattr(downloader, "close", None)
         if close_fn is not None:
@@ -144,8 +145,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         owns_container = app.state.container is None
+        app.state._owns_container = owns_container
+        app.state._container_closed = False
         if owns_container:
-            # Imported lazily so importing the API stays cheap for tests.
             from container import Container
 
             real_container = Container()
@@ -176,7 +178,12 @@ def create_app(
                         timeout=budget,
                         label="lifespan.job_manager",
                     )
-            if owns_container and app.state.container is not None:
+            if (
+                owns_container
+                and app.state.container is not None
+                and not getattr(app.state, "_container_closed", False)
+            ):
+                app.state._container_closed = True
                 await await_within_deadline(
                     app.state.container.close(),
                     timeout=_remaining(default=5.0),
@@ -189,28 +196,25 @@ def create_app(
         lifespan=lifespan,
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
+        default_response_class=ORJSONResponse,
     )
 
-    @app.middleware("http")
-    async def reject_untrusted_origin(request: Request, call_next: Any) -> Any:
-        if request.method in UNSAFE_HTTP_METHODS:
-            origin = request.headers.get("origin")
-            if origin is not None and origin not in resolved_policy.allowed_origins:
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "Origin not allowed"},
-                )
-        return await call_next(request)
-
+    app.add_middleware(
+        OriginEnforcementMiddleware,
+        allowed_origins=resolved_policy.allowed_origins,
+    )
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=list(resolved_policy.allowed_hosts),
+        www_redirect=False,
     )
 
     app.state.container = container
+    app.state._owns_container = container is None
+    app.state._container_closed = False
     app.state.job_manager = JobManager(lambda: app.state.container)
 
-    @app.get("/api/health")
+    @app.get("/api/health", response_model=HealthResponse)
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
@@ -224,33 +228,44 @@ def create_app(
     @app.api_route(
         "/api/{full_path:path}",
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        include_in_schema=False,
     )
     async def api_catch_all(full_path: str) -> None:
+        del full_path
         raise HTTPException(status_code=404, detail="API endpoint not found")
 
-    dist_index = FRONTEND_DIR / "dist" / "index.html"
+    dist_dir = FRONTEND_DIR / "dist"
+    dist_index = dist_dir / "index.html"
+    dist_assets = dist_dir / "assets"
     if dist_index.is_file():
-        # Built React bundle (ui-editorial-crate): assets + SPA fallback.
-        app.mount(
-            "/assets",
-            StaticFiles(directory=FRONTEND_DIR / "dist" / "assets"),
-            name="frontend-assets",
-        )
+        if dist_assets.is_dir():
+            app.mount(
+                "/assets",
+                StaticFiles(directory=dist_assets),
+                name="frontend-assets",
+            )
 
         @app.get("/{spa_path:path}", include_in_schema=False)
-        async def spa_fallback(spa_path: str) -> FileResponse:
-            dist_dir = (FRONTEND_DIR / "dist").resolve()
-            candidate = (dist_dir / spa_path).resolve()
-            if spa_path and candidate.is_file() and candidate.is_relative_to(dist_dir):
+        async def spa_fallback(spa_path: str) -> FileResponse | HTMLResponse:
+            if not dist_index.is_file():
+                return HTMLResponse(content=_UNBUILT_FRONTEND_HTML, status_code=503)
+            resolved_dist = dist_dir.resolve()
+            candidate = (resolved_dist / spa_path).resolve()
+            if (
+                spa_path
+                and candidate.is_file()
+                and candidate.is_relative_to(resolved_dist)
+            ):
                 return FileResponse(candidate)
             return FileResponse(dist_index)
 
-    elif FRONTEND_DIR.is_dir():
-        app.mount(
-            "/",
-            StaticFiles(directory=FRONTEND_DIR, html=True),
-            name="frontend",
-        )
+    else:
+
+        @app.get("/{spa_path:path}", include_in_schema=False)
+        async def unbuilt_frontend_notice(spa_path: str) -> HTMLResponse:
+            del spa_path
+            return HTMLResponse(content=_UNBUILT_FRONTEND_HTML, status_code=503)
+
     return app
 
 

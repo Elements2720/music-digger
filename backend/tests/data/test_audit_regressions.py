@@ -632,6 +632,7 @@ async def test_stale_vector_reader_refreshes_and_pilot_import_respects_lock(
     storage = tmp_path / "vec_refresh"
     monkeypatch.setenv("STORAGE_DIR", str(storage))
     settings = Settings.from_env(tmp_path)
+    monkeypatch.delenv("STORAGE_DIR", raising=False)
     vec_a = [1.0] + [0.0] * 511
     vec_b = [0.0, 1.0] + [0.0] * 510
 

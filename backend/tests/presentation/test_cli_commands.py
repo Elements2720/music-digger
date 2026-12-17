@@ -1,0 +1,223 @@
+"""CLI regression tests for Wave 2C (no os.environ mutation, exit codes, query counts, locks)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from api_fakes import make_container
+from typer.testing import CliRunner
+
+from domain.entities.track import BlacklistEntry, SeedArtist
+from presentation.cli.commands import app as cli_app
+
+
+def _patch_cli_container(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_container: Any,
+    captured_settings: list[Any] | None = None,
+) -> list[str]:
+    import presentation.cli.curation_commands as curation_mod
+    import presentation.cli.pipeline_commands as pipeline_mod
+
+    lock_ops: list[str] = []
+
+    class _SpyLock:
+        def acquire(self, op: str, **_kwargs: Any) -> Any:
+            class _Ctx:
+                async def __aenter__(self_inner) -> None:
+                    lock_ops.append(op)
+
+                async def __aexit__(self_inner, *exc: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    fake_container.catalog_write_lock = _SpyLock()
+
+    class _ContainerWrapper:
+        def __init__(self, settings: Any = None) -> None:
+            if captured_settings is not None:
+                captured_settings.append(settings)
+            if settings is not None:
+                fake_container.settings = settings
+
+        async def __aenter__(self) -> Any:
+            return fake_container
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(pipeline_mod, "Container", _ContainerWrapper)
+    monkeypatch.setattr(curation_mod, "Container", _ContainerWrapper)
+    return lock_ops
+
+
+def test_dig_index_turbo_and_selective_flags_never_mutate_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = make_container()
+    exec_calls: list[dict[str, Any]] = []
+
+    async def _fake_execute(**kwargs: Any) -> Any:
+        exec_calls.append(kwargs)
+        return SimpleNamespace(
+            processed=1,
+            failed=0,
+            embedded_total=1,
+            tracks_per_minute=60.0,
+            elapsed_seconds=1.0,
+            cold_start_seconds=0.1,
+            input_wait_seconds=0.1,
+            embed_call_seconds=0.5,
+            persist_seconds=0.1,
+            effective_cpu_workers=10,
+            effective_decode_workers=24,
+            oom_retries=0,
+            cpu_fallbacks=0,
+        )
+
+    fake.index_catalog.execute = _fake_execute
+    captured_settings: list[Any] = []
+    lock_ops = _patch_cli_container(monkeypatch, fake, captured_settings)
+
+    for key in (
+        "ANALYSIS_MAX_WORKERS",
+        "CLAP_BATCH_SIZE",
+        "INDEX_TRACK_BATCH_SIZE",
+        "PREVIEW_CONCURRENCY",
+        "INDEX_QUEUE_MAXSIZE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    env_before = dict(os.environ)
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "index",
+            "--turbo",
+            "--workers",
+            "10",
+            "--artists",
+            "Solomun, ARTBAT",
+            "--liked-only",
+            "--prioritize-liked",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert dict(os.environ) == env_before
+    assert captured_settings and captured_settings[0] is not None
+    assert captured_settings[0].cpu_workers == 10
+    assert captured_settings[0].preview_concurrency == 24
+    assert captured_settings[0].track_batch_size == 32
+    assert exec_calls[-1]["artists"] == ("Solomun", "ARTBAT")
+    assert exec_calls[-1]["liked_only"] is True
+    assert exec_calls[-1]["prioritize_liked"] is True
+    assert "index" in lock_ops
+
+
+def test_dig_like_artist_exits_1_when_blacklisted_and_blacklist_list_filters_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    fake = make_container()
+    asyncio.run(
+        fake.blacklist_repository.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key="spamdj",
+                display_name="SpamDJ",
+                artist_name="SpamDJ",
+            )
+        )
+    )
+    asyncio.run(
+        fake.blacklist_repository.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key="cleanother",
+                display_name="CleanOther",
+                artist_name="CleanOther",
+            )
+        )
+    )
+    _patch_cli_container(monkeypatch, fake)
+    runner = CliRunner()
+
+    like_res = runner.invoke(cli_app, ["like-artist", "SpamDJ"])
+    assert like_res.exit_code == 1
+    assert "blacklisted" in like_res.output.lower()
+
+    bl_res = runner.invoke(cli_app, ["blacklist-list", "-q", "Spam"])
+    assert bl_res.exit_code == 0, bl_res.output
+    assert "(1 total)" in bl_res.output
+
+
+def test_dig_seeds_purge_malformed_and_consistent_write_locks_and_pilot_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = make_container()
+    fake.seed_repository.seeds.append(
+        SeedArtist("Bad [Bracket]", 0.9, "electronic", status="pending", source="user")
+    )
+    lock_ops = _patch_cli_container(monkeypatch, fake)
+    runner = CliRunner()
+
+    # Incompatible --malformed + --source rejected cleanly
+    bad_combo = runner.invoke(
+        cli_app, ["seeds-purge", "--malformed", "--source", "deezer", "--force"]
+    )
+    assert bad_combo.exit_code == 1
+
+    # Valid --malformed purge
+    ok_purge = runner.invoke(cli_app, ["seeds-purge", "--malformed", "--force"])
+    assert ok_purge.exit_code == 0, ok_purge.output
+    assert all(s.name != "Bad [Bracket]" for s in fake.seed_repository.seeds)
+
+    # seed-crawl, seed-llm, download acquire catalog_write_lock
+    lock_ops.clear()
+    assert (
+        runner.invoke(
+            cli_app, ["seed-crawl", "--electronic-limit", "5", "--general-limit", "0"]
+        ).exit_code
+        == 0
+    )
+    assert "seed_crawl" in lock_ops
+
+    lock_ops.clear()
+    assert (
+        runner.invoke(
+            cli_app, ["seed-llm", "--genre", "Techno", "--count", "5"]
+        ).exit_code
+        == 0
+    )
+    assert "seed_llm" in lock_ops
+
+    lock_ops.clear()
+    assert runner.invoke(cli_app, ["download", "itunes:1"]).exit_code == 0
+    assert "download_track" in lock_ops
+
+    # dig pilot async runtime error prints Error: and exits 1 without raw exception leak
+    snap_dir = tmp_path / "missing_snap"
+    snap_dir.mkdir()
+    pilot_res = runner.invoke(
+        cli_app,
+        [
+            "pilot",
+            "export",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--output",
+            str(tmp_path / "out.jsonl"),
+        ],
+    )
+    assert pilot_res.exit_code == 1
+    assert "Error:" in pilot_res.output

@@ -10,6 +10,8 @@ from domain.entities.search import SearchFilter
 from domain.use_cases import SetNotEmbeddedError
 
 from ..schemas import (
+    SetDetailResponse,
+    SetsListResponse,
     match_payload,
     passage_payload,
     set_match_payload,
@@ -22,7 +24,7 @@ router = APIRouter(prefix="/api/sets", tags=["sets"])
 _VIEWS = {"tracklist", "tracks", "sets"}
 
 
-@router.get("")
+@router.get("", response_model=SetsListResponse)
 async def list_sets(
     limit: int = Query(20, ge=1, le=200),
     container: Any = Depends(get_container),
@@ -32,7 +34,11 @@ async def list_sets(
     return {"sets": [set_summary_payload(dj_set) for dj_set in sets]}
 
 
-@router.get("/{set_id}")
+@router.get(
+    "/{set_id}",
+    response_model=SetDetailResponse,
+    response_model_exclude_unset=True,
+)
 async def set_detail(
     set_id: str,
     view: str = Query("tracklist"),

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import socket
 import time
+import warnings
 from typing import Any
 
 import uvicorn
@@ -50,8 +51,23 @@ class GracefulUvicornServer(uvicorn.Server):
             label="uvicorn.shutdown",
         )
 
+        # When force_exit=True (or if super().shutdown timed out before lifespan teardown),
+        # uvicorn skips lifespan.shutdown(), so ensure an app-owned Container still closes.
+        if (
+            getattr(self._app.state, "_owns_container", False)
+            and getattr(self._app.state, "container", None) is not None
+            and not getattr(self._app.state, "_container_closed", False)
+        ):
+            self._app.state._container_closed = True
+            close_budget = max(0.05, deadline - time.monotonic())
+            await await_within_deadline(
+                self._app.state.container.close(),
+                timeout=close_budget,
+                label="server.force_exit.container.close",
+            )
+
     async def _shutdown_loop_resources(self, timeout: float = 0.15) -> None:
-        """Cancel any straggling tasks and bound default-executor teardown cleanly."""
+        """Cancel any straggling tasks and bound/detach default-executor teardown cleanly."""
         loop = asyncio.get_running_loop()
         current = asyncio.current_task()
         pending = [
@@ -63,8 +79,14 @@ class GracefulUvicornServer(uvicorn.Server):
             task.cancel()
         if pending:
             await asyncio.wait(pending, timeout=max(0.0, timeout * 0.5))
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
             await loop.shutdown_default_executor(timeout=max(0.05, timeout))
+        executor = getattr(loop, "_default_executor", None)
+        if executor is not None:
+            loop._default_executor = None  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                executor.shutdown(wait=False, cancel_futures=True)
 
     def run(self, sockets: list[socket.socket] | None = None) -> None:
         with asyncio.Runner(loop_factory=self.config.get_loop_factory()) as runner:

@@ -1,43 +1,44 @@
-"""One-job-at-a-time background runner with SSE progress broadcasting.
-
-The API keeps a single shared :class:`~container.Container` alive for the whole
-server process (warm CLAP model, single SQLite/LanceDB owner). This manager
-runs long use cases as ``asyncio.Task`` objects over that shared container and
-streams their synchronous progress callbacks to every connected browser.
-
-Turbo mode is scoped per job: the shared embedder/decoder are adjusted before
-the run and restored in ``finally``. No environment variables are mutated and
-no second container is built.
-"""
+"""One-job-at-a-time background runner with native fastapi.sse progress broadcasting."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
+import inspect
+import io
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
+
+import orjson
+from fastapi.sse import ServerSentEvent, format_sse_event
 
 from domain.errors import IndexRunAbortedError
 from domain.interfaces.repositories import AmbiguousExportAttributionError
-from domain.use_cases import DEFAULT_TECHNO_TERMS, IndexCatalog
+from domain.use_cases import IndexCatalog
 
+from .job_schemas import (
+    JobSchemaError,
+    check_source_url_ssrf_async,
+    validate_job_params,
+)
 from .schemas import set_summary_payload
 
 LOGGER = logging.getLogger(__name__)
 
 _QUEUE_MAXSIZE = 256
 _HEARTBEAT_SECONDS = 15.0
+_MEMORY_REFRESH_SECONDS = 2.0
 _UNLIMITED = 10**9
 _TURBO_WINDOW_BATCH_SIZE: str | int = "auto"
 _TURBO_TRACK_BATCH_SIZE = 32
 _TURBO_CONCURRENCY = 24
 _TURBO_CPU_WORKERS = 8
 _TURBO_QUEUE_MAXSIZE = 128
+_STREAM_CLOSE = object()
 
 
 class JobConflictError(Exception):
@@ -46,6 +47,24 @@ class JobConflictError(Exception):
 
 class JobParamError(ValueError):
     """A job was requested with invalid parameters."""
+
+
+def _source_byte_length(src: bytes | bytearray | memoryview | IO[bytes]) -> int:
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        return len(src)
+    pos = src.tell()
+    src.seek(0, io.SEEK_END)
+    size = src.tell()
+    src.seek(pos, io.SEEK_SET)
+    return size
+
+
+def _format_single_line_error(exc: BaseException) -> str:
+    lines = [line.strip() for line in (str(exc) or "").splitlines() if line.strip()]
+    if not lines:
+        return type(exc).__name__
+    joined = " — ".join(lines)
+    return joined[:500]
 
 
 @dataclass
@@ -99,10 +118,16 @@ class JobManager:
         self._job: JobState | None = None
         self._task: asyncio.Task[None] | None = None
         self._cancel_sent = False
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._subscribers: set[asyncio.Queue[Any]] = set()
         self._shutdown_event = asyncio.Event()
         self._started_monotonic = 0.0
-        self._pilot_import_payload: tuple[bytes, bytes | None, int] | None = None
+        self._pilot_import_payload: (
+            tuple[bytes | IO[bytes], bytes | IO[bytes] | None, int] | None
+        ) = None
+        self.pilot_upload_lock = asyncio.Lock()
+        self._cached_memory: dict[str, Any] | None = None
+        self._memory_refresh_at = 0.0
+        self._memory_refresh_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------ state
 
@@ -116,10 +141,19 @@ class JobManager:
     # --------------------------------------------------------------- control
 
     async def start(self, kind: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Validate parameters and launch the job task."""
+        """Validate parameters (including async SSRF DNS check) and launch the job task."""
         if self.active:
             raise JobConflictError("a job is already running")
         config = self._validate(kind, params)
+        if kind == "analyze-set":
+            container = self._get_container()
+            resolver = getattr(container, "dns_resolver", None) if container is not None else None
+            try:
+                await check_source_url_ssrf_async(config["source"], resolver)
+            except JobSchemaError as exc:
+                raise JobParamError(str(exc)) from exc
+        if self.active:
+            raise JobConflictError("a job is already running")
 
         job = JobState(kind=kind, params=config)
         self._job = job
@@ -132,16 +166,18 @@ class JobManager:
     async def start_pilot_import(
         self,
         *,
-        results_bytes: bytes,
-        upload_bytes: bytes | None = None,
+        results_bytes: bytes | IO[bytes],
+        upload_bytes: bytes | IO[bytes] | None = None,
         filename: str | None = None,
         batch_size: int = 16,
     ) -> dict[str, Any]:
         """Launch a Colab results import job on the shared JobManager."""
         if self.active:
             raise JobConflictError("a job is already running")
-        if not results_bytes:
+        if _source_byte_length(results_bytes) <= 0:
             raise JobParamError("results file must not be empty")
+        if upload_bytes is not None and _source_byte_length(upload_bytes) <= 0:
+            raise JobParamError("upload verification file must not be empty")
         if batch_size < 1:
             raise JobParamError("batch_size must be at least 1")
 
@@ -175,6 +211,24 @@ class JobManager:
         LOGGER.info("job import-colab started (%s)", config["filename"])
         return job.snapshot()
 
+    def _close_pilot_import_payload(
+        self,
+        payload: tuple[Any, Any, int] | None = None,
+    ) -> None:
+        """Close any caller-owned SpooledTemporaryFile handles attached to pilot import."""
+        targets: list[tuple[Any, Any, int]] = []
+        if payload is not None:
+            targets.append(payload)
+        if self._pilot_import_payload is not None:
+            targets.append(self._pilot_import_payload)
+            self._pilot_import_payload = None
+        for res_src, up_src, _ in targets:
+            for handle in (res_src, up_src):
+                close_fn = getattr(handle, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+
     async def cancel(self) -> bool:
         """Request cancellation of the active task; False when idle."""
         task = self._task
@@ -185,9 +239,9 @@ class JobManager:
             self._cancel_sent = True
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        if self._job is job:
+            self._close_pilot_import_payload()
         if job is not None and job.status == "running":
-            # Cancelled before the coroutine's first step: ``_run`` never got
-            # to its ``finally``, so settle the state here.
             job.status = "cancelled"
             job.finished_at = time.time()
             self._emit_final(job)
@@ -201,13 +255,24 @@ class JobManager:
     def close_streams(self) -> None:
         """Signal all connected SSE stream generators to exit immediately."""
         self._shutdown_event.set()
+        for queue in tuple(self._subscribers):
+            try:
+                queue.put_nowait(_STREAM_CLOSE)
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(_STREAM_CLOSE)
 
     async def shutdown(self, *, drain_timeout: float = 2.0) -> None:
         """Close SSE streams and cancel/drain active job within ``drain_timeout``."""
         self.close_streams()
+        if self._memory_refresh_task is not None and not self._memory_refresh_task.done():
+            self._memory_refresh_task.cancel()
         task = self._task
         job = self._job
         if task is None:
+            self._close_pilot_import_payload()
             return
         if not task.done():
             if not self._cancel_sent:
@@ -215,10 +280,13 @@ class JobManager:
                 task.cancel()
             done, pending = await asyncio.wait({task}, timeout=max(0.0, drain_timeout))
             if task in pending:
-                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
+                )
             elif task in done:
                 with contextlib.suppress(BaseException):
                     task.result()
+        self._close_pilot_import_payload()
         if job is not None and job.status == "running":
             job.status = "cancelled"
             job.stage = "Cancelled"
@@ -227,45 +295,70 @@ class JobManager:
 
     # ------------------------------------------------------------- SSE stream
 
-    async def stream(self, request: Any) -> AsyncIterator[str]:
-        """Yield SSE frames: state snapshot, progress events, heartbeats."""
+    async def stream_events(self, request: Any) -> AsyncIterator[ServerSentEvent]:
+        """Yield native ``ServerSentEvent`` objects (``event=None``) for ``EventSourceResponse``."""
         if self._shutdown_event.is_set():
             return
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
+        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
         self._subscribers.add(queue)
         try:
-            yield _sse({"type": "state", "job": self.snapshot()})
+            current_job = self._job
+            snap = current_job.snapshot() if current_job is not None else None
+            yield ServerSentEvent(data={"type": "state", "job": snap})
+
+            # Late-joiner sequence: if a job already finished before subscribe and no
+            # queued events are pending, emit its terminal event and close cleanly.
+            if (
+                current_job is not None
+                and current_job.status in {"done", "error", "cancelled"}
+                and not self.active
+                and queue.empty()
+            ):
+                yield ServerSentEvent(
+                    data={
+                        "type": current_job.status,
+                        "job": snap,
+                        "result": current_job.result,
+                        "message": current_job.error,
+                    }
+                )
+                return
+
             while not self._shutdown_event.is_set():
                 if await request.is_disconnected():
                     break
-                get_task = asyncio.create_task(queue.get())
-                stop_task = asyncio.create_task(self._shutdown_event.wait())
                 try:
-                    done, pending = await asyncio.wait(
-                        {get_task, stop_task},
-                        timeout=_HEARTBEAT_SECONDS,
-                        return_when=asyncio.FIRST_COMPLETED,
+                    item = await asyncio.wait_for(
+                        queue.get(), timeout=_HEARTBEAT_SECONDS
                     )
-                    for pending_task in pending:
-                        pending_task.cancel()
-                    for pending_task in pending:
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await pending_task
-                except BaseException:
-                    get_task.cancel()
-                    stop_task.cancel()
-                    raise
-                if stop_task in done or self._shutdown_event.is_set():
-                    break
-                if not done:
-                    yield ": heartbeat\n\n"
+                except TimeoutError:
+                    if self._shutdown_event.is_set():
+                        break
+                    yield ServerSentEvent(comment="heartbeat")
                     continue
-                event = get_task.result()
-                yield _sse(event)
+
+                if item is _STREAM_CLOSE or self._shutdown_event.is_set():
+                    break
+                event: dict[str, Any] = item
+                yield ServerSentEvent(data=event)
                 if event.get("type") in {"done", "error", "cancelled"}:
                     break
         finally:
             self._subscribers.discard(queue)
+
+    async def stream(self, request: Any) -> AsyncIterator[str]:
+        """Yield formatted SSE text frames (preserving existing test & direct callers)."""
+        async for ev in self.stream_events(request):
+            data_str = (
+                orjson.dumps(ev.data).decode("utf-8")
+                if ev.data is not None
+                else ev.raw_data
+            )
+            yield format_sse_event(
+                data_str=data_str,
+                event=ev.event,
+                comment=ev.comment,
+            ).decode("utf-8")
 
     # ----------------------------------------------------------------- runner
 
@@ -274,6 +367,7 @@ class JobManager:
             container = self._get_container()
             if container is None:
                 raise RuntimeError("the service container is not ready yet")
+            await self._prime_memory(container)
             runner = getattr(self, f"_run_{job.kind.replace('-', '_')}")
             write_lock = getattr(container, "catalog_write_lock", None)
             if write_lock is not None and job.kind != "analyze-set":
@@ -288,8 +382,15 @@ class JobManager:
         except Exception as exc:
             LOGGER.exception("job %s failed", job.kind)
             job.status = "error"
-            job.error = str(exc) or type(exc).__name__
+            job.error = _format_single_line_error(exc)
         finally:
+            if job.kind == "import-colab":
+                self._close_pilot_import_payload()
+            if (
+                self._memory_refresh_task is not None
+                and not self._memory_refresh_task.done()
+            ):
+                self._memory_refresh_task.cancel()
             job.finished_at = time.time()
             self._emit_final(job)
 
@@ -298,10 +399,58 @@ class JobManager:
     ) -> None:
         repository = container.track_repository
         limit = config["limit"] or _UNLIMITED
-        if config["reindex"]:
+        scoped_track_ids: list[str] = list(config.get("track_ids") or [])
+        scoped_artists: list[str] = list(config.get("artists") or [])
+        liked_only = bool(config.get("liked_only", False))
+        prioritize_liked = bool(config.get("prioritize_liked", False))
+        max_failures = _UNLIMITED if config["retry_failed"] else 3
+        liked_repo = getattr(container, "liked_artist_repository", None)
+
+        if scoped_track_ids:
+            estimate = len(scoped_track_ids)
+        elif scoped_artists or liked_only:
+            liked_keys = (
+                await liked_repo.get_liked_keys()
+                if liked_repo is not None
+                else frozenset()
+            )
+            if hasattr(repository, "preview_index_queue"):
+                preview_q = await repository.preview_index_queue(
+                    limit=limit,
+                    max_failures=max_failures,
+                    reindex=config["reindex"],
+                    artists=tuple(scoped_artists),
+                    liked_only=liked_only,
+                    prioritize_liked=prioritize_liked,
+                    liked_artist_keys=liked_keys,
+                    min_year=config.get("min_year"),
+                    allowed_genres=config.get("allowed_genres"),
+                    electronic_only=config.get("electronic_only", False),
+                    allow_missing_genre=config.get("allow_missing_genre", True),
+                )
+                estimate = preview_q.total_tracks
+            elif hasattr(repository, "resolve_index_candidate_ids"):
+                cand_ids = await repository.resolve_index_candidate_ids(
+                    limit=limit,
+                    max_failures=max_failures,
+                    reindex=config["reindex"],
+                    artists=tuple(scoped_artists),
+                    liked_only=liked_only,
+                    prioritize_liked=prioritize_liked,
+                    liked_artist_keys=liked_keys,
+                    min_year=config.get("min_year"),
+                    allowed_genres=config.get("allowed_genres"),
+                    electronic_only=config.get("electronic_only", False),
+                    allow_missing_genre=config.get("allow_missing_genre", True),
+                )
+                estimate = len(cand_ids)
+            else:
+                estimate = await repository.count_indexable_pending(
+                    max_failures=max_failures
+                )
+        elif config["reindex"]:
             estimate = await repository.count()
         else:
-            max_failures = _UNLIMITED if config["retry_failed"] else 3
             try:
                 estimate = await repository.count_indexable_pending(
                     max_failures=max_failures,
@@ -367,6 +516,17 @@ class JobManager:
                     "decode_workers": eff_concurrency or default_concurrency,
                     "queue_maxsize": eff_queue,
                 }
+                if liked_repo is not None:
+                    try:
+                        sig = inspect.signature(self._index_factory)
+                        accepts_liked = "liked_artist_repository" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_liked = True
+                    if accepts_liked:
+                        factory_kwargs["liked_artist_repository"] = liked_repo
                 worker_init = getattr(container, "worker_initializer", None) or getattr(
                     container.index_catalog, "_worker_initializer", None
                 )
@@ -406,18 +566,28 @@ class JobManager:
                     telemetry=telemetry,
                 )
 
+            exec_kwargs: dict[str, Any] = {
+                "limit": limit,
+                "batch_size": eff_track_batch,
+                "max_failures": max_failures,
+                "reindex": config["reindex"],
+                "min_year": config.get("min_year"),
+                "allowed_genres": config.get("allowed_genres"),
+                "electronic_only": config.get("electronic_only", False),
+                "allow_missing_genre": config.get("allow_missing_genre", True),
+                "progress": on_progress,
+            }
+            if scoped_artists:
+                exec_kwargs["artists"] = tuple(scoped_artists)
+            if scoped_track_ids:
+                exec_kwargs["track_ids"] = tuple(scoped_track_ids)
+            if liked_only:
+                exec_kwargs["liked_only"] = True
+            if prioritize_liked:
+                exec_kwargs["prioritize_liked"] = True
+
             try:
-                result = await catalog.execute(
-                    limit=limit,
-                    batch_size=eff_track_batch,
-                    max_failures=_UNLIMITED if config["retry_failed"] else 3,
-                    reindex=config["reindex"],
-                    min_year=config.get("min_year"),
-                    allowed_genres=config.get("allowed_genres"),
-                    electronic_only=config.get("electronic_only", False),
-                    allow_missing_genre=config.get("allow_missing_genre", True),
-                    progress=on_progress,
-                )
+                result = await catalog.execute(**exec_kwargs)
             except IndexRunAbortedError:
                 job.stage = "aborted"
                 raise
@@ -545,7 +715,13 @@ class JobManager:
         self, job: JobState, container: Any, config: dict[str, Any]
     ) -> None:
         job.stage = "fetching iTunes metadata"
-        job.total = config["artists_limit"]
+        seed_names: list[str] = list(config.get("seed_names") or [])
+        auto_index = bool(config.get("auto_index", False))
+        job.total = (
+            min(len(seed_names), config["artists_limit"])
+            if seed_names
+            else config["artists_limit"]
+        )
 
         def on_progress(seed: Any, index: int, total: int) -> None:
             self._progress(
@@ -557,26 +733,33 @@ class JobManager:
                 memory=self._memory(container),
             )
 
-        result = await container.fetch_catalog_metadata.execute(
-            artists_limit=config["artists_limit"],
-            tracks_per_artist=config["tracks_per_artist"],
-            retry_failed=config["retry_failed"],
-            retry_filtered=config.get("retry_filtered", False),
-            min_year=config.get("min_year"),
-            electronic_only=config.get("electronic_only", True),
-            allowed_genres=config.get("allowed_genres"),
-            trusted_seeds_only=config.get("trusted_seeds_only", True),
-            strict_review_broad_electronic=config.get(
+        exec_kwargs: dict[str, Any] = {
+            "artists_limit": config["artists_limit"],
+            "tracks_per_artist": config["tracks_per_artist"],
+            "retry_failed": config["retry_failed"],
+            "retry_filtered": config.get("retry_filtered", False),
+            "min_year": config.get("min_year"),
+            "electronic_only": config.get("electronic_only", True),
+            "allowed_genres": config.get("allowed_genres"),
+            "trusted_seeds_only": config.get("trusted_seeds_only", True),
+            "strict_review_broad_electronic": config.get(
                 "strict_review_broad_electronic", True
             ),
-            progress=on_progress,
-        )
+            "progress": on_progress,
+        }
+        if seed_names:
+            exec_kwargs["seed_names"] = tuple(seed_names)
+        if auto_index:
+            exec_kwargs["auto_index"] = True
+
+        result = await container.fetch_catalog_metadata.execute(**exec_kwargs)
         job.result = {
             "artists_processed": result.artists_processed,
             "artists_failed": result.artists_failed,
             "artists_skipped": result.artists_skipped,
             "tracks_found": result.tracks_found,
             "tracks_saved": result.tracks_saved,
+            "tracks_indexed": int(getattr(result, "tracks_indexed", 0)),
             "rate_limited": bool(getattr(result, "rate_limited", False)),
         }
         if getattr(result, "rate_limited", False):
@@ -652,7 +835,9 @@ class JobManager:
             job.processed += 1
 
         job.stage = "done"
-        job.message = f"Completed: saved {total_saved} tracks, indexed {total_indexed} audio files."
+        job.message = (
+            f"Completed: saved {total_saved} tracks, indexed {total_indexed} audio files."
+        )
         job.result = {
             "artists_processed": len(artists),
             "tracks_found": total_found,
@@ -669,45 +854,33 @@ class JobManager:
             fingerprinter, "reset_circuit_breaker"
         ):
             fingerprinter.reset_circuit_breaker()
-        downloader = container.set_downloader
         settings = container.settings
-        cookies_file = Path(config["cookies_file"]) if config["cookies_file"] else None
-        downloader.set_cookie_overrides(
-            cookies_file=cookies_file,
-            cookies_from_browser=config["cookies_from_browser"],
+
+        def on_progress(event: Any) -> None:
+            elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
+            completed = getattr(event, "completed", 0)
+            speed = round(completed / elapsed, 2) if completed > 0 else None
+            self._progress(
+                job,
+                stage=event.stage,
+                processed=completed,
+                failed=getattr(event, "failed", 0),
+                total=event.total or None,
+                message=event.message,
+                speed=speed,
+                memory=self._memory(container),
+            )
+
+        dj_set = await container.analyze_dj_set.execute(
+            config["source"],
+            destination_dir=settings.set_cache_dir,
+            use_shazam=config["shazam"],
+            use_comments=config["comments"],
+            keep_audio=config["keep_audio"],
+            shazam_probes=config.get("shazam_probes", 3),
+            progress=on_progress,
         )
-        try:
-
-            def on_progress(event: Any) -> None:
-                elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
-                completed = getattr(event, "completed", 0)
-                speed = round(completed / elapsed, 2) if completed > 0 else None
-                self._progress(
-                    job,
-                    stage=event.stage,
-                    processed=completed,
-                    failed=getattr(event, "failed", 0),
-                    total=event.total or None,
-                    message=event.message,
-                    speed=speed,
-                    memory=self._memory(container),
-                )
-
-            dj_set = await container.analyze_dj_set.execute(
-                config["source"],
-                destination_dir=settings.set_cache_dir,
-                use_shazam=config["shazam"],
-                use_comments=config["comments"],
-                keep_audio=config["keep_audio"],
-                shazam_probes=config.get("shazam_probes", 3),
-                progress=on_progress,
-            )
-            job.result = {"set": set_summary_payload(dj_set)}
-        finally:
-            downloader.set_cookie_overrides(
-                cookies_file=settings.ytdlp_cookies_file,
-                cookies_from_browser=settings.ytdlp_cookies_from_browser,
-            )
+        job.result = {"set": set_summary_payload(dj_set)}
 
     async def _run_import_local(
         self, job: JobState, container: Any, config: dict[str, Any]
@@ -853,170 +1026,177 @@ class JobManager:
     async def _run_import_colab(
         self, job: JobState, container: Any, config: dict[str, Any]
     ) -> None:
+        del config
         payload = self._pilot_import_payload
         self._pilot_import_payload = None
         if payload is None:
             raise RuntimeError("Missing Colab import payload")
         results_bytes, upload_bytes, batch_size = payload
 
-        settings = getattr(container, "settings", None)
-        raw_storage = getattr(settings, "storage_dir", None)
-        storage_dir = raw_storage if isinstance(raw_storage, Path) else None
-        ledger_path = (
-            storage_dir / ".colab_pilot_manifests.json"
-            if storage_dir is not None
-            else None
-        )
-
-        last_sse_emit = 0.0
-        prev_stage = job.stage
-
-        def on_progress(p: Any) -> None:
-            nonlocal last_sse_emit, prev_stage
-            tpm = getattr(p, "tracks_per_minute", None)
-            speed = round(float(tpm) / 60.0, 2) if tpm is not None else None
-            show_percent = p.stage != "Checking results" and p.total is not None
-            telemetry = {
-                "tracks_per_minute": tpm,
-                "eta_seconds": getattr(p, "eta_seconds", None),
-                "disk_write_mib_per_s": getattr(p, "disk_write_mib_per_s", None),
-                "disk_write_label": getattr(p, "disk_write_label", None),
-                "duplicates_skipped": int(getattr(p, "duplicates_skipped", 0)),
-                "skipped_time_limit": int(getattr(p, "skipped_time_limit", 0)),
-                "skipped_locally": int(getattr(p, "skipped_locally", 0)),
-                "error_count": int(getattr(p, "failed", 0)),
-                "show_percent": show_percent,
-            }
-            # Always update the authoritative job state immediately after every commit.
-            job.stage = p.stage
-            job.processed = int(p.processed)
-            job.failed = int(getattr(p, "failed", 0))
-            if p.total is not None:
-                job.total = p.total
-            job.message = str(getattr(p, "message", ""))
-            job.telemetry = telemetry
-
-            now = time.monotonic()
-            stage_changed = p.stage != prev_stage
-            is_sampled = bool(getattr(p, "telemetry_sampled", False))
-            is_complete = p.total is not None and int(p.processed) >= int(p.total)
-            prev_stage = p.stage
-            if (
-                not stage_changed
-                and not is_sampled
-                and not is_complete
-                and (now - last_sse_emit) < 1.0
-            ):
-                return
-            last_sse_emit = now
-            payload: dict[str, Any] = {
-                "type": "progress",
-                "job": job.snapshot(),
-                "speed": speed,
-                "memory": None,
-                **telemetry,
-            }
-            self._emit(payload)
-
         try:
-            report: Any = await container.pilot_import_results_bundle(
-                container.track_repository,
-                raw_bytes=results_bytes,
-                upload_bytes=upload_bytes,
-                apply=True,
-                batch_size=batch_size,
-                manifest_ledger_path=ledger_path,
-                storage_dir=storage_dir,
-                blacklist_repository=getattr(container, "blacklist_repository", None),
-                colab_tracker=getattr(container, "colab_work_tracker", None),
-                progress=on_progress,
-                telemetry_interval_seconds=1.0,
+            settings = getattr(container, "settings", None)
+            raw_storage = getattr(settings, "storage_dir", None)
+            storage_dir = raw_storage if isinstance(raw_storage, Path) else None
+            ledger_path = (
+                storage_dir / ".colab_pilot_manifests.json"
+                if storage_dir is not None
+                else None
             )
-        except AmbiguousExportAttributionError as exc:
-            job.result = {
-                "error_code": "ambiguous_export_attribution",
-                "matching_export_ids": list(exc.matching_export_ids),
-            }
-            raise
-        except ValueError as exc:
-            missing_digests = getattr(exc, "missing_digests", None)
-            if isinstance(missing_digests, tuple):
-                error_code = str(
-                    getattr(exc, "error_code", None) or "unknown_manifest_digest"
-                )
-                job.result = {
-                    "error_code": error_code,
-                    "missing_digests": list(missing_digests),
-                }
-            raise
 
-        skipped_locally = int(getattr(report, "skipped_locally", 0))
-        already_indexed_only = (
-            report.imported == 0
-            and report.duplicates_skipped > 0
-            and skipped_locally == 0
-        )
-        job.result = {
-            "imported": report.imported,
-            "failed": report.failed,
-            "skipped_time_limit": report.skipped_time_limit,
-            "skipped_locally": skipped_locally,
-            "duplicates_skipped": report.duplicates_skipped,
-            "export_total": report.export_total,
-            "export_remaining": report.export_remaining,
-            "remaining": report.remaining,
-            "total_tracks": report.total_tracks,
-            "total_embedded": report.total_embedded,
-            "batches_processed": report.batches_processed,
-            "results_bytes": report.results_bytes,
-            "upload_bytes": report.upload_bytes,
-            "total_transfer_bytes": report.total_transfer_bytes,
-            "transfer_mb_per_1k_imported": report.transfer_mb_per_1k_imported,
-            "already_indexed_only": already_indexed_only,
-        }
-        final_total = job.total if job.total is not None else report.imported
-        job.processed = report.imported
-        job.failed = report.failed
-        job.total = final_total
-        job.stage = "Done"
-        suffixes: list[str] = []
-        if report.failed > 0:
-            suffixes.append(f"{report.failed:,} failed")
-        if skipped_locally > 0:
-            suffixes.append(f"{skipped_locally:,} skipped locally")
-        if report.skipped_time_limit > 0:
-            suffixes.append(f"{report.skipped_time_limit:,} skipped (time limit)")
-        if report.imported == 0 and skipped_locally > 0:
-            zero_parts = ["0 new tracks saved"]
-            if report.duplicates_skipped > 0:
-                zero_parts.append(f"{report.duplicates_skipped:,} already indexed")
-            zero_parts.append(f"{skipped_locally:,} skipped locally")
+            last_sse_emit = 0.0
+            prev_stage = job.stage
+
+            def on_progress(p: Any) -> None:
+                nonlocal last_sse_emit, prev_stage
+                tpm = getattr(p, "tracks_per_minute", None)
+                speed = round(float(tpm) / 60.0, 2) if tpm is not None else None
+                show_percent = p.stage != "Checking results" and p.total is not None
+                telemetry = {
+                    "tracks_per_minute": tpm,
+                    "eta_seconds": getattr(p, "eta_seconds", None),
+                    "disk_write_mib_per_s": getattr(p, "disk_write_mib_per_s", None),
+                    "disk_write_label": getattr(p, "disk_write_label", None),
+                    "duplicates_skipped": int(getattr(p, "duplicates_skipped", 0)),
+                    "skipped_time_limit": int(getattr(p, "skipped_time_limit", 0)),
+                    "skipped_locally": int(getattr(p, "skipped_locally", 0)),
+                    "error_count": int(getattr(p, "failed", 0)),
+                    "show_percent": show_percent,
+                }
+                job.stage = p.stage
+                job.processed = int(p.processed)
+                job.failed = int(getattr(p, "failed", 0))
+                if p.total is not None:
+                    job.total = p.total
+                job.message = str(getattr(p, "message", ""))
+                job.telemetry = telemetry
+
+                now = time.monotonic()
+                stage_changed = p.stage != prev_stage
+                is_sampled = bool(getattr(p, "telemetry_sampled", False))
+                is_complete = p.total is not None and int(p.processed) >= int(p.total)
+                prev_stage = p.stage
+                if (
+                    not stage_changed
+                    and not is_sampled
+                    and not is_complete
+                    and (now - last_sse_emit) < 1.0
+                ):
+                    return
+                last_sse_emit = now
+                event_payload: dict[str, Any] = {
+                    "type": "progress",
+                    "job": job.snapshot(),
+                    "speed": speed,
+                    "memory": None,
+                    **telemetry,
+                }
+                self._emit(event_payload)
+
+            try:
+                report: Any = await container.pilot_import_results_bundle(
+                    container.track_repository,
+                    raw_bytes=results_bytes,
+                    upload_bytes=upload_bytes,
+                    apply=True,
+                    batch_size=batch_size,
+                    manifest_ledger_path=ledger_path,
+                    storage_dir=storage_dir,
+                    blacklist_repository=getattr(
+                        container, "blacklist_repository", None
+                    ),
+                    colab_tracker=getattr(container, "colab_work_tracker", None),
+                    progress=on_progress,
+                    telemetry_interval_seconds=1.0,
+                )
+            except AmbiguousExportAttributionError as exc:
+                job.result = {
+                    "error_code": "ambiguous_export_attribution",
+                    "matching_export_ids": list(exc.matching_export_ids),
+                }
+                raise
+            except ValueError as exc:
+                missing_digests = getattr(exc, "missing_digests", None)
+                if isinstance(missing_digests, tuple):
+                    error_code = str(
+                        getattr(exc, "error_code", None) or "unknown_manifest_digest"
+                    )
+                    job.result = {
+                        "error_code": error_code,
+                        "missing_digests": list(missing_digests),
+                    }
+                raise
+
+            skipped_locally = int(getattr(report, "skipped_locally", 0))
+            already_indexed_only = (
+                report.imported == 0
+                and report.duplicates_skipped > 0
+                and skipped_locally == 0
+            )
+            job.result = {
+                "imported": report.imported,
+                "failed": report.failed,
+                "skipped_time_limit": report.skipped_time_limit,
+                "skipped_locally": skipped_locally,
+                "duplicates_skipped": report.duplicates_skipped,
+                "export_total": report.export_total,
+                "export_remaining": report.export_remaining,
+                "remaining": report.remaining,
+                "total_tracks": report.total_tracks,
+                "total_embedded": report.total_embedded,
+                "batches_processed": report.batches_processed,
+                "results_bytes": report.results_bytes,
+                "upload_bytes": report.upload_bytes,
+                "total_transfer_bytes": report.total_transfer_bytes,
+                "transfer_mb_per_1k_imported": report.transfer_mb_per_1k_imported,
+                "already_indexed_only": already_indexed_only,
+            }
+            final_total = job.total if job.total is not None else report.imported
+            job.processed = report.imported
+            job.failed = report.failed
+            job.total = final_total
+            job.stage = "Done"
+            suffixes: list[str] = []
             if report.failed > 0:
-                zero_parts.append(f"{report.failed:,} failed")
+                suffixes.append(f"{report.failed:,} failed")
+            if skipped_locally > 0:
+                suffixes.append(f"{skipped_locally:,} skipped locally")
             if report.skipped_time_limit > 0:
-                zero_parts.append(f"{report.skipped_time_limit:,} skipped (time limit)")
-            job.message = " · ".join(zero_parts)
-        elif already_indexed_only:
-            job.message = "All successful tracks were already indexed" + (
-                f" · {' · '.join(suffixes)}" if suffixes else ""
-            )
-        else:
-            saved_base = f"{report.imported:,} / {final_total:,} saved"
-            job.message = (
-                f"{saved_base} · {skipped_locally:,} skipped locally"
-                if skipped_locally > 0
-                else saved_base
-            )
-        job.telemetry = {
-            **(job.telemetry or {}),
-            "tracks_per_minute": None,
-            "eta_seconds": 0.0 if report.imported > 0 else None,
-            "duplicates_skipped": report.duplicates_skipped,
-            "skipped_time_limit": report.skipped_time_limit,
-            "skipped_locally": skipped_locally,
-            "error_count": report.failed,
-            "show_percent": final_total > 0,
-        }
+                suffixes.append(f"{report.skipped_time_limit:,} skipped (time limit)")
+            if report.imported == 0 and skipped_locally > 0:
+                zero_parts = ["0 new tracks saved"]
+                if report.duplicates_skipped > 0:
+                    zero_parts.append(f"{report.duplicates_skipped:,} already indexed")
+                zero_parts.append(f"{skipped_locally:,} skipped locally")
+                if report.failed > 0:
+                    zero_parts.append(f"{report.failed:,} failed")
+                if report.skipped_time_limit > 0:
+                    zero_parts.append(
+                        f"{report.skipped_time_limit:,} skipped (time limit)"
+                    )
+                job.message = " · ".join(zero_parts)
+            elif already_indexed_only:
+                job.message = "All successful tracks were already indexed" + (
+                    f" · {' · '.join(suffixes)}" if suffixes else ""
+                )
+            else:
+                saved_base = f"{report.imported:,} / {final_total:,} saved"
+                job.message = (
+                    f"{saved_base} · {skipped_locally:,} skipped locally"
+                    if skipped_locally > 0
+                    else saved_base
+                )
+            job.telemetry = {
+                **(job.telemetry or {}),
+                "tracks_per_minute": None,
+                "eta_seconds": 0.0 if report.imported > 0 else None,
+                "duplicates_skipped": report.duplicates_skipped,
+                "skipped_time_limit": report.skipped_time_limit,
+                "skipped_locally": skipped_locally,
+                "error_count": report.failed,
+                "show_percent": final_total > 0,
+            }
+        finally:
+            self._close_pilot_import_payload(payload)
 
     # ---------------------------------------------------------------- helpers
 
@@ -1051,7 +1231,8 @@ class JobManager:
             payload.update(telemetry)
         self._emit(payload)
 
-    def _memory(self, container: Any) -> dict[str, Any] | None:
+    @staticmethod
+    def _probe_memory_sync(container: Any) -> dict[str, Any] | None:
         probe = getattr(container, "hardware_probe", None)
         if probe is None:
             return None
@@ -1066,6 +1247,29 @@ class JobManager:
             "ram_free_mb": info.ram_free_mb,
             "ram_total_mb": info.ram_total_mb,
         }
+
+    async def _prime_memory(self, container: Any) -> None:
+        if getattr(container, "hardware_probe", None) is None:
+            self._cached_memory = None
+            return
+        with contextlib.suppress(Exception):
+            self._cached_memory = await asyncio.to_thread(
+                self._probe_memory_sync, container
+            )
+            self._memory_refresh_at = time.monotonic()
+
+    def _memory(self, container: Any) -> dict[str, Any] | None:
+        if getattr(container, "hardware_probe", None) is None:
+            return None
+        now = time.monotonic()
+        if (now - self._memory_refresh_at) >= _MEMORY_REFRESH_SECONDS and (
+            self._memory_refresh_task is None or self._memory_refresh_task.done()
+        ):
+            with contextlib.suppress(RuntimeError):
+                self._memory_refresh_task = asyncio.create_task(
+                    self._prime_memory(container)
+                )
+        return self._cached_memory
 
     def _emit(self, event: dict[str, Any], *, critical: bool = False) -> None:
         for queue in tuple(self._subscribers):
@@ -1101,219 +1305,13 @@ class JobManager:
 
     # ------------------------------------------------------------- validation
 
-    def _validate(self, kind: str, params: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, dict):
-            raise JobParamError("params must be an object")
-        validators = {
-            "index": self._validate_index,
-            "seed-crawl": self._validate_seed_crawl,
-            "seed-llm": self._validate_seed_llm,
-            "seed-itunes": self._validate_seed_itunes,
-            "fetch-metadata": self._validate_fetch_metadata,
-            "fetch-artist": self._validate_fetch_artist,
-            "analyze-set": self._validate_analyze_set,
-            "import-local": self._validate_import_local,
-            "download-tracks": self._validate_download_tracks,
-        }
-        validator = validators.get(kind)
-        if validator is None:
-            raise JobParamError(f"unknown job kind {kind!r}")
-        return validator(params)
-
     @staticmethod
-    def _validate_download_tracks(params: dict[str, Any]) -> dict[str, Any]:
-        raw_ids = params.get("track_ids")
-        if not isinstance(raw_ids, (list, tuple)) or len(raw_ids) == 0:
-            raise JobParamError("track_ids must be a non-empty list of track IDs")
-        track_ids: list[str] = []
-        seen: set[str] = set()
-        for item in raw_ids:
-            if not isinstance(item, str) or not item.strip():
-                raise JobParamError("track_ids must contain non-empty strings")
-            cleaned = item.strip()
-            if cleaned not in seen:
-                seen.add(cleaned)
-                track_ids.append(cleaned)
-        return {
-            "track_ids": track_ids,
-            "skip_existing": _as_bool(params, "skip_existing", True),
-        }
+    def _validate(kind: str, params: dict[str, Any]) -> dict[str, Any]:
+        return validate_job_params(kind, params)
 
     @staticmethod
     def _validate_index(params: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "limit": _as_int(params, "limit", 500, minimum=0),
-            "track_batch_size": _as_optional_int(
-                params, "track_batch_size", minimum=1
-            ),
-            "batch_size": _as_optional_window_batch_size(params, "batch_size"),
-            "cpu_workers": _as_optional_int(params, "cpu_workers", minimum=1),
-            "download_concurrency": _as_optional_int(
-                params, "download_concurrency", minimum=1
-            ),
-            "turbo": _as_bool(params, "turbo", False),
-            "reindex": _as_bool(params, "reindex", False),
-            "retry_failed": _as_bool(params, "retry_failed", False),
-            "min_year": _as_optional_year(params, "min_year"),
-            "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
-            "electronic_only": _as_bool(params, "electronic_only", False),
-            "allow_missing_genre": _as_bool(params, "allow_missing_genre", True),
-        }
-
-    @staticmethod
-    def _validate_seed_crawl(params: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "electronic_limit": _as_int(params, "electronic_limit", 1000, minimum=0),
-            "general_limit": _as_int(params, "general_limit", 300, minimum=0),
-            "max_depth": (
-                None
-                if params.get("max_depth") is None
-                else _as_int(params, "max_depth", 2, minimum=0, maximum=5)
-            ),
-            "use_local_seeds": _as_bool(params, "use_local_seeds", False),
-            "use_liked_seeds": _as_bool(params, "use_liked_seeds", False),
-        }
-
-    @staticmethod
-    def _validate_import_local(params: dict[str, Any]) -> dict[str, Any]:
-        folder_path = params.get("folder_path")
-        if not isinstance(folder_path, str) or not folder_path.strip():
-            raise JobParamError("folder_path must be a non-empty string")
-        return {
-            "folder_path": folder_path.strip(),
-            "recursive": _as_bool(params, "recursive", True),
-            "seed_artists": _as_bool(params, "seed_artists", True),
-            "batch_size": _as_int(params, "batch_size", 16, minimum=1, maximum=48),
-            "reindex": _as_bool(params, "reindex", False),
-        }
-
-    @staticmethod
-    def _validate_seed_llm(params: dict[str, Any]) -> dict[str, Any]:
-        raw_genre = params.get("genre", "")
-        if not isinstance(raw_genre, str) or not raw_genre.strip():
-            raise JobParamError("genre must be a non-empty string")
-        genres = [part.strip() for part in raw_genre.split(",") if part.strip()]
-        return {
-            "genre": raw_genre.strip(),
-            "genres": genres,
-            "count": _as_int(params, "count", 100, minimum=1, maximum=1000),
-        }
-
-    @staticmethod
-    def _validate_seed_itunes(params: dict[str, Any]) -> dict[str, Any]:
-        raw_terms = params.get("terms")
-        if raw_terms is None:
-            terms: tuple[str, ...] = DEFAULT_TECHNO_TERMS
-        elif isinstance(raw_terms, str):
-            parts = [p.strip() for p in raw_terms.split(",") if p.strip()]
-            if not parts:
-                raise JobParamError("terms must not be empty")
-            terms = tuple(parts)
-        elif isinstance(raw_terms, (list, tuple)):
-            if len(raw_terms) == 0:
-                raise JobParamError("terms must not be empty")
-            parts = []
-            for item in raw_terms:
-                if not isinstance(item, str) or not item.strip():
-                    raise JobParamError("terms must contain non-empty strings")
-                parts.append(item.strip())
-            terms = tuple(parts)
-        else:
-            raise JobParamError(
-                "terms must be a list of strings or comma-separated string"
-            )
-
-        return {
-            "terms": terms,
-            "tracks_per_term": _as_int(
-                params, "tracks_per_term", 200, minimum=1, maximum=200
-            ),
-            "expand_compilations": _as_bool(params, "expand_compilations", True),
-            "save_tracks": _as_bool(params, "save_tracks", True),
-            "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", True),
-            "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
-        }
-
-    @staticmethod
-    def _validate_fetch_metadata(params: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "artists_limit": _as_int(
-                params, "artists_limit", 50, minimum=1, maximum=5000
-            ),
-            "tracks_per_artist": _as_int(
-                params, "tracks_per_artist", 200, minimum=1, maximum=200
-            ),
-            "retry_failed": _as_bool(params, "retry_failed", False),
-            "retry_filtered": _as_bool(params, "retry_filtered", False),
-            "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", True),
-            "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
-            "trusted_seeds_only": _as_bool(params, "trusted_seeds_only", True),
-            "strict_review_broad_electronic": _as_bool(
-                params, "strict_review_broad_electronic", True
-            ),
-        }
-
-    @staticmethod
-    def _validate_fetch_artist(params: dict[str, Any]) -> dict[str, Any]:
-        raw_list = params.get("artists")
-        if isinstance(raw_list, (list, tuple)):
-            artists = [str(a).strip() for a in raw_list if str(a).strip()]
-            if not artists:
-                raise JobParamError("artists must not be empty")
-            artist_display = artists[0] if len(artists) == 1 else ", ".join(artists)
-        else:
-            raw_single = params.get("artist")
-            if not isinstance(raw_single, str) or not raw_single.strip():
-                raise JobParamError("artist must be a non-empty string")
-            artist_display = raw_single.strip()
-            artists = [artist_display]
-        return {
-            "artist": artist_display,
-            "artists": artists,
-            "tracks_per_artist": _as_int(
-                params, "tracks_per_artist", 50, minimum=1, maximum=200
-            ),
-            "auto_index": _as_bool(params, "auto_index", True),
-            "discover_related": _as_bool(params, "discover_related", False),
-            "related_limit": _as_int(
-                params, "related_limit", 10, minimum=0, maximum=100
-            ),
-            "min_year": _as_optional_year(params, "min_year"),
-            "electronic_only": _as_bool(params, "electronic_only", True),
-            "allowed_genres": _as_genres_tuple(params, "allowed_genres"),
-            "strict_review_broad_electronic": _as_bool(
-                params, "strict_review_broad_electronic", True
-            ),
-        }
-
-    @staticmethod
-    def _validate_analyze_set(params: dict[str, Any]) -> dict[str, Any]:
-        source = params.get("source", "")
-        if not isinstance(source, str) or not source.strip():
-            raise JobParamError("source must be a URL or a local audio file path")
-        cookies_file = params.get("cookies_file")
-        if cookies_file is not None and (
-            not isinstance(cookies_file, str) or not cookies_file.strip()
-        ):
-            raise JobParamError("cookies_file must be a path or null")
-        cookies_browser = params.get("cookies_from_browser")
-        if cookies_browser is not None and (
-            not isinstance(cookies_browser, str) or not cookies_browser.strip()
-        ):
-            raise JobParamError("cookies_from_browser must be a browser name or null")
-        return {
-            "source": source.strip(),
-            "shazam": _as_bool(params, "shazam", True),
-            "shazam_probes": _as_int(params, "shazam_probes", 3, minimum=1, maximum=5),
-            "comments": _as_bool(params, "comments", True),
-            "keep_audio": _as_bool(params, "keep_audio", False),
-            "cookies_file": cookies_file.strip() if cookies_file else None,
-            "cookies_from_browser": (
-                cookies_browser.strip() if cookies_browser else None
-            ),
-        }
+        return validate_job_params("index", params)
 
 
 def _seed_result(result: Any) -> dict[str, int]:
@@ -1324,96 +1322,6 @@ def _seed_result(result: Any) -> dict[str, int]:
         "electronic_total": result.electronic_total,
         "general_total": result.general_total,
     }
-
-
-def _as_int(
-    params: dict[str, Any],
-    key: str,
-    default: int,
-    *,
-    minimum: int | None = None,
-    maximum: int | None = None,
-) -> int:
-    raw = params.get(key, default)
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise JobParamError(f"{key} must be an integer")
-    if minimum is not None and raw < minimum:
-        raise JobParamError(f"{key} must be at least {minimum}")
-    if maximum is not None and raw > maximum:
-        raise JobParamError(f"{key} must be at most {maximum}")
-    return raw
-
-
-def _as_bool(params: dict[str, Any], key: str, default: bool) -> bool:
-    raw = params.get(key, default)
-    if not isinstance(raw, bool):
-        raise JobParamError(f"{key} must be a boolean")
-    return raw
-
-
-def _as_optional_year(params: dict[str, Any], key: str = "min_year") -> int | None:
-    raw = params.get(key)
-    if raw is None or raw == "" or raw == 0:
-        return None
-    if isinstance(raw, str) and raw.isdigit():
-        raw = int(raw)
-    if not isinstance(raw, int) or isinstance(raw, bool):
-        raise JobParamError(f"{key} must be an integer year")
-    if not (1900 <= raw <= 2100):
-        raise JobParamError(f"{key} must be between 1900 and 2100")
-    return raw
-
-
-def _as_genres_tuple(
-    params: dict[str, Any], key: str = "allowed_genres"
-) -> tuple[str, ...] | None:
-    raw = params.get(key)
-    if raw is None or raw == "":
-        return None
-    if isinstance(raw, str):
-        parts = [p.strip() for p in raw.split(",") if p.strip()]
-        return tuple(parts) if parts else None
-    if isinstance(raw, (list, tuple)):
-        parts = [str(p).strip() for p in raw if str(p).strip()]
-        return tuple(parts) if parts else None
-    return None
-
-
-def _as_optional_int(
-    params: dict[str, Any],
-    key: str,
-    *,
-    minimum: int | None = None,
-) -> int | None:
-    if key not in params or params[key] is None or params[key] == "":
-        return None
-    raw = params[key]
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise JobParamError(f"{key} must be an integer")
-    if minimum is not None and raw < minimum:
-        raise JobParamError(f"{key} must be at least {minimum}")
-    return raw
-
-
-def _as_optional_window_batch_size(
-    params: dict[str, Any], key: str = "batch_size"
-) -> int | str | None:
-    if key not in params or params[key] is None or params[key] == "":
-        return None
-    raw = params[key]
-    if isinstance(raw, str):
-        if raw.strip().lower() == "auto":
-            return "auto"
-        raise JobParamError(f"{key} must be 'auto' or a positive integer")
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise JobParamError(f"{key} must be 'auto' or a positive integer")
-    if raw < 1:
-        raise JobParamError(f"{key} must be at least 1")
-    return raw
-
-
-def _sse(event: dict[str, Any]) -> str:
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 __all__ = [
