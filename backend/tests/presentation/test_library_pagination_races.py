@@ -464,3 +464,325 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
     finally:
         await vectors.close()
         await sqlite.close()
+
+
+def _silent_wav_data_uri(duration_seconds: float = 1.0, sample_rate: int = 8000) -> str:
+    """Build a valid in-memory PCM16 silent WAV data URI for Chromium <audio> playback."""
+    import base64
+    import io
+    import wave
+
+    frame_count = max(1, int(duration_seconds * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * frame_count)
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:audio/wav;base64,{encoded}"
+
+
+@pytest.mark.asyncio
+async def test_mobile_390x844_artist_preview_bottom_sheet_and_collapsing_chrome() -> None:
+    """Verify 390x844 mobile bottom-sheet ArtistPreviewModal zero-overlap and morphing MobileChrome."""
+    from domain.entities.track import SeedArtist, Track
+    from domain.use_cases.manage_catalog import ManageCatalog
+
+    dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    async_playwright = pytest.importorskip("playwright.async_api").async_playwright
+
+    wav_uri = _silent_wav_data_uri()
+    catalog_tracks = [
+        replace(
+            make_track(
+                f"itunes:mob-{idx:02d}",
+                title=f"Midnight Horizon {idx:02d}",
+                artist="Anyma" if idx <= 3 else f"Melodic Artist {idx:02d}",
+                preview_url=wav_uri,
+            ),
+            artwork_url=None,
+            source="local" if idx == 1 else "itunes",
+            release_year=2024,
+        )
+        for idx in range(1, 29)
+    ]
+
+    related_names = (
+        "Cosmic Gate",
+        "Orjan Nilsen",
+        "Ferry Corsten",
+        "Above & Beyond",
+        "Markus Schulz",
+        "Aly & Fila",
+        "Gareth Emery",
+        "Giuseppe Ottaviani",
+        "Andrew Rayel",
+        "ilan Bluestone",
+    )
+
+    class _MobileRichCatalogProvider:
+        async def list_artist_tracks(
+            self, artist_name: str, limit: int = 25
+        ) -> tuple[Track, ...]:
+            count = min(max(limit, 12), 14)
+            return tuple(
+                Track(
+                    id=f"itunes:preview-{idx:02d}",
+                    title=f"{artist_name} Club Mix {idx:02d}",
+                    artist=artist_name,
+                    album="A State of Trance",
+                    genre="Trance",
+                    release_year=2024,
+                    duration_seconds=210.0,
+                    preview_url=wav_uri,
+                    artwork_url=None,
+                    store_url="https://music.apple.test/track",
+                    source="itunes",
+                )
+                for idx in range(1, count + 1)
+            )
+
+    class _MobileRichSeedDiscovery:
+        async def list_related_artists(
+            self, artist_name: str, limit: int = 10
+        ) -> tuple[SeedArtist, ...]:
+            names = (
+                ("Armin van Buuren", *related_names)
+                if artist_name.casefold() == "anyma"
+                else related_names
+            )
+            return tuple(
+                SeedArtist(
+                    name,
+                    0.92,
+                    "electronic",
+                    status="pending",
+                    source="deezer",
+                    external_id=f"dz:{idx}",
+                )
+                for idx, name in enumerate(names[:limit], start=1)
+            )
+
+    container = make_container(tracks=catalog_tracks)
+    rich_provider = _MobileRichCatalogProvider()
+    rich_discovery = _MobileRichSeedDiscovery()
+    container.itunes_provider = rich_provider
+    container.deezer_crawler = rich_discovery
+    container.manage_catalog = ManageCatalog(
+        track_repository=container.track_repository,
+        seed_repository=container.seed_repository,
+        blacklist_repository=container.blacklist_repository,
+        liked_artist_repository=container.liked_artist_repository,
+        cleanup_run_repository=container.cleanup_run_repository,
+        colab_work_tracker=container.colab_work_tracker,
+        staged_review_repository=container.staged_review_repository,
+        catalog_provider=rich_provider,  # type: ignore[arg-type]
+        seed_discovery=rich_discovery,  # type: ignore[arg-type]
+    )
+    await container.manage_catalog.like_artist("Anyma")
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    app = create_app(
+        container=container,
+        policy=resolve_local_api_policy(serve_port=port),
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    try:
+        for _ in range(60):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(
+                viewport={"width": 390, "height": 844},
+                is_mobile=True,
+                has_touch=True,
+                device_scale_factor=2,
+            )
+            page = await context.new_page()
+
+            # 1. Open ArtistPreviewModal on 390x844 mobile viewport with 10 related artists & 14 tracks
+            await page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
+            await page.get_by_test_id("taste-results").wait_for(timeout=15_000)
+
+            await page.get_by_role("button", name="EXPAND FROM TASTE").click()
+            armin_row = page.locator(
+                '[aria-label="Expand from taste"] [role="listitem"]',
+                has_text="Armin van Buuren",
+            )
+            await armin_row.get_by_role("button", name="PREVIEW 30S").click()
+
+            dialog = page.get_by_role("dialog")
+            await dialog.wait_for(timeout=15_000)
+            await dialog.locator("ul > li").first.wait_for(timeout=15_000)
+
+            assert await dialog.locator("ul > li").count() >= 10
+            related_row = dialog.locator("div.overflow-x-auto", has_text="Related:")
+            await related_row.wait_for(timeout=10_000)
+            assert await related_row.locator(".pill").count() >= 8
+
+            dialog_box = await dialog.bounding_box()
+            panel_head_box = await dialog.locator(".panel-head").bounding_box()
+            related_box = await related_row.bounding_box()
+            assert dialog_box is not None
+            assert panel_head_box is not None
+            assert related_box is not None
+
+            # Bottom-sheet full-width anchoring on <1024px mobile
+            assert dialog_box["width"] == pytest.approx(390, abs=2)
+            assert dialog_box["y"] + dialog_box["height"] == pytest.approx(844, abs=2)
+
+            # Zero vertical pixel overlap between header/buttons and RELATED: row
+            assert (
+                panel_head_box["y"] + panel_head_box["height"]
+                <= related_box["y"] + 1
+            )
+            for action_name in ("Fetch & Index Now", "Fetch Only", "Blacklist"):
+                btn_box = await dialog.get_by_role(
+                    "button", name=action_name
+                ).bounding_box()
+                assert btn_box is not None
+                assert btn_box["y"] + btn_box["height"] <= related_box["y"] + 1
+
+            # Single-line horizontal RELATED: scroller (not wrapped across multiple rows)
+            assert related_box["height"] < 56
+            related_metrics = await related_row.evaluate(
+                "el => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth })"
+            )
+            assert related_metrics["scrollWidth"] > related_metrics["clientWidth"]
+
+            # 2. Dismiss modal, verify side-gutter pass-through, play track -> MiniPlayer -> collapse to Compact Pill
+            await dialog.get_by_role("button", name="Close artist preview").click()
+            await dialog.wait_for(state="hidden", timeout=10_000)
+            await page.get_by_role("button", name="EXPAND FROM TASTE").click()
+
+            mobile_chrome = page.get_by_test_id("mobile-chrome")
+            assert await mobile_chrome.get_attribute("data-collapsed") == "false"
+
+            # Scroll window + taste VirtualList down so rows sit behind mobile-chrome's bottom band
+            await page.evaluate("() => window.scrollTo(0, 260)")
+            taste_scroller = page.locator('[data-testid="taste-results"] > div').first
+            await taste_scroller.evaluate("el => { el.scrollTop = 180; }")
+            await page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'true'",
+                timeout=10_000,
+            )
+
+            empty_pill = page.get_by_test_id("mobile-compact-pill")
+            await empty_pill.wait_for(state="visible", timeout=10_000)
+            chrome_box = await mobile_chrome.bounding_box()
+            empty_pill_box = await empty_pill.bounding_box()
+            assert chrome_box is not None
+            assert empty_pill_box is not None
+            assert empty_pill_box["height"] <= 48
+
+            # Find a visible Play button in taste-results aligned vertically inside mobile-chrome's band
+            # and horizontally beside the centered compact pill (inside mobile-chrome's left side gutter),
+            # then click it WITHOUT force=True to prove mobile-chrome's side gutters do not occlude it!
+            play_buttons = page.locator(
+                '[data-testid="taste-results"] button[aria-label^="Play "]'
+            )
+            btn_count = await play_buttons.count()
+            gutter_play_btn = None
+            for idx in range(btn_count):
+                cand = play_buttons.nth(idx)
+                box = await cand.bounding_box()
+                if box is None:
+                    continue
+                cx = box["x"] + box["width"] / 2
+                cy = box["y"] + box["height"] / 2
+                if (
+                    chrome_box["y"] <= cy <= min(842.0, chrome_box["y"] + chrome_box["height"])
+                    and cx < empty_pill_box["x"] - 4
+                ):
+                    gutter_play_btn = cand
+                    break
+
+            assert gutter_play_btn is not None, (
+                f"Expected a visible TrackRow Play button in mobile-chrome's left gutter "
+                f"(chrome_box={chrome_box}, pill_box={empty_pill_box})"
+            )
+            await gutter_play_btn.click()
+
+            # Expand navigation bar to confirm MiniPlayer + Primary BottomNav are mounted while playing
+            await page.get_by_role("button", name="Expand navigation bar").click()
+            await page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'false'",
+                timeout=10_000,
+            )
+            await page.get_by_test_id("mobile-mini-player").wait_for(
+                state="visible", timeout=10_000
+            )
+            await page.locator('nav[aria-label="Primary"]').wait_for(
+                state="visible", timeout=10_000
+            )
+
+            # Scroll down inside Dig VirtualList -> MiniPlayer + BottomNav morph into audio Compact Pill
+            await taste_scroller.evaluate("el => { el.scrollTop = el.scrollTop + 220; }")
+            await page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'true'",
+                timeout=10_000,
+            )
+            audio_pill = page.get_by_test_id("mobile-compact-pill")
+            await audio_pill.wait_for(state="visible", timeout=10_000)
+            audio_pill_box = await audio_pill.bounding_box()
+            assert audio_pill_box is not None
+            assert audio_pill_box["height"] <= 48
+
+            # Verify side gutters of mobile-chrome remain transparent to pointer hit-testing with audio pill mounted
+            gutter_hits_chrome = await page.evaluate(
+                """(pillCenterY) => {
+                    const chrome = document.querySelector('[data-testid="mobile-chrome"]');
+                    const leftHit = document.elementFromPoint(10, pillCenterY);
+                    const rightHit = document.elementFromPoint(380, pillCenterY);
+                    return Boolean(
+                        (chrome && leftHit && chrome.contains(leftHit)) ||
+                        (chrome && rightHit && chrome.contains(rightHit))
+                    );
+                }""",
+                audio_pill_box["y"] + audio_pill_box["height"] / 2,
+            )
+            assert gutter_hits_chrome is False
+
+            # 3. Tap 'Expand navigation bar' -> full expanded chrome returns (data-collapsed="false" + Primary nav)
+            await page.get_by_role("button", name="Expand navigation bar").click()
+            await page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'false'",
+                timeout=10_000,
+            )
+            await page.locator('nav[aria-label="Primary"]').wait_for(
+                state="visible", timeout=10_000
+            )
+            await page.get_by_test_id("mobile-mini-player").wait_for(
+                state="visible", timeout=10_000
+            )
+
+            # Collapse once more and scroll back up to confirm upward scroll also restores expanded chrome
+            await taste_scroller.evaluate("el => { el.scrollTop = el.scrollTop + 180; }")
+            await page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'true'",
+                timeout=10_000,
+            )
+            await taste_scroller.evaluate("el => { el.scrollTop = Math.max(0, el.scrollTop - 120); }")
+            await page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'false'",
+                timeout=10_000,
+            )
+            await page.locator('nav[aria-label="Primary"]').wait_for(
+                state="visible", timeout=10_000
+            )
+
+            await browser.close()
+    finally:
+        server.should_exit = True
+        await serve_task
+

@@ -1,7 +1,7 @@
 # Mobile UX, Bottom-Sheet Artist Preview & Gesture/Scroll-Collapsing Chrome — Design Spec
 
 - **Date:** 2026-12-17
-- **Status:** Draft (Awaiting Owner Approval per `AGENTS.md` Gate 3)
+- **Status:** Implemented (2026-12-17)
 - **Scope:** Frontend mobile viewport (`< 1024px`, especially `360px..430px` portrait phones) across `index.css`, `ArtistPreviewModal.tsx`, `Library.tsx`, `SetCrateDrawer.tsx`, `MobileChrome.tsx`, `useScrollDirectionCollapse.ts`, and `App.tsx`.
 
 ---
@@ -79,7 +79,7 @@ Live testing on a mobile phone over Tailscale (`https://shreef.tail9922f9.ts.net
 - **Compact Floating Pill (`collapsed === true`, ~40px tall):**
   - Rendered via `motion` (`LayoutGroup` + `AnimatePresence mode="popLayout"` / `motion.div layout`) anchored at `bottom-0` with `safe-area-inset-bottom`:
   - **When `current != null` (audio loaded):** Centered floating pill (`mx-auto flex h-10 max-w-[340px] items-center gap-2 rounded-pill border border-white/14 px-2 shadow-lg`) with `2px` bottom/top progress indicator:
-    - `26px` `<Artwork />` + truncated track title button (`flex-1 min-w-0 text-left text-xs`, tapping expands chrome; `Swipe Up` opens `MobileDeckSheet`, `Swipe Left/Right` changes track).
+    - `26px` `<Artwork />` + truncated track title button (`flex-1 min-w-0 text-left text-xs`, tapping expands chrome; `Swipe Up` on the Compact Pill expands chrome, `Swipe Left/Right` changes track).
     - `h-7 w-7` `Play/Pause` button (immediate playback control while minimized).
     - Compact active-workspace expand chip (`h-7 rounded-pill px-2 font-mono text-[9px] text-accent`, e.g. `<ActiveIcon size={12} /> DIG <ChevronUp size={11} />`, `aria-label="Expand navigation bar"`) that sets `setCollapsed(false)`.
   - **When `current == null` (no audio loaded):** Centered mini workspace capsule (`mx-auto flex h-9 items-center gap-1.5 rounded-pill border border-white/14 px-3.5 shadow-lg`, `aria-label="Expand navigation bar"`) showing `<ActiveIcon size={13} className="text-accent" /> <span className="font-mono text-[10px] text-heading">{activeShortLabel}</span> <ChevronUp size={12} className="text-ink-faint" />` — tapping expands the full navigation bar.

@@ -69,7 +69,7 @@ All core backend, ML, CLI, API, and frontend workspaces listed below are **imple
 - **Presentation (`backend/src/presentation/`)**:
   - `cli/`: Typer + Rich `dig` CLI (indexing with `--artists` / `--liked-only` / `--prioritize-liked`, repair, similarity search, DJ set analysis, download, seed curation incl. `seeds-purge --malformed --dry-run`, library management, FastAPI server, `dig pilot` subcommands).
   - `api/`: FastAPI REST + `fastapi.sse` SSE server (`ORJSONResponse`, complete Pydantic v2 `response_model=` OpenAPI DTOs + `scripts/export_openapi.py`, discriminated-union `job_schemas.py`, `202` multipart `UploadFile` Colab import, `pydantic-settings` `Settings(BaseSettings)`, strict `LOCAL_API_ALLOWED_HOSTS` + `OriginEnforcementMiddleware`), serving the built SPA from `frontend/dist`.
-- **Frontend (`frontend/src/`)**: React 19, TypeScript 5.8, Vite 6.4, Tailwind 4, Zustand 5, `@tanstack/react-query` 5, `openapi-typescript` + `openapi-fetch`, `radix-ui` (`Dialog`, `Slider`, `DropdownMenu`, `Switch`, `Tooltip`), `zod` 4, `sonner`, `@dnd-kit/sortable`, `@tanstack/react-virtual`, React Router 7, `vitest` + Testing Library + `eslint` ("Octave Editorial" UI across 7 routes `/`, `/dig`, `/builder`, `/mix`, `/library`, `/pipeline`, `/settings`, `ArtistPreviewModal`, persistent `PlayerDock`, `SetCrateDrawer`, and keyboard shortcuts).
+- **Frontend (`frontend/src/`)**: React 19, TypeScript 5.8, Vite 6.4, Tailwind 4, Zustand 5, `@tanstack/react-query` 5, `openapi-typescript` + `openapi-fetch`, `radix-ui` (`Dialog`, `Slider`, `DropdownMenu`, `Switch`, `Tooltip`), `motion` (`motion/react`), `@use-gesture/react`, `zod` 4, `sonner`, `@dnd-kit/sortable`, `@tanstack/react-virtual`, React Router 7, `vitest` + Testing Library + `eslint` ("Octave Editorial" UI across 7 routes `/`, `/dig`, `/builder`, `/mix`, `/library`, `/pipeline`, `/settings`, mobile bottom-sheet `ArtistPreviewModal`, scroll-reactive morphing Compact Pill & 4-way swipe `MobileChrome` via `useScrollDirectionCollapse.ts`, persistent `PlayerDock`, `SetCrateDrawer`, and keyboard shortcuts).
 - **Post-Audit 3-Pillar Modernization + Multi-Cluster Taste & Controlled Discovery**: [2026-12-16-post-audit-remediation-design.md](docs/superpowers/specs/2026-12-16-post-audit-remediation-design.md) is **implemented** (Waves 1–3). [docs/README.md](docs/README.md) holds the current Implemented vs. Pending matrix; read it before building on or around any spec.
 
 ## Context Pointers (Read Before Modifying Subsystems)
@@ -181,7 +181,7 @@ backend/
     data/                        # Adapter, DSP/ML solver, storage & Colab pilot tests
     presentation/                # FastAPI route, JobManager, CLI, shutdown & Playwright E2E tests
 frontend/
-  package.json                   # React 19, Vite 6.4, TS 5.8, Tailwind 4, React Query 5, Radix, Vitest
+  package.json                   # React 19, Vite 6.4, TS 5.8, Tailwind 4, React Query 5, Radix, Motion, Vitest
   src/                           # OpenAPI client/schema, components, Zustand stores, 7 views
   tests/                         # Vitest unit & Testing Library JSDOM component tests
 storage/                         # Runtime SQLite, LanceDB, DJ sets, Colab manifests (git-ignored)

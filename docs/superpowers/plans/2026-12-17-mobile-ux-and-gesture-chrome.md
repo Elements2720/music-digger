@@ -95,8 +95,8 @@
 - Modify: `docs/features/dj-workflow-and-frontend.md`
 - Create: `docs/superpowers/reviews/2026-12-17-mobile-ux-and-gesture-chrome-review.md`
 
-- [ ] **Step 1: Add mobile `390×844` Playwright E2E test in `test_library_pagination_races.py`**
+- [x] **Step 1: Add mobile `390×844` Playwright E2E test in `test_library_pagination_races.py`**
   - Launch mobile viewport (`390×844`), open `ArtistPreviewModal` with 8+ `related_artists` and 10+ tracks, assert `panel-head` bottom `<=` `RELATED:` row top (zero pixel overlap!) and `RELATED:` strip height `< 56px` (single horizontal row); scroll down `/dig`, assert `[data-testid="mobile-compact-pill"]` appears (`height <= 48px`), and tap expand / scroll up to confirm full nav returns.
-- [ ] **Step 2: Synchronize documentation (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md` status -> `Implemented`, `docs/features/dj-workflow-and-frontend.md`)**
-- [ ] **Step 3: Run full verification gate (`ruff check`, `test_domain_purity.py`, `pytest -m "not browser" -q`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `pytest -m browser -q`) and capture `390×844` Playwright mobile before/after verification screenshots**
+- [x] **Step 2: Synchronize documentation (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md` status -> `Implemented`, `docs/features/dj-workflow-and-frontend.md`)**
+- [x] **Step 3: Run full verification gate (`ruff check`, `test_domain_purity.py`, `pytest -m "not browser" -q`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `pytest -m browser -q`) and capture `390×844` Playwright mobile before/after verification screenshots**
 - [ ] **Step 4: Run independent whole-branch review, record `APPROVED` verdict in `docs/superpowers/reviews/2026-12-17-mobile-ux-and-gesture-chrome-review.md`, and commit `docs(mobile-ux): add 390x844 Playwright mobile E2E, sync docs, and record review`**
