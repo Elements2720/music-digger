@@ -337,5 +337,5 @@
   - `npm --prefix frontend test`
   - `npm --prefix frontend run build`
   - `G:\AI\Projects\muisc-digger\backend\.venv\Scripts\python.exe -m pytest -m browser -q` + capture Playwright UI verification screenshots (`Library` track blacklist & row density, `Builder` score/bridge/DnD, `Dig` Vibe BPM, `Pipeline` danger tokens, `PlayerDock` Radix Slider) for the reviewer & walkthrough
-- [ ] **Step 3: Dispatch independent whole-branch Principal Reviewer subagent and record `APPROVED` verdict in `docs/superpowers/reviews/2026-12-16-post-audit-remediation-review.md`**
-- [ ] **Step 4: Commit `docs(wave-3d): sync documentation, verify Playwright E2E screenshots, and record final branch review`**
+- [x] **Step 3: Dispatch independent whole-branch Principal Reviewer subagent and record `APPROVED` verdict in `docs/superpowers/reviews/2026-12-16-post-audit-remediation-review.md`**
+- [x] **Step 4: Commit `docs(wave-3d): sync documentation, verify Playwright E2E screenshots, and record final branch review`**
