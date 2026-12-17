@@ -19,6 +19,7 @@ import { SettingsView } from "./views/Settings";
 import { useJobsStore } from "./stores/jobsStore";
 import { usePlayerStore } from "./stores/playerStore";
 import { useCrateStore } from "./stores/crateStore";
+import { useDigTrailStore } from "./stores/digTrailStore";
 import { useDownloadActivityStore } from "./stores/downloadActivityStore";
 import { useSettingsStore } from "./stores/settingsStore";
 
@@ -172,21 +173,37 @@ export function App() {
     void qc.invalidateQueries({ queryKey: ["taste-ranking"] });
     void qc.invalidateQueries({ queryKey: ["vibe-search"] });
     void qc.invalidateQueries({ queryKey: ["filter-catalog"] });
+    void qc.invalidateQueries({ queryKey: ["set-bridges"] });
+    void qc.invalidateQueries({ queryKey: ["set-suggest-next"] });
     void qc.invalidateQueries({ queryKey: ["set-detail"] });
 
-    const current = usePlayerStore.getState().current;
-    if (current && !current.has_local_file) {
+    const playerState = usePlayerStore.getState();
+    const trailSeeds = useDigTrailStore.getState().seeds;
+    const lookupIds = Array.from(
+      new Set([
+        ...(playerState.current && !playerState.current.has_local_file
+          ? [playerState.current.id]
+          : []),
+        ...playerState.queue.filter((t) => !t.has_local_file).map((t) => t.id),
+        ...trailSeeds.filter((t) => !t.has_local_file).map((t) => t.id),
+      ]),
+    );
+    if (lookupIds.length > 0) {
       void api
-        .lookupTracks([current.id])
+        .lookupTracks(lookupIds.slice(0, 500))
         .then((res) => {
-          const fresh = res.tracks[0];
-          if (fresh) {
-            const p = usePlayerStore.getState();
-            usePlayerStore.setState({
-              current: p.current?.id === fresh.id ? fresh : p.current,
-              queue: p.queue.map((t) => (t.id === fresh.id ? fresh : t)),
-            });
-          }
+          if (res.tracks.length === 0) return;
+          useDigTrailStore.getState().mergeTracks(res.tracks);
+          const byId = new Map(res.tracks.map((t) => [t.id, t]));
+          const p = usePlayerStore.getState();
+          const nextCurrent =
+            p.current && byId.has(p.current.id)
+              ? { ...p.current, ...byId.get(p.current.id)! }
+              : p.current;
+          const nextQueue = p.queue.map((t) =>
+            byId.has(t.id) ? { ...t, ...byId.get(t.id)! } : t,
+          );
+          usePlayerStore.setState({ current: nextCurrent, queue: nextQueue });
         })
         .catch(() => undefined);
     }

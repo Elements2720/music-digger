@@ -619,10 +619,12 @@ export const api = {
   suggestNext(
     payload: Pick<Schemas["SuggestNextRequest"], "from_track_id"> &
       Partial<Schemas["SuggestNextRequest"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<SuggestNextResponse> {
     return unwrap(
       openapiClient.POST("/api/set-helper/suggest-next", {
         body: payload as Schemas["SuggestNextRequest"],
+        ...options,
       }),
     );
   },
@@ -630,10 +632,12 @@ export const api = {
   bridge(
     payload: Pick<Schemas["FindBridgeRequest"], "track_a_id" | "track_b_id"> &
       Partial<Schemas["FindBridgeRequest"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<BridgeResponse> {
     return unwrap(
       openapiClient.POST("/api/set-helper/bridge", {
         body: payload as Schemas["FindBridgeRequest"],
+        ...options,
       }),
     );
   },
@@ -652,10 +656,12 @@ export const api = {
   evaluate(
     payload: Pick<Schemas["EvaluateSequenceRequest"], "track_ids"> &
       Partial<Schemas["EvaluateSequenceRequest"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<EvaluateSequenceResponse> {
     return unwrap(
       openapiClient.POST("/api/set-helper/evaluate", {
         body: payload as Schemas["EvaluateSequenceRequest"],
+        ...options,
       }),
     );
   },

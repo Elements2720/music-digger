@@ -81,12 +81,14 @@ function ArtistModal({
   const [fetchMessage, setFetchMessage] = useState<string | null>(null);
   const [bulkBusyMessage, setBulkBusyMessage] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletedCount, setDeletedCount] = useState(0);
   const modalRef = useRef<HTMLDivElement | null>(null);
 
   useModalFocusTrap(true, modalRef, onClose);
 
+  const effectiveTrackCount = Math.max(0, summary.track_count - deletedCount);
   const effectiveLimit = loadAll
-    ? Math.min(1000, Math.max(MODAL_PAGE_SIZE, summary.track_count))
+    ? Math.min(1000, Math.max(MODAL_PAGE_SIZE, effectiveTrackCount))
     : MODAL_PAGE_SIZE;
   const effectiveOffset = loadAll ? 0 : (modalPage - 1) * MODAL_PAGE_SIZE;
 
@@ -98,10 +100,30 @@ function ArtistModal({
       effectiveLimit,
       effectiveOffset,
     ],
-    queryFn: ({ signal }) =>
-      api.artistTracks(summary.artist, effectiveLimit, effectiveOffset, {
-        signal,
-      }),
+    queryFn: async ({ signal }) => {
+      const res = await api.artistTracks(
+        summary.artist,
+        effectiveLimit,
+        effectiveOffset,
+        { signal },
+      );
+      if (!loadAll && modalPage > 1 && res.tracks.length === 0) {
+        const clamped = clampPage(
+          modalPage,
+          Math.max(1, effectiveTrackCount),
+          MODAL_PAGE_SIZE,
+        );
+        const targetPage = clamped < modalPage ? clamped : modalPage - 1;
+        setModalPage(targetPage);
+        return api.artistTracks(
+          summary.artist,
+          effectiveLimit,
+          (targetPage - 1) * MODAL_PAGE_SIZE,
+          { signal },
+        );
+      }
+      return res;
+    },
     placeholderData: keepPreviousData,
   });
 
@@ -156,6 +178,7 @@ function ArtistModal({
     },
     onSuccess: (trackId) => {
       setDeleteError(null);
+      setDeletedCount((c) => c + 1);
       useCrateStore.getState().remove(trackId);
       usePlayerStore.getState().removeTrack(trackId);
       useDigTrailStore.getState().remove(trackId);
@@ -172,7 +195,9 @@ function ArtistModal({
 
   const totalArtistPages = Math.max(
     1,
-    Math.ceil(Math.max(summary.track_count, tracks.length) / MODAL_PAGE_SIZE),
+    Math.ceil(
+      Math.max(effectiveTrackCount, tracks.length) / MODAL_PAGE_SIZE,
+    ),
   );
   const error =
     deleteError ??
@@ -198,7 +223,7 @@ function ArtistModal({
                 {summary.artist}
               </span>
               <span className="font-num shrink-0 text-[11px] text-ink-faint">
-                {fmtCount(Math.max(summary.track_count, tracks.length))} tracks
+                {fmtCount(Math.max(effectiveTrackCount, tracks.length))} tracks
               </span>
             </span>
             <span className="font-num block truncate text-[11px] text-ink-dim">
@@ -306,7 +331,9 @@ function ArtistModal({
             />
           ) : null}
           {tracksQuery.isLoading && !tracksQuery.data ? <Loading /> : null}
-          {tracksQuery.data && visible.length === 0 ? (
+          {tracksQuery.data &&
+          visible.length === 0 &&
+          !(!loadAll && modalPage > 1 && tracks.length === 0) ? (
             <p className="p-4 text-sm text-ink-dim">No tracks match that filter.</p>
           ) : null}
           {visible.map((t) => (
@@ -441,24 +468,33 @@ function ArtistsHub({
 
   const artistsQuery = useQuery({
     queryKey: ["artists", debouncedFilters, page],
-    queryFn: ({ signal }) =>
-      api.artists(
-        {
-          q: debouncedFilters.q || undefined,
-          liked_only: debouncedFilters.likedOnly || undefined,
-          genre: debouncedFilters.genre || undefined,
-          source: debouncedFilters.source || undefined,
-          min_year: debouncedFilters.minYear
-            ? Number(debouncedFilters.minYear)
-            : undefined,
-          sort: debouncedFilters.sort,
-          taste_mode: debouncedFilters.tasteMode,
-          limit: debouncedFilters.artistsPerPage,
-          offset: (page - 1) * debouncedFilters.artistsPerPage,
-          include_taste: includeTaste,
-        },
-        { signal },
-      ),
+    queryFn: async ({ signal }) => {
+      const limit = debouncedFilters.artistsPerPage;
+      const buildQuery = (pageNum: number) => ({
+        q: debouncedFilters.q || undefined,
+        liked_only: debouncedFilters.likedOnly || undefined,
+        genre: debouncedFilters.genre || undefined,
+        source: debouncedFilters.source || undefined,
+        min_year: debouncedFilters.minYear
+          ? Number(debouncedFilters.minYear)
+          : undefined,
+        sort: debouncedFilters.sort,
+        taste_mode: debouncedFilters.tasteMode,
+        limit,
+        offset: (pageNum - 1) * limit,
+        include_taste: includeTaste,
+      });
+      const res = await api.artists(buildQuery(page), { signal });
+      if (page > 1 && res.total > 0 && res.artists.length === 0) {
+        const clamped = clampPage(page, res.total, limit);
+        if (clamped !== page) {
+          setPage(clamped);
+          setJumpInput(String(clamped));
+          return api.artists(buildQuery(clamped), { signal });
+        }
+      }
+      return res;
+    },
     placeholderData: keepPreviousData,
   });
 
@@ -972,7 +1008,7 @@ function ArtistsHub({
           }}
         />
       ) : null}
-      {!data ? (
+      {!data || (data.length === 0 && total > 0 && page > 1) ? (
         <Loading label="LOADING ARTISTS…" />
       ) : data.length === 0 ? (
         <EmptyState title="NO ARTISTS" hint="Index or download some tracks first." />

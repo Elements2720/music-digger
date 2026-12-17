@@ -278,3 +278,136 @@ test("ArtistsHub scopes allChecked to current page and routes INDEX SELECTED via
     useJobsStore.setState({ start: origStart });
   }
 });
+
+test("ArtistsHub and ArtistModal clamp out-of-range page back when deleting the sole item on page 2", async () => {
+  const makeArtist = (name: string, trackCount = 4) => ({
+    artist: name,
+    track_count: trackCount,
+    embedded_count: 2,
+    genres: ["Techno"],
+    sources: ["itunes"],
+    sample_track_id: `id:${name}`,
+    sample_track_title: `Sample ${name}`,
+    year_min: 2022,
+    year_max: 2024,
+    taste_match_percent: 80,
+    scored_track_count: 2,
+    sample_preview_url: null,
+    artwork_url: null,
+    is_liked: false,
+  });
+
+  const makeModalTrack = (num: number) => ({
+    id: `trk-${num}`,
+    title: `Track ${String(num).padStart(3, "0")}`,
+    artist: "Artist 01",
+    album: null,
+    genre: "Techno",
+    duration_seconds: 300,
+    bpm: 128,
+    key: "8A",
+    release_year: 2024,
+    preview_url: `https://example.com/${num}.m4a`,
+    artwork_url: null,
+    store_url: null,
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+    is_heard: false,
+  });
+
+  let allArtists = [
+    makeArtist("Artist 01", 101),
+    ...Array.from({ length: 25 }, (_, idx) =>
+      makeArtist(`Artist ${String(idx + 2).padStart(2, "0")}`),
+    ),
+  ];
+  let artist01Tracks = Array.from({ length: 101 }, (_, idx) =>
+    makeModalTrack(idx + 1),
+  );
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/genres") {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/artists" && req.method === "GET") {
+      const limit = Number(u.searchParams.get("limit") ?? "25");
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      const slice = allArtists.slice(offset, offset + limit);
+      return new Response(
+        JSON.stringify({ artists: slice, total: allArtists.length }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname.startsWith("/api/catalog/artists/") && req.method === "DELETE") {
+      const name = decodeURIComponent(u.pathname.replace("/api/catalog/artists/", ""));
+      allArtists = allArtists.filter((a) => a.artist !== name);
+      return new Response(
+        JSON.stringify({ artist: name, deleted_tracks: 4, blacklisted: true }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname.endsWith("/tracks") && req.method === "GET") {
+      const limit = Number(u.searchParams.get("limit") ?? "100");
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      const slice = artist01Tracks.slice(offset, offset + limit);
+      return new Response(JSON.stringify({ tracks: slice }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname.startsWith("/api/catalog/tracks/") && req.method === "DELETE") {
+      const id = decodeURIComponent(u.pathname.replace("/api/catalog/tracks/", ""));
+      artist01Tracks = artist01Tracks.filter((t) => t.id !== id);
+      allArtists = allArtists.map((a) =>
+        a.artist === "Artist 01"
+          ? { ...a, track_count: artist01Tracks.length }
+          : a,
+      );
+      return new Response(JSON.stringify({ id, deleted: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ scores: {} }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderLibrary();
+
+  await screen.findByText("Artist 01");
+  await user.click(screen.getByRole("button", { name: "Next ›" }));
+  await screen.findByText("Artist 26");
+
+  // Delete the sole artist on Page 2 -> total shrinks from 26 to 25
+  await user.click(screen.getByRole("button", { name: "Delete Artist 26" }));
+  await user.click(screen.getByRole("button", { name: "Confirm deleting Artist 26" }));
+
+  // Should clamp back to Page 1 instead of stranding on NO ARTISTS
+  await screen.findByText("Artist 01");
+  assert.equal(Boolean(screen.queryByText("NO ARTISTS")), false);
+
+  // Open Artist 01 (101 tracks -> 2 modal pages of 100), go to Page 2, delete sole Track 101
+  await user.click(screen.getByRole("button", { name: "Open Artist 01" }));
+  const dialog = await screen.findByRole("dialog", { name: "Artist Artist 01" });
+  await within(dialog).findByText("Track 001");
+
+  await user.click(within(dialog).getByRole("button", { name: "Next ›" }));
+  await within(dialog).findByText("Track 101");
+
+  await user.click(within(dialog).getByRole("button", { name: "Delete Track 101" }));
+  await user.click(
+    within(dialog).getByRole("button", { name: "Confirm deleting Track 101" }),
+  );
+
+  // Modal should clamp back to Page 1 showing Track 001 instead of empty state
+  await within(dialog).findByText("Track 001");
+});

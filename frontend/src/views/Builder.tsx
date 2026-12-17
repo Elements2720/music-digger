@@ -259,9 +259,15 @@ export function BuilderView() {
   const [localOnly, setLocalOnly] = useState(false);
   const [bridgeA, setBridgeA] = useState("");
   const [bridgeB, setBridgeB] = useState("");
-  const [bridges, setBridges] = useState<BridgeSuggestion[] | null>(null);
+  const [submittedBridgeReq, setSubmittedBridgeReq] = useState<{
+    aId: string;
+    bId: string;
+    localOnly: boolean;
+  } | null>(null);
   const [query, setQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<Track[] | null>(null);
+  const [submittedSearchQuery, setSubmittedSearchQuery] = useState<string | null>(
+    null,
+  );
 
   const { hash } = useLocation();
 
@@ -300,21 +306,53 @@ export function BuilderView() {
 
   const evaluateQuery = useQuery({
     queryKey: ["set-evaluate", debouncedCrateKey, flow],
-    queryFn: () => api.evaluate({ track_ids: debouncedCrateIds, flow }),
+    queryFn: ({ signal }) =>
+      api.evaluate({ track_ids: debouncedCrateIds, flow }, { signal }),
     enabled: debouncedCrateIds.length >= 2,
   });
 
   const suggestQuery = useQuery({
     queryKey: ["set-suggest-next", effectiveReferenceId, flow, localOnly],
-    queryFn: () =>
-      api.suggestNext({
-        from_track_id: effectiveReferenceId,
-        flow,
-        local_only: localOnly,
-        limit: 8,
-      }),
+    queryFn: ({ signal }) =>
+      api.suggestNext(
+        {
+          from_track_id: effectiveReferenceId,
+          flow,
+          local_only: localOnly,
+          limit: 8,
+        },
+        { signal },
+      ),
     enabled: Boolean(effectiveReferenceId) && tab === "next",
   });
+
+  const bridgeQuery = useQuery({
+    queryKey: ["set-bridges", submittedBridgeReq],
+    queryFn: ({ signal }) =>
+      api.bridge(
+        {
+          track_a_id: submittedBridgeReq!.aId,
+          track_b_id: submittedBridgeReq!.bId,
+          local_only: submittedBridgeReq!.localOnly,
+          limit: 6,
+        },
+        { signal },
+      ),
+    enabled: submittedBridgeReq !== null,
+  });
+  const bridges =
+    submittedBridgeReq !== null ? (bridgeQuery.data?.bridges ?? null) : null;
+
+  const catalogSearchQuery = useQuery({
+    queryKey: ["tracks", "builder-search", submittedSearchQuery],
+    queryFn: ({ signal }) =>
+      api.searchTracks(submittedSearchQuery!, 10, { signal }),
+    enabled: submittedSearchQuery !== null && submittedSearchQuery.length > 0,
+  });
+  const searchResults =
+    submittedSearchQuery !== null
+      ? (catalogSearchQuery.data?.tracks ?? null)
+      : null;
 
   const isCrateDirty = useMemo(() => {
     if (!loadedSetSnapshot) return true;
@@ -436,41 +474,6 @@ export function BuilderView() {
     },
   });
 
-  const bridgeMutation = useMutation({
-    mutationFn: async ({ aId, bId, statusNote }: { aId: string; bId: string; statusNote?: string }) => {
-      const res = await api.bridge({
-        track_a_id: aId,
-        track_b_id: bId,
-        local_only: localOnly,
-        limit: 6,
-      });
-      return { bridges: res.bridges, statusNote };
-    },
-    onMutate: () => {
-      setActionError(null);
-    },
-    onSuccess: ({ bridges: nextBridges, statusNote }) => {
-      setBridges(nextBridges);
-      if (statusNote) setStatus(statusNote);
-    },
-    onError: (err: unknown) => {
-      if (err instanceof Error) setActionError(err.message);
-    },
-  });
-
-  const searchMutation = useMutation({
-    mutationFn: async (q: string) => api.searchTracks(q, 10),
-    onMutate: () => {
-      setActionError(null);
-    },
-    onSuccess: (res) => {
-      setSearchResults(res.tracks);
-    },
-    onError: (err: unknown) => {
-      if (err instanceof Error) setActionError(err.message);
-    },
-  });
-
   const deleteSetMutation = useMutation({
     mutationFn: async (id: number) => {
       await api.deletePlannedSet(id);
@@ -488,7 +491,7 @@ export function BuilderView() {
   const busy =
     autoSequenceMutation.isPending ||
     saveSetMutation.isPending ||
-    bridgeMutation.isPending;
+    bridgeQuery.isFetching;
 
   const exportM3u8 = async (id: number) => {
     try {
@@ -524,9 +527,29 @@ export function BuilderView() {
     }
   };
 
+  const triggerBridgeQuery = (
+    aId: string,
+    bId: string,
+    statusNote?: string,
+  ) => {
+    setActionError(null);
+    if (statusNote) setStatus(statusNote);
+    const nextReq = { aId, bId, localOnly };
+    if (
+      submittedBridgeReq &&
+      submittedBridgeReq.aId === nextReq.aId &&
+      submittedBridgeReq.bId === nextReq.bId &&
+      submittedBridgeReq.localOnly === nextReq.localOnly
+    ) {
+      void bridgeQuery.refetch();
+    } else {
+      setSubmittedBridgeReq(nextReq);
+    }
+  };
+
   const findBridge = () => {
     if (!effectiveBridgeA || !effectiveBridgeB || effectiveBridgeA === effectiveBridgeB) return;
-    bridgeMutation.mutate({ aId: effectiveBridgeA, bId: effectiveBridgeB });
+    triggerBridgeQuery(effectiveBridgeA, effectiveBridgeB);
   };
 
   const bridgeBetween = (index: number) => {
@@ -536,11 +559,7 @@ export function BuilderView() {
     setBridgeA(a.id);
     setBridgeB(b.id);
     setTab("bridge");
-    bridgeMutation.mutate({
-      aId: a.id,
-      bId: b.id,
-      statusNote: `Bridge options for ${a.title} → ${b.title}`,
-    });
+    triggerBridgeQuery(a.id, b.id, `Bridge options for ${a.title} → ${b.title}`);
   };
 
   const loadSet = async (s: PlannedSet) => {
@@ -584,7 +603,20 @@ export function BuilderView() {
     tab === "next" && suggestQuery.isError && suggestQuery.error instanceof Error
       ? suggestQuery.error.message
       : null;
-  const error = actionError ?? suggestError;
+  const bridgeError =
+    tab === "bridge" &&
+    submittedBridgeReq !== null &&
+    bridgeQuery.isError &&
+    bridgeQuery.error instanceof Error
+      ? bridgeQuery.error.message
+      : null;
+  const searchError =
+    submittedSearchQuery !== null &&
+    catalogSearchQuery.isError &&
+    catalogSearchQuery.error instanceof Error
+      ? catalogSearchQuery.error.message
+      : null;
+  const error = actionError ?? searchError ?? suggestError ?? bridgeError;
 
   return (
     <div className="flex flex-col gap-4">
@@ -601,8 +633,14 @@ export function BuilderView() {
           onRetry={() => {
             setActionError(null);
             void savedSetsQuery.refetch();
+            if (submittedSearchQuery !== null) {
+              void catalogSearchQuery.refetch();
+            }
             if (tab === "next" && effectiveReferenceId) {
               void suggestQuery.refetch();
+            }
+            if (tab === "bridge" && submittedBridgeReq !== null) {
+              void bridgeQuery.refetch();
             }
           }}
         />
@@ -902,7 +940,14 @@ export function BuilderView() {
             className="flex gap-2 border-b border-line px-3 py-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (query.trim()) searchMutation.mutate(query.trim());
+              const trimmed = query.trim();
+              if (!trimmed) return;
+              setActionError(null);
+              if (submittedSearchQuery === trimmed) {
+                void catalogSearchQuery.refetch();
+              } else {
+                setSubmittedSearchQuery(trimmed);
+              }
             }}
           >
             <div className="input-icon-wrap min-w-0 flex-1">
@@ -918,9 +963,9 @@ export function BuilderView() {
             <button
               type="submit"
               className="btn btn-ghost !min-h-0 px-2.5 py-2 font-mono text-[10px]"
-              disabled={searchMutation.isPending}
+              disabled={catalogSearchQuery.isFetching}
             >
-              {searchMutation.isPending ? "…" : "SEARCH"}
+              {catalogSearchQuery.isFetching ? "…" : "SEARCH"}
             </button>
           </form>
 
@@ -932,7 +977,7 @@ export function BuilderView() {
                   type="button"
                   className="font-mono text-[9px] uppercase text-ink-faint hover:text-heading"
                   onClick={() => {
-                    setSearchResults(null);
+                    setSubmittedSearchQuery(null);
                     setQuery("");
                   }}
                 >

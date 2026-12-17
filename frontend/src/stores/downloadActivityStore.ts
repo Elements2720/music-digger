@@ -11,6 +11,7 @@ import {
   type SingleDownloadQueueState,
 } from "../views/downloadResultState";
 import { useCrateStore } from "./crateStore";
+import { useDigTrailStore } from "./digTrailStore";
 import { usePlayerStore } from "./playerStore";
 import { useSettingsStore } from "./settingsStore";
 
@@ -41,12 +42,13 @@ export const useDownloadActivityStore = create<DownloadActivityStore>((set, get)
       executeDownload: (track) => api.downloadTrack(track.id),
       onSuccess: (updated) => {
         const qc = getActiveQueryClient();
-        patchTrackInQueryCache(qc, updated.id, () => updated);
+        patchTrackInQueryCache(qc, updated.id, updated);
         void qc.invalidateQueries({ queryKey: ["tracks"], refetchType: "none" });
         void qc.invalidateQueries({ queryKey: ["artists"] });
         void qc.invalidateQueries({ queryKey: ["dashboard"] });
 
         useCrateStore.getState().mergeTracks([updated]);
+        useDigTrailStore.getState().mergeTracks([updated]);
 
         const player = usePlayerStore.getState();
         const currentMatches = player.current?.id === updated.id;

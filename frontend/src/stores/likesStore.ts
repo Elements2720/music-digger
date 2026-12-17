@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import { getActiveQueryClient, patchTrackInQueryCache } from "../lib/queryClient";
 import { executeBulkHeard, type BulkHeardResult } from "./bulkHeard";
 import { useCrateStore } from "./crateStore";
+import { useDigTrailStore } from "./digTrailStore";
 import { usePlayerStore } from "./playerStore";
 
 export type { BulkHeardResult };
@@ -33,6 +34,8 @@ function syncHeardAcrossStoresAndCache(id: string, isHeard: boolean): void {
       tracks: crate.tracks.map((t) => (t.id === id ? { ...t, is_heard: isHeard } : t)),
     });
   }
+
+  useDigTrailStore.getState().patchTrack(id, { is_heard: isHeard });
 }
 
 /** Optimistic/session heard overrides layered over DTO `track.is_heard`. */

@@ -21,9 +21,28 @@ import { useDigTrailStore } from "../stores/digTrailStore";
 import { useJobsStore } from "../stores/jobsStore";
 import { sanitizeDigSort } from "../stores/settingsHelpers";
 import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
-import type { Track, VibeSearchResponse } from "../types/apiTypes";
+import type { Track } from "../types/apiTypes";
 
 type SubMode = "match" | "foryou" | "vibe";
+
+type SubmittedVibeRequest =
+  | {
+      kind: "vibe";
+      query: string;
+      min: number | null;
+      max: number | null;
+      key: string;
+      genre: string;
+      excludeHeard: boolean;
+    }
+  | {
+      kind: "filter";
+      min: number | null;
+      max: number | null;
+      key: string;
+      genre: string;
+      src: string;
+    };
 
 const MODES: { id: SubMode; label: string; hint: string }[] = [
   { id: "match", label: "MATCH A TRACK", hint: "Find tracks like a seed track" },
@@ -271,6 +290,9 @@ export function DigView() {
       });
       return artists;
     },
+    onMutate: () => {
+      setDiscoveryNotice(null);
+    },
     onSuccess: (artists) => {
       setSelectedCandidates(new Set());
       setDiscoveryNotice(
@@ -287,71 +309,67 @@ export function DigView() {
   const [filterGenre, setFilterGenre] = useState("");
   const [filterSource, setFilterSource] = useState("");
   const [vibeRangeError, setVibeRangeError] = useState<string | null>(null);
-  const [manualVibeResult, setManualVibeResult] = useState<VibeSearchResponse | null>(null);
-  const [manualFilterResult, setManualFilterResult] = useState<Track[] | null>(null);
-  const [hasManualVibeSearch, setHasManualVibeSearch] = useState(false);
+  const [submittedVibeReq, setSubmittedVibeReq] =
+    useState<SubmittedVibeRequest | null>(null);
+  const [vibeCleared, setVibeCleared] = useState(false);
 
-  const hasVibeDeepLink =
-    mode === "vibe" &&
-    !hasManualVibeSearch &&
-    Boolean(camelotParam || bpmMinParam || bpmMaxParam);
+  const effectiveVibeOrFilterReq = useMemo<SubmittedVibeRequest | null>(() => {
+    if (submittedVibeReq) return submittedVibeReq;
+    if (!vibeCleared && (camelotParam || bpmMinParam || bpmMaxParam)) {
+      return {
+        kind: "filter",
+        min: bpmMinParam ? Number(bpmMinParam) : null,
+        max: bpmMaxParam ? Number(bpmMaxParam) : null,
+        key: camelotParam,
+        genre: "",
+        src: "",
+      };
+    }
+    return null;
+  }, [bpmMaxParam, bpmMinParam, camelotParam, submittedVibeReq, vibeCleared]);
 
-  const deepLinkFilterQuery = useQuery({
-    queryKey: ["filter-catalog", "deep-link", camelotParam, bpmMinParam, bpmMaxParam],
+  const activeVibeReq =
+    mode === "vibe" && effectiveVibeOrFilterReq?.kind === "vibe"
+      ? effectiveVibeOrFilterReq
+      : null;
+  const activeFilterReq =
+    mode === "vibe" && effectiveVibeOrFilterReq?.kind === "filter"
+      ? effectiveVibeOrFilterReq
+      : null;
+
+  const vibeSearchQuery = useQuery({
+    queryKey: ["vibe-search", activeVibeReq],
+    queryFn: ({ signal }) =>
+      api.vibeSearch(
+        {
+          query: activeVibeReq!.query,
+          limit: 30,
+          bpm_min: activeVibeReq!.min ?? undefined,
+          bpm_max: activeVibeReq!.max ?? undefined,
+          camelot_keys: activeVibeReq!.key ? [activeVibeReq!.key] : undefined,
+          exclude_heard: activeVibeReq!.excludeHeard || undefined,
+          genre: activeVibeReq!.genre || undefined,
+        },
+        { signal },
+      ),
+    enabled: activeVibeReq !== null,
+  });
+
+  const catalogFilterQuery = useQuery({
+    queryKey: ["filter-catalog", activeFilterReq],
     queryFn: ({ signal }) =>
       api.filterCatalog(
         {
-          key: camelotParam || undefined,
-          bpm_min: bpmMinParam ? Number(bpmMinParam) : undefined,
-          bpm_max: bpmMaxParam ? Number(bpmMaxParam) : undefined,
+          q: activeFilterReq!.genre || undefined,
+          key: activeFilterReq!.key || undefined,
+          bpm_min: activeFilterReq!.min ?? undefined,
+          bpm_max: activeFilterReq!.max ?? undefined,
+          source: activeFilterReq!.src || undefined,
           limit: 60,
         },
         { signal },
       ),
-    enabled: hasVibeDeepLink,
-  });
-
-  const vibeMutation = useMutation({
-    mutationFn: async (opts: {
-      query: string;
-      min: number | null;
-      max: number | null;
-      key: string;
-      genre: string;
-      src: string;
-    }) => {
-      if (opts.query) {
-        const res = await api.vibeSearch({
-          query: opts.query,
-          limit: 30,
-          bpm_min: opts.min ?? undefined,
-          bpm_max: opts.max ?? undefined,
-          camelot_keys: opts.key ? [opts.key] : undefined,
-          exclude_heard: hideHeard || undefined,
-          genre: opts.genre || undefined,
-        });
-        return { kind: "vibe" as const, vibe: res };
-      }
-      const res = await api.filterCatalog({
-        q: opts.genre || undefined,
-        key: opts.key || undefined,
-        bpm_min: opts.min ?? undefined,
-        bpm_max: opts.max ?? undefined,
-        source: opts.src || undefined,
-        limit: 60,
-      });
-      return { kind: "filter" as const, tracks: res.tracks };
-    },
-    onSuccess: (res) => {
-      setHasManualVibeSearch(true);
-      if (res.kind === "vibe") {
-        setManualVibeResult(res.vibe);
-        setManualFilterResult(null);
-      } else {
-        setManualFilterResult(res.tracks);
-        setManualVibeResult(null);
-      }
-    },
+    enabled: activeFilterReq !== null,
   });
 
   const runVibe = () => {
@@ -359,20 +377,40 @@ export function DigView() {
     const max = filterBpmMax.trim() ? Number(filterBpmMax) : null;
     if (min != null && max != null && min > max) {
       setVibeRangeError("BPM MIN is above BPM MAX — swap the values");
-      setManualFilterResult(null);
-      setManualVibeResult(null);
-      setHasManualVibeSearch(true);
+      setSubmittedVibeReq(null);
+      setVibeCleared(true);
       return;
     }
     setVibeRangeError(null);
-    vibeMutation.mutate({
-      query: vibeQuery.trim(),
-      min,
-      max,
-      key: filterKey,
-      genre: filterGenre.trim(),
-      src: filterSource,
-    });
+    setVibeCleared(false);
+    const trimmedQuery = vibeQuery.trim();
+    const nextReq: SubmittedVibeRequest = trimmedQuery
+      ? {
+          kind: "vibe",
+          query: trimmedQuery,
+          min,
+          max,
+          key: filterKey,
+          genre: filterGenre.trim(),
+          excludeHeard: hideHeard,
+        }
+      : {
+          kind: "filter",
+          min,
+          max,
+          key: filterKey,
+          genre: filterGenre.trim(),
+          src: filterSource,
+        };
+    if (
+      effectiveVibeOrFilterReq &&
+      JSON.stringify(effectiveVibeOrFilterReq) === JSON.stringify(nextReq)
+    ) {
+      if (nextReq.kind === "vibe") void vibeSearchQuery.refetch();
+      else void catalogFilterQuery.refetch();
+    } else {
+      setSubmittedVibeReq(nextReq);
+    }
   };
 
   const setMode = (m: SubMode) => {
@@ -390,29 +428,37 @@ export function DigView() {
     [mode],
   );
 
-  const filterResult = hasManualVibeSearch
-    ? manualFilterResult
-    : (deepLinkFilterQuery.data?.tracks ?? null);
-  const vibeResult = hasManualVibeSearch ? manualVibeResult : null;
+  const filterResult =
+    activeFilterReq !== null ? (catalogFilterQuery.data?.tracks ?? null) : null;
+  const vibeResult =
+    activeVibeReq !== null ? (vibeSearchQuery.data ?? null) : null;
+  const vibeBusy = vibeSearchQuery.isFetching || catalogFilterQuery.isFetching;
 
   const activeError = useMemo(() => {
     if (mode === "match" && digQuery.isError) {
       return digQuery.error instanceof Error ? digQuery.error.message : "Dig failed";
     }
-    if (mode === "foryou" && tasteQuery.isError) {
-      return tasteQuery.error instanceof Error
-        ? tasteQuery.error.message
-        : "Taste ranking failed";
+    if (mode === "foryou") {
+      if (selectiveFetchMutation.isError) {
+        return selectiveFetchMutation.error instanceof Error
+          ? selectiveFetchMutation.error.message
+          : "Could not start artist fetch";
+      }
+      if (tasteQuery.isError) {
+        return tasteQuery.error instanceof Error
+          ? tasteQuery.error.message
+          : "Taste ranking failed";
+      }
     }
     if (mode === "vibe") {
-      if (vibeMutation.isError) {
-        return vibeMutation.error instanceof Error
-          ? vibeMutation.error.message
+      if (activeVibeReq !== null && vibeSearchQuery.isError) {
+        return vibeSearchQuery.error instanceof Error
+          ? vibeSearchQuery.error.message
           : "Search failed";
       }
-      if (hasVibeDeepLink && deepLinkFilterQuery.isError) {
-        return deepLinkFilterQuery.error instanceof Error
-          ? deepLinkFilterQuery.error.message
+      if (activeFilterReq !== null && catalogFilterQuery.isError) {
+        return catalogFilterQuery.error instanceof Error
+          ? catalogFilterQuery.error.message
           : "Filter failed";
       }
     }
@@ -421,13 +467,16 @@ export function DigView() {
     mode,
     digQuery.isError,
     digQuery.error,
+    selectiveFetchMutation.isError,
+    selectiveFetchMutation.error,
     tasteQuery.isError,
     tasteQuery.error,
-    vibeMutation.isError,
-    vibeMutation.error,
-    hasVibeDeepLink,
-    deepLinkFilterQuery.isError,
-    deepLinkFilterQuery.error,
+    activeVibeReq,
+    vibeSearchQuery.isError,
+    vibeSearchQuery.error,
+    activeFilterReq,
+    catalogFilterQuery.isError,
+    catalogFilterQuery.error,
   ]);
 
   const taste = tasteQuery.data ?? null;
@@ -471,10 +520,18 @@ export function DigView() {
           message={activeError}
           onRetry={() => {
             if (mode === "match") void digQuery.refetch();
-            else if (mode === "foryou") void tasteQuery.refetch();
-            else if (mode === "vibe") {
-              if (hasVibeDeepLink) void deepLinkFilterQuery.refetch();
-              else runVibe();
+            else if (mode === "foryou") {
+              if (selectiveFetchMutation.isError) {
+                selectiveFetchMutation.reset();
+                if (selectedCandidates.size > 0) {
+                  selectiveFetchMutation.mutate([...selectedCandidates]);
+                }
+              } else {
+                void tasteQuery.refetch();
+              }
+            } else if (mode === "vibe") {
+              if (activeVibeReq !== null) void vibeSearchQuery.refetch();
+              else if (activeFilterReq !== null) void catalogFilterQuery.refetch();
             }
           }}
         />
@@ -503,7 +560,8 @@ export function DigView() {
                     next.set("camelot", activeSeed.key);
                     setFilterKey(activeSeed.key);
                   }
-                  setHasManualVibeSearch(false);
+                  setSubmittedVibeReq(null);
+                  setVibeCleared(false);
                   setParams(next, { replace: true });
                 }}
               />
@@ -924,9 +982,9 @@ export function DigView() {
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={vibeMutation.isPending || deepLinkFilterQuery.isFetching}
+                disabled={vibeBusy}
               >
-                {vibeMutation.isPending || deepLinkFilterQuery.isFetching
+                {vibeBusy
                   ? "SEARCHING…"
                   : "SEARCH"}
               </button>
@@ -1020,9 +1078,8 @@ export function DigView() {
                   setFilterBpmMax("");
                   setFilterGenre("");
                   setFilterSource("");
-                  setManualFilterResult(null);
-                  setManualVibeResult(null);
-                  setHasManualVibeSearch(true);
+                  setSubmittedVibeReq(null);
+                  setVibeCleared(true);
                   setVibeRangeError(null);
                 }}
               >

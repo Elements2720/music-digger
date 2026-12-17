@@ -5,13 +5,16 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, test } from "vitest";
 import * as clientModule from "../src/api/client.ts";
+import { SeedCard } from "../src/components/SeedCard.tsx";
 import { TrackRow } from "../src/components/ui.tsx";
 import { setActiveQueryClient } from "../src/lib/queryClient.ts";
 import { useCrateStore } from "../src/stores/crateStore.ts";
+import { useDigTrailStore } from "../src/stores/digTrailStore.ts";
 import { useDownloadActivityStore } from "../src/stores/downloadActivityStore.ts";
 import { isTrackHeard, useLikesStore } from "../src/stores/likesStore.ts";
 import { usePlayerStore } from "../src/stores/playerStore.ts";
-import type { Track } from "../src/types/apiTypes.ts";
+import type { TasteRankingResponse, Track } from "../src/types/apiTypes.ts";
+import { DigView } from "../src/views/Dig.tsx";
 
 const originalFetch = globalThis.fetch;
 
@@ -39,7 +42,9 @@ function makeTrack(id: string, overrides: Partial<Track> = {}): Track {
 
 beforeEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
   useCrateStore.setState({ tracks: [], open: false });
+  useDigTrailStore.setState({ seeds: [], activeId: null, source: "recent" });
   usePlayerStore.setState({ current: null, queue: [], playing: false });
   useDownloadActivityStore.setState({ active: null, queued: [], failures: [] });
 });
@@ -62,6 +67,7 @@ test("registerHeardObserver shim is removed and isTrackHeard reads DTO is_heard 
   qc.setQueryData(["tracks", "test"], { tracks: [t1] });
   usePlayerStore.setState({ current: t1, queue: [t1] });
   useCrateStore.setState({ tracks: [t1] });
+  useDigTrailStore.setState({ seeds: [t1], activeId: t1.id, source: "recent" });
 
   globalThis.fetch = (async () =>
     new Response(JSON.stringify({ id: "t1", is_heard: true }), {
@@ -75,6 +81,7 @@ test("registerHeardObserver shim is removed and isTrackHeard reads DTO is_heard 
   assert.equal(isTrackHeard(t1), true);
   assert.equal(usePlayerStore.getState().current?.is_heard, true);
   assert.equal(useCrateStore.getState().tracks[0]?.is_heard, true);
+  assert.equal(useDigTrailStore.getState().seeds[0]?.is_heard, true);
   const cached = qc.getQueryData<{ tracks: Track[] }>(["tracks", "test"]);
   assert.equal(cached?.tracks[0]?.is_heard, true);
 });
@@ -136,9 +143,115 @@ test("single-track download completion flips mounted TrackRow from ↓ DL to LOC
   await waitFor(() => {
     assert.ok(screen.getAllByText("LOCAL").length >= 1);
     assert.equal(
-      screen.queryByRole("button", { name: /Download Midnight Driver/i }),
-      null,
+      Boolean(screen.queryByRole("button", { name: /Download Midnight Driver/i })),
+      false,
     );
     assert.equal(usePlayerStore.getState().current?.has_local_file, true);
+  });
+});
+
+test("download completion flips Vibe Search row ↓ DL -> LOCAL, preserves TasteRankedMatch.taste_percent, and syncs useDigTrailStore.seeds", async () => {
+  const remoteTrack = makeTrack("vibe-dl-1", {
+    title: "Obsidian Echo",
+    has_local_file: false,
+    local_path: null,
+  });
+  const downloadedTrack: Track = {
+    ...remoteTrack,
+    has_local_file: true,
+    local_path: "D:/Music/Obsidian Echo.m4a",
+  };
+
+  useDigTrailStore.setState({
+    seeds: [remoteTrack],
+    activeId: remoteTrack.id,
+    source: "recent",
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  const initialTaste: TasteRankingResponse = {
+    matches: [{ ...remoteTrack, taste_percent: 91.5 }],
+    total: 1,
+    mode: "both",
+  };
+  qc.setQueryData(["taste-ranking", "both"], initialTaste);
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.includes("/api/vibe-search")) {
+      return new Response(
+        JSON.stringify({
+          query: "rolling techno",
+          matches: [{ track: remoteTrack, similarity: 0.89 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/download")) {
+      return new Response(JSON.stringify(downloadedTrack), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  function TrailSeedHarness() {
+    const seed = useDigTrailStore((s) => s.seeds[0]);
+    return seed ? <SeedCard track={seed} onVibe={() => {}} /> : null;
+  }
+
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/dig?mode=vibe"]}>
+        <TrailSeedHarness />
+        <DigView />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  await user.type(screen.getByLabelText("Vibe query"), "rolling techno");
+  await user.click(screen.getByRole("button", { name: "SEARCH" }));
+
+  // Both SeedCard and the Vibe Search TrackRow initially render ↓ DL for Obsidian Echo
+  await waitFor(() => {
+    assert.equal(
+      screen.getAllByRole("button", { name: /Download Obsidian Echo/i }).length,
+      2,
+    );
+  });
+
+  const dlBtns = screen.getAllByRole("button", {
+    name: /Download Obsidian Echo/i,
+  });
+  await user.click(dlBtns[1]);
+
+  await waitFor(() => {
+    // 1. TasteRankedMatch in QueryCache preserves taste_percent alongside has_local_file: true
+    const cachedTaste = qc.getQueryData<TasteRankingResponse>([
+      "taste-ranking",
+      "both",
+    ]);
+    assert.equal(cachedTaste?.matches[0]?.has_local_file, true);
+    assert.equal(
+      cachedTaste?.matches[0]?.taste_percent,
+      91.5,
+      "taste_percent must be preserved when patching downloaded track",
+    );
+
+    // 2. Both SeedCard (via useDigTrailStore.seeds) and Vibe Search row (via QueryCache) flip ↓ DL -> LOCAL
+    assert.equal(useDigTrailStore.getState().seeds[0]?.has_local_file, true);
+    assert.equal(
+      Boolean(screen.queryByRole("button", { name: /Download Obsidian Echo/i })),
+      false,
+      "Both SeedCard and Vibe Search row should flip from ↓ DL button to LOCAL badge",
+    );
+    assert.ok(screen.getAllByText("LOCAL").length >= 2);
   });
 });

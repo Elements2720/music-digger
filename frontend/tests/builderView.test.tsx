@@ -4,7 +4,9 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, test } from "vitest";
+import { setActiveQueryClient } from "../src/lib/queryClient.ts";
 import { useCrateStore } from "../src/stores/crateStore.ts";
+import { useDownloadActivityStore } from "../src/stores/downloadActivityStore.ts";
 import type { Track } from "../src/types/apiTypes.ts";
 import { BuilderView } from "../src/views/Builder.tsx";
 
@@ -43,6 +45,7 @@ function toUrl(input: RequestInfo | URL): string {
 beforeEach(() => {
   localStorage.clear();
   useCrateStore.setState({ tracks: [], open: false });
+  useDownloadActivityStore.setState({ active: null, queued: [], failures: [] });
 });
 
 afterEach(() => {
@@ -57,6 +60,7 @@ function renderBuilder() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  setActiveQueryClient(client);
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/builder"]}>
@@ -247,5 +251,144 @@ test("BuilderView exports active dirty crate locally instead of stale server M3U
     );
     assert.equal(exportedBlobs.length, 1);
     assert.ok(exportedBlobs[0].includes("t2.flac"));
+  });
+});
+
+test("BuilderView stores FIND BRIDGE and catalog SEARCH results in QueryCache so download flips ↓ DL to LOCAL in place", async () => {
+  const t1 = makeTrack("t1", { title: "Opening Horizon", bpm: 122, key: "8A" });
+  const t2 = makeTrack("t2", { title: "Peak Surge", bpm: 128, key: "10A" });
+  const remoteBridge = makeTrack("tb-remote", {
+    title: "Remote Bridge Connector",
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+  });
+  const remoteSearch = makeTrack("ts-remote", {
+    title: "Remote Warehouse Gem",
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+  });
+  useCrateStore.setState({ tracks: [t1, t2], open: false });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/set-helper/sets")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/set-helper/evaluate")) {
+      return new Response(JSON.stringify({ transitions: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/set-helper/suggest-next")) {
+      return new Response(
+        JSON.stringify({ from_track_id: "t2", suggestions: [] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/set-helper/bridge")) {
+      return new Response(
+        JSON.stringify({
+          track_a_id: "t1",
+          track_b_id: "t2",
+          bridges: [
+            {
+              bridge_track: remoteBridge,
+              eval_from_a: {
+                score: 88,
+                harmonic_score: 95,
+                bpm_score: 85,
+                audio_score: 80,
+                camelot_move: "+1",
+                bpm_delta: 2.0,
+              },
+              eval_to_b: {
+                score: 86,
+                harmonic_score: 95,
+                bpm_score: 85,
+                audio_score: 78,
+                camelot_move: "+1",
+                bpm_delta: 2.0,
+              },
+              combined_score: 87,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/tracks/search")) {
+      return new Response(JSON.stringify({ tracks: [remoteSearch] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/catalog/tracks/tb-remote/download")) {
+      return new Response(
+        JSON.stringify({
+          ...remoteBridge,
+          has_local_file: true,
+          local_path: "D:/Music/Remote Bridge Connector.m4a",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/catalog/tracks/ts-remote/download")) {
+      return new Response(
+        JSON.stringify({
+          ...remoteSearch,
+          has_local_file: true,
+          local_path: "D:/Music/Remote Warehouse Gem.m4a",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderBuilder();
+
+  // 1. Bridge result flips ↓ DL -> LOCAL on download
+  await user.click(screen.getByRole("tab", { name: /FIND BRIDGE/i }));
+  await user.click(screen.getByRole("button", { name: "FIND BRIDGE" }));
+  const bridgeDlBtn = await screen.findByRole("button", {
+    name: /Download Remote Bridge Connector/i,
+  });
+  await user.click(bridgeDlBtn);
+  await waitFor(() => {
+    assert.equal(
+      Boolean(
+        screen.queryByRole("button", {
+          name: /Download Remote Bridge Connector/i,
+        }),
+      ),
+      false,
+      "Bridge result row should flip ↓ DL -> LOCAL when downloaded",
+    );
+  });
+
+  // 2. Catalog Search result flips ↓ DL -> LOCAL on download
+  await user.type(screen.getByLabelText("Search the catalog"), "Warehouse");
+  await user.click(screen.getByRole("button", { name: "SEARCH" }));
+  const searchDlBtn = await screen.findByRole("button", {
+    name: /Download Remote Warehouse Gem/i,
+  });
+  await user.click(searchDlBtn);
+  await waitFor(() => {
+    assert.equal(
+      Boolean(
+        screen.queryByRole("button", {
+          name: /Download Remote Warehouse Gem/i,
+        }),
+      ),
+      false,
+      "Builder catalog search row should flip ↓ DL -> LOCAL when downloaded",
+    );
   });
 });
