@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, test } from "vitest";
+import { App } from "../src/App.tsx";
 import { ArtistPreviewModal } from "../src/components/ArtistPreviewModal.tsx";
+import { MobileChrome } from "../src/components/MobileChrome.tsx";
 import { SetCrateDrawer } from "../src/components/SetCrateDrawer.tsx";
 import { useCrateStore } from "../src/stores/crateStore.ts";
 import { useJobsStore } from "../src/stores/jobsStore.ts";
@@ -442,4 +444,494 @@ test("ArtistModal and SetCrateDrawer apply shrink-0 and 86dvh mobile viewport he
     pageIndicator.parentElement?.classList.contains("shrink-0"),
     "ArtistModal pagination footer must carry shrink-0",
   );
+});
+
+function setWindowScrollY(y: number): void {
+  Object.defineProperty(window, "scrollY", {
+    configurable: true,
+    writable: true,
+    value: y,
+  });
+  Object.defineProperty(document.documentElement, "scrollTop", {
+    configurable: true,
+    writable: true,
+    value: y,
+  });
+}
+
+function dispatchSwipe(
+  element: Element,
+  coords: { fromX: number; fromY: number; toX: number; toY: number },
+): void {
+  const midX = Math.round((coords.fromX + coords.toX) / 2);
+  const midY = Math.round((coords.fromY + coords.toY) / 2);
+  if ("onpointerdown" in window) {
+    fireEvent.pointerDown(element, {
+      pointerId: 1,
+      pointerType: "touch",
+      isPrimary: true,
+      buttons: 1,
+      clientX: coords.fromX,
+      clientY: coords.fromY,
+    });
+    fireEvent.pointerMove(element, {
+      pointerId: 1,
+      pointerType: "touch",
+      isPrimary: true,
+      buttons: 1,
+      clientX: midX,
+      clientY: midY,
+    });
+    fireEvent.pointerMove(element, {
+      pointerId: 1,
+      pointerType: "touch",
+      isPrimary: true,
+      buttons: 1,
+      clientX: coords.toX,
+      clientY: coords.toY,
+    });
+    fireEvent.pointerUp(element, {
+      pointerId: 1,
+      pointerType: "touch",
+      isPrimary: true,
+      buttons: 0,
+      clientX: coords.toX,
+      clientY: coords.toY,
+    });
+  } else {
+    fireEvent.mouseDown(element, {
+      button: 0,
+      buttons: 1,
+      clientX: coords.fromX,
+      clientY: coords.fromY,
+    });
+    fireEvent.mouseMove(window, {
+      button: 0,
+      buttons: 1,
+      clientX: midX,
+      clientY: midY,
+    });
+    fireEvent.mouseMove(window, {
+      button: 0,
+      buttons: 1,
+      clientX: coords.toX,
+      clientY: coords.toY,
+    });
+    fireEvent.mouseUp(window, {
+      button: 0,
+      buttons: 0,
+      clientX: coords.toX,
+      clientY: coords.toY,
+    });
+  }
+}
+
+function RouteJumpTrigger({ to }: { to: string }) {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(to)}>
+      Jump to {to}
+    </button>
+  );
+}
+
+test("MobileChrome collapses on window and nested scrollable container downward scroll, ignores [role='dialog'] scroll, plays/pauses from Compact Pill without expanding, and resets on route change", async () => {
+  setWindowScrollY(0);
+  const track = makeTrack("pill-1", {
+    title: "Midnight Sub",
+    artist: "Kasablanca",
+  });
+  let toggleCount = 0;
+  const origToggle = usePlayerStore.getState().toggle;
+  usePlayerStore.setState({
+    toggle: () => {
+      toggleCount += 1;
+      usePlayerStore.setState((s) => ({ playing: !s.playing }));
+    },
+  });
+
+  try {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/dig"]}>
+          <RouteJumpTrigger to="/library" />
+          <div data-testid="nested-virtual-scroller">
+            <div>Scrollable track list</div>
+          </div>
+          <div role="dialog" aria-label="Mock open dialog">
+            <div data-testid="dialog-inner-scroller">Dialog track list</div>
+          </div>
+          <MobileChrome />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const nestedScroller = screen.getByTestId("nested-virtual-scroller");
+    Object.defineProperties(nestedScroller, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+
+    const dialogScroller = screen.getByTestId("dialog-inner-scroller");
+    Object.defineProperties(dialogScroller, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 320 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+
+    const chrome = screen.getByTestId("mobile-chrome");
+    assert.equal(chrome.getAttribute("data-collapsed"), "false");
+    assert.equal(screen.queryByTestId("mobile-compact-pill"), null);
+    assert.ok(screen.getByRole("navigation", { name: "Primary" }));
+
+    // Negative iOS rubberband top bounce never collapses chrome
+    setWindowScrollY(-16);
+    fireEvent.scroll(window);
+    assert.equal(chrome.getAttribute("data-collapsed"), "false");
+
+    // Scrolling inside [role="dialog"] MUST NOT collapse background MobileChrome
+    dialogScroller.scrollTop = 140;
+    fireEvent.scroll(dialogScroller);
+    assert.equal(
+      chrome.getAttribute("data-collapsed"),
+      "false",
+      "scrolling inside [role='dialog'] must not collapse MobileChrome",
+    );
+
+    // Downward window/document scroll (0 -> 80) collapses MobileChrome into Compact Pill
+    setWindowScrollY(80);
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "true");
+    });
+    const emptyPill = screen.getByTestId("mobile-compact-pill");
+    assert.ok(within(emptyPill).getByText("DIG"));
+    assert.ok(screen.getByRole("button", { name: "Expand navigation bar" }));
+
+    // Upward window scroll (80 -> 50) restores expanded BottomNav
+    setWindowScrollY(50);
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "false");
+    });
+    assert.ok(screen.getByRole("navigation", { name: "Primary" }));
+
+    // Downward scroll inside nested VirtualList container (0 -> 80) collapses MobileChrome
+    nestedScroller.scrollTop = 80;
+    fireEvent.scroll(nestedScroller);
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "true");
+    });
+
+    // Clicking "Expand navigation bar" restores expanded BottomNav
+    await user.click(screen.getByRole("button", { name: "Expand navigation bar" }));
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "false");
+    });
+
+    // Load active track and collapse via nested scroll (80 -> 160)
+    usePlayerStore.setState({ current: track, playing: false, duration: 30, currentTime: 12 });
+    nestedScroller.scrollTop = 160;
+    fireEvent.scroll(nestedScroller);
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "true");
+    });
+
+    const audioPill = screen.getByTestId("mobile-compact-pill");
+    assert.ok(within(audioPill).getByText("Midnight Sub"));
+    const pillPlayBtn = within(audioPill).getByRole("button", {
+      name: "Play Midnight Sub",
+    });
+
+    // Direct Play/Pause on Compact Pill toggles playback WITHOUT expanding chrome
+    await user.click(pillPlayBtn);
+    assert.equal(toggleCount, 1);
+    assert.equal(
+      chrome.getAttribute("data-collapsed"),
+      "true",
+      "tapping Play/Pause on Compact Pill must not expand navigation bar",
+    );
+    assert.ok(
+      within(screen.getByTestId("mobile-compact-pill")).getByRole("button", {
+        name: "Pause Midnight Sub",
+      }),
+    );
+
+    // Route change resets collapsed back to false
+    await user.click(screen.getByRole("button", { name: "Jump to /library" }));
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "false");
+    });
+  } finally {
+    usePlayerStore.setState({ toggle: origToggle });
+    setWindowScrollY(0);
+  }
+});
+
+test("MiniPlayer 4-way useDrag swipes control next, previous, collapse, and MobileDeckSheet, while slider pointerdown stops sheet drag propagation and >=1024px matchMedia closes MobileDeckSheet", async () => {
+  const t1 = makeTrack("sw-1", { title: "Opener One" });
+  const t2 = makeTrack("sw-2", { title: "Peak Two" });
+  const t3 = makeTrack("sw-3", { title: "Closer Three" });
+
+  let nextCalls = 0;
+  let prevCalls = 0;
+  let toggleCalls = 0;
+  const origNext = usePlayerStore.getState().next;
+  const origPrev = usePlayerStore.getState().previous;
+  const origToggle = usePlayerStore.getState().toggle;
+
+  const desktopMqlListeners = new Set<(ev: MediaQueryListEvent) => void>();
+  const origMatchMedia = window.matchMedia;
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: (query: string): MediaQueryList => {
+      const isDesktopQuery = query === "(min-width: 1024px)";
+      return {
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: (cb: (ev: MediaQueryListEvent) => void) => {
+          if (isDesktopQuery) desktopMqlListeners.add(cb);
+        },
+        removeListener: (cb: (ev: MediaQueryListEvent) => void) => {
+          if (isDesktopQuery) desktopMqlListeners.delete(cb);
+        },
+        addEventListener: (_type: string, cb: EventListenerOrEventListenerObject) => {
+          if (isDesktopQuery && typeof cb === "function") {
+            desktopMqlListeners.add(cb as (ev: MediaQueryListEvent) => void);
+          }
+        },
+        removeEventListener: (_type: string, cb: EventListenerOrEventListenerObject) => {
+          if (isDesktopQuery && typeof cb === "function") {
+            desktopMqlListeners.delete(cb as (ev: MediaQueryListEvent) => void);
+          }
+        },
+        dispatchEvent: () => false,
+      };
+    },
+  });
+
+  usePlayerStore.setState({
+    current: t2,
+    queue: [t1, t2, t3],
+    playing: false,
+    currentTime: 8,
+    duration: 30,
+    next: () => {
+      nextCalls += 1;
+    },
+    previous: () => {
+      prevCalls += 1;
+    },
+    toggle: () => {
+      toggleCalls += 1;
+    },
+  });
+
+  try {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/dig"]}>
+          <MobileChrome />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const chrome = screen.getByTestId("mobile-chrome");
+    const miniPlayer = screen.getByTestId("mobile-mini-player");
+
+    // Tapping Play/Pause button on MiniPlayer triggers toggle immediately without opening sheet or collapsing
+    await user.click(within(miniPlayer).getByRole("button", { name: "Play Peak Two" }));
+    assert.equal(toggleCalls, 1);
+    assert.equal(chrome.getAttribute("data-collapsed"), "false");
+    assert.equal(screen.queryByRole("dialog"), null);
+
+    // 1. Swipe Left -> next()
+    dispatchSwipe(miniPlayer, { fromX: 240, fromY: 760, toX: 110, toY: 760 });
+    assert.equal(nextCalls, 1, "Swipe Left on MiniPlayer must call next()");
+
+    // 2. Swipe Right -> previous()
+    dispatchSwipe(miniPlayer, { fromX: 110, fromY: 760, toX: 240, toY: 760 });
+    assert.equal(prevCalls, 1, "Swipe Right on MiniPlayer must call previous()");
+
+    // 3. Swipe Down -> collapses MobileChrome to Compact Pill
+    dispatchSwipe(miniPlayer, { fromX: 180, fromY: 730, toX: 180, toY: 820 });
+    await waitFor(() => {
+      assert.equal(
+        chrome.getAttribute("data-collapsed"),
+        "true",
+        "Swipe Down on MiniPlayer must collapse MobileChrome",
+      );
+    });
+    const compactPill = screen.getByTestId("mobile-compact-pill");
+
+    // Swipe Up on Compact Pill expands MobileChrome back
+    dispatchSwipe(compactPill, { fromX: 180, fromY: 820, toX: 180, toY: 720 });
+    await waitFor(() => {
+      assert.equal(
+        chrome.getAttribute("data-collapsed"),
+        "false",
+        "Swipe Up on Compact Pill must expand MobileChrome",
+      );
+    });
+
+    // Swipe Down on BottomNav also collapses MobileChrome to Compact Pill
+    const bottomNav = screen.getByRole("navigation", { name: "Primary" });
+    dispatchSwipe(bottomNav, { fromX: 180, fromY: 780, toX: 180, toY: 860 });
+    await waitFor(() => {
+      assert.equal(
+        chrome.getAttribute("data-collapsed"),
+        "true",
+        "Swipe Down on BottomNav must collapse MobileChrome",
+      );
+    });
+    await user.click(screen.getByRole("button", { name: "Expand navigation bar" }));
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "false");
+    });
+
+    // 4. Swipe Up on MiniPlayer -> opens MobileDeckSheet
+    const restoredMiniPlayer = screen.getByTestId("mobile-mini-player");
+    dispatchSwipe(restoredMiniPlayer, { fromX: 180, fromY: 770, toX: 180, toY: 640 });
+    const deckDialog = await screen.findByRole("dialog");
+    assert.equal(deckDialog.id, "mobile-deck-sheet");
+    assert.ok(within(deckDialog).getByTestId("mobile-deck-drag-handle"));
+
+    // ConsoleSlider pointerdown inside MobileDeckSheet is guarded from sheet drag while keeping Radix Slider interactive
+    const seekSlider = within(deckDialog).getByRole("slider", { name: "Seek" });
+    const volumeSlider = within(deckDialog).getByRole("slider", { name: "Volume" });
+    const seekGuard = seekSlider.closest("[data-slider-guard]");
+    const volumeGuard = volumeSlider.closest("[data-slider-guard]");
+    assert.ok(seekGuard, "Seek ConsoleSlider must be wrapped in a [data-slider-guard] container");
+    assert.ok(volumeGuard, "Volume ConsoleSlider must be wrapped in a [data-slider-guard] container");
+
+    let sliderReachedTarget = false;
+    seekSlider.setPointerCapture = () => {};
+    seekSlider.releasePointerCapture = () => {};
+    seekSlider.hasPointerCapture = () => false;
+    if (seekSlider.parentElement) {
+      seekSlider.parentElement.setPointerCapture = () => {};
+      seekSlider.parentElement.releasePointerCapture = () => {};
+      seekSlider.parentElement.hasPointerCapture = () => false;
+    }
+    seekSlider.addEventListener(
+      "pointerdown",
+      () => {
+        sliderReachedTarget = true;
+      },
+      { once: true },
+    );
+    fireEvent.pointerDown(seekSlider, {
+      pointerId: 2,
+      buttons: 1,
+      clientX: 120,
+      clientY: 600,
+    });
+    fireEvent.pointerMove(seekSlider, {
+      pointerId: 2,
+      buttons: 1,
+      clientX: 180,
+      clientY: 780,
+    });
+    fireEvent.pointerUp(seekSlider, {
+      pointerId: 2,
+      buttons: 0,
+      clientX: 180,
+      clientY: 780,
+    });
+    assert.equal(sliderReachedTarget, true, "Seek slider thumb must still receive pointerdown");
+    assert.ok(
+      document.getElementById("mobile-deck-sheet"),
+      "scrubbing Seek slider must never drag-dismiss MobileDeckSheet",
+    );
+
+    // Desktop viewport resize (>= 1024px) auto-closes MobileDeckSheet
+    assert.ok(
+      desktopMqlListeners.size > 0,
+      "MobileDeckSheet must subscribe to (min-width: 1024px) matchMedia changes while open",
+    );
+    act(() => {
+      for (const listener of Array.from(desktopMqlListeners)) {
+        listener({ matches: true, media: "(min-width: 1024px)" } as MediaQueryListEvent);
+      }
+    });
+    await waitFor(() => {
+      assert.equal(
+        screen.queryByRole("dialog"),
+        null,
+        "MobileDeckSheet must auto-close when viewport matches (min-width: 1024px)",
+      );
+    });
+  } finally {
+    usePlayerStore.setState({
+      next: origNext,
+      previous: origPrev,
+      toggle: origToggle,
+    });
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: origMatchMedia,
+    });
+  }
+});
+
+test("App wraps workspace in MotionConfig reducedMotion='user' and tightens mobile <main> bottom padding to pb-[128px]", async () => {
+  const origEventSource = globalThis.EventSource;
+  class StubEventSource {
+    readyState = 1;
+    onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+    onerror: (() => void) | null = null;
+    close(): void {}
+  }
+  globalThis.EventSource = StubEventSource as unknown as typeof EventSource;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  try {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/dig"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const mainEl = container.querySelector("main");
+    assert.ok(mainEl, "App must render <main>");
+    assert.ok(
+      mainEl.classList.contains("pb-[128px]"),
+      "<main> must use tightened pb-[128px] mobile bottom padding",
+    );
+    assert.equal(
+      mainEl.classList.contains("pb-[164px]"),
+      false,
+      "<main> must no longer use oversized pb-[164px] mobile bottom padding",
+    );
+    assert.ok(
+      mainEl.classList.contains("lg:pb-32"),
+      "<main> must preserve desktop lg:pb-32 bottom padding",
+    );
+
+    const appSource = readFileSync(resolve(process.cwd(), "src/App.tsx"), "utf8");
+    assert.match(
+      appSource,
+      /<MotionConfig\s+reducedMotion="user">/,
+      "App.tsx must wrap content in <MotionConfig reducedMotion=\"user\">",
+    );
+  } finally {
+    globalThis.EventSource = origEventSource;
+  }
 });

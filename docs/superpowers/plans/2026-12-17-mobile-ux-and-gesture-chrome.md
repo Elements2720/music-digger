@@ -74,14 +74,14 @@
   - Swipe-down-to-close `MobileDeckSheet` with slider pointer-capture isolation (`onPointerDownCapture={(e) => e.stopPropagation()}`) and `>= 1024px` `matchMedia` auto-close
   - Tightened mobile `<main>` bottom padding (`pb-[128px]`) and `<MotionConfig reducedMotion="user">` in `App.tsx`
 
-- [ ] **Step 1: Write failing RED tests in `frontend/tests/mobileUx.test.tsx` for `useScrollDirectionCollapse` and `MobileChrome` gestures/morphing**
+- [x] **Step 1: Write failing RED tests in `frontend/tests/mobileUx.test.tsx` for `useScrollDirectionCollapse` and `MobileChrome` gestures/morphing**
   - Downward scroll (`scrollTop: 0 -> 80`) on `window` AND on a nested scrollable container (`scrollHeight: 1000, clientHeight: 400`) collapses `MobileChrome` (`data-collapsed="true"`, `mobile-compact-pill` rendered); scrolling inside `[role="dialog"]` does NOT collapse `MobileChrome`; upward scroll (`scrollTop: 80 -> 50`) or clicking `aria-label="Expand navigation bar"` restores expanded `BottomNav` (`data-collapsed="false"`).
   - Compact Pill plays/pauses active track directly without expanding, and route navigation resets `collapsed` to `false`.
   - Touch/pointer swipe gestures on `MiniPlayer` trigger `next()` (`Swipe Left`), `previous()` (`Swipe Right`), `setCollapsed(true)` (`Swipe Down`), and open `MobileDeckSheet` (`Swipe Up`), while `ConsoleSlider` pointerdown inside `MobileDeckSheet` stops drag propagation and desktop `matchMedia("(min-width: 1024px)")` change closes `MobileDeckSheet`.
-- [ ] **Step 2: Run `npm --prefix frontend test -- tests/mobileUx.test.tsx` and verify FAIL**
-- [ ] **Step 3: Implement `useScrollDirectionCollapse.ts`, morphing/gesture `MobileChrome.tsx`, and `App.tsx` `<MotionConfig reducedMotion="user">` + `pb-[128px]`**
-- [ ] **Step 4: Run `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, and `npm --prefix frontend run build` and verify PASS (`0` errors)**
-- [ ] **Step 5: Commit `feat(mobile-ux): add scroll-collapsing floating pill and touch swipe gestures with motion and use-gesture`**
+- [x] **Step 2: Run `npm --prefix frontend test -- tests/mobileUx.test.tsx` and verify FAIL**
+- [x] **Step 3: Implement `useScrollDirectionCollapse.ts`, morphing/gesture `MobileChrome.tsx`, and `App.tsx` `<MotionConfig reducedMotion="user">` + `pb-[128px]`**
+- [x] **Step 4: Run `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, and `npm --prefix frontend run build` and verify PASS (`0` errors)**
+- [x] **Step 5: Commit `feat(mobile-ux): add scroll-collapsing floating pill and touch swipe gestures with motion and use-gesture`**
 
 ---
 

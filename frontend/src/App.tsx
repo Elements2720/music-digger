@@ -1,4 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { MotionConfig } from "motion/react";
 import { useEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
@@ -266,44 +267,46 @@ export function App() {
   }, [connect, refreshJobs]);
 
   return (
-    <AppTooltipProvider>
-      <div
-        className="app-shell min-h-full"
-        style={{ "--shell-w": collapsed ? "64px" : "224px" } as CSSProperties}
-      >
-        <KeyboardShortcuts />
-        <LikesErrorToastBridge />
-        <ScrollToTop />
-        <Sidebar />
-        <MobileChrome />
-        <div className="flex min-h-full flex-col">
-          <UtilityStrip />
-          <SingleDownloadActivityStrip />
-          <main className="mx-auto w-full max-w-[1440px] px-4 pb-[164px] pt-20 sm:px-6 lg:pb-32 lg:pt-5">
-            <ErrorBoundary>
-              <Routes>
-                <Route path="/" element={<DashboardView />} />
-                <Route path="/dig" element={<DigView />} />
-                <Route path="/builder" element={<BuilderView />} />
-                <Route path="/mix" element={<MixView />} />
-                <Route path="/library" element={<LibraryView />} />
-                <Route path="/pipeline" element={<PipelineView />} />
-                <Route path="/settings" element={<SettingsView />} />
-                <Route path="*" element={<DashboardView />} />
-              </Routes>
-            </ErrorBoundary>
-          </main>
+    <MotionConfig reducedMotion="user">
+      <AppTooltipProvider>
+        <div
+          className="app-shell min-h-full"
+          style={{ "--shell-w": collapsed ? "64px" : "224px" } as CSSProperties}
+        >
+          <KeyboardShortcuts />
+          <LikesErrorToastBridge />
+          <ScrollToTop />
+          <Sidebar />
+          <MobileChrome />
+          <div className="flex min-h-full flex-col">
+            <UtilityStrip />
+            <SingleDownloadActivityStrip />
+            <main className="mx-auto w-full max-w-[1440px] px-4 pb-[128px] pt-20 sm:px-6 lg:pb-32 lg:pt-5">
+              <ErrorBoundary>
+                <Routes>
+                  <Route path="/" element={<DashboardView />} />
+                  <Route path="/dig" element={<DigView />} />
+                  <Route path="/builder" element={<BuilderView />} />
+                  <Route path="/mix" element={<MixView />} />
+                  <Route path="/library" element={<LibraryView />} />
+                  <Route path="/pipeline" element={<PipelineView />} />
+                  <Route path="/settings" element={<SettingsView />} />
+                  <Route path="*" element={<DashboardView />} />
+                </Routes>
+              </ErrorBoundary>
+            </main>
+          </div>
+          <SetCrateDrawer />
+          <PlayerDock />
+          <Toaster
+            theme="dark"
+            position="bottom-right"
+            closeButton
+            richColors
+            toastOptions={{ className: "font-sans text-xs" }}
+          />
         </div>
-        <SetCrateDrawer />
-        <PlayerDock />
-        <Toaster
-          theme="dark"
-          position="bottom-right"
-          closeButton
-          richColors
-          toastOptions={{ className: "font-sans text-xs" }}
-        />
-      </div>
-    </AppTooltipProvider>
+      </AppTooltipProvider>
+    </MotionConfig>
   );
 }
