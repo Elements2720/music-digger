@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Compass, Disc3, Search, Sparkles, X, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { toast } from "sonner";
 import { api } from "../api/client";
 import { ArtistPreviewModal } from "../components/ArtistPreviewModal";
 import { DigSeedPanel } from "../components/DigSeedPanel";
@@ -13,6 +14,7 @@ import {
   PanelHead,
   TrackRow,
 } from "../components/ui";
+import { VirtualList } from "../components/VirtualList";
 import { formatKeyLabel, isCamelotKey, keySortNote, sortMatches } from "../lib/camelot";
 import type { DigSort } from "../lib/camelot";
 import { normalizePct } from "../lib/format";
@@ -223,7 +225,6 @@ export function DigView() {
   const [expandSourceMode, setExpandSourceMode] = useState<"both" | "local" | "liked">("both");
   const [selectedCandidates, setSelectedCandidates] = useState<Set<string>>(new Set());
   const [previewArtist, setPreviewArtist] = useState<string | null>(null);
-  const [discoveryNotice, setDiscoveryNotice] = useState<string | null>(null);
 
   const tasteQuery = useQuery({
     queryKey: [
@@ -290,12 +291,9 @@ export function DigView() {
       });
       return artists;
     },
-    onMutate: () => {
-      setDiscoveryNotice(null);
-    },
     onSuccess: (artists) => {
       setSelectedCandidates(new Set());
-      setDiscoveryNotice(
+      toast.success(
         `Fetch & Index started for ${artists.length} discovered artist(s) — follow in Pipeline.`,
       );
     },
@@ -691,15 +689,20 @@ export function DigView() {
                 />
               ) : (
                 <div className="panel overflow-hidden">
-                  {sortedMatches.map((m) => (
-                    <TrackRow
-                      key={m.track.id}
-                      track={m.track}
-                      queue={sortedQueue}
-                      showMatch={normalizePct(m.similarity)}
-                      note={keySortNote(referenceKey, m.track.key, digSort)}
-                    />
-                  ))}
+                  <VirtualList
+                    items={sortedMatches}
+                    estimateSize={60}
+                    getItemKey={(m) => m.track.id}
+                    className="scroll-thin max-h-[72vh] overflow-y-auto"
+                    renderItem={(m) => (
+                      <TrackRow
+                        track={m.track}
+                        queue={sortedQueue}
+                        showMatch={normalizePct(m.similarity)}
+                        note={keySortNote(referenceKey, m.track.key, digSort)}
+                      />
+                    )}
+                  />
                 </div>
               )
             ) : activeSeed && !digQuery.isFetching ? (
@@ -812,12 +815,6 @@ export function DigView() {
             </div>
           </div>
 
-          {discoveryNotice ? (
-            <p className="font-mono text-xs text-accent" role="status">
-              {discoveryNotice}
-            </p>
-          ) : null}
-
           {expandOpen ? (
             <section className="panel" aria-label="Expand from taste">
               <PanelHead
@@ -877,14 +874,17 @@ export function DigView() {
                   tracks first.
                 </p>
               ) : (
-                <ul className="scroll-thin max-h-[340px] divide-y divide-line overflow-y-auto">
-                  {discoverQuery.data.items.map((cand) => {
+                <VirtualList
+                  items={discoverQuery.data.items}
+                  estimateSize={52}
+                  getItemKey={(cand) => cand.artist}
+                  listRole="list"
+                  itemRole="listitem"
+                  className="scroll-thin max-h-[340px] overflow-y-auto"
+                  renderItem={(cand) => {
                     const checked = selectedCandidates.has(cand.artist);
                     return (
-                      <li
-                        key={cand.artist}
-                        className="density-row flex flex-wrap items-center gap-2.5 px-3 py-2"
-                      >
+                      <div className="density-row flex flex-wrap items-center gap-2.5 border-b border-line px-3 py-2">
                         <input
                           type="checkbox"
                           className="h-4 w-4 shrink-0 accent-accent"
@@ -926,10 +926,10 @@ export function DigView() {
                         >
                           PREVIEW 30S
                         </button>
-                      </li>
+                      </div>
                     );
-                  })}
-                </ul>
+                  }}
+                />
               )}
             </section>
           ) : null}
@@ -946,16 +946,21 @@ export function DigView() {
                 }
               />
             ) : (
-              <div className="panel" data-testid="taste-results">
-                {taste.matches.map((m, i) => (
-                  <TrackRow
-                    key={m.id}
-                    track={m}
-                    index={i}
-                    queue={taste.matches}
-                    showMatch={normalizePct(m.taste_percent)}
-                  />
-                ))}
+              <div className="panel overflow-hidden" data-testid="taste-results">
+                <VirtualList
+                  items={taste.matches}
+                  estimateSize={60}
+                  getItemKey={(m) => m.id}
+                  className="scroll-thin max-h-[72vh] overflow-y-auto"
+                  renderItem={(m, i) => (
+                    <TrackRow
+                      track={m}
+                      index={i}
+                      queue={taste.matches}
+                      showMatch={normalizePct(m.taste_percent)}
+                    />
+                  )}
+                />
               </div>
             )
           ) : null}
@@ -1107,30 +1112,40 @@ export function DigView() {
                 hint="Loosen the key, BPM range or source filters."
               />
             ) : (
-              <div className="panel" data-testid="filter-results">
-                {filterResult.map((t, i) => (
-                  <TrackRow
-                    key={t.id}
-                    track={t}
-                    index={i}
-                    queue={filterResult}
-                  />
-                ))}
+              <div className="panel overflow-hidden" data-testid="filter-results">
+                <VirtualList
+                  items={filterResult}
+                  estimateSize={60}
+                  getItemKey={(t) => t.id}
+                  className="scroll-thin max-h-[72vh] overflow-y-auto"
+                  renderItem={(t, i) => (
+                    <TrackRow
+                      track={t}
+                      index={i}
+                      queue={filterResult}
+                    />
+                  )}
+                />
               </div>
             )
           ) : vibeResult ? (
             vibeResult.matches.length === 0 ? (
               <EmptyState title="NO RESULTS" hint="Try a different description." />
             ) : (
-              <div className="panel">
-                {vibeResult.matches.map((m) => (
-                  <TrackRow
-                    key={m.track.id}
-                    track={m.track}
-                    queue={vibeResult.matches.map((x) => x.track)}
-                    showMatch={normalizePct(m.similarity)}
-                  />
-                ))}
+              <div className="panel overflow-hidden">
+                <VirtualList
+                  items={vibeResult.matches}
+                  estimateSize={60}
+                  getItemKey={(m) => m.track.id}
+                  className="scroll-thin max-h-[72vh] overflow-y-auto"
+                  renderItem={(m) => (
+                    <TrackRow
+                      track={m.track}
+                      queue={vibeResult.matches.map((x) => x.track)}
+                      showMatch={normalizePct(m.similarity)}
+                    />
+                  )}
+                />
               </div>
             )
           ) : (
@@ -1147,7 +1162,7 @@ export function DigView() {
         open={Boolean(previewArtist)}
         onClose={() => setPreviewArtist(null)}
         onSelectArtist={(nextArtist) => setPreviewArtist(nextArtist)}
-        onActionComplete={(msg) => setDiscoveryNotice(msg)}
+        onActionComplete={(msg) => toast.success(msg)}
       />
     </div>
   );

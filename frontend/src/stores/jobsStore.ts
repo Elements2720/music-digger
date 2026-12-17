@@ -25,15 +25,23 @@ interface JobsState {
 
 let closeStream: (() => void) | null = null;
 let fallbackPollTimer: number | null = null;
+let reconnectTimer: number | null = null;
+let subscriberCount = 0;
 let lastSseAt = 0;
 
-function readOptionalNumber(obj: Record<string, unknown> | null | undefined, key: string): number | null {
+function readOptionalNumber(
+  obj: Record<string, unknown> | null | undefined,
+  key: string,
+): number | null {
   if (!obj) return null;
   const val = obj[key];
   return typeof val === "number" && Number.isFinite(val) ? val : null;
 }
 
-function readOptionalString(obj: Record<string, unknown> | null | undefined, key: string): string | null {
+function readOptionalString(
+  obj: Record<string, unknown> | null | undefined,
+  key: string,
+): string | null {
   if (!obj) return null;
   const val = obj[key];
   return typeof val === "string" && val.length > 0 ? val : null;
@@ -86,6 +94,22 @@ function appendLog(lines: string[], entry: string | null): string[] {
 }
 
 export const useJobsStore = create<JobsState>()((set, get) => {
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const closeActiveStream = () => {
+    clearReconnectTimer();
+    if (closeStream !== null) {
+      const closer = closeStream;
+      closeStream = null;
+      closer();
+    }
+  };
+
   const stopFallbackPoll = () => {
     if (fallbackPollTimer !== null) {
       window.clearInterval(fallbackPollTimer);
@@ -109,6 +133,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
 
   const openStream = () => {
     if (closeStream !== null) return;
+    clearReconnectTimer();
     closeStream = api.streamJobs(
       (event: JobEvent) => {
         lastSseAt = Date.now();
@@ -132,7 +157,10 @@ export const useJobsStore = create<JobsState>()((set, get) => {
           });
           if (event.job?.status === "running") ensureFallbackPoll();
         } else if (event.type === "state") {
-          const isRunning = event.job?.status === "running";
+          const status = event.job?.status;
+          const isRunning = status === "running";
+          const isTerminal =
+            status === "done" || status === "error" || status === "cancelled";
           set({
             job: event.job,
             active: isRunning,
@@ -140,14 +168,17 @@ export const useJobsStore = create<JobsState>()((set, get) => {
             error: event.job?.error ?? null,
             logLines: nextLog,
           });
-          if (isRunning) ensureFallbackPoll();
-          else stopFallbackPoll();
+          if (isRunning) {
+            ensureFallbackPoll();
+          } else {
+            stopFallbackPoll();
+            if (isTerminal) {
+              closeActiveStream();
+            }
+          }
         } else if (event.type === "done" || event.type === "cancelled") {
           stopFallbackPoll();
-          if (closeStream) {
-            closeStream();
-            closeStream = null;
-          }
+          closeActiveStream();
           set({
             job: event.job,
             active: false,
@@ -159,10 +190,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
           });
         } else if (event.type === "error") {
           stopFallbackPoll();
-          if (closeStream) {
-            closeStream();
-            closeStream = null;
-          }
+          closeActiveStream();
           set({
             job: event.job,
             active: false,
@@ -175,7 +203,22 @@ export const useJobsStore = create<JobsState>()((set, get) => {
           });
         }
       },
-      () => {
+      (closed?: boolean) => {
+        if (closed) {
+          closeActiveStream();
+          if (get().active) {
+            ensureFallbackPoll();
+            if (typeof window !== "undefined" && reconnectTimer === null) {
+              reconnectTimer = window.setTimeout(() => {
+                reconnectTimer = null;
+                if (get().active) {
+                  openStream();
+                }
+              }, 1500);
+            }
+          }
+          return;
+        }
         if (get().active) {
           ensureFallbackPoll();
         }
@@ -228,16 +271,14 @@ export const useJobsStore = create<JobsState>()((set, get) => {
         error: job?.error ?? null,
       });
       if (isRunning) {
-        if (closeStream) {
-          closeStream();
-          closeStream = null;
-        }
+        closeActiveStream();
         openStream();
         ensureFallbackPoll();
       }
     },
 
     start: async (kind, params) => {
+      const res = await api.startJob(kind, params);
       set({
         logLines: [],
         error: null,
@@ -251,7 +292,6 @@ export const useJobsStore = create<JobsState>()((set, get) => {
         persistSeconds: null,
         memory: null,
       });
-      const res = await api.startJob(kind, params);
       get().setJob(res.job);
     },
 
@@ -261,12 +301,13 @@ export const useJobsStore = create<JobsState>()((set, get) => {
     },
 
     connect: () => {
+      subscriberCount += 1;
       openStream();
       return () => {
-        stopFallbackPoll();
-        if (closeStream) {
-          closeStream();
-          closeStream = null;
+        subscriberCount = Math.max(0, subscriberCount - 1);
+        if (subscriberCount === 0) {
+          stopFallbackPoll();
+          closeActiveStream();
         }
       };
     },

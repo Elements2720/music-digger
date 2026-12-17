@@ -295,6 +295,62 @@ select:focus-visible,
   background: color-mix(in srgb, var(--color-accent) 12%, transparent);
 }
 
+.pill-danger {
+  border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+}
+
+.radix-slider-root {
+  position: relative;
+  display: flex;
+  align-items: center;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.radix-slider-track {
+  position: relative;
+  flex-grow: 1;
+  height: 3px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--color-line-strong);
+}
+
+.radix-slider-range {
+  position: absolute;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+}
+
+.radix-slider-thumb {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--color-heading);
+  border: 2px solid var(--color-accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+  transition: transform 120ms ease;
+}
+.radix-slider-thumb:hover,
+.radix-slider-thumb:focus-visible {
+  transform: scale(1.18);
+}
+
+.drag-handle {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: grab;
+}
+.drag-handle:active {
+  cursor: grabbing;
+}
+
 .tab {
   position: relative;
   min-height: 52px;

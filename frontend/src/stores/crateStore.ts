@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { Track } from "../types/apiTypes";
 import { mergeCrateTracks } from "../views/downloadResultState";
+import { skipUnchangedWrites, swallowStorageErrors } from "./persistGuard";
 
 /** The Set Crate: the working, ordered track list shared by every workspace. */
 interface CrateState {
@@ -49,7 +50,9 @@ export const useCrateStore = create<CrateState>()(
     }),
     {
       name: "set-crate",
-      storage: createJSONStorage(() => localStorage),
+      storage: swallowStorageErrors(
+        skipUnchangedWrites(createJSONStorage(() => localStorage)),
+      ),
       partialize: (state) => ({ tracks: state.tracks }),
     },
   ),

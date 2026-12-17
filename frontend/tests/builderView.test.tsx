@@ -145,7 +145,13 @@ test("BuilderView formats auto-sequence average_score without multiplying by 100
   await user.click(screen.getByRole("button", { name: /AUTO-SEQUENCE/i }));
   await user.click(screen.getByRole("menuitem", { name: /Ramp Up/i }));
 
-  const status = await screen.findByRole("status");
+  const status = await waitFor(() => {
+    const match = screen
+      .getAllByRole("status")
+      .find((el) => el.textContent?.includes("Sequenced"));
+    assert.ok(match, "expected builder sequence status banner");
+    return match;
+  });
   assert.ok(
     status.textContent?.includes("83%"),
     `expected ~83% avg score without *100 bug, got: ${status.textContent}`,

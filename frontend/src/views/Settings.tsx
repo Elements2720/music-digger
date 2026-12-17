@@ -9,6 +9,9 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { Switch } from "radix-ui";
+import { toast } from "sonner";
+import { ConsoleSlider } from "../components/ui";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   PROFILE_LIMITS,
@@ -88,25 +91,23 @@ function Toggle({
   disabled?: boolean;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+    <Switch.Root
       aria-label={label}
+      checked={checked}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative h-7 w-12 shrink-0 rounded-pill border transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
+      onCheckedChange={onChange}
+      className={`relative h-7 w-12 shrink-0 cursor-pointer rounded-pill border transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
         checked
           ? "border-accent/60 bg-accent/90"
           : "border-line bg-white/10 hover:bg-white/15"
       }`}
     >
-      <span
-        className={`absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full bg-white shadow-sm transition-all duration-150 ${
-          checked ? "left-[26px]" : "left-1"
+      <Switch.Thumb
+        className={`block h-5 w-5 rounded-full bg-white shadow-sm transition-transform duration-150 ${
+          checked ? "translate-x-[24px]" : "translate-x-[3px]"
         }`}
       />
-    </button>
+    </Switch.Root>
   );
 }
 
@@ -155,15 +156,14 @@ function Slider({
 }) {
   return (
     <div className="flex items-center gap-3">
-      <input
-        type="range"
-        aria-label={label}
+      <ConsoleSlider
+        label={label}
         min={min}
         max={max}
         step={step}
         value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-        className="h-11 w-[168px] accent-[var(--color-accent)]"
+        onChange={onChange}
+        className="h-11 w-[168px]"
       />
       <span className="w-10 text-right font-mono text-[12px] tabular-nums text-ink-dim">
         {value}
@@ -200,6 +200,7 @@ export function SettingsView() {
     URL.revokeObjectURL(url);
     setImportError(null);
     setImportOk("Settings exported.");
+    toast.success("Settings exported.");
   };
 
   const importFile = async (file: File) => {
@@ -208,8 +209,11 @@ export function SettingsView() {
     try {
       settings.importJson(await file.text());
       setImportOk(`Imported ${file.name}.`);
+      toast.success(`Imported ${file.name}.`);
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : "Import failed.");
+      const msg = err instanceof Error ? err.message : "Import failed.";
+      setImportError(msg);
+      toast.error(msg);
     }
   };
 

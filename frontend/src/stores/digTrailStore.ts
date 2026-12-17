@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { Track } from "../types/apiTypes";
+import { skipUnchangedWrites, swallowStorageErrors } from "./persistGuard";
 
 export type SeedSource = "recent" | "local" | "taste";
 
@@ -76,7 +77,9 @@ export const useDigTrailStore = create<DigTrailState>()(
     }),
     {
       name: "dig-trail",
-      storage: createJSONStorage(() => sessionStorage),
+      storage: swallowStorageErrors(
+        skipUnchangedWrites(createJSONStorage(() => sessionStorage)),
+      ),
       partialize: (state) => ({
         seeds: state.seeds,
         activeId: state.activeId,

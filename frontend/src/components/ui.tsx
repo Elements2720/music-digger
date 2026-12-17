@@ -1,76 +1,75 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Headphones, Pause, Play, Plus, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { ReactNode, RefObject } from "react";
+import { Slider, Tooltip } from "radix-ui";
+import { createContext, useContext, useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { setActiveQueryClient } from "../lib/queryClient";
-import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
-import { useCrateStore } from "../stores/crateStore";
-import { usePlayerStore } from "../stores/playerStore";
-import { useDigTrailStore } from "../stores/digTrailStore";
-import { useSettingsStore } from "../stores/settingsStore";
-import { useDownloadActivityStore } from "../stores/downloadActivityStore";
-import { getTrackQueueStatus } from "../views/downloadResultState";
-import type { Track } from "../types/apiTypes";
-import { fmtBpm, hueOf, initials } from "../lib/format";
 import { camelotColor, formatKeyLabel, keyTooltip } from "../lib/camelot";
+import { fmtBpm, hueOf, initials } from "../lib/format";
+import { setActiveQueryClient } from "../lib/queryClient";
+import { useCrateStore } from "../stores/crateStore";
+import { useDigTrailStore } from "../stores/digTrailStore";
+import { useDownloadActivityStore } from "../stores/downloadActivityStore";
+import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
+import { usePlayerStore } from "../stores/playerStore";
+import { useSettingsStore } from "../stores/settingsStore";
+import type { Track } from "../types/apiTypes";
+import { getTrackQueueStatus } from "../views/downloadResultState";
 
-/** Trap focus inside a dialog/drawer while open, handle Escape, and restore prior focus on close. */
-export function useModalFocusTrap(
-  open: boolean,
-  containerRef: RefObject<HTMLElement | null>,
-  onClose: () => void,
-) {
-  const onCloseRef = useRef(onClose);
+const TooltipProviderMountedContext = createContext(false);
 
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
+/** Top-level Radix Tooltip.Provider mounted once in App.tsx (with automatic fallback in isolated tests). */
+export function AppTooltipProvider({ children }: { children: ReactNode }) {
+  return (
+    <TooltipProviderMountedContext.Provider value={true}>
+      <Tooltip.Provider delayDuration={220}>{children}</Tooltip.Provider>
+    </TooltipProviderMountedContext.Provider>
+  );
+}
 
-  useEffect(() => {
-    if (!open) return;
-    const prev =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const container = containerRef.current;
-    const focusables = () =>
-      Array.from(
-        container?.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ) ?? [],
-      );
-    const first = focusables()[0] ?? container;
-    first?.focus();
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (e.key !== "Tab" || !container) return;
-      const items = focusables();
-      if (items.length === 0) {
-        e.preventDefault();
-        container.focus();
-        return;
-      }
-      const head = items[0];
-      const tail = items[items.length - 1];
-      if (e.shiftKey && (document.activeElement === head || !container.contains(document.activeElement))) {
-        e.preventDefault();
-        tail.focus();
-      } else if (!e.shiftKey && (document.activeElement === tail || !container.contains(document.activeElement))) {
-        e.preventDefault();
-        head.focus();
-      }
-    };
-
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      prev?.focus?.();
-    };
-  }, [open, containerRef]);
+/** Shared Radix Slider primitive with Octave Editorial console styling. */
+export function ConsoleSlider({
+  value,
+  min = 0,
+  max = 100,
+  step = 1,
+  label,
+  disabled = false,
+  className = "",
+  onChange,
+}: {
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  label: string;
+  disabled?: boolean;
+  className?: string;
+  onChange: (next: number) => void;
+}) {
+  const safeMax = max > min ? max : min + 1;
+  const clampedValue = Math.min(safeMax, Math.max(min, Number.isFinite(value) ? value : min));
+  return (
+    <Slider.Root
+      className={`radix-slider-root ${disabled ? "cursor-not-allowed opacity-40" : "cursor-pointer"} ${className}`}
+      min={min}
+      max={safeMax}
+      step={step}
+      value={[clampedValue]}
+      disabled={disabled}
+      onValueChange={(vals) => {
+        const next = vals[0];
+        if (typeof next === "number" && Number.isFinite(next)) {
+          onChange(next);
+        }
+      }}
+    >
+      <Slider.Track className="radix-slider-track">
+        <Slider.Range className="radix-slider-range" />
+      </Slider.Track>
+      <Slider.Thumb className="radix-slider-thumb" aria-label={label} />
+    </Slider.Root>
+  );
 }
 
 /** Two-step inline confirmation for destructive actions (resets automatically after 4s). */
@@ -117,7 +116,7 @@ export function ConfirmActionButton({
       type="button"
       onClick={handleClick}
       disabled={disabled}
-      title={isArmed ? `Click again to confirm` : title}
+      title={isArmed ? "Click again to confirm" : title}
       aria-label={isArmed ? (confirmAriaLabel ?? confirmLabel) : ariaLabel}
       className={isArmed ? "btn btn-primary" : className}
     >
@@ -139,8 +138,9 @@ export function Artwork({
   className?: string;
   fluid?: boolean;
 }) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const hue = hueOf(track.artist + track.title);
-  if (track.artwork_url) {
+  if (track.artwork_url && failedSrc !== track.artwork_url) {
     return (
       <img
         src={track.artwork_url}
@@ -148,6 +148,7 @@ export function Artwork({
         width={size}
         height={size}
         loading="lazy"
+        onError={() => setFailedSrc(track.artwork_url ?? null)}
         className={`shrink-0 rounded-[3px] object-cover ${className}`}
         style={fluid ? undefined : { width: size, height: size }}
       />
@@ -176,6 +177,7 @@ export function KeyPill({
   k: string | null | undefined;
   className?: string;
 }) {
+  const hasProvider = useContext(TooltipProviderMountedContext);
   const notation = useSettingsStore((s) => s.keyNotation);
   const showRelative = useSettingsStore((s) => s.showRelativeKey);
   const tone = camelotColor(k);
@@ -183,14 +185,38 @@ export function KeyPill({
     return <span className={`pill font-num text-ink-faint ${className}`}>—</span>;
   }
   if (!tone) return <span className={`pill pill-key font-num ${className}`}>{k}</span>;
-  return (
+
+  const tip = keyTooltip(k);
+  const pillNode = (
     <span
       className={`pill font-num whitespace-nowrap ${className}`}
       style={{ color: tone.color, borderColor: tone.border, background: tone.bg }}
-      title={keyTooltip(k) ?? undefined}
     >
       {formatKeyLabel(k, { notation, showRelative })}
     </span>
+  );
+
+  if (!tip) return pillNode;
+
+  const tooltipRoot = (
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>{pillNode}</Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content
+          sideOffset={6}
+          className="z-[80] rounded-console border border-line-strong bg-panel-2 px-2.5 py-1.5 font-mono text-[10px] text-ink shadow-lg"
+        >
+          {tip}
+          <Tooltip.Arrow className="fill-panel-2" />
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+
+  return hasProvider ? (
+    tooltipRoot
+  ) : (
+    <Tooltip.Provider delayDuration={220}>{tooltipRoot}</Tooltip.Provider>
   );
 }
 
@@ -251,14 +277,17 @@ export function DownloadButton({
   useEffect(() => {
     setActiveQueryClient(qc);
   }, [qc]);
-  const active = useDownloadActivityStore((s) => s.active);
-  const queued = useDownloadActivityStore((s) => s.queued);
-  const failures = useDownloadActivityStore((s) => s.failures);
+
+  const status = useDownloadActivityStore(
+    (s) => getTrackQueueStatus(s, track.id).status,
+  );
+  const error = useDownloadActivityStore(
+    (s) => getTrackQueueStatus(s, track.id).error,
+  );
   const enqueue = useDownloadActivityStore((s) => s.enqueue);
 
   if (track.has_local_file) return <LocalBadge has />;
 
-  const { status, error } = getTrackQueueStatus({ active, queued, failures }, track.id);
   const busy = status === "downloading" || status === "queued";
   const label =
     status === "downloading"
@@ -289,7 +318,7 @@ export function DownloadButton({
         (status === "downloading"
           ? `Downloading ${track.artist} — ${track.title}`
           : status === "queued"
-            ? `Queued in this tab (1 active transfer)`
+            ? "Queued in this tab (1 active transfer)"
             : "Download full track from source")
       }
     >
@@ -408,20 +437,20 @@ export function PanelHead({
 function useTrackActions() {
   const toggleHeardLocal = useLikesStore((s) => s.toggleHeard);
   const addToCrate = useCrateStore((s) => s.add);
-  const inCrateNowSelector = useCrateStore;
   const play = usePlayerStore((s) => s.play);
 
   const toggleHeard = (track: Track, currentlyHeard: boolean) => {
     void toggleHeardLocal(track.id, !currentlyHeard);
   };
 
-  return { toggleHeard, addToCrate, inCrateNowSelector, play };
+  return { toggleHeard, addToCrate, play };
 }
 
 export function TrackRow({
   track,
   queue,
   index,
+  leading,
   trailing,
   showMatch,
   note,
@@ -429,6 +458,7 @@ export function TrackRow({
   track: Track;
   queue?: Track[];
   index?: number;
+  leading?: ReactNode;
   trailing?: ReactNode;
   showMatch?: number | null;
   note?: ReactNode;
@@ -440,10 +470,11 @@ export function TrackRow({
 
   return (
     <div
-      className={`group flex flex-wrap items-center gap-2 border-b border-line px-2 py-2 transition-colors sm:gap-3 sm:px-3 ${
+      className={`density-row group flex flex-wrap items-center gap-2 border-b border-line px-2 py-2 transition-colors sm:gap-3 sm:px-3 ${
         isCurrent ? "bg-fill" : "hover:bg-fill"
       }`}
     >
+      {leading}
       {index != null ? (
         <span className="font-num w-5 shrink-0 text-right text-[11px] text-ink-faint">
           {index + 1}
@@ -452,7 +483,7 @@ export function TrackRow({
       <button
         type="button"
         onClick={() => play(track, queue)}
-        className="btn btn-ghost !min-h-0 shrink-0 !border-0 !bg-transparent !p-0"
+        className="density-hide btn btn-ghost !min-h-0 shrink-0 !border-0 !bg-transparent !p-0"
         aria-label={`Play ${track.title} by ${track.artist}`}
       >
         <Artwork
@@ -539,10 +570,11 @@ export function AlbumCard({
   eyebrow?: string;
 }) {
   const play = usePlayerStore((s) => s.play);
-  const current = usePlayerStore((s) => s.current);
-  const playing = usePlayerStore((s) => s.playing);
   const toggle = usePlayerStore((s) => s.toggle);
-  const isCurrent = current?.id === track.id;
+  const isCurrent = usePlayerStore((s) => s.current?.id === track.id);
+  const isCurrentPlaying = usePlayerStore(
+    (s) => s.current?.id === track.id && s.playing,
+  );
   return (
     <div className="card-lift w-[144px] shrink-0 sm:w-[164px]">
       <div className="relative aspect-square overflow-hidden rounded-[10px] border border-line bg-fill">
@@ -557,12 +589,12 @@ export function AlbumCard({
           onClick={() => (isCurrent ? toggle() : play(track, queue))}
           className="absolute bottom-2 right-2 flex h-10 w-10 items-center justify-center rounded-full bg-white text-black shadow-[0_10px_24px_-12px_rgba(0,0,0,0.9)] transition-transform duration-200 hover:scale-105 focus-visible:scale-105"
           aria-label={
-            isCurrent && playing
+            isCurrentPlaying
               ? `Pause ${track.title}`
               : `Play ${track.title} by ${track.artist}`
           }
         >
-          {isCurrent && playing ? (
+          {isCurrentPlaying ? (
             <Pause size={15} fill="currentColor" />
           ) : (
             <Play size={15} fill="currentColor" className="ml-0.5" />

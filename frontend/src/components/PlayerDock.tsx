@@ -2,58 +2,53 @@ import {
   ExternalLink,
   Headphones,
   ListMusic,
-  Volume2,
-  VolumeX,
-  SkipBack,
-  SkipForward,
-  Play,
   Pause,
+  Play,
   Repeat,
   Repeat1,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
+import { fmtBpm, fmtClock } from "../lib/format";
 import { useCrateStore } from "../stores/crateStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
-import { useSettingsStore } from "../stores/settingsStore";
-import { Artwork, DownloadButton, KeyPill } from "./ui";
-import { fmtBpm, fmtClock } from "../lib/format";
+import { Artwork, ConsoleSlider, DownloadButton, KeyPill } from "./ui";
 
 export function PlayerDock() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const {
-    current,
-    playing,
-    currentTime,
-    duration,
-    muted,
-    volume,
-    repeat,
-    attach,
-    toggle,
-    next,
-    previous,
-    nudge,
-    setVolume,
-    toggleMute,
-    cycleRepeat,
-    _onTimeUpdate,
-    _onEnded,
-    _onAudioError,
-    playbackError,
-    clearError,
-  } = usePlayerStore();
-  const crate = useCrateStore((s) => s.tracks);
+  const current = usePlayerStore((s) => s.current);
+  const playing = usePlayerStore((s) => s.playing);
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const duration = usePlayerStore((s) => s.duration);
+  const muted = usePlayerStore((s) => s.muted);
+  const volume = usePlayerStore((s) => s.volume);
+  const repeat = usePlayerStore((s) => s.repeat);
+  const playbackError = usePlayerStore((s) => s.playbackError);
+  const attach = usePlayerStore((s) => s.attach);
+  const toggle = usePlayerStore((s) => s.toggle);
+  const next = usePlayerStore((s) => s.next);
+  const previous = usePlayerStore((s) => s.previous);
+  const seek = usePlayerStore((s) => s.seek);
+  const setVolume = usePlayerStore((s) => s.setVolume);
+  const toggleMute = usePlayerStore((s) => s.toggleMute);
+  const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
+  const clearError = usePlayerStore((s) => s.clearError);
+  const _onTimeUpdate = usePlayerStore((s) => s._onTimeUpdate);
+  const _onEnded = usePlayerStore((s) => s._onEnded);
+  const _onAudioError = usePlayerStore((s) => s._onAudioError);
+
+  const crateCount = useCrateStore((s) => s.tracks.length);
   const toggleCrate = useCrateStore((s) => s.toggle);
   const toggleHeard = useLikesStore((s) => s.toggleHeard);
   const pushSeed = useDigTrailStore((s) => s.push);
-  const seekStepSec = useSettingsStore((s) => s.seekStepSec);
   const heard = useIsTrackHeard(current);
-
-  const seekRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -79,19 +74,7 @@ export function PlayerDock() {
     };
   }, [attach, _onTimeUpdate, _onEnded, _onAudioError]);
 
-  const onScrub = useCallback(
-    (clientX: number) => {
-      const bar = seekRef.current;
-      if (!bar || !duration) return;
-      const rect = bar.getBoundingClientRect();
-      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      usePlayerStore.getState().seek(ratio * duration);
-    },
-    [duration],
-  );
-
-  const dragging = useRef(false);
-  const pct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const effectiveDuration = duration || current?.duration_seconds || 0;
 
   return (
     <footer
@@ -196,7 +179,7 @@ export function PlayerDock() {
           )}
         </div>
 
-        {/* centre — transport above the scrubber */}
+        {/* centre — transport above the Radix Slider scrubber */}
         <div className="flex min-w-0 flex-col items-center gap-1.5">
           {playbackError ? (
             <div
@@ -269,45 +252,18 @@ export function PlayerDock() {
             >
               {fmtClock(currentTime)}
             </span>
-            <div
-              ref={seekRef}
-              role="slider"
-              tabIndex={0}
-              aria-label="Seek"
-              aria-valuemin={0}
-              aria-valuemax={Math.round(duration || 0)}
-              aria-valuenow={Math.round(currentTime)}
-              className="group relative h-5 min-w-0 flex-1 cursor-pointer"
-              onPointerDown={(e) => {
-                dragging.current = true;
-                (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-                onScrub(e.clientX);
-              }}
-              onPointerMove={(e) => {
-                if (dragging.current) onScrub(e.clientX);
-              }}
-              onPointerUp={() => {
-                dragging.current = false;
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowRight") nudge(seekStepSec);
-                if (e.key === "ArrowLeft") nudge(-seekStepSec);
-              }}
-            >
-              <div className="pointer-events-none absolute inset-x-0 top-1/2 h-[2px] -translate-y-1/2 overflow-hidden bg-line">
-                <div
-                  className="h-full bg-accent"
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-              <span
-                aria-hidden
-                className="pointer-events-none absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-                style={{ left: `${pct}%`, background: "var(--color-accent)" }}
-              />
-            </div>
+            <ConsoleSlider
+              label="Seek"
+              min={0}
+              max={effectiveDuration > 0 ? effectiveDuration : 100}
+              step={0.5}
+              value={currentTime}
+              disabled={!current || effectiveDuration <= 0}
+              onChange={(nextSeconds) => seek(nextSeconds)}
+              className="h-5 min-w-0 flex-1"
+            />
             <span className="font-num w-9 shrink-0 text-[10px] text-ink-faint">
-              {fmtClock(duration || current?.duration_seconds)}
+              {fmtClock(effectiveDuration)}
             </span>
           </div>
         </div>
@@ -341,27 +297,26 @@ export function PlayerDock() {
             >
               {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
             </button>
-            <input
-              type="range"
+            <ConsoleSlider
+              label="Volume"
               min={0}
               max={1}
               step={0.05}
               value={muted ? 0 : volume}
-              onChange={(e) => setVolume(Number(e.target.value))}
-              aria-label="Volume"
-              className="hidden h-6 w-16 cursor-pointer accent-accent xl:block"
+              onChange={(nextVol) => setVolume(nextVol)}
+              className="hidden h-6 w-16 xl:flex"
             />
           </div>
           <button
             type="button"
             className="btn !min-h-0 h-9 gap-1.5 px-2.5 text-[9px]"
             onClick={toggleCrate}
-            aria-label={`Open Set Crate (${crate.length} ${crate.length === 1 ? "track" : "tracks"})`}
+            aria-label={`Open Set Crate (${crateCount} ${crateCount === 1 ? "track" : "tracks"})`}
           >
             <ListMusic size={14} />
             Crate
             <span className="font-num text-[10px] text-accent" data-testid="crate-count">
-              {crate.length}
+              {crateCount}
             </span>
           </button>
         </div>

@@ -7,14 +7,15 @@ import { Artwork, DownloadButton, KeyPill, LocalBadge } from "./ui";
 
 /** The selected seed, with its own transport so the DJ can A/B a match. */
 export function SeedCard({ track, onVibe }: { track: Track; onVibe: () => void }) {
-  const current = usePlayerStore((s) => s.current);
-  const playing = usePlayerStore((s) => s.playing);
+  const isThis = usePlayerStore((s) => s.current?.id === track.id);
+  const isThisPlaying = usePlayerStore(
+    (s) => s.current?.id === track.id && s.playing,
+  );
   const toggle = usePlayerStore((s) => s.toggle);
   const play = usePlayerStore((s) => s.play);
   const add = useCrateStore((s) => s.add);
   const inCrate = useCrateStore((s) => s.tracks.some((t) => t.id === track.id));
 
-  const isThis = current?.id === track.id;
   const canPlay = Boolean(track.local_path || track.preview_url);
 
   return (
@@ -60,11 +61,11 @@ export function SeedCard({ track, onVibe }: { track: Track; onVibe: () => void }
                 color: "var(--color-accent-ink)",
               }}
               aria-label={
-                isThis && playing ? `Pause ${track.title}` : `Play ${track.title}`
+                isThisPlaying ? `Pause ${track.title}` : `Play ${track.title}`
               }
               title={canPlay ? undefined : "No local file or preview to play"}
             >
-              {isThis && playing ? (
+              {isThisPlaying ? (
                 <Pause size={17} fill="currentColor" />
               ) : (
                 <Play size={17} fill="currentColor" className="ml-0.5" />

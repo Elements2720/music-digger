@@ -245,7 +245,7 @@ def create_app(
                 name="frontend-assets",
             )
 
-        @app.get("/{spa_path:path}", include_in_schema=False)
+        @app.get("/{spa_path:path}", include_in_schema=False, response_model=None)
         async def spa_fallback(spa_path: str) -> FileResponse | HTMLResponse:
             if not dist_index.is_file():
                 return HTMLResponse(content=_UNBUILT_FRONTEND_HTML, status_code=503)

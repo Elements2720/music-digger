@@ -20,8 +20,10 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { Dialog } from "radix-ui";
 import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { toast } from "sonner";
 import { api } from "../api/client";
 import {
   ArtistCleanupPanel,
@@ -38,8 +40,8 @@ import {
   TasteBadge,
   TasteBadgeCompact,
   TrackRow,
-  useModalFocusTrap,
 } from "../components/ui";
+import { VirtualList } from "../components/VirtualList";
 import { fmtCount, fmtPercent } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useCrateStore } from "../stores/crateStore";
@@ -82,9 +84,6 @@ function ArtistModal({
   const [bulkBusyMessage, setBulkBusyMessage] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deletedCount, setDeletedCount] = useState(0);
-  const modalRef = useRef<HTMLDivElement | null>(null);
-
-  useModalFocusTrap(true, modalRef, onClose);
 
   const effectiveTrackCount = Math.max(0, summary.track_count - deletedCount);
   const effectiveLimit = loadAll
@@ -206,194 +205,207 @@ function ArtistModal({
       : null);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
-      <div className="absolute inset-0 bg-black/70" onClick={onClose} aria-hidden />
-      <div
-        ref={modalRef}
-        role="dialog"
-        aria-modal="true"
-        tabIndex={-1}
-        aria-label={`Artist ${summary.artist}`}
-        className="panel relative flex max-h-[88vh] w-full max-w-3xl flex-col focus:outline-none"
-      >
-        <div className="panel-head flex-wrap gap-2">
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-baseline gap-2">
-              <span className="truncate text-sm font-semibold text-heading">
-                {summary.artist}
+    <Dialog.Root
+      open={true}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/70" />
+        <Dialog.Content className="panel fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-24px)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col focus:outline-none">
+          <div className="panel-head flex-wrap gap-2">
+            <span className="min-w-0 flex-1">
+              <span className="flex min-w-0 items-baseline gap-2">
+                <Dialog.Title
+                  aria-label={`Artist ${summary.artist}`}
+                  className="truncate text-sm font-semibold text-heading"
+                >
+                  {summary.artist}
+                </Dialog.Title>
+                <span className="font-num shrink-0 text-[11px] text-ink-faint">
+                  {fmtCount(Math.max(effectiveTrackCount, tracks.length))} tracks
+                </span>
               </span>
-              <span className="font-num shrink-0 text-[11px] text-ink-faint">
-                {fmtCount(Math.max(effectiveTrackCount, tracks.length))} tracks
-              </span>
+              <Dialog.Description className="font-num block truncate text-[11px] text-ink-dim">
+                {summary.embedded_count} embedded (
+                {fmtPercent(
+                  summary.track_count > 0
+                    ? (summary.embedded_count / summary.track_count) * 100
+                    : 0,
+                )}
+                ){summary.taste_match_percent != null
+                  ? ` · ${fmtPercent(summary.taste_match_percent)} taste`
+                  : " · no taste score"}
+              </Dialog.Description>
             </span>
-            <span className="font-num block truncate text-[11px] text-ink-dim">
-              {summary.embedded_count} embedded (
-              {fmtPercent(
-                summary.track_count > 0
-                  ? (summary.embedded_count / summary.track_count) * 100
-                  : 0,
-              )}
-              ){summary.taste_match_percent != null
-                ? ` · ${fmtPercent(summary.taste_match_percent)} taste`
-                : " · no taste score"}
-            </span>
-          </span>
-          <button
-            type="button"
-            className={`flex h-9 min-h-0 items-center gap-1.5 rounded-pill border px-3 text-[10px] transition-colors ${
-              allHeard
-                ? "border-accent/60 bg-accent/15 text-accent"
-                : "border-line text-ink-dim hover:border-white/25 hover:text-heading"
-            }`}
-            aria-pressed={allHeard}
-            aria-label={
-              allHeard
-                ? `Unmark all ${summary.artist} tracks as heard`
-                : `Mark all ${summary.artist} tracks as heard`
-            }
-            onClick={() => void handleBulkHeard()}
-            title={
-              allHeard ? "Unmark all tracks as heard" : "Mark all tracks as heard"
-            }
-          >
-            <Headphones size={13} />
-            {allHeard ? "All heard" : "Mark all heard"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-accent !min-h-0 gap-1 px-2.5 py-2 font-mono text-[10px]"
-            onClick={() => void fetchMore()}
-            disabled={fetchState === "busy"}
-          >
-            <Plus size={12} /> {fetchState === "busy" ? "FETCHING…" : "+ FETCH MORE"}
-          </button>
-          <Link
-            to={`/dig?mode=foryou&artist=${encodeURIComponent(summary.artist)}`}
-            className="btn btn-ghost !min-h-0 px-2 py-2 font-mono text-[10px]"
-            title="Dig this artist's taste"
-            onClick={onClose}
-          >
-            DIG
-          </Link>
-          <button
-            type="button"
-            className="btn btn-ghost !min-h-0 p-2"
-            onClick={onClose}
-            aria-label="Close artist details"
-          >
-            <X size={16} />
-          </button>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-          <div className="input-icon-wrap min-w-0 flex-1">
-            <Search size={13} aria-hidden />
-            <input
-              className="input !min-h-0 py-2 text-xs"
-              placeholder="Filter tracks…"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              aria-label="Filter artist tracks"
-            />
-          </div>
-          <span className="font-num text-[10px] text-ink-faint">
-            {visible.length} / {tracks.length}
-          </span>
-        </div>
-        {fetchMessage ? (
-          <p
-            className="border-b border-line px-3 py-2 text-[11px]"
-            style={{
-              color:
-                fetchState === "error" ? "var(--color-danger)" : "var(--color-accent)",
-            }}
-            role="status"
-          >
-            {fetchMessage}
-          </p>
-        ) : null}
-        {bulkBusyMessage ? (
-          <p
-            className="border-b border-line px-3 py-2 text-[11px]"
-            style={{ color: "var(--color-danger)" }}
-            role="status"
-          >
-            {bulkBusyMessage}
-          </p>
-        ) : null}
-        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-          {error ? (
-            <ErrorState
-              message={error}
-              onRetry={() => {
-                setDeleteError(null);
-                void tracksQuery.refetch();
-              }}
-            />
-          ) : null}
-          {tracksQuery.isLoading && !tracksQuery.data ? <Loading /> : null}
-          {tracksQuery.data &&
-          visible.length === 0 &&
-          !(!loadAll && modalPage > 1 && tracks.length === 0) ? (
-            <p className="p-4 text-sm text-ink-dim">No tracks match that filter.</p>
-          ) : null}
-          {visible.map((t) => (
-            <TrackRow
-              key={t.id}
-              track={t}
-              queue={visible}
-              trailing={
-                <ConfirmActionButton
-                  onConfirm={() => removeTrackMutation.mutate(t.id)}
-                  label={<X size={15} />}
-                  confirmLabel="DEL?"
-                  className="btn btn-ghost !min-h-0 !border-0 !bg-transparent p-1.5 text-danger hover:!bg-fill"
-                  ariaLabel={`Delete ${t.title}`}
-                  confirmAriaLabel={`Confirm deleting ${t.title}`}
-                  title="Delete this track"
-                />
+            <button
+              type="button"
+              className={`flex h-9 min-h-0 items-center gap-1.5 rounded-pill border px-3 text-[10px] transition-colors ${
+                allHeard
+                  ? "border-accent/60 bg-accent/15 text-accent"
+                  : "border-line text-ink-dim hover:border-white/25 hover:text-heading"
+              }`}
+              aria-pressed={allHeard}
+              aria-label={
+                allHeard
+                  ? `Unmark all ${summary.artist} tracks as heard`
+                  : `Mark all ${summary.artist} tracks as heard`
               }
-            />
-          ))}
-        </div>
-        {!loadAll && totalArtistPages > 1 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
-            <span>
-              Page {modalPage} / {totalArtistPages}
+              onClick={() => void handleBulkHeard()}
+              title={
+                allHeard ? "Unmark all tracks as heard" : "Mark all tracks as heard"
+              }
+            >
+              <Headphones size={13} />
+              {allHeard ? "All heard" : "Mark all heard"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent !min-h-0 gap-1 px-2.5 py-2 font-mono text-[10px]"
+              onClick={() => void fetchMore()}
+              disabled={fetchState === "busy"}
+            >
+              <Plus size={12} /> {fetchState === "busy" ? "FETCHING…" : "+ FETCH MORE"}
+            </button>
+            <Link
+              to={`/dig?mode=foryou&artist=${encodeURIComponent(summary.artist)}`}
+              className="btn btn-ghost !min-h-0 px-2 py-2 font-mono text-[10px]"
+              title="Dig this artist's taste"
+              onClick={onClose}
+            >
+              DIG
+            </Link>
+            <Dialog.Close asChild>
+              <button
+                type="button"
+                className="btn btn-ghost !min-h-0 p-2"
+                aria-label="Close artist details"
+              >
+                <X size={16} />
+              </button>
+            </Dialog.Close>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+            <div className="input-icon-wrap min-w-0 flex-1">
+              <Search size={13} aria-hidden />
+              <input
+                className="input !min-h-0 py-2 text-xs"
+                placeholder="Filter tracks…"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                aria-label="Filter artist tracks"
+              />
+            </div>
+            <span className="font-num text-[10px] text-ink-faint">
+              {visible.length} / {tracks.length}
             </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                className="btn btn-ghost !min-h-0 px-2 py-1"
-                disabled={modalPage <= 1 || tracksQuery.isFetching}
-                onClick={() => setModalPage((p) => Math.max(1, p - 1))}
-              >
-                ‹ Prev
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost !min-h-0 px-2 py-1"
-                disabled={modalPage >= totalArtistPages || tracksQuery.isFetching}
-                onClick={() =>
-                  setModalPage((p) => Math.min(totalArtistPages, p + 1))
-                }
-              >
-                Next ›
-              </button>
-              {summary.track_count <= 1000 ? (
+          </div>
+          {fetchMessage ? (
+            <p
+              className="border-b border-line px-3 py-2 text-[11px]"
+              style={{
+                color:
+                  fetchState === "error" ? "var(--color-danger)" : "var(--color-accent)",
+              }}
+              role="status"
+            >
+              {fetchMessage}
+            </p>
+          ) : null}
+          {bulkBusyMessage ? (
+            <p
+              className="border-b border-line px-3 py-2 text-[11px]"
+              style={{ color: "var(--color-danger)" }}
+              role="status"
+            >
+              {bulkBusyMessage}
+            </p>
+          ) : null}
+          {error ? (
+            <div className="p-3">
+              <ErrorState
+                message={error}
+                onRetry={() => {
+                  setDeleteError(null);
+                  void tracksQuery.refetch();
+                }}
+              />
+            </div>
+          ) : null}
+          {tracksQuery.isLoading && !tracksQuery.data ? (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <Loading />
+            </div>
+          ) : tracksQuery.data &&
+            visible.length === 0 &&
+            !(!loadAll && modalPage > 1 && tracks.length === 0) ? (
+            <p className="p-4 text-sm text-ink-dim">No tracks match that filter.</p>
+          ) : (
+            <VirtualList
+              items={visible}
+              estimateSize={60}
+              getItemKey={(t) => t.id}
+              className="scroll-thin min-h-0 flex-1 overflow-y-auto"
+              renderItem={(t) => (
+                <TrackRow
+                  track={t}
+                  queue={visible}
+                  trailing={
+                    <ConfirmActionButton
+                      onConfirm={() => removeTrackMutation.mutate(t.id)}
+                      label={<X size={15} />}
+                      confirmLabel="DEL?"
+                      className="btn btn-ghost !min-h-0 !border-0 !bg-transparent p-1.5 text-danger hover:!bg-fill"
+                      ariaLabel={`Delete ${t.title}`}
+                      confirmAriaLabel={`Confirm deleting ${t.title}`}
+                      title="Delete this track"
+                    />
+                  }
+                />
+              )}
+            />
+          )}
+          {!loadAll && totalArtistPages > 1 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
+              <span>
+                Page {modalPage} / {totalArtistPages}
+              </span>
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  className="btn btn-accent !min-h-0 px-2.5 py-1"
-                  disabled={tracksQuery.isFetching}
-                  onClick={() => setLoadAll(true)}
+                  className="btn btn-ghost !min-h-0 px-2 py-1"
+                  disabled={modalPage <= 1 || tracksQuery.isFetching}
+                  onClick={() => setModalPage((p) => Math.max(1, p - 1))}
                 >
-                  LOAD ALL ({fmtCount(summary.track_count)})
+                  ‹ Prev
                 </button>
-              ) : null}
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 px-2 py-1"
+                  disabled={modalPage >= totalArtistPages || tracksQuery.isFetching}
+                  onClick={() =>
+                    setModalPage((p) => Math.min(totalArtistPages, p + 1))
+                  }
+                >
+                  Next ›
+                </button>
+                {summary.track_count <= 1000 ? (
+                  <button
+                    type="button"
+                    className="btn btn-accent !min-h-0 px-2.5 py-1"
+                    disabled={tracksQuery.isFetching}
+                    onClick={() => setLoadAll(true)}
+                  >
+                    LOAD ALL ({fmtCount(summary.track_count)})
+                  </button>
+                ) : null}
+              </div>
             </div>
-          </div>
-        ) : null}
-      </div>
-    </div>
+          ) : null}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -430,7 +442,6 @@ function ArtistsHub({
   const [fetchOpen, setFetchOpen] = useState(false);
   const [fetchName, setFetchName] = useState("");
   const [fetchBusy, setFetchBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
   const playRequestSeqRef = useRef(0);
 
   const resetToFirstPage = () => {
@@ -575,7 +586,6 @@ function ArtistsHub({
     const clean = artist.trim();
     if (!clean) return;
     setFetchBusy(true);
-    setStatus(null);
     setActionError(null);
     try {
       await startJob(
@@ -585,7 +595,7 @@ function ArtistsHub({
           minYear: minYear ? Number(minYear) : undefined,
         }),
       );
-      setStatus(`Fetch started for “${clean}” — follow it in Pipeline.`);
+      toast.success(`Fetch started for “${clean}” — follow it in Pipeline.`);
       setFetchName("");
       setFetchOpen(false);
     } catch (err) {
@@ -598,13 +608,12 @@ function ArtistsHub({
   const startSelectiveIndex = async () => {
     if (selectedArtists.length === 0) return;
     setActionError(null);
-    setStatus(null);
     try {
       await startJob("index", {
         artists: selectedArtists,
         limit: 0,
       });
-      setStatus(
+      toast.success(
         `Targeted index started for ${selectedArtists.length} artist(s) — follow it in Pipeline.`,
       );
     } catch (err) {
@@ -617,7 +626,6 @@ function ArtistsHub({
   const startSelectiveFetchMore = async () => {
     if (selectedArtists.length === 0) return;
     setActionError(null);
-    setStatus(null);
     try {
       await startJob("fetch-artist", {
         artists: selectedArtists,
@@ -626,7 +634,7 @@ function ArtistsHub({
         electronic_only: true,
         ...(minYear ? { min_year: Number(minYear) } : {}),
       });
-      setStatus(
+      toast.success(
         `Fetch started for ${selectedArtists.length} selected artist(s) — follow it in Pipeline.`,
       );
     } catch (err) {
@@ -670,7 +678,7 @@ function ArtistsHub({
       if (playable) {
         playTrack(playable, res.tracks);
       } else {
-        setStatus(`No playable preview available for "${a.artist}".`);
+        toast.info(`No playable preview available for "${a.artist}".`);
       }
     } catch (err) {
       if (reqSeq !== playRequestSeqRef.current) return;
@@ -689,7 +697,7 @@ function ArtistsHub({
         return next;
       });
       refreshArtists();
-      setStatus(`Deleted "${a.artist}" and added to blacklist.`);
+      toast.success(`Deleted "${a.artist}" and added to blacklist.`);
     } catch (err) {
       if (err instanceof Error) setActionError(err.message);
     }
@@ -897,11 +905,6 @@ function ArtistsHub({
               50 tracks · auto-index
             </span>
           </div>
-        ) : null}
-        {status ? (
-          <p className="text-[11px] text-accent" role="status">
-            {status}
-          </p>
         ) : null}
       </form>
 
@@ -1113,6 +1116,7 @@ function ArtistsHub({
                           artwork_url: a.artwork_url,
                         }}
                         size={40}
+                        className="density-hide"
                       />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm text-heading">
@@ -1381,7 +1385,6 @@ function SeedsBlacklist() {
   const [kind, setKind] = useState<"artist" | "track">("artist");
   const [bq, setBq] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const { debounced: debouncedSeedQ } = useDebouncedValue(seedQ.trim(), 250);
   const { debounced: debouncedBq } = useDebouncedValue(bq.trim(), 250);
@@ -1451,7 +1454,7 @@ function SeedsBlacklist() {
     onSuccess: (count) => {
       setActionError(null);
       setSelectedSeeds(new Set());
-      setStatusMsg(
+      toast.success(
         `Fetch & Index started for ${count} selected seed(s) — follow in Pipeline.`,
       );
       invalidateSeedsAndBlacklist();
@@ -1476,7 +1479,7 @@ function SeedsBlacklist() {
     onSuccess: (count) => {
       setActionError(null);
       setSelectedSeeds(new Set());
-      setStatusMsg(`Blacklisted ${count} seed(s).`);
+      toast.success(`Blacklisted ${count} seed(s).`);
       invalidateSeedsAndBlacklist();
     },
     onError: (err: unknown) => {
@@ -1513,11 +1516,6 @@ function SeedsBlacklist() {
             }}
           />
         </div>
-      ) : null}
-      {statusMsg ? (
-        <p className="font-mono text-xs text-accent lg:col-span-2" role="status">
-          {statusMsg}
-        </p>
       ) : null}
 
       <section className="panel self-start">
@@ -1692,12 +1690,15 @@ function SeedsBlacklist() {
         ) : seeds.seeds.length === 0 ? (
           <p className="p-4 text-sm text-ink-dim">No seeds match this filter.</p>
         ) : (
-          <ul className="scroll-thin max-h-[420px] divide-y divide-line overflow-y-auto">
-            {seeds.seeds.map((s) => (
-              <li
-                key={s.name}
-                className="density-row flex items-center gap-2 px-3 py-2"
-              >
+          <VirtualList
+            items={seeds.seeds}
+            estimateSize={52}
+            getItemKey={(s) => s.name}
+            listRole="list"
+            itemRole="listitem"
+            className="scroll-thin max-h-[420px] overflow-y-auto"
+            renderItem={(s) => (
+              <div className="density-row flex items-center gap-2 border-b border-line px-3 py-2">
                 {s.status === "pending" ? (
                   <input
                     type="checkbox"
@@ -1754,9 +1755,9 @@ function SeedsBlacklist() {
                   ariaLabel={`Delete seed ${s.name}`}
                   confirmAriaLabel={`Confirm deleting seed ${s.name}`}
                 />
-              </li>
-            ))}
-          </ul>
+              </div>
+            )}
+          />
         )}
       </section>
 
@@ -1826,12 +1827,15 @@ function SeedsBlacklist() {
             <ShieldOff size={14} className="mr-1 inline" aria-hidden /> Nothing blocked.
           </p>
         ) : (
-          <ul className="scroll-thin max-h-[360px] divide-y divide-line overflow-y-auto">
-            {blacklist.entries.map((b) => (
-              <li
-                key={b.id}
-                className="density-row flex items-center gap-2 px-3 py-2"
-              >
+          <VirtualList
+            items={blacklist.entries}
+            estimateSize={48}
+            getItemKey={(b) => b.id}
+            listRole="list"
+            itemRole="listitem"
+            className="scroll-thin max-h-[360px] overflow-y-auto"
+            renderItem={(b) => (
+              <div className="density-row flex items-center gap-2 border-b border-line px-3 py-2">
                 <span className="min-w-0 flex-1 truncate text-sm text-heading">
                   {b.display_name}
                 </span>
@@ -1853,9 +1857,9 @@ function SeedsBlacklist() {
                   ariaLabel={`Unblock ${b.display_name}`}
                   confirmAriaLabel={`Confirm unblocking ${b.display_name}`}
                 />
-              </li>
-            ))}
-          </ul>
+              </div>
+            )}
+          />
         )}
       </section>
 
@@ -1864,7 +1868,7 @@ function SeedsBlacklist() {
         open={Boolean(previewArtist)}
         onClose={() => setPreviewArtist(null)}
         onSelectArtist={(nextArtist) => setPreviewArtist(nextArtist)}
-        onActionComplete={(msg) => setStatusMsg(msg)}
+        onActionComplete={(msg) => toast.success(msg)}
       />
     </div>
   );
@@ -1873,7 +1877,6 @@ function SeedsBlacklist() {
 function HardwarePanel() {
   const qc = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
 
   const hwQuery = useQuery({
     queryKey: ["hardware"],
@@ -1884,7 +1887,7 @@ function HardwarePanel() {
     mutationFn: () => api.resetEmbeddings(true),
     onSuccess: (res) => {
       setActionError(null);
-      setStatus(`Cleared ${res.cleared} embeddings`);
+      toast.success(`Cleared ${res.cleared} embeddings`);
       void qc.invalidateQueries({ queryKey: ["dashboard"] });
       void qc.invalidateQueries({ queryKey: ["artists"] });
       void qc.invalidateQueries({ queryKey: ["tracks"] });
@@ -1971,11 +1974,6 @@ function HardwarePanel() {
             disabled={resetMutation.isPending}
           />
         </div>
-        {status ? (
-          <p className="px-3 pb-3 font-mono text-xs text-accent" role="status">
-            {status}
-          </p>
-        ) : null}
       </section>
     </div>
   );
@@ -1984,7 +1982,6 @@ function HardwarePanel() {
 function StagingReview() {
   const qc = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
 
   const stagingQuery = useQuery({
     queryKey: ["staging"],
@@ -1996,7 +1993,7 @@ function StagingReview() {
       api.stagingApprove({ track_ids: [trackId], promote_seed: true }),
     onMutate: () => setActionError(null),
     onSuccess: (res) => {
-      setStatus(`Approved ${res.approved} track(s) into catalog.`);
+      toast.success(`Approved ${res.approved} track(s) into catalog.`);
       void qc.invalidateQueries({ queryKey: ["staging"] });
       void qc.invalidateQueries({ queryKey: ["artists"] });
       void qc.invalidateQueries({ queryKey: ["tracks"] });
@@ -2023,7 +2020,7 @@ function StagingReview() {
       }),
     onMutate: () => setActionError(null),
     onSuccess: (res) => {
-      setStatus(
+      toast.success(
         `Dismissed ${res.dismissed} track(s) · ${res.blacklisted} blacklisted.`,
       );
       void qc.invalidateQueries({ queryKey: ["staging"] });
@@ -2054,14 +2051,6 @@ function StagingReview() {
             void stagingQuery.refetch();
           }}
         />
-      ) : null}
-      {status ? (
-        <p
-          className="border-b border-line px-3 py-2 font-mono text-xs text-accent"
-          role="status"
-        >
-          {status}
-        </p>
       ) : null}
       {!data ? (
         <Loading />

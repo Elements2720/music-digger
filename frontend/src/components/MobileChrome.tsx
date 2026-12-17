@@ -1,12 +1,28 @@
-import { Activity, ChevronDown, Headphones, ListMusic, Pause, Play, Repeat, Repeat1, Settings2, SkipBack, SkipForward, Volume2, VolumeX, X } from "lucide-react";
-import { useRef, useState } from "react";
+import {
+  Activity,
+  ChevronDown,
+  Headphones,
+  ListMusic,
+  Pause,
+  Play,
+  Repeat,
+  Repeat1,
+  Settings2,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { Dialog } from "radix-ui";
+import { useState } from "react";
 import { Link, NavLink } from "react-router-dom";
-import { useCrateStore } from "../stores/crateStore";
-import { usePlayerStore } from "../stores/playerStore";
-import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
 import { fmtBpm, fmtClock } from "../lib/format";
-import { Artwork, DownloadButton, KeyPill, useModalFocusTrap } from "./ui";
+import { useCrateStore } from "../stores/crateStore";
+import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
+import { usePlayerStore } from "../stores/playerStore";
 import { NAV_ITEMS } from "./Shell";
+import { Artwork, ConsoleSlider, DownloadButton, KeyPill } from "./ui";
 
 const SHORT_LABEL: Record<string, string> = {
   "/": "DASH",
@@ -221,13 +237,14 @@ export function MobileChrome() {
   );
 }
 
-/** Full-screen expanded deck for touch screens — every dock control, reachable. */
+/** Full-screen expanded deck for touch screens — Radix Dialog + Radix Slider scrubbers. */
 function MobileDeckSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
   const current = usePlayerStore((s) => s.current);
   const playing = usePlayerStore((s) => s.playing);
   const toggle = usePlayerStore((s) => s.toggle);
   const next = usePlayerStore((s) => s.next);
   const previous = usePlayerStore((s) => s.previous);
+  const seek = usePlayerStore((s) => s.seek);
   const currentTime = usePlayerStore((s) => s.currentTime);
   const duration = usePlayerStore((s) => s.duration);
   const muted = usePlayerStore((s) => s.muted);
@@ -238,196 +255,184 @@ function MobileDeckSheet({ open, onClose }: { open: boolean; onClose: () => void
   const repeat = usePlayerStore((s) => s.repeat);
   const toggleHeard = useLikesStore((s) => s.toggleHeard);
   const heard = useIsTrackHeard(current);
-  const [scrubState, setScrubState] = useState<{ trackId: string; ratio: number } | null>(
-    null,
-  );
-  const scrubbingRef = useRef(false);
-  const sheetRef = useRef<HTMLDivElement | null>(null);
 
-  useModalFocusTrap(open && Boolean(current), sheetRef, onClose);
-
-  if (!open || !current) return null;
-
-  const scrubRatio = scrubState?.trackId === current.id ? scrubState.ratio : null;
-
-  const scrub = (ratio: number) => {
-    if (scrubbingRef.current) setScrubState({ trackId: current.id, ratio });
-    usePlayerStore.getState().seek(ratio * duration);
-  };
-
-  const endScrub = () => {
-    scrubbingRef.current = false;
-    setScrubState(null);
-  };
+  if (!current) return null;
+  const effectiveDuration = duration || current.duration_seconds || 0;
 
   return (
-    <div
-      ref={sheetRef}
-      id="mobile-deck-sheet"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Now playing — ${current.title}`}
-      className="fixed inset-0 z-[70] flex flex-col lg:hidden"
-      style={{ background: "rgba(0,0,0,0.92)", backdropFilter: "blur(28px)" }}
-      tabIndex={-1}
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
     >
-      <div className="flex items-center justify-between px-4 pt-4">
-        <button
-          type="button"
-          onClick={onClose}
-          className="flex h-11 w-11 items-center justify-center rounded-pill border border-white/12 text-ink-dim active:bg-white/10"
-          aria-label="Close deck"
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[69] bg-black/90 lg:hidden" />
+        <Dialog.Content
+          id="mobile-deck-sheet"
+          className="fixed inset-0 z-[70] flex flex-col focus:outline-none lg:hidden"
+          style={{ background: "rgba(0,0,0,0.92)", backdropFilter: "blur(28px)" }}
         >
-          <ChevronDown size={20} />
-        </button>
-        <p className="eyebrow !text-[9px]">NOW PLAYING</p>
-        <span className="w-11" aria-hidden />
-      </div>
+          <div className="flex items-center justify-between px-4 pt-4">
+            <Dialog.Close asChild>
+              <button
+                type="button"
+                className="flex h-11 w-11 items-center justify-center rounded-pill border border-white/12 text-ink-dim active:bg-white/10"
+                aria-label="Close deck"
+              >
+                <ChevronDown size={20} />
+              </button>
+            </Dialog.Close>
+            <p className="eyebrow !text-[9px]">NOW PLAYING</p>
+            <span className="w-11" aria-hidden />
+          </div>
 
-      <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6">
-        <Artwork
-          track={current}
-          size={192}
-          className="!rounded-[20px] ring-1 ring-white/12"
-        />
-        <div className="min-w-0 text-center">
-          <h2 className="truncate text-lg font-semibold text-heading">{current.title}</h2>
-          <p className="truncate text-sm text-ink-dim">{current.artist}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="readout text-[15px]">{current.bpm != null ? fmtBpm(current.bpm) : "--"}</span>
-          <span className="eyebrow !text-[8px]">BPM</span>
-          {current.key ? <KeyPill k={current.key} /> : null}
-        </div>
-      </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6">
+            <Artwork
+              track={current}
+              size={192}
+              className="!rounded-[20px] ring-1 ring-white/12"
+            />
+            <div className="min-w-0 text-center">
+              <Dialog.Title className="truncate text-lg font-semibold text-heading">
+                <span className="sr-only">Now playing — </span>
+                {current.title}
+              </Dialog.Title>
+              <Dialog.Description className="truncate text-sm text-ink-dim">
+                {current.artist}
+              </Dialog.Description>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="readout text-[15px]">
+                {current.bpm != null ? fmtBpm(current.bpm) : "--"}
+              </span>
+              <span className="eyebrow !text-[8px]">BPM</span>
+              {current.key ? <KeyPill k={current.key} /> : null}
+            </div>
+          </div>
 
-      <div className="flex flex-col gap-3 px-6 pb-[max(18px,env(safe-area-inset-bottom))]">
-        <div className="flex items-center gap-2.5">
-          <span className="font-num w-9 shrink-0 text-right text-[10px] text-ink-dim">
-            {fmtClock(currentTime)}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={1000}
-            value={Math.round((scrubRatio ?? (duration > 0 ? currentTime / duration : 0)) * 1000)}
-            onPointerDown={() => {
-              scrubbingRef.current = true;
-            }}
-            onTouchStart={() => {
-              scrubbingRef.current = true;
-            }}
-            onChange={(e) => scrub(Number(e.target.value) / 1000)}
-            onPointerUp={endScrub}
-            onPointerCancel={endScrub}
-            onTouchEnd={endScrub}
-            onBlur={endScrub}
-            onKeyUp={endScrub}
-            aria-label="Seek"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(duration || 0)}
-            aria-valuenow={Math.round(currentTime)}
-            className="h-11 min-w-0 flex-1 accent-accent"
-          />
-          <span className="font-num w-9 shrink-0 text-[10px] text-ink-faint">
-            {fmtClock(duration || current.duration_seconds)}
-          </span>
-        </div>
+          <div className="flex flex-col gap-3 px-6 pb-[max(18px,env(safe-area-inset-bottom))]">
+            <div className="flex items-center gap-2.5">
+              <span className="font-num w-9 shrink-0 text-right text-[10px] text-ink-dim">
+                {fmtClock(currentTime)}
+              </span>
+              <ConsoleSlider
+                label="Seek"
+                min={0}
+                max={effectiveDuration > 0 ? effectiveDuration : 100}
+                step={0.5}
+                value={currentTime}
+                disabled={effectiveDuration <= 0}
+                onChange={(nextSeconds) => seek(nextSeconds)}
+                className="h-11 min-w-0 flex-1"
+              />
+              <span className="font-num w-9 shrink-0 text-[10px] text-ink-faint">
+                {fmtClock(effectiveDuration)}
+              </span>
+            </div>
 
-        <div className="flex items-center justify-center gap-5">
-          <button
-            type="button"
-            onClick={previous}
-            className="flex h-12 w-12 items-center justify-center rounded-full text-ink-dim active:bg-white/10"
-            aria-label="Previous track"
-          >
-            <SkipBack size={20} />
-          </button>
-          <button
-            type="button"
-            onClick={toggle}
-            className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-black active:scale-95"
-            aria-label={playing ? `Pause ${current.title}` : `Play ${current.title}`}
-          >
-            {playing ? (
-              <Pause size={24} fill="currentColor" />
-            ) : (
-              <Play size={24} fill="currentColor" className="ml-1" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={next}
-            className="flex h-12 w-12 items-center justify-center rounded-full text-ink-dim active:bg-white/10"
-            aria-label="Next track"
-          >
-            <SkipForward size={20} />
-          </button>
-          <button
-            type="button"
-            onClick={cycleRepeat}
-            className="flex h-12 w-12 items-center justify-center rounded-full active:bg-white/10"
-            aria-label={`Repeat mode: ${repeat}`}
-          >
-            {repeat === "one" ? (
-              <Repeat1 size={18} className="text-accent" />
-            ) : (
-              <Repeat size={18} className={repeat === "off" ? "text-ink-faint" : "text-accent"} />
-            )}
-          </button>
-        </div>
+            <div className="flex items-center justify-center gap-5">
+              <button
+                type="button"
+                onClick={previous}
+                className="flex h-12 w-12 items-center justify-center rounded-full text-ink-dim active:bg-white/10"
+                aria-label="Previous track"
+              >
+                <SkipBack size={20} />
+              </button>
+              <button
+                type="button"
+                onClick={toggle}
+                className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-black active:scale-95"
+                aria-label={playing ? `Pause ${current.title}` : `Play ${current.title}`}
+              >
+                {playing ? (
+                  <Pause size={24} fill="currentColor" />
+                ) : (
+                  <Play size={24} fill="currentColor" className="ml-1" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={next}
+                className="flex h-12 w-12 items-center justify-center rounded-full text-ink-dim active:bg-white/10"
+                aria-label="Next track"
+              >
+                <SkipForward size={20} />
+              </button>
+              <button
+                type="button"
+                onClick={cycleRepeat}
+                className="flex h-12 w-12 items-center justify-center rounded-full active:bg-white/10"
+                aria-label={`Repeat mode: ${repeat}`}
+              >
+                {repeat === "one" ? (
+                  <Repeat1 size={18} className="text-accent" />
+                ) : (
+                  <Repeat
+                    size={18}
+                    className={repeat === "off" ? "text-ink-faint" : "text-accent"}
+                  />
+                )}
+              </button>
+            </div>
 
-        <div className="flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={toggleMute}
-            className="flex h-11 w-11 items-center justify-center rounded-pill border border-white/12 text-ink-dim active:bg-white/10"
-            aria-label={muted ? "Unmute" : "Mute"}
-          >
-            {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
-          </button>
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={muted ? 0 : volume}
-            onChange={(e) => setVolume(Number(e.target.value))}
-            aria-label="Volume"
-            className="h-11 min-w-0 flex-1 accent-accent"
-          />
-          <button
-            type="button"
-            onClick={() => void toggleHeard(current.id, !heard)}
-            className={`flex h-11 w-11 items-center justify-center rounded-pill border border-white/12 active:bg-white/10 ${heard ? "text-accent" : "text-ink-faint"}`}
-            aria-label={heard ? `Unmark ${current.title} as heard` : `Mark ${current.title} as heard`}
-            aria-pressed={heard}
-          >
-            <Headphones size={16} />
-          </button>
-          <DownloadButton track={current} className="!min-h-11 px-3" />
-        </div>
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={toggleMute}
+                className="flex h-11 w-11 items-center justify-center rounded-pill border border-white/12 text-ink-dim active:bg-white/10"
+                aria-label={muted ? "Unmute" : "Mute"}
+              >
+                {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+              </button>
+              <ConsoleSlider
+                label="Volume"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                onChange={(nextVol) => setVolume(nextVol)}
+                className="h-11 min-w-0 flex-1"
+              />
+              <button
+                type="button"
+                onClick={() => void toggleHeard(current.id, !heard)}
+                className={`flex h-11 w-11 items-center justify-center rounded-pill border border-white/12 active:bg-white/10 ${heard ? "text-accent" : "text-ink-faint"}`}
+                aria-label={
+                  heard
+                    ? `Unmark ${current.title} as heard`
+                    : `Mark ${current.title} as heard`
+                }
+                aria-pressed={heard}
+              >
+                <Headphones size={16} />
+              </button>
+              <DownloadButton track={current} className="!min-h-11 px-3" />
+            </div>
 
-        <div className="flex items-center gap-2">
-          {current.store_url ? (
-            <a
-              href={current.store_url}
-              target="_blank"
-              rel="noreferrer"
-              className="btn !min-h-11 flex-1 gap-1.5 text-[10px]"
-            >
-              STORE <span aria-hidden>↗</span>
-            </a>
-          ) : null}
-          <Link
-            to={`/dig?mode=match&seed=${encodeURIComponent(current.id)}`}
-            onClick={onClose}
-            className="btn btn-primary !min-h-11 flex-1 gap-1.5 text-[10px]"
-          >
-            DIG &gt;
-          </Link>
-        </div>
-      </div>
-    </div>
+            <div className="flex items-center gap-2">
+              {current.store_url ? (
+                <a
+                  href={current.store_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn !min-h-11 flex-1 gap-1.5 text-[10px]"
+                >
+                  STORE <span aria-hidden>↗</span>
+                </a>
+              ) : null}
+              <Link
+                to={`/dig?mode=match&seed=${encodeURIComponent(current.id)}`}
+                onClick={onClose}
+                className="btn btn-primary !min-h-11 flex-1 gap-1.5 text-[10px]"
+              >
+                DIG &gt;
+              </Link>
+            </div>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

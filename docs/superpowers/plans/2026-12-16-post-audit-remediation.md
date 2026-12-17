@@ -305,11 +305,11 @@
 - Modify: `frontend/src/App.tsx` & `frontend/src/index.css` (mount `<Tooltip.Provider>` and **`sonner`** `<Toaster />` replacing ad-hoc transient status banners while preserving `"Approved N track(s) into catalog."` copy & surfacing `likesStore`/download errors; `*-danger` tokens; `if (e.defaultPrevented) return;` + `el instanceof Element` SVG-safe `Space` shortcut guard; narrow `KeyboardShortcuts` selector)
 - Test: `frontend/tests/` (add JSDOM tests for `playerStore`/`PlayerDock` Radix Slider & audio bugs, `jobsStore` SSE lifecycle, Radix `Dialog` focus/Escape, and `App.tsx` SVG `<g role="link">` Space guard)
 
-- [ ] **Step 1: Write failing RED Vitest + Testing Library tests for `playerStore`, `jobsStore`, Radix `Dialog`/`Slider`, and SVG `Space` shortcut guard**
-- [ ] **Step 2: Run `npm --prefix frontend test` and verify FAIL**
-- [ ] **Step 3: Implement `radix-ui`, `@dnd-kit/sortable`, `sonner`, `@tanstack/react-virtual`, `playerStore`, `jobsStore`, and `App.tsx` fixes, and clear all `eslint` findings (`0` errors)**
-- [ ] **Step 4: Run `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, and `npm --prefix frontend run build` and verify 0 errors / 0 failures**
-- [ ] **Step 5: Commit `refactor(wave-3c): adopt radix-ui, dnd-kit, sonner, react-virtual, fix player/SSE bugs, and pass eslint`**
+- [x] **Step 1: Write failing RED Vitest + Testing Library tests for `playerStore`, `jobsStore`, Radix `Dialog`/`Slider`, and SVG `Space` shortcut guard**
+- [x] **Step 2: Run `npm --prefix frontend test` and verify FAIL**
+- [x] **Step 3: Implement `radix-ui`, `@dnd-kit/sortable`, `sonner`, `@tanstack/react-virtual`, `playerStore`, `jobsStore`, and `App.tsx` fixes, and clear all `eslint` findings (`0` errors)**
+- [x] **Step 4: Run `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, and `npm --prefix frontend run build` and verify 0 errors / 0 failures**
+- [x] **Step 5: Commit `refactor(wave-3c): adopt radix-ui, dnd-kit, sonner, react-virtual, fix player/SSE bugs, and pass eslint`**
 
 ---
 

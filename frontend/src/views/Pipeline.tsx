@@ -3,6 +3,7 @@ import { Download, Play, Square, Upload } from "lucide-react";
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import { ConfirmActionButton, ErrorState, PanelHead } from "../components/ui";
+import { VirtualList } from "../components/VirtualList";
 import { fmtCount } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useJobsStore } from "../stores/jobsStore";
@@ -511,7 +512,11 @@ export function PipelineView() {
               {job ? (
                 <span
                   className={`pill font-mono text-[9px] uppercase ${
-                    active ? "pill-active" : "text-ink-faint"
+                    active
+                      ? "pill-active"
+                      : job.status === "error"
+                        ? "pill-danger"
+                        : "text-ink-faint"
                   }`}
                 >
                   {job.status}
@@ -1040,16 +1045,26 @@ export function PipelineView() {
             </span>
           }
         />
-        <pre
-          className="scroll-thin max-h-64 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-ink-dim"
-          data-testid="job-log"
-        >
-          {logLines.length === 0
-            ? job?.message
-              ? `${job.message}\n`
-              : "No job output yet.\n"
-            : logLines.join("\n") + "\n"}
-        </pre>
+        {logLines.length === 0 ? (
+          <pre
+            className="scroll-thin max-h-64 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-ink-dim"
+            data-testid="job-log"
+          >
+            {job?.message ? `${job.message}\n` : "No job output yet.\n"}
+          </pre>
+        ) : (
+          <VirtualList
+            dataTestId="job-log"
+            listRole="log"
+            items={logLines}
+            estimateSize={20}
+            getItemKey={(_line, idx) => idx}
+            className="scroll-thin max-h-64 overflow-auto px-3 py-2 font-mono text-[11px] leading-relaxed text-ink-dim"
+            renderItem={(line) => (
+              <div className="whitespace-pre-wrap break-words py-0.5">{line}</div>
+            )}
+          />
+        )}
       </section>
     </div>
   );

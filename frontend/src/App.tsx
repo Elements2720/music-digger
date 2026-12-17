@@ -2,106 +2,122 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { Toaster, toast } from "sonner";
 import { api } from "./api/client";
-import { setActiveQueryClient } from "./lib/queryClient";
-import { Sidebar, UtilityStrip, useShellStore } from "./components/Shell";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MobileChrome } from "./components/MobileChrome";
 import { PlayerDock } from "./components/PlayerDock";
 import { SetCrateDrawer } from "./components/SetCrateDrawer";
-import { DashboardView } from "./views/Dashboard";
-import { DigView } from "./views/Dig";
-import { BuilderView } from "./views/Builder";
-import { MixView } from "./views/Mix";
-import { LibraryView } from "./views/Library";
-import { PipelineView } from "./views/Pipeline";
-import { SettingsView } from "./views/Settings";
-import { useJobsStore } from "./stores/jobsStore";
-import { usePlayerStore } from "./stores/playerStore";
+import { Sidebar, UtilityStrip, useShellStore } from "./components/Shell";
+import { AppTooltipProvider } from "./components/ui";
+import { setActiveQueryClient } from "./lib/queryClient";
 import { useCrateStore } from "./stores/crateStore";
 import { useDigTrailStore } from "./stores/digTrailStore";
 import { useDownloadActivityStore } from "./stores/downloadActivityStore";
+import { useJobsStore } from "./stores/jobsStore";
+import { useLikesStore } from "./stores/likesStore";
+import { usePlayerStore } from "./stores/playerStore";
 import { useSettingsStore } from "./stores/settingsStore";
+import type { Track } from "./types/apiTypes";
+import { BuilderView } from "./views/Builder";
+import { DashboardView } from "./views/Dashboard";
+import { DigView } from "./views/Dig";
+import { chunkTrackIds } from "./views/downloadResultState";
+import { LibraryView } from "./views/Library";
+import { MixView } from "./views/Mix";
+import { PipelineView } from "./views/Pipeline";
+import { SettingsView } from "./views/Settings";
 
-function SingleDownloadBanner() {
+function SingleDownloadActivityStrip() {
   const active = useDownloadActivityStore((s) => s.active);
   const queued = useDownloadActivityStore((s) => s.queued);
   const failures = useDownloadActivityStore((s) => s.failures);
   const dismissFailure = useDownloadActivityStore((s) => s.dismissFailure);
 
-  if (!active && queued.length === 0 && failures.length === 0) return null;
+  useEffect(() => {
+    if (failures.length === 0) return;
+    for (const f of failures) {
+      toast.error(`Download failed: ${f.label} — ${f.error}`);
+      dismissFailure(f.trackId);
+    }
+  }, [failures, dismissFailure]);
+
+  if (!active && queued.length === 0) return null;
 
   return (
     <div
       className="mx-auto mt-2 flex w-full max-w-[1440px] flex-col gap-1.5 px-4 sm:px-6"
       data-testid="single-download-banner"
     >
-      {active || queued.length > 0 ? (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded-console border border-line bg-panel px-3 py-2 text-xs text-ink"
-          role="status"
-          aria-live="polite"
-        >
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {active ? (
-              <span className="font-mono text-[11px] font-semibold text-accent">
-                Downloading {active.label}
-              </span>
-            ) : null}
-            {queued.length > 0 ? (
-              <span
-                className="font-mono text-[11px] text-ink-dim"
-                data-testid="single-download-queue"
-              >
-                Queued ({queued.length}): {queued.map((q) => q.label).join(", ")}
-              </span>
-            ) : null}
-          </div>
-          <span className="font-mono text-[10px] text-ink-faint">
-            Same-tab queue · 1 active transfer
-          </span>
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-console border border-line bg-panel px-3 py-2 text-xs text-ink"
+        role="status"
+        aria-live="polite"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {active ? (
+            <span className="font-mono text-[11px] font-semibold text-accent">
+              Downloading {active.label}
+            </span>
+          ) : null}
+          {queued.length > 0 ? (
+            <span
+              className="font-mono text-[11px] text-ink-dim"
+              data-testid="single-download-queue"
+            >
+              Queued ({queued.length}): {queued.map((q) => q.label).join(", ")}
+            </span>
+          ) : null}
         </div>
-      ) : null}
-      {failures.length > 0 ? (
-        <div
-          className="flex flex-col gap-1 rounded-console border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger"
-          role="alert"
-          data-testid="single-download-errors"
-        >
-          {failures.map((f) => (
-            <div key={f.trackId} className="flex items-center justify-between gap-2">
-              <span className="min-w-0 break-words font-mono text-[11px]">
-                Failed: {f.label} — {f.error}
-              </span>
-              <button
-                type="button"
-                className="btn btn-ghost !min-h-0 shrink-0 px-2 py-0.5 font-mono text-[10px] text-danger"
-                onClick={() => dismissFailure(f.trackId)}
-                aria-label={`Dismiss download error for ${f.label}`}
-              >
-                DISMISS
-              </button>
-            </div>
-          ))}
-        </div>
-      ) : null}
+        <span className="font-mono text-[10px] text-ink-faint">
+          Same-tab queue · 1 active transfer
+        </span>
+      </div>
     </div>
   );
 }
 
+function LikesErrorToastBridge() {
+  const likesError = useLikesStore((s) => s.error);
+  const clearLikesError = useLikesStore((s) => s.clearError);
+
+  useEffect(() => {
+    if (!likesError) return;
+    toast.error(likesError);
+    clearLikesError();
+  }, [likesError, clearLikesError]);
+
+  return null;
+}
+
+const TYPING_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
+const SPACE_INTERACTIVE_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="slider"]';
+const ARROW_INTERACTIVE_SELECTOR =
+  '[role="slider"], [role="tablist"], [role="tab"], [role="menu"], [role="menuitem"], .wheel-seg';
+
 function isTypingTarget(el: EventTarget | null): boolean {
-  if (!(el instanceof HTMLElement)) return false;
-  return (
-    el.tagName === "INPUT" ||
-    el.tagName === "TEXTAREA" ||
-    el.tagName === "SELECT" ||
-    el.isContentEditable
-  );
+  if (!(el instanceof Element)) return false;
+  if (el instanceof HTMLElement && el.isContentEditable) return true;
+  return el.closest(TYPING_SELECTOR) !== null;
+}
+
+function isSpaceInteractiveTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof Element)) return false;
+  return el.closest(SPACE_INTERACTIVE_SELECTOR) !== null;
+}
+
+function isArrowInteractiveTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof Element)) return false;
+  return el.closest(ARROW_INTERACTIVE_SELECTOR) !== null;
 }
 
 function KeyboardShortcuts() {
   const navigate = useNavigate();
-  const { toggle, nudge, current } = usePlayerStore();
+  const hasCurrent = usePlayerStore((s) => s.current !== null);
+  const toggle = usePlayerStore((s) => s.toggle);
+  const nudge = usePlayerStore((s) => s.nudge);
   const toggleCrate = useCrateStore((s) => s.toggle);
   const enabled = useSettingsStore((s) => s.keyboardShortcutsEnabled);
   const seekStepSec = useSettingsStore((s) => s.seekStepSec);
@@ -109,20 +125,25 @@ function KeyboardShortcuts() {
   useEffect(() => {
     if (!enabled) return undefined;
     const onKey = (e: KeyboardEvent) => {
-      if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTypingTarget(e.target)) return;
+
       if (e.key === " ") {
+        if (isSpaceInteractiveTarget(e.target)) return;
         e.preventDefault();
-        if (current) toggle();
+        if (hasCurrent) toggle();
       } else if (e.key === "m" || e.key === "M") {
-        if (current) usePlayerStore.getState().toggleMute();
+        if (hasCurrent) usePlayerStore.getState().toggleMute();
       } else if (e.key === "ArrowRight" && e.shiftKey) {
         navigate("/pipeline");
       } else if (e.key === "ArrowLeft" && e.shiftKey) {
         navigate("/");
-      } else if (e.key === "ArrowRight" && !e.shiftKey && current) {
+      } else if (e.key === "ArrowRight" && !e.shiftKey && hasCurrent) {
+        if (isArrowInteractiveTarget(e.target)) return;
         e.preventDefault();
         nudge(seekStepSec);
-      } else if (e.key === "ArrowLeft" && !e.shiftKey && current) {
+      } else if (e.key === "ArrowLeft" && !e.shiftKey && hasCurrent) {
+        if (isArrowInteractiveTarget(e.target)) return;
         e.preventDefault();
         nudge(-seekStepSec);
       } else if (e.key === "c" || e.key === "C") {
@@ -131,7 +152,7 @@ function KeyboardShortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [enabled, seekStepSec, navigate, toggle, nudge, current, toggleCrate]);
+  }, [enabled, seekStepSec, navigate, toggle, nudge, hasCurrent, toggleCrate]);
 
   return null;
 }
@@ -179,6 +200,7 @@ export function App() {
 
     const playerState = usePlayerStore.getState();
     const trailSeeds = useDigTrailStore.getState().seeds;
+    const crateTracks = useCrateStore.getState().tracks;
     const lookupIds = Array.from(
       new Set([
         ...(playerState.current && !playerState.current.has_local_file
@@ -186,26 +208,31 @@ export function App() {
           : []),
         ...playerState.queue.filter((t) => !t.has_local_file).map((t) => t.id),
         ...trailSeeds.filter((t) => !t.has_local_file).map((t) => t.id),
+        ...crateTracks.filter((t) => !t.has_local_file).map((t) => t.id),
       ]),
     );
-    if (lookupIds.length > 0) {
-      void api
-        .lookupTracks(lookupIds.slice(0, 500))
-        .then((res) => {
-          if (res.tracks.length === 0) return;
-          useDigTrailStore.getState().mergeTracks(res.tracks);
-          const byId = new Map(res.tracks.map((t) => [t.id, t]));
-          const p = usePlayerStore.getState();
-          const nextCurrent =
-            p.current && byId.has(p.current.id)
-              ? { ...p.current, ...byId.get(p.current.id)! }
-              : p.current;
-          const nextQueue = p.queue.map((t) =>
-            byId.has(t.id) ? { ...t, ...byId.get(t.id)! } : t,
-          );
-          usePlayerStore.setState({ current: nextCurrent, queue: nextQueue });
-        })
-        .catch(() => undefined);
+    const chunks = chunkTrackIds(lookupIds, 500);
+    if (chunks.length > 0) {
+      void (async () => {
+        const fetched: Track[] = [];
+        for (const slice of chunks) {
+          const res = await api.lookupTracks(slice);
+          fetched.push(...res.tracks);
+        }
+        if (fetched.length === 0) return;
+        useCrateStore.getState().mergeTracks(fetched);
+        useDigTrailStore.getState().mergeTracks(fetched);
+        const byId = new Map(fetched.map((t) => [t.id, t]));
+        const p = usePlayerStore.getState();
+        const nextCurrent =
+          p.current && byId.has(p.current.id)
+            ? { ...p.current, ...byId.get(p.current.id)! }
+            : p.current;
+        const nextQueue = p.queue.map((t) =>
+          byId.has(t.id) ? { ...t, ...byId.get(t.id)! } : t,
+        );
+        usePlayerStore.setState({ current: nextCurrent, queue: nextQueue });
+      })().catch(() => undefined);
     }
   }, [job, qc]);
 
@@ -229,34 +256,44 @@ export function App() {
   }, [connect, refreshJobs]);
 
   return (
-    <div
-      className="app-shell min-h-full"
-      style={{ "--shell-w": collapsed ? "64px" : "224px" } as CSSProperties}
-    >
-      <KeyboardShortcuts />
-      <ScrollToTop />
-      <Sidebar />
-      <MobileChrome />
-      <div className="flex min-h-full flex-col">
-        <UtilityStrip />
-        <SingleDownloadBanner />
-        <main className="mx-auto w-full max-w-[1440px] px-4 pb-[164px] pt-20 sm:px-6 lg:pb-32 lg:pt-5">
-          <ErrorBoundary>
-            <Routes>
-              <Route path="/" element={<DashboardView />} />
-              <Route path="/dig" element={<DigView />} />
-              <Route path="/builder" element={<BuilderView />} />
-              <Route path="/mix" element={<MixView />} />
-              <Route path="/library" element={<LibraryView />} />
-              <Route path="/pipeline" element={<PipelineView />} />
-              <Route path="/settings" element={<SettingsView />} />
-              <Route path="*" element={<DashboardView />} />
-            </Routes>
-          </ErrorBoundary>
-        </main>
+    <AppTooltipProvider>
+      <div
+        className="app-shell min-h-full"
+        style={{ "--shell-w": collapsed ? "64px" : "224px" } as CSSProperties}
+      >
+        <KeyboardShortcuts />
+        <LikesErrorToastBridge />
+        <ScrollToTop />
+        <Sidebar />
+        <MobileChrome />
+        <div className="flex min-h-full flex-col">
+          <UtilityStrip />
+          <SingleDownloadActivityStrip />
+          <main className="mx-auto w-full max-w-[1440px] px-4 pb-[164px] pt-20 sm:px-6 lg:pb-32 lg:pt-5">
+            <ErrorBoundary>
+              <Routes>
+                <Route path="/" element={<DashboardView />} />
+                <Route path="/dig" element={<DigView />} />
+                <Route path="/builder" element={<BuilderView />} />
+                <Route path="/mix" element={<MixView />} />
+                <Route path="/library" element={<LibraryView />} />
+                <Route path="/pipeline" element={<PipelineView />} />
+                <Route path="/settings" element={<SettingsView />} />
+                <Route path="*" element={<DashboardView />} />
+              </Routes>
+            </ErrorBoundary>
+          </main>
+        </div>
+        <SetCrateDrawer />
+        <PlayerDock />
+        <Toaster
+          theme="dark"
+          position="bottom-right"
+          closeButton
+          richColors
+          toastOptions={{ className: "font-sans text-xs" }}
+        />
       </div>
-      <SetCrateDrawer />
-      <PlayerDock />
-    </div>
+    </AppTooltipProvider>
   );
 }

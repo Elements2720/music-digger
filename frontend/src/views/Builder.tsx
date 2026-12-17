@@ -1,3 +1,19 @@
+import {
+  closestCenter,
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import type { DragEndEvent } from "@dnd-kit/core";
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -5,6 +21,7 @@ import {
   ChevronDown,
   Download,
   FileDown,
+  GripVertical,
   Plus,
   Save,
   Search,
@@ -12,6 +29,7 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { api } from "../api/client";
@@ -224,6 +242,150 @@ function ProgressionChart({ tracks }: { tracks: Track[] }) {
   );
 }
 
+// ------------------------------------------------ sortable tracklist row
+
+function SortableBuilderRow({
+  track,
+  index,
+  totalCount,
+  queue,
+  transition,
+  next,
+  keyLabel,
+  onMove,
+  onRemove,
+  onBridgeBetween,
+}: {
+  track: Track;
+  index: number;
+  totalCount: number;
+  queue: Track[];
+  transition: TransitionEvaluation | null;
+  next: Track | undefined;
+  keyLabel: (key: string | null | undefined) => string;
+  onMove: (index: number, dir: -1 | 1) => void;
+  onRemove: (id: string) => void;
+  onBridgeBetween: (index: number) => void;
+}) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition: dndTransition,
+    isDragging,
+  } = useSortable({ id: track.id });
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={{
+        transform: CSS.Transform.toString(transform),
+        transition: dndTransition,
+      }}
+      className={`flex flex-col ${isDragging ? "relative z-10 bg-panel-2 shadow-lg" : ""}`}
+    >
+      <TrackRow
+        track={track}
+        queue={queue}
+        index={index}
+        leading={
+          <button
+            type="button"
+            className="drag-handle flex h-8 w-6 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-fill hover:text-heading"
+            aria-label={`Reorder ${track.title}`}
+            {...attributes}
+            {...listeners}
+          >
+            <GripVertical size={14} />
+          </button>
+        }
+        trailing={
+          <span className="flex gap-1">
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 p-1.5"
+              onClick={() => onMove(index, -1)}
+              disabled={index === 0}
+              aria-label={`Move ${track.title} up`}
+            >
+              <ArrowUp size={13} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 p-1.5"
+              onClick={() => onMove(index, 1)}
+              disabled={index === totalCount - 1}
+              aria-label={`Move ${track.title} down`}
+            >
+              <ArrowDown size={13} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 p-1.5 text-danger"
+              onClick={() => onRemove(track.id)}
+              aria-label={`Remove ${track.title} from the crate`}
+            >
+              <Trash2 size={13} />
+            </button>
+          </span>
+        }
+      />
+      {next ? (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel-2/40 px-3 py-1.5">
+          <span
+            className="font-num text-[10px]"
+            style={{
+              color:
+                transition == null
+                  ? "var(--color-ink-faint)"
+                  : transition.score >= 66
+                    ? "var(--color-accent)"
+                    : transition.score >= 33
+                      ? "var(--color-warn)"
+                      : "var(--color-danger)",
+            }}
+          >
+            {transition ? `${Math.round(transition.score)}%` : "—"}
+          </span>
+          <span className="font-num min-w-0 truncate text-[10px] text-ink-dim">
+            {transition
+              ? `${moveLabel(transition.camelot_move)} (${keyLabel(track.key)} → ${keyLabel(next.key)})`
+              : `Transition ${keyLabel(track.key)} → ${keyLabel(next.key)}`}
+            {transition && signedBpm(transition.bpm_delta)
+              ? ` · ${signedBpm(transition.bpm_delta)}`
+              : ""}
+          </span>
+          <span className="hidden h-1 min-w-[40px] flex-1 overflow-hidden rounded bg-white/[0.05] sm:block">
+            <span
+              className="block h-full rounded"
+              style={{
+                width: `${transition ? Math.max(2, Math.min(100, transition.score)) : 0}%`,
+                background:
+                  transition == null
+                    ? "var(--color-line-strong)"
+                    : transition.score >= 66
+                      ? "var(--color-accent)"
+                      : transition.score >= 33
+                        ? "var(--color-warn)"
+                        : "var(--color-danger)",
+              }}
+            />
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost !min-h-7 px-2.5 py-1 font-mono text-[9px]"
+            onClick={() => onBridgeBetween(index)}
+            title={`Find a bridge between ${track.title} and ${next.title}`}
+          >
+            <Plus size={11} /> BRIDGE
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 // ------------------------------------------------ builder view
 
 export function BuilderView() {
@@ -252,8 +414,11 @@ export function BuilderView() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [tab, setTab] = useState<"next" | "bridge">("next");
-  const [sequenceOpen, setSequenceOpen] = useState(false);
-  const sequenceRef = useRef<HTMLDivElement | null>(null);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
   const [referenceId, setReferenceId] = useState("");
   const [localOnly, setLocalOnly] = useState(false);
@@ -397,22 +562,6 @@ export function BuilderView() {
     }
   }, [hash, saved.length]);
 
-  useEffect(() => {
-    if (!sequenceOpen) return;
-    const onClick = (event: MouseEvent) => {
-      if (!sequenceRef.current?.contains(event.target as Node)) setSequenceOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSequenceOpen(false);
-    };
-    document.addEventListener("mousedown", onClick);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onClick);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [sequenceOpen]);
-
   const totalSeconds = crate.reduce((acc, t) => acc + (t.duration_seconds ?? 0), 0);
   const missingLocal = useMemo(() => crate.filter((t) => !t.has_local_file), [crate]);
 
@@ -427,7 +576,6 @@ export function BuilderView() {
     },
     onMutate: () => {
       setActionError(null);
-      setSequenceOpen(false);
     },
     onSuccess: ({ res, selectedFlow }) => {
       const byId = new Map(crate.map((t) => [t.id, t]));
@@ -585,6 +733,15 @@ export function BuilderView() {
     useCrateStore.getState().move(crate[index].id, to);
   };
 
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const toIndex = crate.findIndex((t) => t.id === String(over.id));
+    if (toIndex >= 0) {
+      useCrateStore.getState().move(String(active.id), toIndex);
+    }
+  };
+
   const evaluation = crate.length >= 2 ? (evaluateQuery.data ?? null) : null;
   const transitions = evaluation?.transitions ?? [];
   const avgFlow =
@@ -686,41 +843,39 @@ export function BuilderView() {
         >
           <Save size={14} /> {loadedSetId != null ? "UPDATE SET" : "SAVE SET"}
         </button>
-        <div className="relative" ref={sequenceRef}>
-          <button
-            type="button"
-            className="btn"
-            aria-haspopup="menu"
-            aria-expanded={sequenceOpen}
-            onClick={() => setSequenceOpen((v) => !v)}
-            disabled={busy || crate.length < 2}
-          >
-            <Wand2 size={14} /> AUTO-SEQUENCE <ChevronDown size={13} />
-          </button>
-          {sequenceOpen ? (
-            <div
-              role="menu"
-              className="panel absolute right-0 z-30 mt-1 w-[220px] overflow-hidden p-1"
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || crate.length < 2}
+            >
+              <Wand2 size={14} /> AUTO-SEQUENCE <ChevronDown size={13} />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="end"
+              sideOffset={4}
+              className="panel z-50 w-[220px] overflow-hidden p-1 focus:outline-none"
             >
               {FLOWS.map((f) => (
-                <button
+                <DropdownMenu.Item
                   key={f.id}
-                  type="button"
-                  role="menuitem"
-                  className="flex w-full flex-col items-start gap-0.5 rounded-sm px-2.5 py-2 text-left hover:bg-fill"
-                  onClick={() => {
+                  onSelect={() => {
                     if (crate.length >= 2) autoSequenceMutation.mutate(f.id);
                   }}
+                  className="flex w-full cursor-pointer flex-col items-start gap-0.5 rounded-sm px-2.5 py-2 text-left outline-none hover:bg-fill focus:bg-fill"
                 >
                   <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-heading">
                     {f.label}
                   </span>
                   <span className="text-[10px] text-ink-faint">{f.hint}</span>
-                </button>
+                </DropdownMenu.Item>
               ))}
-            </div>
-          ) : null}
-        </div>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
         <button
           type="button"
           className="btn"
@@ -787,102 +942,34 @@ export function BuilderView() {
               hint="Add tracks from Dashboard, Dig or Library with the + Set action, then sequence and save them here."
             />
           ) : (
-            <div>
-              {crate.map((t, i) => {
-                const transition = evaluation?.transitions?.[i] ?? null;
-                const next = crate[i + 1];
-                return (
-                  <div key={t.id} className="flex flex-col">
-                    <TrackRow
+            <DndContext
+              sensors={sensors}
+              collisionDetection={closestCenter}
+              onDragEnd={handleDragEnd}
+            >
+              <SortableContext
+                items={crateIds}
+                strategy={verticalListSortingStrategy}
+              >
+                <div>
+                  {crate.map((t, i) => (
+                    <SortableBuilderRow
+                      key={t.id}
                       track={t}
-                      queue={crate}
                       index={i}
-                      trailing={
-                        <span className="flex gap-1">
-                          <button
-                            type="button"
-                            className="btn btn-ghost !min-h-0 p-1.5"
-                            onClick={() => move(i, -1)}
-                            disabled={i === 0}
-                            aria-label={`Move ${t.title} up`}
-                          >
-                            <ArrowUp size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost !min-h-0 p-1.5"
-                            onClick={() => move(i, 1)}
-                            disabled={i === crate.length - 1}
-                            aria-label={`Move ${t.title} down`}
-                          >
-                            <ArrowDown size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost !min-h-0 p-1.5 text-danger"
-                            onClick={() => useCrateStore.getState().remove(t.id)}
-                            aria-label={`Remove ${t.title} from the crate`}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </span>
-                      }
+                      totalCount={crate.length}
+                      queue={crate}
+                      transition={evaluation?.transitions?.[i] ?? null}
+                      next={crate[i + 1]}
+                      keyLabel={keyLabel}
+                      onMove={move}
+                      onRemove={(id) => useCrateStore.getState().remove(id)}
+                      onBridgeBetween={bridgeBetween}
                     />
-                    {next ? (
-                      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel-2/40 px-3 py-1.5">
-                        <span
-                          className="font-num text-[10px]"
-                          style={{
-                            color:
-                              transition == null
-                                ? "var(--color-ink-faint)"
-                                : transition.score >= 66
-                                  ? "var(--color-accent)"
-                                  : transition.score >= 33
-                                    ? "var(--color-warn)"
-                                    : "var(--color-danger)",
-                          }}
-                        >
-                          {transition ? `${Math.round(transition.score)}%` : "—"}
-                        </span>
-                        <span className="font-num min-w-0 truncate text-[10px] text-ink-dim">
-                          {transition
-                            ? `${moveLabel(transition.camelot_move)} (${keyLabel(t.key)} → ${keyLabel(next.key)})`
-                            : `Transition ${keyLabel(t.key)} → ${keyLabel(next.key)}`}
-                          {transition && signedBpm(transition.bpm_delta)
-                            ? ` · ${signedBpm(transition.bpm_delta)}`
-                            : ""}
-                        </span>
-                        <span className="hidden h-1 min-w-[40px] flex-1 overflow-hidden rounded bg-white/[0.05] sm:block">
-                          <span
-                            className="block h-full rounded"
-                            style={{
-                              width: `${transition ? Math.max(2, Math.min(100, transition.score)) : 0}%`,
-                              background:
-                                transition == null
-                                  ? "var(--color-line-strong)"
-                                  : transition.score >= 66
-                                    ? "var(--color-accent)"
-                                    : transition.score >= 33
-                                      ? "var(--color-warn)"
-                                      : "var(--color-danger)",
-                            }}
-                          />
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-ghost !min-h-7 px-2.5 py-1 font-mono text-[9px]"
-                          onClick={() => bridgeBetween(i)}
-                          title={`Find a bridge between ${t.title} and ${next.title}`}
-                        >
-                          <Plus size={11} /> BRIDGE
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
+                  ))}
+                </div>
+              </SortableContext>
+            </DndContext>
           )}
         </section>
 
