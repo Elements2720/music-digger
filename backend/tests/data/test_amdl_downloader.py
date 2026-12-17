@@ -1132,3 +1132,175 @@ async def test_two_distinct_tracks_with_same_artist_and_title_do_not_overwrite(
     assert p1 != p2
     assert p1.read_bytes() == b"AUDIO_1"
     assert p2.read_bytes() == b"AUDIO_2"
+
+
+@pytest.mark.asyncio
+async def test_sanitize_filename_blocks_windows_device_names_and_caps_max_path(
+    tmp_path: Path,
+) -> None:
+    for reserved in ("CON", "con", "AUX", "NUL", "COM1", "LPT1"):
+        cleaned = sanitize_filename(reserved)
+        assert cleaned.upper() != reserved.upper()
+        assert cleaned != ""
+
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    long_track = _make_track(
+        track_id="itunes:999999999",
+        artist="A" * 180,
+        title="B" * 180,
+        duration_seconds=240.0,
+    )
+
+    async def fake_browser_download(url: str, output_path: Path) -> None:
+        output_path.write_bytes(b"RAW_AUDIO")
+
+    downloader._download_via_browser = fake_browser_download  # type: ignore[assignment]
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        proc = AsyncMock()
+        proc.returncode = 0
+        if args[0] == downloader._ffprobe_binary:
+            proc.communicate.return_value = (b"240.0\n", b"")
+        elif args[0] == downloader._ffmpeg_binary:
+            dest = args[-1]
+            if dest.endswith(".m4a"):
+                Path(dest).write_bytes(b"LONG_AUDIO")
+            proc.communicate.return_value = (b"", b"")
+        return proc
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_create_subprocess_exec
+    ):
+        res = await downloader.download_track(long_track, str(tmp_path))
+
+    assert len(res.file_path) <= 240
+    assert Path(res.file_path).is_file()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_artist_title_downloads_serialize_destination_reservation(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    t1 = _make_track(track_id="itunes:1001", title="Same Track", artist="Same Artist")
+    t2 = _make_track(track_id="itunes:2002", title="Same Track", artist="Same Artist")
+
+    first_in_remux = asyncio.Event()
+    release_first_remux = asyncio.Event()
+
+    async def fake_browser_download(url: str, output_path: Path) -> None:
+        tag = b"RAW_1" if "123" in url or url.endswith("1001") else b"RAW_2"
+        output_path.write_bytes(tag)
+
+    downloader._download_via_browser = fake_browser_download  # type: ignore[assignment]
+
+    remux_calls = 0
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        nonlocal remux_calls
+        proc = AsyncMock()
+        proc.returncode = 0
+        if args[0] == downloader._ffprobe_binary:
+            proc.communicate.return_value = (b"384.0\n", b"")
+        elif args[0] == downloader._ffmpeg_binary and "-movflags" in args:
+            remux_calls += 1
+            call_num = remux_calls
+            dest = args[-1]
+
+            async def _remux_comm():
+                if call_num == 1:
+                    first_in_remux.set()
+                    await release_first_remux.wait()
+                else:
+                    release_first_remux.set()
+                Path(dest).write_bytes(f"AUDIO_{call_num}".encode("ascii"))
+                return (b"", b"")
+
+            proc.communicate = _remux_comm
+        else:
+            proc.communicate.return_value = (b"", b"")
+        return proc
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_create_subprocess_exec
+    ):
+        task1 = asyncio.create_task(downloader.download_track(t1, str(tmp_path)))
+        await first_in_remux.wait()
+        # t1 has NOT yet executed os.replace onto base_dest when t2 starts!
+        task2 = asyncio.create_task(downloader.download_track(t2, str(tmp_path)))
+        res1, res2 = await asyncio.gather(task1, task2)
+
+    assert res1.file_path != res2.file_path
+    assert {Path(res1.file_path).read_bytes(), Path(res2.file_path).read_bytes()} == {
+        b"AUDIO_1",
+        b"AUDIO_2",
+    }
+
+
+@pytest.mark.asyncio
+async def test_duration_guard_rejects_preview_clip_for_90s_to_149s_track(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    track = _make_track(duration_seconds=120.0)
+
+    async def fake_browser_download(url: str, output_path: Path) -> None:
+        output_path.write_bytes(b"FAKE_RAW")
+
+    downloader._download_via_browser = fake_browser_download  # type: ignore[assignment]
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        proc = AsyncMock()
+        proc.returncode = 0
+        if args[0] == downloader._ffprobe_binary:
+            proc.communicate.return_value = (b"30.0\n", b"")
+        elif args[0] == downloader._ffmpeg_binary:
+            dest = args[-1]
+            if dest.endswith(".m4a"):
+                Path(dest).write_bytes(b"SHORT_PREVIEW")
+            proc.communicate.return_value = (b"", b"")
+        return proc
+
+    with (
+        patch(
+            "asyncio.create_subprocess_exec", side_effect=fake_create_subprocess_exec
+        ),
+        pytest.raises(RuntimeError, match="less than 65% of catalog track duration"),
+    ):
+        await downloader.download_track(track, str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_close_shutting_down_awaits_cancelled_startup_tasks(
+    tmp_path: Path,
+) -> None:
+    downloader = AmdlHttpTrackDownloader(
+        playwright_storage_dir=tmp_path / "pw_storage",
+    )
+    entered = asyncio.Event()
+    finalized = False
+
+    async def slow_startup() -> None:
+        nonlocal finalized
+        entered.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            finalized = True
+            raise
+
+    startup_task = asyncio.create_task(downloader._run_startup(slow_startup()))
+    await entered.wait()
+
+    await downloader.close(shutting_down=True, timeout=0.5)
+    assert finalized is True
+    with pytest.raises(asyncio.CancelledError):
+        await startup_task
+

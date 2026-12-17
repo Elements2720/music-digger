@@ -191,3 +191,93 @@ async def test_client_validates_configuration() -> None:
         MultiLLMClient(base_url="  ", model="m")
     with pytest.raises(ValueError, match="model"):
         MultiLLMClient(base_url="http://x", model=" ")
+
+
+async def test_llm_client_handles_bracketed_prose_unescaped_quotes_mojibake_and_start_only_timestamp() -> None:
+    raw_prose = (
+        "Here are [25] tracks I found in the comments:\n"
+        '{"tracks": ['
+        '{"artist": "Ben BÃ¶hmer", "title": "Father "Ocean" Remix", '
+        '"start_seconds": 270, "end_seconds": null, "confidence": 0.92}'
+        "]}"
+    )
+    client = _make_client(
+        httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_chat_response(raw_prose))
+        )
+    )
+    try:
+        assert hasattr(client, "_openai")
+        refs = await client.extract_tracklist_from_comments(
+            ["04:30 Ben Böhmer - Father \"Ocean\" Remix"]
+        )
+    finally:
+        await client.aclose()
+
+    assert len(refs) == 1
+    assert refs[0].artist == "Ben Böhmer"
+    assert refs[0].title == 'Father "Ocean" Remix'
+    assert refs[0].timestamp is None
+    assert refs[0].start_seconds == pytest.approx(270.0)
+    assert refs[0].confidence == pytest.approx(0.92)
+
+
+async def test_chat_400_response_format_fallback_succeeds_even_at_max_retries_zero() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if "response_format" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "response_format unsupported"}},
+            )
+        return httpx.Response(
+            200,
+            json=_chat_response(
+                'Here are [1] artists:\n{"artists": [{"name": "Bicep", "category": "electronic"}]}'
+            ),
+        )
+
+    client = MultiLLMClient(
+        base_url="http://llm.test/v1",
+        api_key="local",
+        model="test-model",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=5.0),
+        max_retries=0,
+    )
+    try:
+        seeds = await client.generate_seed_artists(genres=("Techno",), count=1)
+    finally:
+        await client.aclose()
+
+    assert len(calls) == 2
+    assert "response_format" not in calls[1]
+    assert [seed.name for seed in seeds] == ["Bicep"]
+
+
+async def test_extract_tracklist_separates_system_user_messages_and_caps_comments_at_16k() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json=_chat_response({"tracks": []}))
+
+    client = _make_client(httpx.MockTransport(handler))
+    huge_comments = [f"{idx:02d}:00 Artist {idx} - " + ("X" * 200) for idx in range(150)]
+    try:
+        await client.extract_tracklist_from_comments(
+            huge_comments,
+            context="Boiler Room Berlin",
+        )
+    finally:
+        await client.aclose()
+
+    assert len(captured) == 1
+    messages = captured[0]["messages"]
+    assert len(messages) == 2
+    assert messages[0]["role"] == "system"
+    assert messages[1]["role"] == "user"
+    assert len(messages[1]["content"]) <= 16_500
+

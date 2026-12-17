@@ -1,17 +1,12 @@
-"""Local hardware probe: torch/CUDA/VRAM/RAM/ffmpeg, via stdlib only where possible.
-
-The result is a domain :class:`HardwareInfo`; probing itself imports torch
-lazily and shells out to ``ffmpeg -version`` once (cached).
-"""
+"""Local hardware probe: torch/CUDA/VRAM/RAM/ffmpeg via ``psutil`` and ``PyAV``."""
 
 from __future__ import annotations
 
-import ctypes
 import logging
 import shutil
 import subprocess
-import sys
-from typing import Any
+
+import psutil
 
 from domain.interfaces.hardware import IHardwareProbe
 from domain.value_objects.hardware import HardwareInfo
@@ -19,12 +14,32 @@ from domain.value_objects.hardware import HardwareInfo
 LOGGER = logging.getLogger(__name__)
 
 
+def _pyav_ffmpeg_fallback() -> tuple[str | None, str | None]:
+    """Return bundled PyAV FFmpeg library metadata when system ``ffmpeg`` is absent."""
+    try:
+        import av
+
+        versions = getattr(av, "library_versions", None)
+        if isinstance(versions, dict) and versions:
+            codec_ver = versions.get("libavcodec")
+            if isinstance(codec_ver, tuple):
+                codec_str = ".".join(str(part) for part in codec_ver)
+                return (
+                    f"pyav:{av.__file__}",
+                    f"PyAV {av.__version__} (libavcodec {codec_str})",
+                )
+        return f"pyav:{av.__file__}", f"PyAV {av.__version__}"
+    except Exception:
+        LOGGER.debug("PyAV fallback probe failed", exc_info=True)
+        return None, None
+
+
 class HardwareProbe(IHardwareProbe):
-    """Answers "can this machine run the GPU pipeline?" for the CLI."""
+    """Answers "can this machine run the GPU pipeline?" for the CLI and API."""
 
     def __init__(self, *, ffmpeg_bin: str = "ffmpeg") -> None:
         self._ffmpeg_bin = ffmpeg_bin
-        self._ffmpeg_version: str | None | Exception = None
+        self._ffmpeg_version: str | None = None
 
     def probe(self) -> HardwareInfo:
         torch_version, cuda_available, cuda_version, gpu_name, vram = (
@@ -71,9 +86,10 @@ class HardwareProbe(IHardwareProbe):
     def _probe_ffmpeg(self) -> tuple[str | None, str | None]:
         path = shutil.which(self._ffmpeg_bin)
         if path is None:
+            if self._ffmpeg_bin == "ffmpeg":
+                return _pyav_ffmpeg_fallback()
             return None, None
-        if isinstance(self._ffmpeg_version, Exception):
-            return path, None
+
         if self._ffmpeg_version is None:
             try:
                 completed = subprocess.run(
@@ -85,57 +101,25 @@ class HardwareProbe(IHardwareProbe):
                 )
                 first_line = completed.stdout.splitlines()
                 self._ffmpeg_version = first_line[0].strip() if first_line else ""
-            except Exception as exc:
+            except Exception:
+                # Do not cache transient failures; retry on next probe() call.
                 LOGGER.debug("ffmpeg -version failed", exc_info=True)
-                self._ffmpeg_version = exc
+                if self._ffmpeg_bin == "ffmpeg":
+                    _, pyav_ver = _pyav_ffmpeg_fallback()
+                    return path, pyav_ver
                 return path, None
-        return path, str(self._ffmpeg_version) or None
+
+        return path, self._ffmpeg_version or None
 
 
 def _system_memory_mb() -> tuple[int | None, int | None]:
-    """Return ``(total_mb, available_mb)`` using stdlib only, or ``(None, None)``."""
-    if sys.platform == "win32":
-
-        class _MemoryStatusEx(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        try:
-            status = _MemoryStatusEx()
-            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            kernel32: Any = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            if kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-                total = int(status.ullTotalPhys) // (1024 * 1024)
-                free = int(status.ullAvailPhys) // (1024 * 1024)
-                return total, free
-        except Exception:
-            LOGGER.debug("GlobalMemoryStatusEx failed", exc_info=True)
+    """Return ``(total_mb, available_mb)`` using ``psutil``, or ``(None, None)``."""
+    try:
+        vm = psutil.virtual_memory()
+        return int(vm.total) // (1024 * 1024), int(vm.available) // (1024 * 1024)
+    except Exception:
+        LOGGER.debug("psutil.virtual_memory() failed", exc_info=True)
         return None, None
-    if sys.platform == "linux":
-        try:
-            info: dict[str, int] = {}
-            with open("/proc/meminfo", encoding="ascii") as handle:
-                for line in handle:
-                    key, _, value = line.partition(":")
-                    parts = value.split()
-                    if parts:
-                        info[key.strip()] = int(parts[0])
-            if "MemTotal" in info:
-                free = info.get("MemAvailable", info.get("MemFree"))
-                return info["MemTotal"] // 1024, (free or 0) // 1024
-        except Exception:
-            LOGGER.debug("Reading /proc/meminfo failed", exc_info=True)
-        return None, None
-    return None, None
 
 
 __all__ = ["HardwareProbe"]

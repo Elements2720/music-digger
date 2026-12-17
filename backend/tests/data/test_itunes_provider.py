@@ -112,7 +112,7 @@ async def test_search_filters_duration_preview_and_genre(
     assert all(track.duration_seconds is not None for track in tracks)
     assert requests[0].url.params["limit"] == "200"
     assert requests[0].url.params["entity"] == "song"
-    assert requests[0].url.params["attribute"] == "artistTerm"
+    assert "attribute" not in requests[0].url.params
     assert requests[0].url.params["term"] == "Artist"
 
 
@@ -526,3 +526,103 @@ async def test_lookup_track_caches_negative_lookups_bounds_lru_and_caps_retry_af
 
     huge_retry = httpx.Response(429, headers={"Retry-After": "86400"})
     assert retry_after_seconds(huge_retry, 5.0) == 120.0
+
+
+async def test_itunes_uses_ttlcache_and_separates_search_tracks_from_list_artist_tracks(
+    fake_clock: FakeClock,
+) -> None:
+    from cachetools import TTLCache
+
+    requests: list[httpx.Request] = []
+    provider = _make_provider(
+        _ok_handler([_track_item(1, artist="Ben BÃ¶hmer", title="Father Ocean")], requests),
+        fake_clock=fake_clock,
+    )
+    try:
+        assert isinstance(provider._search_cache, TTLCache)
+        assert isinstance(provider._lookup_cache, TTLCache)
+
+        general_tracks = await provider.search_tracks("Solomun Father Ocean", limit=10)
+        artist_tracks = await provider.list_artist_tracks("Solomun Father Ocean", limit=10)
+
+        assert len(requests) == 2
+        assert "attribute" not in requests[0].url.params
+        assert requests[1].url.params["attribute"] == "artistTerm"
+        assert general_tracks[0].artist == "Ben Böhmer"
+        assert artist_tracks[0].artist == "Ben Böhmer"
+
+        # Cached within TTL
+        await provider.search_tracks("Solomun Father Ocean", limit=10)
+        await provider.list_artist_tracks("Solomun Father Ocean", limit=10)
+        assert len(requests) == 2
+
+        # Expired after TTL
+        fake_clock.now += 3601.0
+        await provider.list_artist_tracks("Solomun Father Ocean", limit=10)
+        assert len(requests) == 3
+    finally:
+        await provider.aclose()
+
+
+async def test_fetch_preview_follows_redirects_and_enforces_size_cap(
+    fake_clock: FakeClock,
+) -> None:
+    from data.errors import ProviderError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/redirect.m4a":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://cdn.example.test/real.m4a"},
+            )
+        if request.url.path == "/real.m4a":
+            return httpx.Response(200, content=b"M4A_AUDIO_BYTES")
+        if request.url.path == "/giant_header.m4a":
+            return httpx.Response(
+                200,
+                headers={"Content-Length": "999999"},
+                content=b"x" * 64,
+            )
+        if request.url.path == "/giant_stream.m4a":
+            return httpx.Response(200, content=b"x" * 2048)
+        return httpx.Response(404)
+
+    provider = ITunesProvider(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        rate_limiter=_fast_limiter(fake_clock),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+        max_preview_bytes=1024,
+    )
+    try:
+        redirected = Track(
+            id="itunes:1",
+            title="Cut",
+            artist="DJ",
+            preview_url="https://example.test/redirect.m4a",
+            source="itunes",
+        )
+        assert await provider.fetch_preview(redirected) == b"M4A_AUDIO_BYTES"
+
+        giant_cl = Track(
+            id="itunes:2",
+            title="Big Header",
+            artist="DJ",
+            preview_url="https://example.test/giant_header.m4a",
+            source="itunes",
+        )
+        with pytest.raises(ProviderError, match="too large"):
+            await provider.fetch_preview(giant_cl)
+
+        giant_stream = Track(
+            id="itunes:3",
+            title="Big Stream",
+            artist="DJ",
+            preview_url="https://example.test/giant_stream.m4a",
+            source="itunes",
+        )
+        with pytest.raises(ProviderError, match="too large"):
+            await provider.fetch_preview(giant_stream)
+    finally:
+        await provider.aclose()
+

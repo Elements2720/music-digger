@@ -16,12 +16,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
-import ctypes
-import ctypes.wintypes
 import json
 import os
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -30,6 +27,8 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_SRC = REPO_ROOT / "backend" / "src"
@@ -45,6 +44,7 @@ async def run_deterministic_sim(*, num_tracks: int = 80, track_batch_size: int =
         sys.path.insert(0, str(BACKEND_SRC))
 
     from domain.entities.track import AudioBuffer, Track
+    from domain.errors import PreviewDownloadError
     from domain.interfaces.audio_engine import (
         IAudioDecoder,
         IAudioEmbedder,
@@ -52,7 +52,12 @@ async def run_deterministic_sim(*, num_tracks: int = 80, track_batch_size: int =
     )
     from domain.interfaces.repositories import ITrackRepository
     from domain.use_cases.index_catalog import IndexCatalog
-    from domain.value_objects.audio_features import BPM, AudioFeatures, CamelotKey, EmbeddingVector
+    from domain.value_objects.audio_features import (
+        BPM,
+        AudioFeatures,
+        CamelotKey,
+        EmbeddingVector,
+    )
 
     tracks = [
         Track(
@@ -176,7 +181,7 @@ async def run_deterministic_sim(*, num_tracks: int = 80, track_batch_size: int =
             tid = "sim:" + url.rsplit("/", 1)[-1].split(".")[0]
             if tid in fail_ids:
                 await asyncio.sleep(0.02)
-                raise RuntimeError("simulated 404")
+                raise PreviewDownloadError("simulated 404")
             await asyncio.sleep(0.35 if tid in slow_ids else 0.04)
             tracker.acquire()
             return AudioBuffer(pcm_bytes=b"\x00" * 64, sample_rate=sample_rate)
@@ -259,87 +264,18 @@ async def run_deterministic_sim(*, num_tracks: int = 80, track_batch_size: int =
 
 
 def _sample_process_tree_rss_mb(root_pid: int) -> float:
-    if sys.platform != "win32":
-        return 0.0
     try:
-        kernel32 = ctypes.windll.kernel32
-        psapi = ctypes.windll.psapi
-
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", ctypes.wintypes.DWORD),
-                ("cntUsage", ctypes.wintypes.DWORD),
-                ("th32ProcessID", ctypes.wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.c_void_p),
-                ("th32ModuleID", ctypes.wintypes.DWORD),
-                ("cntThreads", ctypes.wintypes.DWORD),
-                ("th32ParentProcessID", ctypes.wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", ctypes.wintypes.DWORD),
-                ("szExeFile", ctypes.c_wchar * 260),
-            ]
-
-        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("cb", ctypes.wintypes.DWORD),
-                ("PageFaultCount", ctypes.wintypes.DWORD),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-            ]
-
-        TH32CS_SNAPPROCESS = 0x00000002
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        PROCESS_VM_READ = 0x0010
-        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if snap == INVALID_HANDLE_VALUE:
-            return 0.0
-        children: dict[int, list[int]] = {}
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
-            while ok:
-                children.setdefault(int(entry.th32ParentProcessID), []).append(
-                    int(entry.th32ProcessID)
-                )
-                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
-        finally:
-            kernel32.CloseHandle(snap)
-
-        tree_pids: set[int] = set()
-        stack = [root_pid]
-        while stack:
-            pid = stack.pop()
-            if pid in tree_pids:
-                continue
-            tree_pids.add(pid)
-            stack.extend(children.get(pid, ()))
-
-        total_bytes = 0
-        for pid in tree_pids:
-            handle = kernel32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
-            )
-            if not handle:
-                continue
-            try:
-                pmc = PROCESS_MEMORY_COUNTERS()
-                pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-                if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-                    total_bytes += int(pmc.WorkingSetSize)
-            finally:
-                kernel32.CloseHandle(handle)
-        return round(total_bytes / (1024 * 1024), 1)
-    except Exception:
+        root = psutil.Process(root_pid)
+        procs = [root, *root.children(recursive=True)]
+    except psutil.Error:
         return 0.0
+    total_bytes = 0
+    for proc in procs:
+        try:
+            total_bytes += int(proc.memory_info().rss)
+        except psutil.Error:
+            continue
+    return round(total_bytes / (1024 * 1024), 1)
 
 
 def _sample_nvidia_vram_mb() -> float:
@@ -349,11 +285,68 @@ def _sample_nvidia_vram_mb() -> float:
             capture_output=True,
             text=True,
             timeout=2,
+            check=False,
         )
         first = completed.stdout.strip().splitlines()
         return float(first[0].strip()) if first else 0.0
     except Exception:
         return 0.0
+
+
+def _run_monitored_process(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    sample_vram: bool = True,
+) -> tuple[str, str, float, float, int]:
+    """Run subprocess while continuously draining stdout/stderr pipes and polling RSS/VRAM."""
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain(pipe: Any, sink: list[str]) -> None:
+        if pipe is None:
+            return
+        try:
+            sink.append(pipe.read())
+        finally:
+            pipe.close()
+
+    t_out = threading.Thread(
+        target=_drain, args=(proc.stdout, stdout_chunks), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_drain, args=(proc.stderr, stderr_chunks), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+
+    peak_ram_mb = 0.0
+    peak_vram_mb = 0.0
+    while proc.poll() is None:
+        peak_ram_mb = max(peak_ram_mb, _sample_process_tree_rss_mb(proc.pid))
+        if sample_vram:
+            peak_vram_mb = max(peak_vram_mb, _sample_nvidia_vram_mb())
+        time.sleep(0.25)
+
+    returncode = proc.wait()
+    t_out.join()
+    t_err.join()
+    return (
+        "".join(stdout_chunks),
+        "".join(stderr_chunks),
+        peak_ram_mb,
+        peak_vram_mb,
+        returncode,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -547,25 +540,17 @@ def _run_isolated_revision(
                 "probe_ui": probe_ui,
             }
         )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", _CHILD_RUNNER, payload],
-            cwd=str(REPO_ROOT / "backend"),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        stdout, stderr, peak_ram_mb, peak_vram_mb, returncode = (
+            _run_monitored_process(
+                [sys.executable, "-c", _CHILD_RUNNER, payload],
+                cwd=REPO_ROOT / "backend",
+                env=env,
+                sample_vram=True,
+            )
         )
-        peak_ram_mb = 0.0
-        peak_vram_mb = 0.0
-        while proc.poll() is None:
-            peak_ram_mb = max(peak_ram_mb, _sample_process_tree_rss_mb(proc.pid))
-            peak_vram_mb = max(peak_vram_mb, _sample_nvidia_vram_mb())
-            time.sleep(0.25)
-
-        stdout, stderr = proc.communicate()
-        if proc.returncode != 0:
+        if returncode != 0:
             raise RuntimeError(
-                f"Benchmark subprocess {label} failed (rc={proc.returncode}):\n{stderr}\n{stdout}"
+                f"Benchmark subprocess {label} failed (rc={returncode}):\n{stderr}\n{stdout}"
             )
         parsed: dict[str, Any] | None = None
         for line in stdout.splitlines():

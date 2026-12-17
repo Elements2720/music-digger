@@ -183,16 +183,16 @@
 - Modify: `backend/scripts/bench_index_pipeline.py:15-25,168-180,260-345,550-565`
 - Test: `backend/tests/data/test_local_library_scanner.py`, `backend/tests/data/test_llm_client.py`, `backend/tests/data/test_rate_limiter.py`, `backend/tests/data/test_itunes_provider.py`, `backend/tests/data/test_deezer_crawler.py`, `backend/tests/data/test_ytdlp_downloader.py`, `backend/tests/data/test_amdl_downloader.py`, `backend/tests/data/test_colab_pilot.py`
 
-- [ ] **Step 1: Write failing RED tests**
+- [x] **Step 1: Write failing RED tests**
   - `LocalLibraryScanner` reads `.ogg`/`.mp3` tags, `TBPM` (`40..220`), musical/Camelot `TKEY` (`"Am" -> "8A"`), and repairs `"Ben BÃ¶hmer"` mojibake via `mutagen` + `ftfy` (keeping injected `ffprobe_runner` `-show_streams` working) and skips `NaN` duration safely.
   - `MultiLLMClient` uses `openai.AsyncOpenAI` + Pydantic schemas + `json_repair.loads` fallback (handling `Here are [25] tracks` prose, unescaped quotes, 400 `response_format` fallback even at `max_retries=0`, and start-only `TrackReference.start_seconds` while keeping `.endpoint` property compatible with `test_llm_client.py:73`).
   - `AsyncTokenBucket` preserves token credit across cancellation and supports `penalize(delay)`; `tenacity` retry helper adds jitter + `Retry-After` cap; `ITunesProvider` uses `cachetools.TTLCache`, separates `search_tracks` from `list_artist_tracks` (`artistTerm`), and follows redirects with size cap in `fetch_preview`; `DeezerSeedCrawler` raises `ProviderNotFoundError` on `code=800` (caught with warning in `_get_related_artists`/`_resolve_artist_id`/`_get_chart_artists`/`crawl`), implements `list_related_artists(artist_name, *, limit=10)`, and validates ASCII numeric Deezer/liked-related `external_id`s.
   - `YtDlpSetDownloader` sets YouTube `max_comments`, unwraps dict playlists, probes missing duration via `mutagen`/`ffprobe`, and filters `.part`/`.info.json`; `AmdlHttpTrackDownloader` uses `pathvalidate.sanitize_filename` (blocking `CON`/`AUX`/`NUL` & capping Windows `MAX_PATH <= 240`), serializes destination reservation, enforces 65% duration guard from `90s`, and awaits cancelled `_startup_tasks`.
   - `HardwareProbe` (using `av.library_versions` fallback only when `self._ffmpeg_bin == "ffmpeg"` so `test_hardware_probe.py:10,33` passes), `disk_io.py` (preserving `drive_reader`/`process_reader` seams while replacing raw `ctypes` process/disk readers with `psutil`), and `bench_index_pipeline.py` (`PreviewDownloadError` + pipe drain) pass cleanly.
-- [ ] **Step 2: Run targeted pytest and verify FAIL**
-- [ ] **Step 3: Implement Task 2B library replacements**
-- [ ] **Step 4: Run targeted pytest and verify PASS**
-- [ ] **Step 5: Commit `refactor(wave-2b): adopt mutagen, openai+json-repair, psutil, tenacity, cachetools, pathvalidate, and ftfy`**
+- [x] **Step 2: Run targeted pytest and verify FAIL**
+- [x] **Step 3: Implement Task 2B library replacements**
+- [x] **Step 4: Run targeted pytest and verify PASS**
+- [x] **Step 5: Commit `refactor(wave-2b): adopt mutagen, openai+json-repair, psutil, tenacity, cachetools, pathvalidate, and ftfy`**
 
 ---
 

@@ -395,3 +395,67 @@ async def test_apply_cookie_overrides_fill_in_for_cli_flags(tmp_path) -> None:
     await _options_for_doomed_fetch(tmp_path, downloader)
     assert captured[2]["cookiefile"] == str(cookies)
     assert "cookiesfrombrowser" not in captured[2]
+
+
+async def test_remote_download_sets_youtube_max_comments_unwraps_dict_playlist_filters_sidecars_and_probes_missing_duration(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    import soundfile as sf
+
+    source = "https://youtube.com/watch?v=cercle123"
+    job_id = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
+    cache_dir = tmp_path / "cache"
+    captured_options: dict[str, Any] = {}
+
+    class PlaylistYDL:
+        def __init__(self, options: dict[str, Any]) -> None:
+            captured_options.update(options)
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool) -> dict[str, Any]:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            # Larger sidecar / partial artifacts that must NOT be selected as audio
+            (cache_dir / f"{job_id}.m4a.part").write_bytes(b"P" * 200_000)
+            (cache_dir / f"{job_id}.info.json").write_bytes(b"J" * 150_000)
+            # Actual merged audio file (smaller than .part & .info.json)
+            real_wav = cache_dir / f"{job_id}.wav"
+            sf.write(str(real_wav), np.zeros(8_000 * 3, dtype=np.float32), 8_000)
+            return {
+                "_type": "playlist",
+                "entries": [
+                    {
+                        "title": "Ben Böhmer @ Cappadocia",
+                        "uploader": "Cercle",
+                        "webpage_url": source,
+                        # Intentionally omit "duration" so local probing is required
+                    }
+                ],
+            }
+
+        def prepare_filename(self, info: dict[str, Any]) -> str:
+            # Return pre-merge path that doesn't exist on disk
+            return str(cache_dir / f"{job_id}.webm")
+
+    def failing_ffprobe(_args: list[str]) -> str:
+        raise OSError("ffprobe not installed")
+
+    downloader = _downloader(
+        tmp_path,
+        ydl_factory=PlaylistYDL,
+        ffprobe_runner=failing_ffprobe,
+        max_comments=25,
+    )
+    result = await downloader.fetch_set(source, cache_dir)
+
+    yt_args = captured_options.get("extractor_args", {}).get("youtube", {})
+    assert yt_args.get("max_comments", [None])[0] == "25"
+    assert result.title == "Ben Böhmer @ Cappadocia"
+    assert result.audio_path == cache_dir / f"{job_id}.wav"
+    assert result.duration_seconds == pytest.approx(3.0, abs=0.1)
+

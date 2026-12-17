@@ -3,7 +3,8 @@
 Hard constraints enforced here:
 
 * at most 18 metadata requests per minute, serialized through a token bucket;
-* one search request per artist with ``limit=200`` and ``attribute=artistTerm``;
+* ``list_artist_tracks`` queries ``attribute=artistTerm`` with ``limit=200``,
+  while ``search_tracks`` runs general song search without ``artistTerm``;
 * strict preview/duration/genre filters before anything is persisted;
 * deduplication by iTunes id and normalized ``artist + title``.
 """
@@ -14,24 +15,20 @@ import asyncio
 import logging
 import re
 import time
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
+import ftfy
 import httpx
+from cachetools import TTLCache
 
 from domain.entities.track import Track
 from domain.interfaces.catalog import ICatalogProvider
 
 from ...errors import ProviderError, ProviderRateLimitError
 from ...normalization import normalize_artist_title
-from .rate_limiter import (
-    AsyncTokenBucket,
-    Clock,
-    Sleep,
-    exponential_backoff,
-    retry_after_seconds,
-)
+from .rate_limiter import AsyncTokenBucket, Clock, Sleep
+from .retry import RetryableRemoteError, build_async_retrying
 
 LOGGER = logging.getLogger(__name__)
 _MISSING: Final[object] = object()
@@ -40,6 +37,7 @@ ITUNES_BASE_URL = "https://itunes.apple.com"
 ITUNES_SEARCH_LIMIT = 200
 MIN_DURATION_SECONDS = 120.0
 MAX_DURATION_SECONDS = 900.0
+DEFAULT_MAX_PREVIEW_BYTES = 33_554_432  # 32 MiB cap for preview downloads
 
 NON_MUSIC_GENRES = frozenset(
     {
@@ -56,6 +54,13 @@ NON_MUSIC_GENRES = frozenset(
 )
 
 _YEAR_PATTERN = re.compile(r"^(?P<year>\d{4})")
+
+
+def _is_retryable_itunes_error(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (RetryableRemoteError, httpx.TimeoutException, httpx.TransportError, httpx.HTTPError),
+    )
 
 
 class ITunesProvider(ICatalogProvider):
@@ -75,6 +80,7 @@ class ITunesProvider(ICatalogProvider):
         sleep: Sleep = asyncio.sleep,
         cache_ttl_seconds: float = 3600.0,
         max_cache_entries: int = 1024,
+        max_preview_bytes: int = DEFAULT_MAX_PREVIEW_BYTES,
     ) -> None:
         if rate_limit_per_minute <= 0:
             raise ValueError("rate_limit_per_minute must be positive")
@@ -82,6 +88,10 @@ class ITunesProvider(ICatalogProvider):
             raise ValueError("max_retries must not be negative")
         if max_cache_entries <= 0:
             raise ValueError("max_cache_entries must be positive")
+        if cache_ttl_seconds <= 0:
+            raise ValueError("cache_ttl_seconds must be positive")
+        if max_preview_bytes <= 0:
+            raise ValueError("max_preview_bytes must be positive")
 
         self._client = http_client or httpx.AsyncClient(
             timeout=timeout_seconds,
@@ -93,19 +103,24 @@ class ITunesProvider(ICatalogProvider):
         self._max_retries = max_retries
         self._clock = clock
         self._sleep = sleep
-        self._cache_ttl_seconds = cache_ttl_seconds
-        self._max_cache_entries = max_cache_entries
+        self._max_preview_bytes = max_preview_bytes
         self._rate_limiter = rate_limiter or AsyncTokenBucket(
             rate_limit_per_minute / 60.0,
             capacity=1.0,
             clock=clock,
             sleep=sleep,
         )
-        self._search_cache: OrderedDict[
-            tuple[str, str], tuple[float, tuple[Track, ...]]
-        ] = OrderedDict()
-        self._lookup_cache: OrderedDict[tuple[str, str], tuple[float, Track | None]] = (
-            OrderedDict()
+        self._search_cache: TTLCache[tuple[str, str, str], tuple[Track, ...]] = (
+            TTLCache(
+                maxsize=max_cache_entries,
+                ttl=cache_ttl_seconds,
+                timer=clock,
+            )
+        )
+        self._lookup_cache: TTLCache[tuple[str, str], Track | None] = TTLCache(
+            maxsize=max_cache_entries,
+            ttl=cache_ttl_seconds,
+            timer=clock,
         )
 
     @property
@@ -120,12 +135,12 @@ class ITunesProvider(ICatalogProvider):
     async def search_tracks(self, query: str, *, limit: int = 25) -> Sequence[Track]:
         if not isinstance(query, str):
             raise TypeError("query must be a string")
-        query = query.strip()
+        query = ftfy.fix_text(query).strip()
         if not query:
             raise ValueError("query must not be empty")
         if limit <= 0:
             return ()
-        tracks = await self._search_all(query)
+        tracks = await self._search_all(query, attribute=None)
         return tracks[:limit]
 
     async def lookup_track(self, provider_track_id: str) -> Track | None:
@@ -136,9 +151,9 @@ class ITunesProvider(ICatalogProvider):
             raise ValueError("provider_track_id must not be empty")
 
         cache_key = (provider_track_id, self._country)
-        cached = self._cache_get(self._lookup_cache, cache_key)
+        cached = self._lookup_cache.get(cache_key, _MISSING)
         if cached is not _MISSING:
-            return cached
+            return cached  # type: ignore[return-value]
 
         payload = await self._request_json(
             f"{self._base_url}/lookup",
@@ -155,10 +170,12 @@ class ITunesProvider(ICatalogProvider):
             candidate = self._parse_track(item)
             if candidate is None:
                 continue
-            if candidate.external_id == provider_track_id:
+            if candidate.external_id == provider_track_id and self._passes_filters(
+                candidate
+            ):
                 track = candidate
                 break
-        self._cache_set(self._lookup_cache, cache_key, track)
+        self._lookup_cache[cache_key] = track
         return track
 
     async def list_artist_tracks(
@@ -169,12 +186,12 @@ class ITunesProvider(ICatalogProvider):
     ) -> Sequence[Track]:
         if not isinstance(artist_name, str):
             raise TypeError("artist_name must be a string")
-        artist_name = artist_name.strip()
+        artist_name = ftfy.fix_text(artist_name).strip()
         if not artist_name:
             raise ValueError("artist_name must not be empty")
         if limit <= 0:
             return ()
-        tracks = await self._search_all(artist_name)
+        tracks = await self._search_all(artist_name, attribute="artistTerm")
         return tracks[:limit]
 
     async def crawl_keyword(
@@ -187,7 +204,7 @@ class ITunesProvider(ICatalogProvider):
         """Search tracks by keyword/label and optionally expand VA compilations."""
         if not isinstance(keyword, str):
             raise TypeError("keyword must be a string")
-        keyword = keyword.strip()
+        keyword = ftfy.fix_text(keyword).strip()
         if not keyword:
             raise ValueError("keyword must not be empty")
         if limit <= 0:
@@ -203,7 +220,7 @@ class ITunesProvider(ICatalogProvider):
                 "country": self._country,
             },
         )
-        raw_results: list[dict[str, Any]] = [
+        raw_results: list[Mapping[str, Any]] = [
             item for item in payload.get("results", []) if isinstance(item, Mapping)
         ]
 
@@ -264,36 +281,67 @@ class ITunesProvider(ICatalogProvider):
         if not track.preview_url:
             return None
         try:
-            response = await self._client.get(track.preview_url)
+            async with self._client.stream(
+                "GET",
+                track.preview_url,
+                follow_redirects=True,
+            ) as response:
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+
+                raw_cl = response.headers.get("Content-Length")
+                if raw_cl is not None:
+                    try:
+                        declared_len = int(raw_cl)
+                    except ValueError:
+                        declared_len = -1
+                    if declared_len > self._max_preview_bytes:
+                        raise ProviderError(
+                            f"preview payload too large ({declared_len} bytes) for "
+                            f"{track.display_name}"
+                        )
+
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > self._max_preview_bytes:
+                        raise ProviderError(
+                            f"preview payload too large (>{self._max_preview_bytes} bytes) "
+                            f"for {track.display_name}"
+                        )
+                return bytes(buf) or None
+        except ProviderError:
+            raise
         except httpx.HTTPError as exc:
             raise ProviderError(
                 f"could not download preview for {track.display_name}"
             ) from exc
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        payload = response.content
-        return payload or None
 
-    async def _search_all(self, query: str) -> tuple[Track, ...]:
-        cache_key = (query.casefold(), self._country)
-        cached = self._cache_get(self._search_cache, cache_key)
+    async def _search_all(
+        self,
+        query: str,
+        *,
+        attribute: str | None,
+    ) -> tuple[Track, ...]:
+        cache_key = (query.casefold(), self._country, attribute or "")
+        cached = self._search_cache.get(cache_key, _MISSING)
         if cached is not _MISSING:
-            return cached
+            return cached  # type: ignore[return-value]
 
-        payload = await self._request_json(
-            f"{self._base_url}/search",
-            {
-                "term": query,
-                "entity": "song",
-                "attribute": "artistTerm",
-                "limit": ITUNES_SEARCH_LIMIT,
-                "country": self._country,
-            },
-        )
+        params: dict[str, Any] = {
+            "term": query,
+            "entity": "song",
+            "limit": ITUNES_SEARCH_LIMIT,
+            "country": self._country,
+        }
+        if attribute is not None:
+            params["attribute"] = attribute
+
+        payload = await self._request_json(f"{self._base_url}/search", params)
         tracks = self._filter_and_dedup(payload.get("results", []))
         result = tuple(tracks)
-        self._cache_set(self._search_cache, cache_key, result)
+        self._search_cache[cache_key] = result
         return result
 
     def _filter_and_dedup(self, results: object) -> list[Track]:
@@ -345,22 +393,37 @@ class ITunesProvider(ICatalogProvider):
         track_id_text = str(track_id).strip()
         if not track_id_text:
             return None
-        title = item.get("trackName")
-        artist = item.get("artistName")
+        raw_title = item.get("trackName")
+        raw_artist = item.get("artistName")
         preview_url = item.get("previewUrl")
-        if not isinstance(title, str) or not title.strip():
+        if not isinstance(raw_title, str) or not raw_title.strip():
             return None
-        if not isinstance(artist, str) or not artist.strip():
+        if not isinstance(raw_artist, str) or not raw_artist.strip():
             return None
         if not isinstance(preview_url, str) or not preview_url.strip():
+            return None
+
+        title = ftfy.fix_text(raw_title).strip()
+        artist = ftfy.fix_text(raw_artist).strip()
+        if not title or not artist:
             return None
 
         duration = _duration_seconds(item.get("trackTimeMillis"))
         if duration is None:
             return None
 
-        genre = item.get("primaryGenreName")
-        album = item.get("collectionName")
+        raw_genre = item.get("primaryGenreName")
+        genre = (
+            ftfy.fix_text(raw_genre).strip()
+            if isinstance(raw_genre, str) and raw_genre.strip()
+            else None
+        )
+        raw_album = item.get("collectionName")
+        album = (
+            ftfy.fix_text(raw_album).strip()
+            if isinstance(raw_album, str) and raw_album.strip()
+            else None
+        )
         artwork_url = (
             item.get("artworkUrl100")
             or item.get("artworkUrl60")
@@ -376,12 +439,12 @@ class ITunesProvider(ICatalogProvider):
                 title=title,
                 artist=artist,
                 duration_seconds=duration,
-                genre=genre if isinstance(genre, str) else None,
+                genre=genre,
                 release_year=release_year,
                 isrc=isrc if isinstance(isrc, str) else None,
                 preview_url=preview_url,
                 artwork_url=artwork_url if isinstance(artwork_url, str) else None,
-                album=album if isinstance(album, str) else None,
+                album=album,
                 store_url=store_url if isinstance(store_url, str) else None,
                 source="itunes",
                 external_id=track_id_text,
@@ -394,83 +457,60 @@ class ITunesProvider(ICatalogProvider):
         url: str,
         params: Mapping[str, Any],
     ) -> Mapping[str, Any]:
-        last_status: int | None = None
-        for attempt in range(self._max_retries + 1):
-            await self._rate_limiter.acquire()
-            try:
-                response = await self._client.get(url, params=params)
-            except httpx.HTTPError as exc:
-                if attempt >= self._max_retries:
-                    raise ProviderError(f"iTunes request failed: {url}") from exc
-                await self._sleep(exponential_backoff(attempt))
-                continue
-
-            last_status = response.status_code
-            if response.status_code in (403, 429) or 500 <= response.status_code < 600:
-                if attempt >= self._max_retries:
-                    if response.status_code in (403, 429):
-                        raise ProviderRateLimitError(
-                            f"iTunes rate limited the request after "
-                            f"{self._max_retries + 1} attempts"
-                        )
-                    raise ProviderError(
-                        f"iTunes returned HTTP {response.status_code} after "
-                        f"{self._max_retries + 1} attempts"
-                    )
-                delay = retry_after_seconds(
-                    response,
-                    exponential_backoff(attempt),
-                )
-                await self._sleep(delay)
-                continue
-
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                raise ProviderError(
-                    f"iTunes returned HTTP {response.status_code}: {url}"
-                ) from exc
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise ProviderError("iTunes returned invalid JSON") from exc
-            if not isinstance(payload, Mapping):
-                raise ProviderError("iTunes returned an unexpected JSON shape")
-            return payload
-
-        raise ProviderError(
-            f"iTunes request failed after retries (last status {last_status})"
+        retrying = build_async_retrying(
+            max_retries=self._max_retries,
+            sleep=self._sleep,
+            retry_predicate=_is_retryable_itunes_error,
+            initial=1.0,
+            max_backoff=60.0,
+            jitter=0.5,
+            max_retry_after=120.0,
+            rate_limiter=self._rate_limiter,
         )
+        try:
+            async for attempt in retrying:
+                with attempt:
+                    await self._rate_limiter.acquire()
+                    response = await self._client.get(url, params=params)
+                    if (
+                        response.status_code in (403, 429)
+                        or 500 <= response.status_code < 600
+                    ):
+                        raise RetryableRemoteError(
+                            f"iTunes HTTP {response.status_code}",
+                            status_code=response.status_code,
+                            response=response,
+                            is_rate_limit=response.status_code in (403, 429),
+                        )
+                    try:
+                        response.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        raise ProviderError(
+                            f"iTunes returned HTTP {response.status_code}: {url}"
+                        ) from exc
+                    try:
+                        payload = response.json()
+                    except ValueError as exc:
+                        raise ProviderError("iTunes returned invalid JSON") from exc
+                    if not isinstance(payload, Mapping):
+                        raise ProviderError("iTunes returned an unexpected JSON shape")
+                    return payload
+        except RetryableRemoteError as exc:
+            if exc.is_rate_limit:
+                raise ProviderRateLimitError(
+                    f"iTunes rate limited the request after "
+                    f"{self._max_retries + 1} attempts"
+                ) from exc
+            raise ProviderError(
+                f"iTunes returned HTTP {exc.status_code} after "
+                f"{self._max_retries + 1} attempts"
+            ) from exc
+        except ProviderError:
+            raise
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"iTunes request failed: {url}") from exc
 
-    def _cache_get(
-        self,
-        cache: OrderedDict[Any, tuple[float, Any]],
-        key: Any,
-    ) -> Any:
-        entry = cache.get(key)
-        if entry is None:
-            return _MISSING
-        expires_at, value = entry
-        if self._clock() >= expires_at:
-            cache.pop(key, None)
-            return _MISSING
-        cache.move_to_end(key)
-        return value
-
-    def _cache_set(
-        self,
-        cache: OrderedDict[Any, tuple[float, Any]],
-        key: Any,
-        value: Any,
-    ) -> None:
-        now = self._clock()
-        expired = [k for k, (exp, _) in cache.items() if now >= exp]
-        for k in expired:
-            cache.pop(k, None)
-        cache[key] = (now + self._cache_ttl_seconds, value)
-        cache.move_to_end(key)
-        while len(cache) > self._max_cache_entries:
-            cache.popitem(last=False)
+        raise ProviderError(f"iTunes request failed after retries: {url}")
 
 
 def _duration_seconds(value: object) -> float | None:

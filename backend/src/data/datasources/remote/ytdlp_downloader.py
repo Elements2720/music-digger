@@ -1,8 +1,8 @@
 """DJ set acquisition through ``yt-dlp`` plus local-file passthrough.
 
 Remote sources (YouTube, SoundCloud, Mixcloud, ...) are downloaded as
-``bestaudio`` into the cache directory with metadata and (optionally) the top
-comments extracted — comments are the tracklist goldmine for unreleased IDs.
+``bestaudio`` into the cache directory with metadata and (optionally) bounded
+top comments extracted — comments are the tracklist goldmine for unreleased IDs.
 Existing local audio files are returned in place without copying, so users
 can analyze their own recordings. ``yt_dlp`` is imported lazily inside the
 download path: importing this module must stay cheap and dependency-optional.
@@ -13,10 +13,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
+
+import ftfy
+import mutagen
 
 from domain.entities.dj_set import DownloadedSet
 from domain.interfaces.audio_engine import ISetDownloader
@@ -28,6 +32,23 @@ LOGGER = logging.getLogger(__name__)
 #: Extensions accepted as pre-existing local audio (returned without copying).
 SUPPORTED_LOCAL_SUFFIXES = frozenset(
     {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".alac"}
+)
+
+#: Sidecar / in-progress extensions ignored when locating a downloaded audio file.
+_IGNORED_ARTIFACT_ENDINGS: Final[tuple[str, ...]] = (
+    ".part",
+    ".info.json",
+    ".json",
+    ".ytdl",
+    ".temp",
+    ".tmp",
+    ".description",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".vtt",
+    ".srt",
 )
 
 #: Number of top comments requested from platforms that expose them.
@@ -53,6 +74,22 @@ def _default_ydl_factory(options: dict[str, Any]) -> Any:
     import yt_dlp
 
     return yt_dlp.YoutubeDL(options)
+
+
+def _is_usable_audio_candidate(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    lower_name = path.name.lower()
+    return not lower_name.endswith(_IGNORED_ARTIFACT_ENDINGS)
+
+
+def _positive_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0.0:
+        return None
+    return number
 
 
 class YtDlpSetDownloader(ISetDownloader):
@@ -91,11 +128,7 @@ class YtDlpSetDownloader(ISetDownloader):
         cookies_file: Path | None = None,
         cookies_from_browser: str | None = None,
     ) -> None:
-        """Apply one-off CLI overrides; ``None`` keeps the configured value.
-
-        The same preference rule as :meth:`_ydl_options` applies: an existing
-        cookies file wins over the browser name.
-        """
+        """Apply one-off CLI overrides; ``None`` keeps the configured value."""
         if cookies_file is not None:
             self._cookies_file = cookies_file
         if cookies_from_browser is not None:
@@ -107,11 +140,7 @@ class YtDlpSetDownloader(ISetDownloader):
         cookies_file: Path | None,
         cookies_from_browser: str | None,
     ) -> None:
-        """Replace both cookie settings unconditionally.
-
-        The API uses this to scope per-job overrides on the shared downloader
-        and to restore the configured defaults afterwards (``None`` clears).
-        """
+        """Replace both cookie settings unconditionally."""
         self._cookies_file = cookies_file
         self._cookies_from_browser = cookies_from_browser
 
@@ -133,7 +162,7 @@ class YtDlpSetDownloader(ISetDownloader):
             duration = await asyncio.to_thread(self._probe_duration, local)
             return DownloadedSet(
                 audio_path=local,
-                title=local.stem,
+                title=ftfy.fix_text(local.stem) or local.stem,
                 duration_seconds=duration,
                 source_url=None,
                 description="",
@@ -163,7 +192,17 @@ class YtDlpSetDownloader(ISetDownloader):
         return None
 
     def _probe_duration(self, path: Path) -> float | None:
-        """Return the container duration via ffprobe, or ``None``."""
+        """Return container duration via ``mutagen`` in-process, with ``ffprobe`` fallback."""
+        try:
+            audio = mutagen.File(str(path))
+            if audio is not None:
+                raw_len = getattr(getattr(audio, "info", None), "length", None)
+                mutagen_dur = _positive_finite_float(raw_len)
+                if mutagen_dur is not None:
+                    return mutagen_dur
+        except Exception as exc:
+            LOGGER.debug("mutagen duration probe failed for %s: %s", path, exc)
+
         try:
             output = self._ffprobe_runner(
                 [
@@ -183,7 +222,7 @@ class YtDlpSetDownloader(ISetDownloader):
             duration = float(output.strip())
         except ValueError:
             return None
-        return duration if duration > 0 else None
+        return duration if math.isfinite(duration) and duration > 0 else None
 
     @staticmethod
     def _run_ffprobe(args: Sequence[str]) -> str:
@@ -203,6 +242,7 @@ class YtDlpSetDownloader(ISetDownloader):
     def _ydl_options(
         self, destination_dir: Path, job_id: str, *, fetch_comments: bool
     ) -> dict[str, Any]:
+        want_comments = fetch_comments and self._max_comments > 0
         options: dict[str, Any] = {
             "format": "bestaudio/best",
             "outtmpl": str(destination_dir / f"{job_id}.%(ext)s"),
@@ -211,10 +251,16 @@ class YtDlpSetDownloader(ISetDownloader):
             "no_warnings": True,
             "retries": self._retries,
             "socket_timeout": self._socket_timeout,
-            # Comments are only fetched when the caller wants them AND the
-            # platform exposes them; yt-dlp ignores `getcomments` elsewhere.
-            "getcomments": fetch_comments and self._max_comments > 0,
+            "getcomments": want_comments,
         }
+        if want_comments:
+            bound = str(self._max_comments)
+            options["extractor_args"] = {
+                "youtube": {
+                    "max_comments": [bound, bound, "0", "0"],
+                    "comment_sort": ["top"],
+                }
+            }
         options.update(self._cookie_options())
         return options
 
@@ -258,13 +304,20 @@ class YtDlpSetDownloader(ISetDownloader):
                 info = ydl.extract_info(source, download=True)
                 if info is None:
                     raise SetDownloadError(f"yt-dlp returned no info for {source!r}")
-                if isinstance(info, Sequence) and not isinstance(info, str):
-                    entries = [entry for entry in info if entry]
+                while (isinstance(info, Mapping) and "entries" in info) or (
+                    isinstance(info, Sequence) and not isinstance(info, (str, bytes))
+                ):
+                    raw_entries = info["entries"] if isinstance(info, Mapping) else info
+                    entries = [entry for entry in (raw_entries or ()) if entry]
                     if not entries:
                         raise SetDownloadError(
                             f"playlist {source!r} contained no entries"
                         )
                     info = entries[0]
+                if not isinstance(info, Mapping):
+                    raise SetDownloadError(
+                        f"yt-dlp returned unexpected info shape for {source!r}"
+                    )
                 return {
                     "info": info,
                     "path": Path(ydl.prepare_filename(info)),
@@ -284,10 +337,25 @@ class YtDlpSetDownloader(ISetDownloader):
 
         info: Mapping[str, Any] = result["info"]
         audio_path: Path = result["path"]
-        if not audio_path.is_file():
-            # Some extractors change the container/extension during merge.
+        if not _is_usable_audio_candidate(audio_path):
+            req_downloads = info.get("requested_downloads")
+            if isinstance(req_downloads, Sequence):
+                for entry in req_downloads:
+                    if isinstance(entry, Mapping) and isinstance(
+                        entry.get("filepath"), str
+                    ):
+                        req_path = Path(entry["filepath"])
+                        if _is_usable_audio_candidate(req_path):
+                            audio_path = req_path
+                            break
+
+        if not _is_usable_audio_candidate(audio_path):
             candidates = sorted(
-                destination_dir.glob(f"{job_id}.*"),
+                (
+                    cand
+                    for cand in destination_dir.glob(f"{job_id}.*")
+                    if _is_usable_audio_candidate(cand)
+                ),
                 key=lambda candidate: candidate.stat().st_size,
                 reverse=True,
             )
@@ -297,21 +365,35 @@ class YtDlpSetDownloader(ISetDownloader):
                 )
             audio_path = candidates[0]
 
+        duration_seconds = _positive_finite_float(info.get("duration"))
+        if duration_seconds is None:
+            duration_seconds = await asyncio.to_thread(
+                self._probe_duration,
+                audio_path,
+            )
+
+        raw_artist = (
+            info.get("artist") or info.get("uploader") or info.get("channel") or None
+        )
+        clean_artist = (
+            ftfy.fix_text(str(raw_artist)).strip() if raw_artist else None
+        ) or None
+        clean_title = (
+            ftfy.fix_text(str(info.get("title") or audio_path.stem)).strip()
+            or audio_path.stem
+        )
+        clean_desc = ftfy.fix_text(str(info.get("description") or ""))
+
         return DownloadedSet(
             audio_path=audio_path,
-            title=str(info.get("title") or audio_path.stem),
-            artist=(info.get("artist") or info.get("uploader") or info.get("channel"))
-            or None,
-            duration_seconds=(
-                float(info["duration"])
-                if isinstance(info.get("duration"), (int, float))
-                else None
-            ),
+            title=clean_title,
+            artist=clean_artist,
+            duration_seconds=duration_seconds,
             source_url=str(info.get("webpage_url") or source),
             thumbnail_url=(
                 str(info.get("thumbnail")) if info.get("thumbnail") else None
             ),
-            description=str(info.get("description") or ""),
+            description=clean_desc,
             comments=self._top_comments(info),
             is_temporary=True,
         )
@@ -324,11 +406,15 @@ class YtDlpSetDownloader(ISetDownloader):
         for item in raw:
             if not isinstance(item, Mapping):
                 continue
-            text = str(item.get("text") or "").strip()
+            text = ftfy.fix_text(str(item.get("text") or "")).strip()
             if not text:
                 continue
             likes = item.get("like_count")
-            score = likes if isinstance(likes, (int, float)) else 0
+            score = (
+                likes
+                if isinstance(likes, (int, float)) and not isinstance(likes, bool)
+                else 0
+            )
             texts.append((int(score), text))
         texts.sort(key=lambda pair: pair[0], reverse=True)
         return tuple(text for _, text in texts[: self._max_comments])

@@ -13,26 +13,25 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, Final
 
+import ftfy
 import httpx
 
 from domain.entities.track import SeedArtist, Track
 from domain.interfaces.catalog import ISeedCrawler, ISeedDiscovery
 from domain.use_cases.build_seed_list import CrawlProgress
 
-from ...errors import ProviderError, ProviderRateLimitError
-from .rate_limiter import (
-    AsyncTokenBucket,
-    Clock,
-    Sleep,
-    exponential_backoff,
-    retry_after_seconds,
-)
+from ...errors import ProviderError, ProviderNotFoundError, ProviderRateLimitError
+from .rate_limiter import AsyncTokenBucket, Clock, Sleep
+from .retry import RetryableRemoteError, build_async_retrying
 
 LOGGER = logging.getLogger(__name__)
 
 DEEZER_BASE_URL = "https://api.deezer.com"
+_DEEZER_EXTERNAL_ID_SOURCES: Final[frozenset[str]] = frozenset(
+    {"deezer", "deezer-graph", "liked-related"}
+)
 
 CORE_ELECTRONIC_ARTISTS: tuple[str, ...] = (
     "Ahmet Kilic",
@@ -114,6 +113,31 @@ GENERAL_GENRE_CHARTS: tuple[tuple[int, str], ...] = (
     (197, "Latin"),
     (12, "Arabic"),
 )
+
+
+def _is_retryable_deezer_error(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (RetryableRemoteError, httpx.TimeoutException, httpx.TransportError, httpx.HTTPError),
+    )
+
+
+def _normalize_deezer_id(raw_id: object) -> str | None:
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    text = str(raw_id).strip()
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    return text if int(text) > 0 else None
+
+
+def _usable_seed_deezer_id(seed: SeedArtist) -> str | None:
+    if (
+        seed.source not in _DEEZER_EXTERNAL_ID_SOURCES
+        and not seed.source.startswith("deezer-")
+    ):
+        return None
+    return _normalize_deezer_id(seed.external_id)
 
 
 class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
@@ -201,6 +225,52 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         )
         return tuple(ordered)
 
+    async def list_related_artists(
+        self,
+        artist_name: str,
+        *,
+        limit: int = 10,
+    ) -> Sequence[SeedArtist]:
+        """Return direct related-artist seeds from Deezer's artist graph."""
+        if not isinstance(artist_name, str):
+            raise TypeError("artist_name must be a string")
+        clean_name = ftfy.fix_text(artist_name).strip()
+        if not clean_name:
+            raise ValueError("artist_name must not be empty")
+        if limit <= 0:
+            return ()
+
+        artist_id = await self._resolve_artist_id(clean_name)
+        if artist_id is None:
+            return ()
+
+        related_pairs = await self._get_related_artists(artist_id)
+        root_key = clean_name.casefold()
+        seen_keys: set[str] = {root_key}
+        seeds: list[SeedArtist] = []
+        for idx, (rel_name, rel_id) in enumerate(related_pairs):
+            key = rel_name.casefold().strip()
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            priority = max(0.35, round(0.85 - 0.02 * idx, 4))
+            try:
+                seeds.append(
+                    SeedArtist(
+                        name=rel_name,
+                        priority_score=priority,
+                        category="electronic",
+                        status="pending",
+                        source="liked-related",
+                        external_id=rel_id,
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+            if len(seeds) >= limit:
+                break
+        return tuple(seeds)
+
     async def _discover_electronic(
         self,
         seeds: dict[str, SeedArtist],
@@ -213,13 +283,15 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
     ) -> None:
         roots = tuple(seed_artists) if seed_artists else self._core_artists
         queue: deque[tuple[str, int, str | None]] = deque(
-            (name, 0, None) for name in roots
+            (ftfy.fix_text(name).strip(), 0, None)
+            for name in roots
+            if ftfy.fix_text(name).strip()
         )
-        if progress is not None and roots:
+        if progress is not None and queue:
             progress(
                 CrawlProgress(
                     stage="electronic",
-                    name=roots[0],
+                    name=queue[0][0],
                     depth=0,
                     found=len(seeds),
                 )
@@ -322,9 +394,11 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         external_id: str | None,
         source: str,
     ) -> None:
-        key = name.casefold().strip()
+        clean_name = ftfy.fix_text(name).strip()
+        key = clean_name.casefold()
         if not key:
             return
+        valid_id = _normalize_deezer_id(external_id)
         count = discovery_counts.get(key, 0) + 1
         discovery_counts[key] = count
         existing = seeds.get(key)
@@ -333,7 +407,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             seeds[key] = replace(
                 existing,
                 priority_score=bumped,
-                external_id=existing.external_id or external_id,
+                external_id=existing.external_id or valid_id,
                 category=(
                     "electronic"
                     if existing.category == "electronic" or category == "electronic"
@@ -342,43 +416,65 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             )
             return
         seeds[key] = SeedArtist(
-            name=name,
+            name=clean_name,
             priority_score=priority,
             category=category,  # type: ignore[arg-type]
             status="pending",
             source=source,
-            external_id=external_id,
+            external_id=valid_id,
         )
 
     async def _resolve_artist_id(self, name: str) -> str | None:
-        payload = await self._get_json(
-            "/search/artist",
-            {"q": name, "limit": 1},
-        )
+        try:
+            payload = await self._get_json(
+                "/search/artist",
+                {"q": name, "limit": 1},
+            )
+        except ProviderNotFoundError as exc:
+            LOGGER.warning("Deezer artist search not found for %r: %s", name, exc)
+            return None
         data = payload.get("data")
         if not isinstance(data, list) or not data:
             return None
         first = data[0]
         if not isinstance(first, Mapping):
             return None
-        artist_id = first.get("id")
-        return str(artist_id) if artist_id is not None else None
+        return _normalize_deezer_id(first.get("id"))
 
     async def _get_related_artists(
         self,
         artist_id: str,
     ) -> Sequence[tuple[str, str]]:
-        payload = await self._get_json(
-            f"/artist/{artist_id}/related",
-            {"limit": 100},
-        )
+        valid_id = _normalize_deezer_id(artist_id)
+        if valid_id is None:
+            return ()
+        try:
+            payload = await self._get_json(
+                f"/artist/{valid_id}/related",
+                {"limit": 100},
+            )
+        except ProviderNotFoundError as exc:
+            LOGGER.warning(
+                "Deezer related artists not found for artist_id=%s: %s",
+                valid_id,
+                exc,
+            )
+            return ()
         return _artist_pairs(payload)
 
     async def _get_chart_artists(self, genre_id: int) -> Sequence[tuple[str, str]]:
-        payload = await self._get_json(
-            f"/chart/{genre_id}/artists",
-            {"limit": 100},
-        )
+        try:
+            payload = await self._get_json(
+                f"/chart/{genre_id}/artists",
+                {"limit": 100},
+            )
+        except ProviderNotFoundError as exc:
+            LOGGER.warning(
+                "Deezer chart artists not found for genre_id=%s: %s",
+                genre_id,
+                exc,
+            )
+            return ()
         return _artist_pairs(payload)
 
     async def crawl(
@@ -391,15 +487,24 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             raise ValueError("tracks_per_artist must be positive")
         seen: set[str] = set()
         for seed in seeds:
-            artist_id = seed.external_id
+            artist_id = _usable_seed_deezer_id(seed)
             if artist_id is None:
                 artist_id = await self._resolve_artist_id(seed.name)
             if artist_id is None:
                 continue
-            payload = await self._get_json(
-                f"/artist/{artist_id}/top",
-                {"limit": min(100, tracks_per_artist)},
-            )
+            try:
+                payload = await self._get_json(
+                    f"/artist/{artist_id}/top",
+                    {"limit": min(100, tracks_per_artist)},
+                )
+            except ProviderNotFoundError as exc:
+                LOGGER.warning(
+                    "Deezer top tracks not found for %r (artist_id=%s): %s",
+                    seed.name,
+                    artist_id,
+                    exc,
+                )
+                continue
             data = payload.get("data")
             if not isinstance(data, list):
                 continue
@@ -420,54 +525,74 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         params: Mapping[str, Any],
     ) -> Mapping[str, Any]:
         url = f"{self._base_url}{path}"
-        last_status: int | None = None
-        for attempt in range(self._max_retries + 1):
-            await self._rate_limiter.acquire()
-            try:
-                response = await self._client.get(url, params=params)
-            except httpx.HTTPError as exc:
-                if attempt >= self._max_retries:
-                    raise ProviderError(f"Deezer request failed: {url}") from exc
-                await self._sleep(exponential_backoff(attempt))
-                continue
-
-            last_status = response.status_code
-            if response.status_code in (403, 429) or 500 <= response.status_code < 600:
-                if attempt >= self._max_retries:
-                    if response.status_code in (403, 429):
-                        raise ProviderRateLimitError(
-                            "Deezer rate limited the request after retries"
-                        )
-                    raise ProviderError(
-                        f"Deezer returned HTTP {response.status_code} after retries"
-                    )
-                await self._sleep(
-                    retry_after_seconds(response, exponential_backoff(attempt))
-                )
-                continue
-
-            try:
-                response.raise_for_status()
-                payload = response.json()
-            except (httpx.HTTPStatusError, ValueError) as exc:
-                raise ProviderError(f"Deezer request failed: {url}") from exc
-            if not isinstance(payload, Mapping):
-                raise ProviderError("Deezer returned an unexpected JSON shape")
-
-            error = payload.get("error")
-            if isinstance(error, Mapping):
-                code = error.get("code")
-                if code == 4 and attempt < self._max_retries:
-                    await self._sleep(exponential_backoff(attempt))
-                    continue
-                raise ProviderRateLimitError(
-                    f"Deezer API error {code}: {error.get('message')}"
-                )
-            return payload
-
-        raise ProviderError(
-            f"Deezer request failed after retries (last status {last_status})"
+        retrying = build_async_retrying(
+            max_retries=self._max_retries,
+            sleep=self._sleep,
+            retry_predicate=_is_retryable_deezer_error,
+            initial=1.0,
+            max_backoff=60.0,
+            jitter=0.5,
+            max_retry_after=120.0,
+            rate_limiter=self._rate_limiter,
         )
+        try:
+            async for attempt in retrying:
+                with attempt:
+                    await self._rate_limiter.acquire()
+                    response = await self._client.get(url, params=params)
+                    if response.status_code == 404:
+                        raise ProviderNotFoundError(
+                            f"Deezer resource not found (HTTP 404): {url}"
+                        )
+                    if (
+                        response.status_code in (403, 429)
+                        or 500 <= response.status_code < 600
+                    ):
+                        raise RetryableRemoteError(
+                            f"Deezer HTTP {response.status_code}",
+                            status_code=response.status_code,
+                            response=response,
+                            is_rate_limit=response.status_code in (403, 429),
+                        )
+                    try:
+                        response.raise_for_status()
+                        payload = response.json()
+                    except (httpx.HTTPStatusError, ValueError) as exc:
+                        raise ProviderError(f"Deezer request failed: {url}") from exc
+                    if not isinstance(payload, Mapping):
+                        raise ProviderError("Deezer returned an unexpected JSON shape")
+
+                    error = payload.get("error")
+                    if isinstance(error, Mapping):
+                        code = error.get("code")
+                        message = error.get("message")
+                        if code == 800:
+                            raise ProviderNotFoundError(
+                                f"Deezer resource not found (code 800): {message}"
+                            )
+                        if code == 4:
+                            raise RetryableRemoteError(
+                                f"Deezer API error 4: {message}",
+                                response=response,
+                                api_code=4,
+                                is_rate_limit=True,
+                            )
+                        raise ProviderError(f"Deezer API error {code}: {message}")
+                    return payload
+        except RetryableRemoteError as exc:
+            if exc.is_rate_limit:
+                raise ProviderRateLimitError(
+                    "Deezer rate limited the request after retries"
+                ) from exc
+            raise ProviderError(
+                f"Deezer returned HTTP {exc.status_code} after retries"
+            ) from exc
+        except ProviderError:
+            raise
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Deezer request failed: {url}") from exc
+
+        raise ProviderError(f"Deezer request failed after retries: {url}")
 
 
 def _artist_pairs(payload: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -478,26 +603,37 @@ def _artist_pairs(payload: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
     for item in data:
         if not isinstance(item, Mapping):
             continue
-        name = item.get("name")
-        artist_id = item.get("id")
-        if isinstance(name, str) and name.strip() and artist_id is not None:
-            pairs.append((name.strip(), str(artist_id)))
+        raw_name = item.get("name")
+        valid_id = _normalize_deezer_id(item.get("id"))
+        if isinstance(raw_name, str) and valid_id is not None:
+            clean_name = ftfy.fix_text(raw_name).strip()
+            if clean_name:
+                pairs.append((clean_name, valid_id))
     return tuple(pairs)
 
 
 def _parse_deezer_track(item: Mapping[str, Any]) -> Track | None:
-    track_id = item.get("id")
-    title = item.get("title")
+    track_id = _normalize_deezer_id(item.get("id"))
+    raw_title = item.get("title")
     artist = item.get("artist")
-    if track_id is None or not isinstance(title, str) or not title.strip():
+    if track_id is None or not isinstance(raw_title, str) or not raw_title.strip():
         return None
-    artist_name = artist.get("name") if isinstance(artist, Mapping) else None
-    if not isinstance(artist_name, str) or not artist_name.strip():
+    raw_artist_name = artist.get("name") if isinstance(artist, Mapping) else None
+    if not isinstance(raw_artist_name, str) or not raw_artist_name.strip():
+        return None
+    title = ftfy.fix_text(raw_title).strip()
+    artist_name = ftfy.fix_text(raw_artist_name).strip()
+    if not title or not artist_name:
         return None
     duration = item.get("duration")
     preview = item.get("preview")
     album = item.get("album")
-    album_title = album.get("title") if isinstance(album, Mapping) else None
+    raw_album_title = album.get("title") if isinstance(album, Mapping) else None
+    album_title = (
+        ftfy.fix_text(raw_album_title).strip()
+        if isinstance(raw_album_title, str) and raw_album_title.strip()
+        else None
+    )
     cover = album.get("cover_medium") if isinstance(album, Mapping) else None
     try:
         return Track(
@@ -505,13 +641,13 @@ def _parse_deezer_track(item: Mapping[str, Any]) -> Track | None:
             title=title,
             artist=artist_name,
             duration_seconds=float(duration)
-            if isinstance(duration, (int, float))
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool)
             else None,
             preview_url=preview if isinstance(preview, str) and preview else None,
             artwork_url=cover if isinstance(cover, str) else None,
-            album=album_title if isinstance(album_title, str) else None,
+            album=album_title,
             source="deezer",
-            external_id=str(track_id),
+            external_id=track_id,
         )
     except (TypeError, ValueError):
         return None

@@ -2058,3 +2058,46 @@ def test_extract_result_payloads_tolerates_malformed_index_and_propagates_zip_ca
     with pytest.raises(ValueError, match="uncompressed size"):
         bundle_mod._extract_result_payloads(buf.getvalue())
 
+
+async def test_disk_io_psutil_and_bench_index_pipeline_sim_and_pipe_drain(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+    import os
+    import sys
+
+    import data.colab_pilot.disk_io as disk_io_mod
+
+    disk_src = Path(disk_io_mod.__file__).read_text(encoding="utf-8")
+    assert "ctypes" not in disk_src
+    assert "psutil" in disk_src
+
+    m_default = disk_io_mod.DiskWriteMonitor(tmp_path)
+    assert m_default.label in ("Drive writes", "Backend write I/O")
+
+    bench_path = Path(disk_io_mod.__file__).resolve().parents[3] / "scripts" / "bench_index_pipeline.py"
+    spec = importlib.util.spec_from_file_location("bench_index_pipeline", bench_path)
+    assert spec is not None and spec.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench_mod)
+
+    assert not hasattr(bench_mod, "ctypes")
+    assert bench_mod._sample_process_tree_rss_mb(os.getpid()) > 0.0
+    assert await bench_mod.run_deterministic_sim(num_tracks=32, track_batch_size=8) == 0
+
+    # Verify pipe drain helper drains >256 KiB stdout/stderr without deadlocking while polling RSS
+    stdout_text, stderr_text, peak_ram = bench_mod._run_monitored_process(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('E' * 300_000); sys.stdout.write('O' * 300_000 + '\\nBENCH_OK\\n')",
+        ],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+        sample_vram=False,
+    )[:3]
+    assert "BENCH_OK" in stdout_text
+    assert len(stderr_text) == 300_000
+    assert peak_ram >= 0.0
+
+

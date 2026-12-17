@@ -239,3 +239,148 @@ async def test_discover_emits_progress_events(fake_clock: FakeClock) -> None:
     assert general_events[0].name == "Pop"
     founds = [e.found for e in events]
     assert founds == sorted(founds)
+
+
+async def test_deezer_code_800_raises_provider_not_found_and_callers_warn_and_continue(
+    fake_clock: FakeClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from data.errors import ProviderNotFoundError
+
+    def code_800_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search/artist":
+            q = request.url.params.get("q")
+            if q == "Missing Root":
+                return httpx.Response(
+                    200,
+                    json={"error": {"type": "DataException", "message": "no data", "code": 800}},
+                )
+            return httpx.Response(200, json={"data": [{"id": "42", "name": "Valid Root"}]})
+        if path == "/artist/42/related":
+            return httpx.Response(
+                200,
+                json={"error": {"type": "DataException", "message": "no data", "code": 800}},
+            )
+        if path == "/chart/999/artists":
+            return httpx.Response(
+                200,
+                json={"error": {"type": "DataException", "message": "no data", "code": 800}},
+            )
+        if path == "/artist/42/top":
+            return httpx.Response(
+                200,
+                json={"error": {"type": "DataException", "message": "no data", "code": 800}},
+            )
+        return httpx.Response(
+            200,
+            json={"error": {"type": "DataException", "message": "no data", "code": 800}},
+        )
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(code_800_handler)),
+        core_artists=("Missing Root", "Valid Root"),
+        general_genres=((999, "Pop"),),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        with pytest.raises(ProviderNotFoundError):
+            await crawler._get_json("/artist/404/top", {})
+
+        with caplog.at_level(logging.WARNING):
+            seeds = await crawler.discover(
+                electronic_limit=10,
+                general_limit=5,
+                max_depth=1,
+            )
+            streamed = [
+                t
+                async for t in crawler.crawl(
+                    [SeedArtist("Valid Root", 0.9, "electronic", source="deezer-graph", external_id="42")]
+                )
+            ]
+
+        assert {s.name for s in seeds} == {"Missing Root", "Valid Root"}
+        assert streamed == []
+        warn_messages = [rec.message for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warn_messages) >= 4
+    finally:
+        await crawler.aclose()
+
+
+async def test_list_related_artists_returns_bounded_mojibake_repaired_seeds(
+    fake_clock: FakeClock,
+) -> None:
+    def related_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search/artist":
+            return httpx.Response(200, json={"data": [{"id": "77", "name": "Solomun"}]})
+        if request.url.path == "/artist/77/related":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "101", "name": "Ben BÃ¶hmer"},
+                        {"id": "101", "name": "ben böhmer"},
+                        {"id": "bad_id", "name": "Malformed ID Artist"},
+                        {"id": "102", "name": "Adriatique"},
+                        {"id": "103", "name": "Colyn"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(related_handler)),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        related = await crawler.list_related_artists("Solomun", limit=2)
+    finally:
+        await crawler.aclose()
+
+    assert [s.name for s in related] == ["Ben Böhmer", "Adriatique"]
+    assert [s.external_id for s in related] == ["101", "102"]
+    assert all(s.source == "liked-related" for s in related)
+    assert related[0].priority_score >= related[1].priority_score
+
+
+async def test_crawl_validates_ascii_numeric_deezer_and_liked_related_external_ids(
+    fake_clock: FakeClock,
+) -> None:
+    requested_paths: list[str] = []
+
+    def tracking_handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        return _handler(request)
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(tracking_handler)),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        seeds = [
+            # Non-Deezer source (itunes ID) -> must NOT call /artist/999999/top
+            SeedArtist("Seed DJ", 0.9, "electronic", source="itunes", external_id="999999"),
+            # Non-ASCII Unicode digits ("١٢٣".isdigit() is True!) -> must NOT call /artist/١٢٣/top
+            SeedArtist("Seed DJ", 0.9, "electronic", source="liked-related", external_id="١٢٣"),
+            # Non-numeric Deezer ID -> must NOT call /artist/abc/top
+            SeedArtist("Seed DJ", 0.9, "electronic", source="deezer-graph", external_id="abc"),
+            # Valid liked-related ASCII numeric ID -> uses /artist/1/top directly
+            SeedArtist("Seed DJ", 0.9, "electronic", source="liked-related", external_id="1"),
+        ]
+        tracks = [t async for t in crawler.crawl(seeds, tracks_per_artist=5)]
+    finally:
+        await crawler.aclose()
+
+    assert [t.external_id for t in tracks] == ["900", "901"]
+    assert "/artist/999999/top" not in requested_paths
+    assert "/artist/١٢٣/top" not in requested_paths
+    assert "/artist/abc/top" not in requested_paths
+    assert requested_paths.count("/search/artist") == 3
+    assert requested_paths.count("/artist/1/top") == 4
+

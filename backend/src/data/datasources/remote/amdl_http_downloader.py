@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
 import os
 import re
 import tempfile
@@ -14,7 +15,9 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
+import ftfy
 import httpx
+from pathvalidate import sanitize_filename as _pv_sanitize_filename
 
 from domain.entities.track import Track
 from domain.interfaces.downloader import ITrackDownloader, TrackDownloadResult
@@ -26,7 +29,8 @@ LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-_INVALID_FILENAME_CHARS: Final[re.Pattern[str]] = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_MAX_WINDOWS_PATH_CHARS: Final[int] = 240
+_PREVIEW_GUARD_MIN_TRACK_SECONDS: Final[float] = 90.0
 _FONT_PATTERN: Final[re.Pattern[str]] = re.compile(
     r".*\.(woff2?|ttf|otf|eot)(\?.*)?$", re.IGNORECASE
 )
@@ -35,14 +39,52 @@ _ANALYTICS_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 
-def sanitize_filename(name: str) -> str:
-    """Sanitize a string for use in Windows and Unix file paths."""
-    cleaned = _INVALID_FILENAME_CHARS.sub("_", name).strip(". ")
+def sanitize_filename(name: str, *, max_len: int = 180) -> str:
+    """Sanitize a string for Windows & Unix filenames (blocking CON/AUX/NUL)."""
+    fixed = ftfy.fix_text(str(name)).strip(". ")
+    if not fixed:
+        return "unnamed"
+    cleaned = str(
+        _pv_sanitize_filename(
+            fixed,
+            replacement_text="_",
+            platform="universal",
+            max_len=max(4, int(max_len)),
+        )
+    ).strip(". ")
     return cleaned if cleaned else "unnamed"
 
 
+def _compose_capped_dest_path(
+    out_dir: Path,
+    safe_artist: str,
+    safe_title: str,
+    *,
+    suffix_tag: str = "",
+    ext: str = ".m4a",
+    max_path_chars: int = _MAX_WINDOWS_PATH_CHARS,
+) -> Path:
+    dir_prefix_len = len(str(out_dir)) + 1
+    fixed_len = len(suffix_tag) + len(ext)
+    max_stem_len = max(12, min(200, max_path_chars - dir_prefix_len - fixed_len))
+
+    stem = f"{safe_artist} - {safe_title}"
+    if len(stem) > max_stem_len:
+        half = max(4, (max_stem_len - 3) // 2)
+        artist_part = safe_artist[: min(len(safe_artist), half)].rstrip(". ") or "artist"
+        rem_for_title = max(4, max_stem_len - 3 - len(artist_part))
+        title_part = safe_title[:rem_for_title].rstrip(". ") or "track"
+        stem = sanitize_filename(
+            f"{artist_part} - {title_part}",
+            max_len=max_stem_len,
+        )
+    else:
+        stem = sanitize_filename(stem, max_len=max_stem_len)
+    return out_dir / f"{stem}{suffix_tag}{ext}"
+
+
 def _is_playwright_timeout_error(exc: BaseException) -> bool:
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+    if isinstance(exc, TimeoutError):
         return True
     try:
         from playwright.async_api import TimeoutError as PwTimeoutError
@@ -74,10 +116,11 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
 
     Runs browser-side audio assembly inside headless Chromium with:
     - Single concurrency lock (asyncio.Semaphore(1))
+    - Serialized destination path reservation preventing TOCTOU overwrites
     - Persistent browser profile/cache (ffmpeg-core loads once)
     - Generation-guarded idle auto-shutdown to free browser RAM without touching FFmpeg
     - Atomic FFmpeg temp staging + subprocess kill on cancellation/shutdown
-    - Strict duration sanity guard ensuring full-length audio
+    - Strict duration sanity guard ensuring full-length audio (>= 90s catalog tracks)
     """
 
     def __init__(
@@ -105,6 +148,8 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         self._playwright_no_sandbox = playwright_no_sandbox
 
         self._semaphore = asyncio.Semaphore(1)
+        self._dest_lock = asyncio.Lock()
+        self._reserved_dests: dict[Path, str] = {}
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._active_page: Any = None
@@ -138,15 +183,74 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         finally:
             self._startup_tasks.discard(task)
 
+    async def _reserve_destination_path(self, track: Track, out_dir: Path) -> Path:
+        safe_artist = sanitize_filename(track.artist, max_len=100)
+        safe_title = sanitize_filename(track.title, max_len=100)
+        safe_id = sanitize_filename(track.id, max_len=40)
+
+        async with self._dest_lock:
+            base_dest = _compose_capped_dest_path(out_dir, safe_artist, safe_title)
+            base_resolved = base_dest.resolve()
+            same_track_existing = (
+                bool(track.local_path)
+                and Path(track.local_path).resolve() == base_resolved
+            )
+            reserved_owner = self._reserved_dests.get(base_resolved)
+            base_conflict = (base_dest.exists() and not same_track_existing) or (
+                reserved_owner is not None and reserved_owner != track.id
+            )
+            if not base_conflict:
+                self._reserved_dests[base_resolved] = track.id
+                return base_dest
+
+            candidate = _compose_capped_dest_path(
+                out_dir,
+                safe_artist,
+                safe_title,
+                suffix_tag=f" [{safe_id}]",
+            )
+            cand_resolved = candidate.resolve()
+            cand_same_existing = (
+                bool(track.local_path)
+                and Path(track.local_path).resolve() == cand_resolved
+            )
+            cand_owner = self._reserved_dests.get(cand_resolved)
+            if not (
+                (candidate.exists() and not cand_same_existing)
+                or (cand_owner is not None and cand_owner != track.id)
+            ):
+                self._reserved_dests[cand_resolved] = track.id
+                return candidate
+
+            seq = 2
+            while True:
+                numbered = _compose_capped_dest_path(
+                    out_dir,
+                    safe_artist,
+                    safe_title,
+                    suffix_tag=f" [{safe_id}_{seq}]",
+                )
+                num_resolved = numbered.resolve()
+                num_owner = self._reserved_dests.get(num_resolved)
+                if not numbered.exists() and (
+                    num_owner is None or num_owner == track.id
+                ):
+                    self._reserved_dests[num_resolved] = track.id
+                    return numbered
+                seq += 1
+
+    def _release_destination_path(self, dest_file: Path, track_id: str) -> None:
+        resolved = dest_file.resolve()
+        if self._reserved_dests.get(resolved) == track_id:
+            self._reserved_dests.pop(resolved, None)
+
     @staticmethod
     def _is_playwright_alive(pw: Playwright | None) -> bool:
         if pw is None:
             return False
         impl = getattr(pw, "_impl_obj", None)
         conn = getattr(impl, "_connection", None)
-        if conn is not None and getattr(conn, "_closed_error", None) is not None:
-            return False
-        return True
+        return not (conn is not None and getattr(conn, "_closed_error", None) is not None)
 
     @staticmethod
     def _is_context_alive(ctx: BrowserContext | None) -> bool:
@@ -181,7 +285,9 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             self._idle_task.cancel()
             self._idle_task = None
 
-        if self._playwright is not None and not self._is_playwright_alive(self._playwright):
+        if self._playwright is not None and not self._is_playwright_alive(
+            self._playwright
+        ):
             await self.close(shutting_down=False)
         elif self._context is not None and not self._is_context_alive(self._context):
             ctx = self._context
@@ -249,7 +355,6 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     await asyncio.wait_for(ctx.close(), timeout=2.0)
                 raise RuntimeError("Downloader is shutting down")
             self._context = ctx
-            # Filter non-essential routes (fonts, analytics) to minimize network & CPU
             await self._context.route(
                 _FONT_PATTERN,
                 lambda route: route.abort(),
@@ -282,7 +387,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     )
                     await self.close(shutting_down=False)
             except asyncio.CancelledError:
-                pass
+                return
             finally:
                 if self._idle_task is asyncio.current_task():
                     self._idle_task = None
@@ -315,15 +420,22 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             self._idle_task = None
 
         if shutting_down:
-            # Give in-flight startup awaits a tiny window to observe _shutting_down and
-            # self-clean returned handles/processes before forcing cancellation.
-            startup = [t for t in self._startup_tasks if t is not current and not t.done()]
+            startup = [
+                t for t in self._startup_tasks if t is not current and not t.done()
+            ]
             if startup:
                 _, pending = await asyncio.wait(
                     startup, timeout=min(0.05, max(0.0, timeout * 0.1))
                 )
-                for task in pending:
-                    task.cancel()
+                if pending:
+                    for task in pending:
+                        task.cancel()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=max(0.2, timeout * 0.25),
+                        )
+                    self._startup_tasks.difference_update(pending)
 
             procs = list(self._active_procs)
             for proc in procs:
@@ -335,8 +447,14 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                 _, pending_waits = await asyncio.wait(
                     wait_tasks, timeout=min(1.0, max(0.05, timeout * 0.25))
                 )
-                for wt in pending_waits:
-                    wt.cancel()
+                if pending_waits:
+                    for wt in pending_waits:
+                        wt.cancel()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending_waits, return_exceptions=True),
+                            timeout=0.2,
+                        )
                 self._active_procs.clear()
 
         active_page = self._active_page
@@ -402,7 +520,9 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     if (
                         candidate is not None
                         and not getattr(candidate, "is_closed", lambda: True)()
-                        and str(getattr(candidate, "url", "")).startswith(self._base_url)
+                        and str(getattr(candidate, "url", "")).startswith(
+                            self._base_url
+                        )
                     ):
                         page = candidate
                         reused_warm = True
@@ -419,9 +539,9 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
 
                     self._active_page = page
                     if timings is not None:
-                        timings["browser_ensure_s"] = (
-                            timings.get("browser_ensure_s", 0.0) + (time.monotonic() - t0)
-                        )
+                        timings["browser_ensure_s"] = timings.get(
+                            "browser_ensure_s", 0.0
+                        ) + (time.monotonic() - t0)
 
                     emit("waiting_on_provider")
                     if reused_warm:
@@ -432,12 +552,10 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                                 timeout=2000,
                             )
                             if timings is not None:
-                                timings["selector_s"] = (
-                                    timings.get("selector_s", 0.0)
-                                    + (time.monotonic() - t_sel)
-                                )
+                                timings["selector_s"] = timings.get(
+                                    "selector_s", 0.0
+                                ) + (time.monotonic() - t_sel)
                         except Exception:
-                            # Warm page was not ready; fall back to fresh page + full goto
                             reused_warm = False
                             self._page = None
                             self._active_page = None
@@ -461,8 +579,8 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                                 ) from exc
                             raise
                         if timings is not None:
-                            timings["goto_s"] = (
-                                timings.get("goto_s", 0.0) + (time.monotonic() - t_goto)
+                            timings["goto_s"] = timings.get("goto_s", 0.0) + (
+                                time.monotonic() - t_goto
                             )
 
                         t_sel = time.monotonic()
@@ -478,8 +596,8 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                                 ) from exc
                             raise
                         if timings is not None:
-                            timings["selector_s"] = (
-                                timings.get("selector_s", 0.0) + (time.monotonic() - t_sel)
+                            timings["selector_s"] = timings.get("selector_s", 0.0) + (
+                                time.monotonic() - t_sel
                             )
 
                     await page.fill("#urlInput", target_url)
@@ -499,10 +617,9 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                             ) from exc
                         raise
                     if timings is not None:
-                        timings["amdl_download_s"] = (
-                            timings.get("amdl_download_s", 0.0)
-                            + (time.monotonic() - t_dl)
-                        )
+                        timings["amdl_download_s"] = timings.get(
+                            "amdl_download_s", 0.0
+                        ) + (time.monotonic() - t_dl)
                     succeeded = True
                     return
                 except asyncio.CancelledError:
@@ -631,6 +748,11 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             raise RuntimeError(
                 f"Could not parse duration from ffprobe ({raw_dur!r}) for {track.display_name}"
             ) from exc
+        if not math.isfinite(duration) or duration <= 0.0:
+            file_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Invalid non-positive/non-finite duration ({raw_dur!r}) for {track.display_name}"
+            )
 
         # 2. ffmpeg decode check
         decode_cmd = [
@@ -658,8 +780,11 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                 f"Audio file failed decode check for {track.display_name}: {err_msg[-300:]}"
             )
 
-        # 3. Guard against short preview clips being saved for full tracks
-        if track.duration_seconds is not None and track.duration_seconds >= 150.0:
+        # 3. Guard against short preview clips being saved for full tracks (>= 90s)
+        if (
+            track.duration_seconds is not None
+            and track.duration_seconds >= _PREVIEW_GUARD_MIN_TRACK_SECONDS
+        ):
             min_expected = track.duration_seconds * 0.65
             if duration < min_expected:
                 file_path.unlink(missing_ok=True)
@@ -683,19 +808,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
         out_dir = Path(output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        safe_artist = sanitize_filename(track.artist)
-        safe_title = sanitize_filename(track.title)
-        base_dest = out_dir / f"{safe_artist} - {safe_title}.m4a"
-        same_track_existing = (
-            bool(track.local_path)
-            and Path(track.local_path).resolve() == base_dest.resolve()
-        )
-        if base_dest.exists() and not same_track_existing:
-            safe_id = sanitize_filename(track.id)
-            dest_file = out_dir / f"{safe_artist} - {safe_title} [{safe_id}].m4a"
-        else:
-            dest_file = base_dest
-
+        dest_file = await self._reserve_destination_path(track, out_dir)
         temp_fd, temp_raw_str = tempfile.mkstemp(suffix=".m4a", prefix="amdl_raw_")
         os.close(temp_fd)
         temp_raw = Path(temp_raw_str)
@@ -717,7 +830,6 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                 on_stage(stage)
 
         try:
-            # 1. Download via resource-safe Playwright browser engine
             sig = inspect.signature(self._download_via_browser)
             if "on_stage" in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD
@@ -733,7 +845,6 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             else:
                 await self._download_via_browser(target_url, temp_raw)
 
-            # 2. Remux into staged temp file in out_dir (never overwrite dest_file pre-verify)
             emit("remuxing")
             ffmpeg_cmd = [
                 self._ffmpeg_binary,
@@ -770,13 +881,11 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
                     f"FFmpeg post-processing failed (code {ff_code}) for {track.display_name}: {err_text[-300:]}"
                 )
 
-            # 3. Duration sanity guard & decode verification on staged file
             emit("verifying")
             t_verify = time.monotonic()
             await self._verify_audio_file(temp_staged, track)
             timings["verify_s"] = time.monotonic() - t_verify
 
-            # 4. Atomic swap onto destination only after verification succeeds
             os.replace(temp_staged, dest_file)
             LOGGER.info(
                 "Track %s (%s) download completed (timings=%s)",
@@ -795,6 +904,7 @@ class AmdlHttpTrackDownloader(ITrackDownloader):
             )
             raise
         finally:
+            self._release_destination_path(dest_file, track.id)
             if temp_raw.exists():
                 with contextlib.suppress(Exception):
                     temp_raw.unlink(missing_ok=True)
