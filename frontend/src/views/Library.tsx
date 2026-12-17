@@ -213,8 +213,8 @@ function ArtistModal({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/70" />
-        <Dialog.Content className="panel fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-24px)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col focus:outline-none">
-          <div className="panel-head flex-wrap gap-2">
+        <Dialog.Content className="panel fixed left-1/2 top-1/2 z-50 flex max-h-[86dvh] w-[calc(100vw-24px)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col focus:outline-none lg:max-h-[88vh]">
+          <div className="panel-head shrink-0 flex-wrap gap-2">
             <span className="min-w-0 flex-1">
               <span className="flex min-w-0 items-baseline gap-2">
                 <Dialog.Title
@@ -286,7 +286,7 @@ function ArtistModal({
               </button>
             </Dialog.Close>
           </div>
-          <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2">
             <div className="input-icon-wrap min-w-0 flex-1">
               <Search size={13} aria-hidden />
               <input
@@ -303,7 +303,7 @@ function ArtistModal({
           </div>
           {fetchMessage ? (
             <p
-              className="border-b border-line px-3 py-2 text-[11px]"
+              className="shrink-0 border-b border-line px-3 py-2 text-[11px]"
               style={{
                 color:
                   fetchState === "error" ? "var(--color-danger)" : "var(--color-accent)",
@@ -315,7 +315,7 @@ function ArtistModal({
           ) : null}
           {bulkBusyMessage ? (
             <p
-              className="border-b border-line px-3 py-2 text-[11px]"
+              className="shrink-0 border-b border-line px-3 py-2 text-[11px]"
               style={{ color: "var(--color-danger)" }}
               role="status"
             >
@@ -323,7 +323,7 @@ function ArtistModal({
             </p>
           ) : null}
           {error ? (
-            <div className="p-3">
+            <div className="shrink-0 p-3">
               <ErrorState
                 message={error}
                 onRetry={() => {
@@ -367,7 +367,7 @@ function ArtistModal({
             />
           )}
           {!loadAll && totalArtistPages > 1 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
               <span>
                 Page {modalPage} / {totalArtistPages}
               </span>

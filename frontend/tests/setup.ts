@@ -1,4 +1,7 @@
-// JSDOM environment polyfills for Radix UI, @tanstack/react-virtual, @dnd-kit, and Sonner.
+// JSDOM environment polyfills for Radix UI, @tanstack/react-virtual, @dnd-kit, Motion, and Sonner.
+import { MotionGlobalConfig } from "motion/react";
+
+MotionGlobalConfig.skipAnimations = true;
 
 if (typeof globalThis.ResizeObserver === "undefined") {
   class ResizeObserverPolyfill {

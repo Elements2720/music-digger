@@ -196,7 +196,7 @@ export function SetCrateDrawer() {
           data-testid="crate-drawer"
           className="fixed top-0 bottom-0 right-0 z-[60] flex w-[320px] max-w-[90vw] flex-col border-l border-line bg-panel focus:outline-none lg:bottom-[84px]"
         >
-          <div className="panel-head">
+          <div className="panel-head shrink-0">
             <Dialog.Title className="eyebrow">
               SET CRATE — {tracks.length}
             </Dialog.Title>
@@ -215,13 +215,13 @@ export function SetCrateDrawer() {
           </div>
 
           {bpms.length >= 2 ? (
-            <div className="border-b border-line px-3 py-2">
+            <div className="shrink-0 border-b border-line px-3 py-2">
               <EnergyCurve bpms={bpms} />
               <p className="eyebrow mt-1">BPM ENERGY CURVE</p>
             </div>
           ) : null}
 
-          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain">
             {tracks.length === 0 ? (
               <EmptyState
                 title="CRATE EMPTY"
@@ -252,7 +252,7 @@ export function SetCrateDrawer() {
             )}
           </div>
 
-          <div className="border-t border-line p-3">
+          <div className="shrink-0 border-t border-line p-3">
             <div className="flex gap-2">
               <button
                 type="button"

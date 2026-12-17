@@ -44,15 +44,15 @@
   - `.panel-head { flex-shrink: 0; }` in `frontend/src/index.css`
   - Mobile bottom-sheet `ArtistPreviewModal` (`max-lg:inset-x-0 max-lg:bottom-0 max-lg:rounded-t-[20px] max-lg:rounded-b-none max-lg:max-h-[86dvh]`, 2-column mobile button grid with `Fetch & Index Now` `col-span-2 sm:col-span-1`, single-line `overflow-x-auto no-scrollbar shrink-0` `RELATED:` strip, and handle/header-only `useDragControls()` swipe-down-to-close)
 
-- [ ] **Step 1: Install `motion` and `@use-gesture/react` and configure `MotionGlobalConfig.skipAnimations = true` in `frontend/tests/setup.ts`**
+- [x] **Step 1: Install `motion` and `@use-gesture/react` and configure `MotionGlobalConfig.skipAnimations = true` in `frontend/tests/setup.ts`**
   - Run `npm --prefix frontend install motion@^15.0.3 @use-gesture/react@^10.3.1`.
   - Add `import { MotionGlobalConfig } from "motion/react"; MotionGlobalConfig.skipAnimations = true;` to `frontend/tests/setup.ts`.
-- [ ] **Step 2: Write failing RED tests in `frontend/tests/mobileUx.test.tsx` for `ArtistPreviewModal` mobile sheet layout**
+- [x] **Step 2: Write failing RED tests in `frontend/tests/mobileUx.test.tsx` for `ArtistPreviewModal` mobile sheet layout**
   - Assert `ArtistPreviewModal` renders its `.panel-head` with non-shrinking layout, renders `RELATED:` pills inside a single-line horizontal scroll strip (`flex-nowrap` + `overflow-x-auto` + `shrink-0`), renders the mobile bottom-sheet drag handle (`data-testid="artist-preview-drag-handle"`), and preserves `role="dialog"`, `<Dialog.Title>`, `<Dialog.Description>`, and `{Escape}` close.
-- [ ] **Step 3: Run `npm --prefix frontend test -- tests/mobileUx.test.tsx` and verify FAIL**
-- [ ] **Step 4: Implement global `.panel-head` `flex-shrink: 0` (`index.css`) and mobile bottom-sheet `ArtistPreviewModal` (`ArtistPreviewModal.tsx`, plus `shrink-0` / `86dvh` guards in `Library.tsx` & `SetCrateDrawer.tsx`)**
-- [ ] **Step 5: Run `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, and `npm --prefix frontend test` and verify PASS**
-- [ ] **Step 6: Commit `fix(mobile-ux): prevent modal header flex-shrink overlap and convert mobile ArtistPreviewModal to swipeable bottom sheet`**
+- [x] **Step 3: Run `npm --prefix frontend test -- tests/mobileUx.test.tsx` and verify FAIL**
+- [x] **Step 4: Implement global `.panel-head` `flex-shrink: 0` (`index.css`) and mobile bottom-sheet `ArtistPreviewModal` (`ArtistPreviewModal.tsx`, plus `shrink-0` / `86dvh` guards in `Library.tsx` & `SetCrateDrawer.tsx`)**
+- [x] **Step 5: Run `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, and `npm --prefix frontend test` and verify PASS**
+- [x] **Step 6: Commit `fix(mobile-ux): prevent modal header flex-shrink overlap and convert mobile ArtistPreviewModal to swipeable bottom sheet`**
 
 ---
 
