@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
@@ -86,4 +86,106 @@ test("migrateSettings does not mutate the persisted object", () => {
   const persisted = { harmonicMode: "energy_boost" };
   migrateSettings(persisted, 1);
   assert.deepEqual(persisted, { harmonicMode: "energy_boost" });
+});
+
+test("SettingsSchema clamps out-of-range numeric fields and self-heals invalid fields", async () => {
+  const { SettingsSchema } = await import("../src/stores/settingsHelpers.ts");
+  const parsed = SettingsSchema.parse({
+    artistsPerPage: 150,
+    defaultBpmTolerance: 99,
+    introJumpPercent: -5,
+    heardThresholdSec: 999,
+    seekStepSec: 0,
+    accentTheme: "invalid-theme",
+    harmonicMode: "energy_boost",
+    activeProfileId: "missing-id",
+    profiles: [
+      {
+        id: "custom-1",
+        name: "My Peak Set",
+        likedWeight: 25,
+        localWeight: -3,
+        defaultMode: "liked",
+        defaultLimit: 50,
+        bpmMin: 128,
+        bpmMax: 140,
+        genre: "  Techno  ",
+      },
+    ],
+  });
+
+  assert.equal(parsed.artistsPerPage, 150);
+  assert.equal(parsed.defaultBpmTolerance, 10);
+  assert.equal(parsed.introJumpPercent, 2);
+  assert.equal(parsed.heardThresholdSec, 120);
+  assert.equal(parsed.seekStepSec, 2);
+  assert.equal(parsed.accentTheme, "crimson");
+  assert.equal(parsed.maxKeyDistance, 2);
+  assert.equal(parsed.profiles.length, 1);
+  assert.equal(parsed.profiles[0].likedWeight, 4);
+  assert.equal(parsed.profiles[0].localWeight, 0);
+  assert.equal(parsed.profiles[0].genre, "Techno");
+  assert.equal(parsed.activeProfileId, "custom-1");
+});
+
+test("useSettingsStore round-trips artistsPerPage and clamps numeric imports", async () => {
+  localStorage.clear();
+  const { useSettingsStore } = await import("../src/stores/settingsStore.ts");
+  useSettingsStore.getState().resetToDefaults();
+  useSettingsStore.getState().update({ artistsPerPage: 200, defaultBpmTolerance: 8 });
+
+  const exported = useSettingsStore.getState().exportJson();
+  const parsedExport = JSON.parse(exported) as { settings: Record<string, unknown> };
+  assert.equal(parsedExport.settings.artistsPerPage, 200);
+
+  useSettingsStore.getState().resetToDefaults();
+  assert.equal(useSettingsStore.getState().artistsPerPage, 50);
+
+  useSettingsStore.getState().importJson(exported);
+  assert.equal(useSettingsStore.getState().artistsPerPage, 200);
+  assert.equal(useSettingsStore.getState().defaultBpmTolerance, 8);
+
+  useSettingsStore.getState().importJson(
+    JSON.stringify({
+      defaultBpmTolerance: 500,
+      introJumpPercent: 1,
+      heardThresholdSec: 5,
+      seekStepSec: 99,
+    }),
+  );
+  assert.equal(useSettingsStore.getState().defaultBpmTolerance, 10);
+  assert.equal(useSettingsStore.getState().introJumpPercent, 2);
+  assert.equal(useSettingsStore.getState().heardThresholdSec, 15);
+  assert.equal(useSettingsStore.getState().seekStepSec, 15);
+});
+
+test("useSettingsStore self-heals corrupt localStorage JSON and invalid hydrated fields without throwing", async () => {
+  localStorage.clear();
+  const { useSettingsStore } = await import("../src/stores/settingsStore.ts");
+
+  localStorage.setItem("digdeeper.settings.v1", "{corrupt-json");
+  await useSettingsStore.persist.rehydrate();
+  assert.equal(localStorage.getItem("digdeeper.settings.v1"), null);
+  assert.equal(useSettingsStore.getState().artistsPerPage, 50);
+
+  localStorage.setItem(
+    "digdeeper.settings.v1",
+    JSON.stringify({
+      state: {
+        artistsPerPage: 9999,
+        defaultBpmTolerance: 400,
+        profiles: "not-an-array",
+        activeProfileId: "ghost",
+      },
+      version: 2,
+    }),
+  );
+  await useSettingsStore.persist.rehydrate();
+  assert.equal(useSettingsStore.getState().artistsPerPage, 50);
+  assert.equal(useSettingsStore.getState().defaultBpmTolerance, 10);
+  assert.ok(useSettingsStore.getState().profiles.length >= 1);
+  assert.equal(
+    useSettingsStore.getState().activeProfileId,
+    useSettingsStore.getState().profiles[0].id,
+  );
 });

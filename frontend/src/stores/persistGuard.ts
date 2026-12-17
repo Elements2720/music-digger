@@ -19,6 +19,7 @@ type PersistedValue = { state: Record<string, unknown>; version?: number };
 type WritableStorage = {
   getItem: (name: string) => unknown;
   // `any` so a storage typed for one specific state shape satisfies this bound.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   setItem: (name: string, value: any) => unknown;
   removeItem: (name: string) => unknown;
 };
@@ -66,6 +67,62 @@ export function skipUnchangedWrites(
     removeItem: (name: string) => {
       lastWritten.delete(name);
       return storage.removeItem(name);
+    },
+  };
+}
+
+export function swallowStorageErrors<T extends WritableStorage>(
+  storage: T | undefined,
+): T | undefined;
+export function swallowStorageErrors(
+  storage: WritableStorage | undefined,
+): WritableStorage | undefined {
+  if (storage === undefined) return undefined;
+  return {
+    getItem: (name: string) => {
+      try {
+        const val = storage.getItem(name);
+        if (val && typeof (val as PromiseLike<unknown>).then === "function") {
+          return (val as Promise<unknown>).catch(() => {
+            try {
+              storage.removeItem(name);
+            } catch {
+              /* ignore storage removal failures */
+            }
+            return null;
+          });
+        }
+        return val;
+      } catch {
+        try {
+          storage.removeItem(name);
+        } catch {
+          /* ignore storage removal failures */
+        }
+        return null;
+      }
+    },
+    setItem: (name: string, value: unknown) => {
+      try {
+        const val = storage.setItem(name, value);
+        if (val && typeof (val as PromiseLike<unknown>).then === "function") {
+          return (val as Promise<unknown>).catch(() => undefined);
+        }
+        return val;
+      } catch {
+        return undefined;
+      }
+    },
+    removeItem: (name: string) => {
+      try {
+        const val = storage.removeItem(name);
+        if (val && typeof (val as PromiseLike<unknown>).then === "function") {
+          return (val as Promise<unknown>).catch(() => undefined);
+        }
+        return val;
+      } catch {
+        return undefined;
+      }
     },
   };
 }

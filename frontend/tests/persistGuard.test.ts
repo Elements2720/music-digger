@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { skipUnchangedWrites } from "../src/stores/persistGuard.ts";
+import { test } from "vitest";
+import { skipUnchangedWrites, swallowStorageErrors } from "../src/stores/persistGuard.ts";
 
 type Stored = { state: Record<string, unknown>; version?: number };
 
@@ -171,4 +171,39 @@ test("getItem is forwarded untouched", () => {
 
 test("an unavailable storage stays unavailable", () => {
   assert.equal(skipUnchangedWrites(undefined), undefined);
+  assert.equal(swallowStorageErrors(undefined), undefined);
+});
+
+test("swallowStorageErrors(skipUnchangedWrites(base)) catches quota errors and retries once storage recovers", () => {
+  const fake = fakeStorage();
+  const guarded = swallowStorageErrors(skipUnchangedWrites(fake.base))!;
+  const fields = { volume: 0.75 };
+
+  fake.failOnce();
+  assert.doesNotThrow(() => guarded.setItem("settings", persisted(fields)));
+  assert.equal(fake.writes.length, 0);
+
+  // Next identical write must still go through because skipUnchangedWrites did not cache the failed write.
+  assert.equal(guarded.setItem("settings", persisted(fields)), "written");
+  assert.equal(fake.writes.length, 1);
+  assert.equal(guarded.setItem("settings", persisted(fields)), undefined);
+  assert.equal(fake.writes.length, 1);
+});
+
+test("swallowStorageErrors self-heals corrupt getItem throws by removing the broken entry and returning null", () => {
+  const removed: string[] = [];
+  const brokenBase = {
+    getItem(_name: string): Stored | null {
+      throw new SyntaxError("Unexpected token in JSON");
+    },
+    setItem(_name: string, _value: Stored): void {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem(name: string): void {
+      removed.push(name);
+    },
+  };
+  const guarded = swallowStorageErrors(skipUnchangedWrites(brokenBase))!;
+  assert.equal(guarded.getItem("digdeeper.settings.v1"), null);
+  assert.deepEqual(removed, ["digdeeper.settings.v1"]);
 });

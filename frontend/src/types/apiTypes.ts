@@ -1,501 +1,264 @@
 /**
- * Typed contracts for the local FastAPI backend.
- *
- * Every type mirrors a serializer or request body in
- * backend/src/presentation/api/schemas.py and routes/*.py 1:1.
- * Field names are exact — do not rename.
+ * Typed contracts for the local FastAPI backend, derived from the generated
+ * OpenAPI 3.1 schema (`../api/schema.d.ts`) with SSE and async job result unions.
  */
+import type { components, operations } from "../api/schema";
 
-export interface Track {
-  id: string;
-  title: string;
-  artist: string;
-  album: string | null;
-  genre: string | null;
-  duration_seconds: number | null;
-  bpm: number | null;
-  key: string | null;
-  release_year: number | null;
-  preview_url: string | null;
-  artwork_url: string | null;
-  store_url: string | null;
-  source: string;
-  local_path: string | null;
-  has_local_file: boolean;
-  is_heard: boolean;
-}
+type Schemas = components["schemas"];
 
-export interface Match {
-  track: Track;
-  similarity: number;
-  is_exact_id: boolean;
-}
+/**
+ * FastAPI always serializes nullable response fields as `T | null` (never omitting
+ * keys unless `response_model_exclude_unset=True`), while OpenAPI 3.1 marks fields
+ * with `= None` defaults as optional. Materializing those keys as required `T | null`
+ * matches actual wire JSON and downstream strict consumers.
+ */
+type RequiredNullables<T> = {
+  [K in keyof T]-?: Exclude<T[K], undefined>;
+};
 
-export interface TasteRankedMatch extends Track {
-  taste_percent: number;
-}
+export type { components, operations };
 
-export interface TasteRankingResponse {
+export type Track = RequiredNullables<Schemas["TrackDTO"]>;
+export type Match = Omit<Schemas["MatchDTO"], "track"> & { track: Track };
+export type TasteRankedMatch = RequiredNullables<Schemas["TasteRankedMatchDTO"]>;
+export type TasteRankingResponse = Omit<Schemas["TasteRankingResponse"], "matches"> & {
   matches: TasteRankedMatch[];
-  total: number;
-  mode: string;
-}
+};
 
-export interface GenreStat {
-  genre: string;
-  track_count: number;
-  embedded_count: number;
-}
-
-export interface BpmBucketStat {
-  label: string;
-  track_count: number;
-}
-
-export interface SourceStat {
-  source: string;
-  track_count: number;
-  embedded_count: number;
-}
-
-export interface KeyStat {
-  camelot_key: string | null;
-  track_count: number;
-}
-
-export interface CatalogAnalytics {
-  total_tracks: number;
-  total_embedded: number;
-  total_artists: number;
-  total_local: number;
-  total_itunes: number;
-  local_taste_count: number;
-  genres: GenreStat[];
-  bpm_buckets: BpmBucketStat[];
-  sources: SourceStat[];
+export type GenreStat = Schemas["GenreStatDTO"];
+export type BpmBucketStat = Schemas["BpmBucketStatDTO"];
+export type SourceStat = Schemas["SourceStatDTO"];
+export type KeyStat = RequiredNullables<Schemas["KeyStatDTO"]>;
+export type CatalogAnalytics = Omit<Schemas["CatalogAnalyticsDTO"], "top_keys"> & {
   top_keys: KeyStat[];
-}
+};
 
-export interface DashboardResponse {
-  stats: {
-    seeds: {
-      total: number;
-      pending: number;
-      fetched: number;
-      failed: number;
-      electronic: number;
-      general: number;
-    };
-    tracks: { total: number; embedded: number; heard: number };
-    sets: { total: number };
-  };
+export type DashboardResponse = Omit<
+  Schemas["DashboardResponse"],
+  "analytics" | "recent_tracks"
+> & {
   analytics: CatalogAnalytics;
   recent_tracks: Track[];
-}
-
-export interface DashboardSummaryResponse {
-  stats: DashboardResponse["stats"];
+};
+export type DashboardSummaryResponse = Omit<
+  RequiredNullables<Schemas["DashboardSummaryResponse"]>,
+  "analytics" | "recent_tracks"
+> & {
   analytics: CatalogAnalytics | null;
   recent_tracks: Track[];
-}
+};
+export type GenresResponse = Schemas["GenresResponse"];
+export type GenrePresetsResponse = Schemas["GenrePresetsResponse"];
+export type ArtistTasteBadgesResponse = Schemas["ArtistTasteBadgesResponse"];
 
-export interface GenresResponse {
-  genres: GenreStat[];
-}
-
-export interface ArtistTasteBadgesResponse {
-  scores: Record<string, number>;
-}
-
-export interface SeedPurgeBody {
-  status?: string;
-  source?: string | null;
-  category?: string | null;
-  exclude_sources?: string[];
-}
-
-export interface DigResponse {
-  matches: Match[];
-  reference: Track;
-}
-
-export interface VibeSearchResponse {
-  query: string;
-  matches: Match[];
-}
-
-export interface FilterCatalogResponse {
-  tracks: Track[];
-}
-
-export interface SearchTracksResponse {
-  tracks: Track[];
-  query: string;
-}
-
-export interface HeardToggleResponse {
-  id: string;
-  is_heard: boolean;
-}
-
-export interface ResetEmbeddingsResponse {
-  cleared: number;
-}
-
-export interface DownloadTrackResponse extends Track {}
+export type SeedPurgeBody = Partial<Schemas["SeedPurgeRequest"]>;
+export type DigResponse = { reference: Track; matches: Match[] };
+export type VibeSearchResponse = { query: string; matches: Match[] };
+export type FilterCatalogResponse = { tracks: Track[] };
+export type SearchTracksResponse = { tracks: Track[]; query: string };
+export type RecentTracksResponse = { tracks: Track[]; embedded_total: number };
+export type TrackLookupResponse = { tracks: Track[] };
+export type HeardToggleResponse = Schemas["HeardToggleResponse"];
+export type ResetEmbeddingsResponse = Schemas["ResetEmbeddingsResponse"];
+export type DownloadTrackResponse = Track;
 
 // ------------------------------------------------------------------ library
 
-export interface ArtistSummary {
-  artist: string;
-  track_count: number;
-  embedded_count: number;
-  genres: string[];
-  sources: string[];
+export type ArtistSummary = Omit<
+  RequiredNullables<Schemas["ArtistSummaryDTO"]>,
+  "sample_track_id" | "sample_track_title"
+> & {
   sample_track_id: string;
   sample_track_title: string;
-  year_min: number | null;
-  year_max: number | null;
-  taste_match_percent: number | null;
-  scored_track_count?: number;
-  sample_preview_url?: string | null;
-  artwork_url: string | null;
-  is_liked: boolean;
-}
-
-export interface ArtistsSummaryResponse {
+};
+export type ArtistsSummaryResponse = {
   artists: ArtistSummary[];
   total: number;
-}
-
-export interface ArtistTracksResponse {
+};
+export type ArtistTracksResponse = {
   artist: string;
   tracks: Track[];
-}
+};
 
-export interface BlacklistEntry {
+export type BlacklistEntry = Omit<
+  RequiredNullables<Schemas["BlacklistEntryDTO"]>,
+  "id" | "created_at"
+> & {
   id: number;
-  kind: string;
-  normalized_key: string;
-  display_name: string;
-  artist_name: string | null;
-  track_title: string | null;
-  reason: string | null;
   created_at: string;
-}
-
-export interface BlacklistResponse {
+};
+export type BlacklistAddResponse = Omit<
+  RequiredNullables<Schemas["BlacklistAddResponse"]>,
+  "id" | "created_at"
+> & {
+  id: number;
+  created_at: string;
+};
+export type BlacklistResponse = {
   entries: BlacklistEntry[];
   total: number;
-}
+};
 
-export interface Seed {
-  name: string;
-  category: string;
-  status: string;
-  source: string | null;
-  priority_score: number;
-  external_id: string | null;
-}
-
-export interface SeedSourceStat {
-  source: string;
-  total: number;
-  pending: number;
-  fetched: number;
-  failed: number;
-}
-
-export interface SeedBreakdown {
-  total: number;
-  pending: number;
-  fetched: number;
-  failed: number;
-  by_source: SeedSourceStat[];
-}
-
-export interface SeedsResponse {
+export type Seed = RequiredNullables<Schemas["SeedDTO"]>;
+export type SeedSourceStat = Schemas["SeedSourceStatDTO"];
+export type SeedBreakdown = Schemas["SeedBreakdownDTO"];
+export type SeedsResponse = {
   seeds: Seed[];
   total: number;
   breakdown: SeedBreakdown;
-}
+};
+export type PurgeMalformedSeedsResponse = Schemas["PurgeMalformedSeedsResponse"];
 
-export interface SimilarArtist {
-  artist: string;
-  similarity_percent: number;
-  track_count: number;
-  embedded_count: number;
-  genres: string[];
-  bpm_min: number | null;
-  bpm_max: number | null;
-  year_min: number | null;
-  year_max: number | null;
-  is_liked: boolean;
-}
-
-export interface SimilarArtistsResponse {
+export type LikedArtist = RequiredNullables<Schemas["LikedArtistDTO"]>;
+export type LikedArtistsResponse = {
+  liked_artists: LikedArtist[];
+  total: number;
+};
+export type LikeArtistResponse = {
+  liked: boolean;
+  artist: LikedArtist;
+};
+export type UnlikeArtistResponse = Schemas["UnlikeArtistResponse"];
+export type SimilarArtist = RequiredNullables<Schemas["SimilarArtistDTO"]>;
+export type SimilarArtistsResponse = {
   seed_artists: string[];
   seed_tracks_used: number;
   items: SimilarArtist[];
-}
+};
 
-export interface BulkDeleteArtistsResponse {
-  artists_requested: number;
-  artists_deleted: number;
-  tracks_deleted: number;
-  seeds_removed: number;
-  blacklisted_count: number;
-  skipped_protected: number;
-  blocks_withheld?: number;
-  withheld_artists?: string[];
-  run_id?: string | null;
-  resumed?: boolean;
-}
+export type ArtistPreviewTrack = RequiredNullables<Schemas["ArtistPreviewTrackDTO"]>;
+export type ArtistLivePreviewResponse = Omit<
+  RequiredNullables<Schemas["ArtistLivePreviewResponse"]>,
+  "tracks"
+> & {
+  tracks: ArtistPreviewTrack[];
+};
+export type DiscoverRelatedPayload = Partial<Schemas["DiscoverRelatedRequest"]>;
+export type RelatedArtistCandidate = RequiredNullables<
+  Schemas["RelatedArtistCandidateDTO"]
+>;
+export type DiscoverRelatedResponse = Omit<
+  Schemas["DiscoverRelatedResponse"],
+  "items"
+> & {
+  items: RelatedArtistCandidate[];
+};
+export type IndexQueuePreviewPayload = Partial<Schemas["IndexQueuePreviewRequest"]>;
+export type IndexQueueArtistItem = Schemas["IndexQueueArtistItemDTO"];
+export type IndexQueuePreviewResponse = Schemas["IndexQueuePreviewResponse"];
 
-export interface BulkCleanupPreviewPayload {
-  max_taste_percent?: number | null;
-  taste_mode?: "both" | "local" | "liked";
-  min_taste_evidence?: number;
-  include_unindexed?: boolean;
-  liked_only?: boolean;
-  genre?: string | null;
-  genres?: string[];
-  genre_mode?: "any" | "only" | "none";
-  source?: string | null;
-  min_year?: number | null;
-  max_year?: number | null;
-  include_unknown_year?: boolean;
-  indexed_status?: "all" | "unindexed" | "partial" | "indexed";
-  max_tracks?: number | null;
-  name_query?: string | null;
-  name_pattern?: "none" | "corrupted" | "non_club_keywords" | "slowed_slop" | "all_junk";
-  explicit_artists?: string[];
-  excluded_artists?: string[];
-  protect_liked?: boolean;
-  protect_local?: boolean;
-  protect_colab?: boolean;
-  protect_planned_sets?: boolean;
-  blacklist?: boolean;
-  reason?: string | null;
-}
-
-export interface BulkCleanupPreviewResponse {
-  artist_count: number;
-  track_count: number;
-  skipped_count: number;
-  preview_id: string | null;
-  preview_digest: string | null;
-  blacklist?: boolean;
-  protected_colab_tracks?: number;
-  protected_colab_artists?: number;
-  protected_planned_set_tracks?: number;
+export type BulkDeleteArtistsResponse = RequiredNullables<
+  Schemas["BulkDeleteArtistsResponse"]
+>;
+export type BulkCleanupPreviewPayload = Partial<Schemas["BulkCleanupCriteriaRequest"]>;
+export type BulkCleanupPreviewResponse = Omit<
+  RequiredNullables<Schemas["BulkCleanupPreviewResponse"]>,
+  "sample_artists"
+> & {
   sample_artists: ArtistSummary[];
-}
+};
+export type BulkCleanupExecuteResponse = BulkDeleteArtistsResponse;
+export type CleanupRunSummary = RequiredNullables<Schemas["CleanupRunSummaryDTO"]>;
+export type LatestCleanupRunResponse = { run: CleanupRunSummary | null };
 
-export interface BulkCleanupExecuteResponse extends BulkDeleteArtistsResponse {}
-
-export interface CleanupRunSummary {
-  run_id: string;
-  preview_digest: string;
-  status: "previewed" | "running" | "failed" | "completed";
-  phase: string;
-  blacklist_artists: boolean;
-  reason: string | null;
-  total_tracks: number;
-  total_artists: number;
-  vector_cursor: number;
-  track_cursor: number;
-  seed_cursor: number;
-  tracks_deleted_count: number;
-  artists_deleted_count: number;
-  artists_blacklisted_count: number;
-  blocks_withheld_count: number;
-  error_message: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface StagedReviewItem {
+export type StagedReviewItem = Omit<
+  RequiredNullables<Schemas["StagedReviewItemDTO"]>,
+  "track"
+> & {
   track: Track;
-  reason: string;
-  seed_name: string | null;
-  created_at: string | null;
-}
-
-export interface StagedReviewResponse {
+};
+export type StagedReviewResponse = {
   total: number;
   items: StagedReviewItem[];
-}
+};
+export type StagingApproveResponse = Schemas["StagingApproveResponse"];
+export type StagingDismissResponse = Schemas["StagingDismissResponse"];
 
-export interface PilotExportSummary {
-  export_id: string;
-  status: string;
-  total_selected: number;
-  resolved_tracks: number;
-  pending_tracks: number;
-  error_tracks: number;
-  created_at: string;
-  updated_at: string;
-}
+export type PilotExportSummary = Schemas["PilotExportSummaryDTO"];
+export type PilotExportsResponse = Schemas["PilotExportsResponse"];
+export type PilotDiscardExportResponse = Schemas["PilotDiscardExportResponse"];
 
-export interface PilotExportsResponse {
-  exports: PilotExportSummary[];
-}
-
-export interface DeleteTrackResponse {
-  success: boolean;
-  track_id: string;
-  blacklisted: boolean;
-}
-
-export interface DeleteArtistResponse {
-  success: boolean;
-  artist: string;
-  tracks_deleted: number;
-  seed_removed: boolean;
-  blacklisted: boolean;
-}
+export type DeleteTrackResponse = Schemas["DeleteTrackResponse"];
+export type DeleteArtistResponse = Schemas["DeleteArtistResponse"];
 
 // -------------------------------------------------------------------- sets
 
-export interface SetSummaryPayload {
-  id: string;
-  title: string;
+export type SetSummaryPayload = Omit<
+  RequiredNullables<Schemas["SetSummaryDTO"]>,
+  "artist"
+> & {
   artist: string;
-  source_url: string | null;
-  duration_seconds: number | null;
-  thumbnail_url: string | null;
-  bpm_min: number | null;
-  bpm_max: number | null;
-  passage_count: number;
-}
-
-export interface SetsListResponse {
+};
+export type SetsListResponse = {
   sets: SetSummaryPayload[];
-}
-
-export interface PassagePayload {
-  start_seconds: number;
-  end_seconds: number;
-  duration_seconds: number;
-  bpm: number | null;
-  key: string | null;
-  exact_id_match: boolean;
-  exact_id_title: string | null;
-  exact_id_artist: string | null;
-  exact_id_source: string | null;
-  exact_id_display_name: string | null;
+};
+export type PassagePayload = Omit<RequiredNullables<Schemas["PassageDTO"]>, "matches"> & {
   matches: Match[];
-}
-
-export interface SetDetailResponse {
+};
+export type SetDetailResponse = {
   set: SetSummaryPayload;
   view: string;
   passages?: PassagePayload[];
   matches?: Match[];
   sets?: { set: SetSummaryPayload; similarity: number }[];
-}
+};
 
 // ---------------------------------------------------------------- set helper
 
-export interface TransitionEvaluation {
-  score: number;
-  harmonic_score: number;
-  bpm_score: number;
-  audio_score: number;
-  camelot_move: string | null;
-  bpm_delta: number | null;
-}
-
-export interface NextTrackSuggestion {
+export type TransitionEvaluation = RequiredNullables<Schemas["TransitionEvaluationDTO"]>;
+export type NextTrackSuggestion = {
   track: Track;
   evaluation: TransitionEvaluation;
-}
-
-export interface SuggestNextResponse {
+};
+export type SuggestNextResponse = {
   from_track_id: string;
   suggestions: NextTrackSuggestion[];
-}
-
-export interface BridgeSuggestion {
+};
+export type BridgeSuggestion = {
   bridge_track: Track;
   eval_from_a: TransitionEvaluation;
   eval_to_b: TransitionEvaluation;
   combined_score: number;
-}
-
-export interface BridgeResponse {
+};
+export type BridgeResponse = {
   track_a_id: string;
   track_b_id: string;
   bridges: BridgeSuggestion[];
-}
-
-export interface AutoSequenceResponse {
-  ordered_track_ids: string[];
-  average_score: number;
-}
-
-export interface EvaluateSequenceResponse {
+};
+export type AutoSequenceResponse = Schemas["AutoSequenceResponse"];
+export type EvaluateSequenceResponse = {
   transitions: TransitionEvaluation[];
-}
-
-export interface PlannedSet {
+};
+export type PlannedSet = Omit<
+  Schemas["PlannedSetDTO"],
+  "id" | "created_at" | "updated_at" | "tracks"
+> & {
   id: number;
-  name: string;
-  track_ids: string[];
-  track_count: number;
   created_at: string;
   updated_at: string;
   tracks?: Track[];
-}
+};
 
 // ---------------------------------------------------------------- hardware
 
-export interface HardwareResponse {
-  torch_version: string | null;
-  cuda_available: boolean;
-  cuda_version: string | null;
-  gpu_name: string | null;
-  vram_total_mb: number | null;
-  vram_free_mb: number | null;
-  ram_total_mb: number | null;
-  ram_free_mb: number | null;
-  ffmpeg_path: string | null;
-  ffmpeg_version: string | null;
-  gpu_ready: boolean;
-  has_ffmpeg: boolean;
-}
+export type HardwareResponse = RequiredNullables<Schemas["HardwareResponse"]>;
 
 // -------------------------------------------------------------------- jobs
 
-export interface JobSnapshot {
-  kind: string;
-  params: Record<string, unknown>;
-  status: "idle" | "running" | "done" | "error" | "cancelled";
+export type JobKind = Schemas["JobRequest"]["kind"];
+export type JobSnapshot = Omit<
+  Schemas["JobSnapshotDTO"],
+  "started_at" | "finished_at" | "total" | "result" | "error"
+> & {
   started_at: number | null;
   finished_at: number | null;
-  stage: string;
-  message: string;
-  processed: number;
-  failed: number;
   total: number | null;
   result: Record<string, unknown> | null;
   error: string | null;
-  telemetry?: Record<string, unknown> | null;
-}
-
-export interface JobStartResponse {
-  job: JobSnapshot;
-}
-
-export interface JobCurrentResponse {
-  job: JobSnapshot | null;
-  active: boolean;
-}
-
-export interface JobCancelResponse {
-  cancelled: boolean;
-}
+};
+export type JobStartResponse = { job: JobSnapshot };
+export type JobCurrentResponse = { job: JobSnapshot | null; active: boolean };
+export type JobCancelResponse = Schemas["JobCancelResponse"];
 
 export type JobEvent =
   | { type: "state"; job: JobSnapshot | null }
@@ -509,45 +272,40 @@ export type JobEvent =
       disk_write_label?: string | null;
       duplicates_skipped?: number;
       skipped_time_limit?: number;
+      skipped_locally?: number;
       error_count?: number;
       show_percent?: boolean;
       input_wait_seconds?: number;
       embed_call_seconds?: number;
       persist_seconds?: number;
-      memory?: Record<string, number> | null;
+      memory?: Record<string, number | null> | null;
     }
-  | { type: "done"; job: JobSnapshot; result?: Record<string, unknown> | null; message?: string | null }
-  | { type: "error"; job: JobSnapshot; result?: Record<string, unknown> | null; message?: string | null }
-  | { type: "cancelled"; job: JobSnapshot; result?: null; message?: string | null };
+  | {
+      type: "done";
+      job: JobSnapshot;
+      result?: Record<string, unknown> | null;
+      message?: string | null;
+    }
+  | {
+      type: "error";
+      job: JobSnapshot;
+      result?: Record<string, unknown> | null;
+      message?: string | null;
+    }
+  | {
+      type: "cancelled";
+      job: JobSnapshot;
+      result?: null;
+      message?: string | null;
+    };
 
 // -------------------------------------------------------------- Colab pilot
 
-export interface PilotStatusResponse {
-  total_tracks: number;
-  embedded_tracks: number;
-  eligible_pending: number;
-  active_job: boolean;
-}
+export type PilotStatusResponse = Schemas["PilotStatusResponse"];
+export type PilotImportStartResponse = JobStartResponse;
+export type PilotImportResponse = RequiredNullables<Schemas["PilotImportResponse"]>;
 
-export interface PilotImportStartResponse {
-  job: JobSnapshot;
-}
-
-export interface PilotImportResponse {
-  imported: number;
-  failed: number;
-  skipped_time_limit: number;
-  skipped_locally?: number;
-  duplicates_skipped: number;
-  export_total: number | null;
-  export_remaining: number | null;
-  remaining: number;
-  total_tracks: number;
-  total_embedded: number;
-  batches_processed: number;
-  results_bytes: number;
-  upload_bytes: number;
-  total_transfer_bytes: number;
-  transfer_mb_per_1k_imported: number | null;
-  already_indexed_only?: boolean;
+export interface HeardTrackPayload {
+  id: string;
+  is_heard?: boolean;
 }

@@ -259,14 +259,14 @@
 - Modify: `frontend/src/stores/settingsHelpers.ts`, `frontend/src/stores/settingsStore.ts`, `frontend/src/stores/persistGuard.ts` (adopt **`zod`** `SettingsSchema` while keeping `sanitizeArtistsPerPage`/`sanitizeDigSort`/`isMaxKeyDistance`/`legacyHarmonicModeToDistance`/`migrateSettings` exports on `settingsHelpers.ts` for `settingsStore.test.ts:3-15`, plus `swallowStorageErrors` outer wrapper keeping `persistGuard.test.ts:120-137` untouched)
 - Modify: `frontend/tests/*.test.ts` (migrate 8 existing test files from `"node:test"` to `"vitest"` + add new OpenAPI/format/Zod hydration tests)
 
-- [ ] **Step 1: Install verified React 19 compatible Pillar 3 packages & configure `vitest` + `eslint`**
+- [x] **Step 1: Install verified React 19 compatible Pillar 3 packages & configure `vitest` + `eslint`**
   - Install runtime (`@tanstack/react-query`, `openapi-fetch`, `radix-ui`, `zod`, `sonner`, `@dnd-kit/core`, `@dnd-kit/sortable`, `@dnd-kit/utilities`, `@tanstack/react-virtual`) and dev (`vite@^6.4.0`, `@types/node`, `vitest`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, `jsdom`, `openapi-typescript`, `eslint`, `typescript-eslint`, `eslint-plugin-react-hooks`).
   - Export `openapi.json` via `backend/scripts/export_openapi.py` and run `openapi-typescript` to generate `frontend/src/api/schema.d.ts`.
-- [ ] **Step 2: Write failing RED Vitest tests**
+- [x] **Step 2: Write failing RED Vitest tests**
   - `normalizePct(0.8)` returns `1` (not `80`); `SettingsSchema` round-trips `artistsPerPage`, clamps out-of-range numeric fields, and self-heals corrupt `localStorage` JSON; `swallowStorageErrors(skipUnchangedWrites(base))` catches storage quota errors while `persistGuard.test.ts:120-137` stays green; `client.purgeMalformedSeeds(true)` and `FormData` `importColabResults` match generated OpenAPI contracts.
-- [ ] **Step 3: Implement `openapi-fetch` client, `schema.d.ts` type bindings, `normalizePct`, and `zod` `settingsStore`**
-- [ ] **Step 4: Run `npm --prefix frontend run typecheck` and `npm --prefix frontend test` (`vitest run`) and verify all 57+ tests PASS**
-- [ ] **Step 5: Commit `refactor(wave-3a): adopt vitest, eslint, openapi-typescript, openapi-fetch, and zod settings schema`**
+- [x] **Step 3: Implement `openapi-fetch` client, `schema.d.ts` type bindings, `normalizePct`, and `zod` `settingsStore`**
+- [x] **Step 4: Run `npm --prefix frontend run typecheck` and `npm --prefix frontend test` (`vitest run`) and verify all 57+ tests PASS**
+- [x] **Step 5: Commit `refactor(wave-3a): adopt vitest, eslint, openapi-typescript, openapi-fetch, and zod settings schema`**
 
 ---
 

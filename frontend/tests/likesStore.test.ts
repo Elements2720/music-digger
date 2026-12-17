@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "vitest";
 import { executeBulkHeard } from "../src/stores/bulkHeard.ts";
 
 test("executeBulkHeard runs requests sequentially one at a time", async () => {

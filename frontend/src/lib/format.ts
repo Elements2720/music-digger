@@ -10,11 +10,10 @@ export const fmtClock = (sec: number | null | undefined): string => {
 export const fmtPercent = (v: number | null | undefined): string =>
   v == null ? "—" : `${Math.round(v)}%`;
 
-/** Backend similarity is 0-100; older payloads may still be 0-1. Never *100 twice. */
+/** Backend similarity and taste percentages are 0-100; clamp and round cleanly. */
 export function normalizePct(v: number | null | undefined): number | null {
   if (v == null || !Number.isFinite(v)) return null;
-  if (v > 0 && v <= 1) return Math.round(v * 100);
-  return Math.round(v);
+  return Math.max(0, Math.min(100, Math.round(v)));
 }
 
 export const fmtCount = (n: number | null | undefined): string =>

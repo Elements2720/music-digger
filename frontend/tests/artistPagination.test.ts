@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { resolve } from "node:path";
+import { test } from "vitest";
 import {
   buildPageWindow,
   clampPage,
@@ -38,7 +39,7 @@ test("buildPageWindow inserts ellipses for large page counts", () => {
 
 test("client bulkDeleteArtists requires preview_id and preview_digest without artist_names", () => {
   const clientSrc = readFileSync(
-    new URL("../src/api/client.ts", import.meta.url),
+    resolve(import.meta.dirname, "../src/api/client.ts"),
     "utf8",
   );
   const match = clientSrc.match(/bulkDeleteArtists\([^)]*\)/s);
