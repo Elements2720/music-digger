@@ -73,3 +73,21 @@ async def test_list_all_and_get_liked_keys(repo: SQLiteLikedArtistRepository) ->
     assert len(keys) == 2
     assert "amelie lens" in keys
     assert "tale of us" in keys
+
+
+async def test_get_liked_keys_invalidates_on_cache_revisions_liked_artists(
+    sqlite_client: SQLiteClient,
+    repo: SQLiteLikedArtistRepository,
+) -> None:
+    await repo.like("Solomun")
+    assert await repo.get_liked_keys() == frozenset({"solomun"})
+
+    # External repository instance / raw SQL mutation advances cache_revisions('liked_artists')
+    other_repo = SQLiteLikedArtistRepository(sqlite_client)
+    await other_repo.like("ARTBAT")
+    assert await repo.get_liked_keys() == frozenset({"solomun", "artbat"})
+
+    await sqlite_client.execute(
+        "DELETE FROM liked_artists WHERE normalized_key = 'solomun'"
+    )
+    assert await repo.get_liked_keys() == frozenset({"artbat"})

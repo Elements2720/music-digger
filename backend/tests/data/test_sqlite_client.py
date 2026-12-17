@@ -284,3 +284,237 @@ async def test_execute_and_executemany_preserve_original_error_when_rollback_fai
     finally:
         client._connection = real_conn
         await client.close()
+
+
+async def test_transaction_starts_begin_immediate_and_suppresses_secondary_rollback_errors(
+    tmp_path: Path,
+) -> None:
+    client = SQLiteClient(tmp_path / "tx_immediate.db")
+    await client.connect()
+    real_conn = client.connection
+    try:
+        async with client.transaction() as conn:
+            assert conn.in_transaction is True
+
+        rollback_calls = 0
+
+        class _BrokenTxRollbackProxy:
+            def __getattr__(self, name: str):
+                return getattr(real_conn, name)
+
+            async def rollback(self) -> None:
+                nonlocal rollback_calls
+                rollback_calls += 1
+                await real_conn.rollback()
+                raise RuntimeError("secondary tx rollback boom")
+
+        client._connection = _BrokenTxRollbackProxy()  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="primary tx error"):
+            async with client.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO tracks (id, title, artist, normalized_key) "
+                    "VALUES ('tx_1', 'Song', 'Art', 'art|song')"
+                )
+                raise ValueError("primary tx error")
+        assert rollback_calls == 1
+    finally:
+        client._connection = real_conn
+        await client.close()
+
+
+async def test_migrate_tracks_user_version_renormalizes_ligatures_and_rebuilds_fts5(
+    tmp_path: Path,
+) -> None:
+    import aiosqlite
+
+    db_path = tmp_path / "legacy_ligatures.db"
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0,
+                is_heard INTEGER NOT NULL DEFAULT 0,
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE blacklist (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL CHECK (kind IN ('artist', 'track')),
+                normalized_key TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                artist_name TEXT,
+                track_title TEXT,
+                reason TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(kind, normalized_key)
+            );
+            CREATE TABLE liked_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                artist_name TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE seed_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_normalized TEXT NOT NULL UNIQUE,
+                deezer_id TEXT,
+                priority_score REAL NOT NULL DEFAULT 0.5,
+                category TEXT NOT NULL DEFAULT 'electronic',
+                status TEXT NOT NULL DEFAULT 'pending',
+                source TEXT NOT NULL DEFAULT 'user',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        # Pre-existing legacy un-folded keys + collision pairs + FTS rebuild rows
+        await raw.executemany(
+            "INSERT INTO tracks (id, title, artist, normalized_key) VALUES (?, ?, ?, ?)",
+            [
+                ("t_sonin", "Ignite", "SØNIN", "sønin|ignite"),
+                ("t_dup_unfolded", "Home", "SØNIN", "sønin|home"),
+                ("t_dup_folded", "Home", "Sonin", "sonin|home"),
+                ("t_sol", "Night Drive", "Solomun", "solomun|night drive"),
+            ],
+        )
+        await raw.executemany(
+            "INSERT INTO blacklist (kind, normalized_key, display_name, artist_name) VALUES (?, ?, ?, ?)",
+            [
+                ("artist", "łukasz", "Łukasz", "Łukasz"),
+                ("artist", "øostil", "Øostil", "Øostil"),
+                ("artist", "oostil", "Oostil", "Oostil"),
+            ],
+        )
+        await raw.executemany(
+            "INSERT INTO liked_artists (artist_name, normalized_key) VALUES (?, ?)",
+            [
+                ("Æ:THER", "æ ther"),
+                ("SØNIN", "sønin"),
+                ("Sonin", "sonin"),
+            ],
+        )
+        await raw.executemany(
+            "INSERT INTO seed_artists (name, name_normalized, priority_score) VALUES (?, ?, ?)",
+            [
+                ("Đorđe", "đorđe", 0.7),
+                ("Øostil", "øostil", 0.9),
+                ("Oostil", "oostil", 0.4),
+            ],
+        )
+        await raw.commit()
+
+    client = SQLiteClient(db_path)
+    await client.connect()
+    try:
+        ver_row = await client.fetchone("PRAGMA user_version")
+        assert ver_row is not None and int(ver_row[0]) >= 3
+
+        track_keys = {
+            str(r["normalized_key"])
+            for r in await client.fetchall("SELECT normalized_key FROM tracks")
+        }
+        assert "sonin|ignite" in track_keys
+        assert "sonin|home" in track_keys
+        assert "sønin|ignite" not in track_keys
+        assert "sønin|home" not in track_keys
+
+        bl_keys = {
+            str(r["normalized_key"])
+            for r in await client.fetchall("SELECT normalized_key FROM blacklist")
+        }
+        assert bl_keys == {"lukasz", "oostil"}
+
+        liked_keys = {
+            str(r["normalized_key"])
+            for r in await client.fetchall("SELECT normalized_key FROM liked_artists")
+        }
+        assert liked_keys == {"ae ther", "sonin"}
+
+        seed_keys = {
+            str(r["name_normalized"]): float(r["priority_score"])
+            for r in await client.fetchall(
+                "SELECT name_normalized, priority_score FROM seed_artists"
+            )
+        }
+        assert "dorde" in seed_keys
+        assert "oostil" in seed_keys and seed_keys["oostil"] == pytest.approx(0.9)
+        assert "øostil" not in seed_keys
+
+        # Pre-existing row is searchable via rebuilt FTS5 virtual table
+        fts_pre = await client.fetchall(
+            "SELECT id FROM tracks WHERE rowid IN ("
+            "SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?)",
+            ('"solom"*',),
+        )
+        assert [str(r["id"]) for r in fts_pre] == ["t_sol"]
+
+        # FTS5 triggers sync INSERT, UPDATE OF title, artist ('delete'), and DELETE
+        await client.execute(
+            "INSERT INTO tracks (id, title, artist, normalized_key) "
+            "VALUES ('t_fts_live', 'Symphony', 'Alar & Korolova', 'alar korolova|symphony')"
+        )
+        fts_ins = await client.fetchall(
+            "SELECT id FROM tracks WHERE rowid IN ("
+            "SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?)",
+            ('"korol"*',),
+        )
+        assert [str(r["id"]) for r in fts_ins] == ["t_fts_live"]
+
+        await client.execute(
+            "UPDATE tracks SET artist = 'Miss Monique' WHERE id = 't_fts_live'"
+        )
+        fts_old = await client.fetchall(
+            "SELECT id FROM tracks WHERE rowid IN ("
+            "SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?)",
+            ('"korol"*',),
+        )
+        assert fts_old == []
+        fts_new = await client.fetchall(
+            "SELECT id FROM tracks WHERE rowid IN ("
+            "SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?)",
+            ('"moniq"*',),
+        )
+        assert [str(r["id"]) for r in fts_new] == ["t_fts_live"]
+
+        await client.execute("DELETE FROM tracks WHERE id = 't_fts_live'")
+        fts_del = await client.fetchall(
+            "SELECT id FROM tracks WHERE rowid IN ("
+            "SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?)",
+            ('"moniq"*',),
+        )
+        assert fts_del == []
+
+        # AFTER UPDATE trigger on liked_artists advances cache_revisions('liked_artists')
+        rev_before_row = await client.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'liked_artists'"
+        )
+        rev_before = int(rev_before_row["revision"]) if rev_before_row else 0
+        await client.execute(
+            "UPDATE liked_artists SET artist_name = 'AETHER' WHERE normalized_key = 'ae ther'"
+        )
+        rev_after_row = await client.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'liked_artists'"
+        )
+        assert rev_after_row is not None and int(rev_after_row["revision"]) > rev_before
+    finally:
+        await client.close()

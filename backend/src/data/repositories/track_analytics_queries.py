@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -12,7 +12,10 @@ from domain.entities.analytics import (
     BpmBucketStat,
     CatalogAnalytics,
     GenreStat,
+    IndexQueueArtistItem,
+    IndexQueuePreviewResult,
     KeyStat,
+    SimilarArtistMatch,
     SourceStat,
 )
 from domain.genres import genre_matches_token_or_family
@@ -22,6 +25,29 @@ from domain.value_objects.audio_features import EmbeddingVector
 from ..normalization import normalize_artist_key
 
 LOGGER = logging.getLogger(__name__)
+_HAS_LOCAL_SQL = "(source = 'local' OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+_NOT_BLACKLISTED_SQL = (
+    "NOT EXISTS ("
+    "SELECT 1 FROM blacklist AS bl "
+    "WHERE (bl.kind = 'artist' AND bl.normalized_key = "
+    "substr(tracks.normalized_key, 1, instr(tracks.normalized_key, '|') - 1)) "
+    "OR (bl.kind = 'track' AND bl.normalized_key = tracks.normalized_key)"
+    ")"
+)
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _split_unit_sep_unique(encoded: Any) -> tuple[str, ...]:
+    if not encoded:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            part.strip() for part in str(encoded).split("\x1f") if part.strip()
+        )
+    )
 
 
 class TrackAnalyticsQueriesMixin:
@@ -37,7 +63,7 @@ class TrackAnalyticsQueriesMixin:
         if limit <= 0 or not artists:
             return ()
         sorted_artists = sorted(dict.fromkeys(a for a in artists if a))
-        if len(sorted_artists) <= 800:
+        if len(sorted_artists) <= 900:
             placeholders = ", ".join("?" for _ in sorted_artists)
             rows = await self._sqlite.fetchall(
                 f"""
@@ -57,11 +83,11 @@ class TrackAnalyticsQueriesMixin:
                 )
                 for r in rows
             )
-        # For >800 artists, stream chunk-by-chunk in sorted artist order
+        # For >900 artists, stream chunk-by-chunk in sorted artist order
         collected: list[CleanupTrackRef] = []
         skipped = 0
-        for start in range(0, len(sorted_artists), 800):
-            chunk = sorted_artists[start : start + 800]
+        for start in range(0, len(sorted_artists), 900):
+            chunk = sorted_artists[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             count_row = await self._sqlite.fetchone(
                 f"SELECT COUNT(*) AS cnt FROM tracks WHERE artist IN ({placeholders})",
@@ -109,8 +135,8 @@ class TrackAnalyticsQueriesMixin:
         if not ids:
             return {}
         out: dict[str, CleanupTrackRef] = {}
-        for start in range(0, len(ids), 800):
-            chunk = ids[start : start + 800]
+        for start in range(0, len(ids), 900):
+            chunk = ids[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
                 f"SELECT id, artist, is_embedded FROM tracks WHERE id IN ({placeholders})",
@@ -133,25 +159,22 @@ class TrackAnalyticsQueriesMixin:
         liked_artist_keys: frozenset[str] = frozenset(),
         track_batch_size: int = 500,
     ) -> dict[str, float]:
-        """Compute taste scores for ``artist_names`` in bounded track batches."""
+        """Compute multi-cluster taste scores for ``artist_names`` in bounded track batches."""
         await self._sync_catalog_revision()
         names = list(dict.fromkeys(a for a in artist_names if a))
         if not names:
             return {}
 
-        cache_key = (mode, hash(liked_artist_keys))
-        now = time.monotonic()
-        if (
-            cache_key in self._taste_scores_cache
-            and (now - self._taste_scores_timestamp.get(cache_key, 0.0)) < 300.0
-        ):
-            cached_scores, _ = self._taste_scores_cache[cache_key]
+        cache_key = (mode, frozenset(liked_artist_keys))
+        cached = self._taste_scores_cache.get(cache_key)
+        if cached is not None:
+            cached_scores, _ = cached
             return {name: cached_scores[name] for name in names if name in cached_scores}
 
-        taste_vec, seed_count = await self._get_or_compute_taste_vector(
+        profile = await self._get_or_compute_taste_clusters(
             mode=mode, liked_artist_keys=liked_artist_keys
         )
-        if taste_vec is None or seed_count == 0:
+        if profile.is_empty or profile.seed_count == 0:
             return {}
 
         batch_limit = max(1, track_batch_size)
@@ -166,19 +189,25 @@ class TrackAnalyticsQueriesMixin:
             artists_copy = dict(batch_artist_by_tid)
             batch_ids.clear()
             batch_artist_by_tid.clear()
-            track_scores = await self._vectors.score_track_ids_against_vector(
-                taste_vec, ids_copy, batch_size=batch_limit
+            per_cluster = [
+                await self._vectors.score_track_ids_against_vector(
+                    cluster.centroid, ids_copy, batch_size=batch_limit
+                )
+                for cluster in profile.clusters
+            ]
+            track_scores = self._taste_engine.combine_cluster_scores(
+                profile, per_cluster
             )
             for tid, pct in track_scores.items():
                 artist = artists_copy.get(tid)
                 if artist is not None:
                     accum.setdefault(artist, []).append(pct)
 
-        for start in range(0, len(names), 500):
-            chunk = names[start : start + 500]
+        for start in range(0, len(names), 900):
+            chunk = names[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
-                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND artist IN ({placeholders})",
+                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND artist IN ({placeholders}) AND {_NOT_BLACKLISTED_SQL}",
                 tuple(chunk),
             )
             for row in rows:
@@ -194,6 +223,227 @@ class TrackAnalyticsQueriesMixin:
             for artist, vals in accum.items()
             if vals
         }
+
+    async def preview_index_queue(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        artist_limit: int = 50,
+    ) -> IndexQueuePreviewResult:
+        """Return dry-run track/artist counts and per-artist breakdown for indexing."""
+        if artist_limit < 0:
+            raise ValueError("artist_limit must not be negative")
+        entries = await self._query_scoped_index_candidates(
+            limit=limit,
+            max_failures=max_failures,
+            reindex=reindex,
+            artists=artists,
+            liked_only=liked_only,
+            prioritize_liked=prioritize_liked,
+            liked_artist_keys=liked_artist_keys,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
+        )
+        if not entries:
+            return IndexQueuePreviewResult(0, 0, ())
+
+        # Aggregate per normalized artist key preserving first-seen display name
+        buckets: dict[str, list[Any]] = {}
+        for _tid, artist_display, is_liked in entries:
+            ak = normalize_artist_key(artist_display) or artist_display.casefold()
+            existing = buckets.get(ak)
+            if existing is None:
+                buckets[ak] = [artist_display, 1, is_liked]
+            else:
+                existing[1] += 1
+                existing[2] = bool(existing[2] or is_liked)
+
+        items = [
+            IndexQueueArtistItem(
+                artist=str(bucket[0]),
+                track_count=int(bucket[1]),
+                is_liked=bool(bucket[2]),
+            )
+            for bucket in buckets.values()
+        ]
+        if prioritize_liked:
+            items.sort(
+                key=lambda item: (
+                    not item.is_liked,
+                    -item.track_count,
+                    item.artist.casefold(),
+                )
+            )
+        else:
+            items.sort(
+                key=lambda item: (
+                    -item.track_count,
+                    not item.is_liked,
+                    item.artist.casefold(),
+                )
+            )
+        sliced = tuple(items[:artist_limit]) if artist_limit > 0 else ()
+        return IndexQueuePreviewResult(
+            total_tracks=len(entries),
+            total_artists=len(items),
+            artists=sliced,
+        )
+
+    async def find_similar_artists_by_seed_keys(
+        self,
+        seed_artist_keys: frozenset[str],
+        *,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        limit: int = 24,
+    ) -> tuple[int, Sequence[SimilarArtistMatch]]:
+        """Return ``(seed_tracks_used, similar_artists)`` for ``seed_artist_keys``."""
+        await self._sync_catalog_revision()
+        if limit <= 0 or not seed_artist_keys:
+            return (0, ())
+        seed_norm = frozenset(
+            k
+            for k in (
+                normalize_artist_key(s) for s in seed_artist_keys if s and s.strip()
+            )
+            if k
+        )
+        if not seed_norm:
+            return (0, ())
+        liked_norm = frozenset(
+            k
+            for k in (
+                normalize_artist_key(s) for s in liked_artist_keys if s and s.strip()
+            )
+            if k
+        )
+
+        embedded_rows = await self._sqlite.fetchall(
+            f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+        )
+        seed_ids: list[str] = []
+        seed_artists: list[str] = []
+        non_seed_rows: list[tuple[str, str]] = []
+        for r in embedded_rows:
+            tid = str(r["id"])
+            art = str(r["artist"])
+            ak = normalize_artist_key(art)
+            if ak in seed_norm:
+                seed_ids.append(tid)
+                seed_artists.append(ak)
+            else:
+                non_seed_rows.append((tid, art))
+
+        if not seed_ids:
+            return (0, ())
+
+        vec_map = await self._vectors.fetch_seed_vectors(seed_ids, batch_size=500)
+        present_vecs: list[tuple[float, ...]] = []
+        present_artists: list[str] = []
+        for tid, ak in zip(seed_ids, seed_artists, strict=True):
+            vec = vec_map.get(tid)
+            if vec is not None:
+                present_vecs.append(vec)
+                present_artists.append(ak)
+
+        if not present_vecs:
+            return (0, ())
+
+        if len(present_vecs) >= 8:
+            profile = await asyncio.to_thread(
+                self._taste_engine.fit_profile,
+                present_vecs,
+                artist_keys=present_artists,
+            )
+        else:
+            profile = self._taste_engine.fit_profile(
+                present_vecs,
+                artist_keys=present_artists,
+            )
+        if profile.is_empty:
+            return (0, ())
+
+        per_cluster = [
+            await self._vectors.compute_similarity_to_vector(cluster.centroid)
+            for cluster in profile.clusters
+        ]
+        track_sims = self._taste_engine.combine_cluster_scores(profile, per_cluster)
+        if not track_sims:
+            return (len(present_vecs), ())
+
+        artist_scores: dict[str, list[float]] = {}
+        for tid, art in non_seed_rows:
+            pct = track_sims.get(tid)
+            if pct is not None:
+                artist_scores.setdefault(art, []).append(pct)
+
+        if not artist_scores:
+            return (len(present_vecs), ())
+
+        artist_rows = await self._sqlite.fetchall(
+            f"""
+            SELECT
+                artist,
+                COUNT(*) AS track_count,
+                SUM(is_embedded) AS embedded_count,
+                MIN(CASE WHEN is_embedded = 1 THEN bpm END) AS bpm_min,
+                MAX(CASE WHEN is_embedded = 1 THEN bpm END) AS bpm_max,
+                MIN(release_year) AS year_min,
+                MAX(release_year) AS year_max,
+                GROUP_CONCAT(genre, char(31)) AS genres_concat
+            FROM tracks
+            WHERE {_NOT_BLACKLISTED_SQL}
+            GROUP BY artist
+            HAVING SUM(is_embedded) > 0
+            """
+        )
+
+        matches: list[SimilarArtistMatch] = []
+        for row in artist_rows:
+            art = str(row["artist"])
+            norm_k = normalize_artist_key(art)
+            scores = artist_scores.get(art)
+            if norm_k in seed_norm or not scores:
+                continue
+            y_min = int(row["year_min"]) if row["year_min"] is not None else None
+            y_max = int(row["year_max"]) if row["year_max"] is not None else None
+            if min_year is not None and (y_max is None or y_max < min_year):
+                continue
+            avg_sim = round(sum(scores) / len(scores), 1)
+            b_min = float(row["bpm_min"]) if row["bpm_min"] is not None else None
+            b_max = float(row["bpm_max"]) if row["bpm_max"] is not None else None
+            matches.append(
+                SimilarArtistMatch(
+                    artist=art,
+                    similarity_percent=avg_sim,
+                    track_count=int(row["track_count"] or 0),
+                    embedded_count=int(row["embedded_count"] or 0),
+                    genres=_split_unit_sep_unique(row["genres_concat"]),
+                    bpm_min=b_min,
+                    bpm_max=b_max,
+                    year_min=y_min,
+                    year_max=y_max,
+                    is_liked=norm_k in liked_norm,
+                )
+            )
+
+        matches.sort(
+            key=lambda m: (m.similarity_percent, m.embedded_count, m.track_count),
+            reverse=True,
+        )
+        return (len(present_vecs), tuple(matches[:limit]))
 
     async def get_embeddings_map(
         self, track_ids: Sequence[str]
@@ -218,8 +468,8 @@ class TrackAnalyticsQueriesMixin:
         clauses: list[str] = []
         params: list[Any] = []
         if query and query.strip():
-            clauses.append("artist LIKE ?")
-            params.append(f"%{query.strip()}%")
+            clauses.append("artist LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(query.strip())}%")
         if genre and genre.strip():
             clauses.append("LOWER(genre) = LOWER(?)")
             params.append(genre.strip())
@@ -328,18 +578,18 @@ class TrackAnalyticsQueriesMixin:
     ) -> ArtistSummary:
         artist_name = str(row["artist"])
         norm_key = normalize_artist_key(artist_name)
-        genres_raw = row["genres_concat"] or ""
-        sources_raw = row["sources_concat"] or ""
         sample_id, sample_title = TrackAnalyticsQueriesMixin._split_sample_pair(
             row["sample_pair"]
         )
-        raw_preview = row["sample_preview_url"] if "sample_preview_url" in row.keys() else None
+        raw_preview = (
+            row["sample_preview_url"] if "sample_preview_url" in row.keys() else None
+        )
         return ArtistSummary(
             artist=artist_name,
             track_count=int(row["track_count"] or 0),
             embedded_count=int(row["embedded_count"] or 0),
-            genres=tuple(g for g in genres_raw.split(",") if g),
-            sources=tuple(s for s in sources_raw.split(",") if s),
+            genres=_split_unit_sep_unique(row["genres_concat"]),
+            sources=_split_unit_sep_unique(row["sources_concat"]),
             sample_track_id=sample_id,
             sample_track_title=sample_title,
             sample_preview_url=str(raw_preview) if raw_preview else None,
@@ -360,22 +610,37 @@ class TrackAnalyticsQueriesMixin:
     async def _lookup_artist_artwork(
         self, artist_names: Sequence[str]
     ) -> dict[str, str | None]:
-        artworks: dict[str, str | None] = {}
-        for artist_name in dict.fromkeys(n for n in artist_names if n):
-            row = await self._sqlite.fetchone(
-                """
-                SELECT artwork_url FROM tracks
-                WHERE artist = ? AND artwork_url IS NOT NULL
-                ORDER BY updated_at DESC
-                LIMIT 1
+        unique_names = list(dict.fromkeys(n for n in artist_names if n))
+        if not unique_names:
+            return {}
+        artworks: dict[str, str | None] = {name: None for name in unique_names}
+        for start in range(0, len(unique_names), 900):
+            chunk = unique_names[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT artist, artwork_url
+                FROM (
+                    SELECT
+                        artist,
+                        artwork_url,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY artist
+                            ORDER BY updated_at DESC, id DESC
+                        ) AS rn
+                    FROM tracks
+                    WHERE artist IN ({placeholders})
+                      AND artwork_url IS NOT NULL
+                      AND TRIM(artwork_url) != ''
+                )
+                WHERE rn = 1
                 """,
-                (artist_name,),
+                tuple(chunk),
             )
-            artworks[artist_name] = (
-                str(row["artwork_url"])
-                if row is not None and row["artwork_url"]
-                else None
-            )
+            for row in rows:
+                artworks[str(row["artist"])] = (
+                    str(row["artwork_url"]) if row["artwork_url"] else None
+                )
         return artworks
 
     def _get_warm_artist_taste_scores(
@@ -384,10 +649,9 @@ class TrackAnalyticsQueriesMixin:
         mode: Literal["local", "liked", "both"],
         liked_artist_keys: frozenset[str],
     ) -> dict[str, float]:
-        cache_key = (mode, hash(liked_artist_keys))
+        cache_key = (mode, frozenset(liked_artist_keys))
         cached = self._taste_scores_cache.get(cache_key)
-        cached_at = self._taste_scores_timestamp.get(cache_key, 0.0)
-        if cached is not None and (time.monotonic() - cached_at) < 300.0:
+        if cached is not None:
             return cached[0]
         return {}
 
@@ -479,7 +743,7 @@ class TrackAnalyticsQueriesMixin:
                 artist,
                 COUNT(*) AS track_count,
                 SUM(is_embedded) AS embedded_count,
-                GROUP_CONCAT(DISTINCT genre) AS genres_concat,
+                GROUP_CONCAT(genre, char(31)) AS genres_concat,
                 SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count
             FROM tracks
             {where}
@@ -494,8 +758,7 @@ class TrackAnalyticsQueriesMixin:
                 if liked_only and normalize_artist_key(artist_name) not in liked_artist_keys:
                     continue
                 if wanted_genres:
-                    raw_genres = r["genres_concat"] or ""
-                    artist_genres = tuple(g.strip() for g in raw_genres.split(",") if g.strip())
+                    artist_genres = _split_unit_sep_unique(r["genres_concat"])
                     if not self._genres_match_artist(
                         artist_genres,
                         wanted_genres,
@@ -562,8 +825,8 @@ class TrackAnalyticsQueriesMixin:
             MAX(release_year) AS year_max,
             SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) AS unknown_year_count,
             SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count,
-            GROUP_CONCAT(DISTINCT genre) AS genres_concat,
-            GROUP_CONCAT(DISTINCT source) AS sources_concat,
+            GROUP_CONCAT(genre, char(31)) AS genres_concat,
+            GROUP_CONCAT(source, char(31)) AS sources_concat,
             MIN(id || char(31) || COALESCE(title, '')) AS sample_pair,
             MAX(CASE WHEN preview_url IS NOT NULL AND TRIM(preview_url) != '' THEN preview_url END) AS sample_preview_url
         FROM tracks
@@ -605,19 +868,50 @@ class TrackAnalyticsQueriesMixin:
         include_artwork: bool = False,
         include_total: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
-        """Summaries for the given artist names in caller order."""
+        """Summaries for the given artist names in caller order, scoped post-GROUP BY via HAVING."""
         ordered_names = list(dict.fromkeys(n for n in artist_names if n))
-        clauses, params = self._artist_filter_clauses(
-            genre=genre, source=source, min_year=min_year
+        wanted_genres = (genre.strip(),) if genre and genre.strip() else ()
+        having_clauses, having_params = self._artist_having_clauses(
+            source=source, min_year=min_year
         )
-        where_scope = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        having = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
+
         total_in_scope = 0
         if include_total:
-            count_row = await self._sqlite.fetchone(
-                f"SELECT COUNT(DISTINCT artist) AS total FROM tracks {where_scope}",
-                tuple(params),
-            )
-            total_in_scope = int(count_row["total"]) if count_row is not None else 0
+            if not wanted_genres and not having_clauses:
+                count_row = await self._sqlite.fetchone(
+                    "SELECT COUNT(DISTINCT artist) AS total FROM tracks"
+                )
+                total_in_scope = int(count_row["total"]) if count_row is not None else 0
+            elif not wanted_genres:
+                count_row = await self._sqlite.fetchone(
+                    f"SELECT COUNT(*) AS total FROM (SELECT artist FROM tracks GROUP BY artist {having})",
+                    tuple(having_params),
+                )
+                total_in_scope = int(count_row["total"]) if count_row is not None else 0
+            else:
+                scope_rows = await self._sqlite.fetchall(
+                    f"""
+                    SELECT
+                        artist,
+                        GROUP_CONCAT(genre, char(31)) AS genres_concat,
+                        SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count
+                    FROM tracks
+                    GROUP BY artist
+                    {having}
+                    """,
+                    tuple(having_params),
+                )
+                total_in_scope = sum(
+                    1
+                    for r in scope_rows
+                    if self._genres_match_artist(
+                        _split_unit_sep_unique(r["genres_concat"]),
+                        wanted_genres,
+                        "any",
+                        unknown_genre_count=int(r["unknown_genre_count"] or 0),
+                    )
+                )
             if not ordered_names or total_in_scope == 0:
                 return ((), total_in_scope)
         elif not ordered_names:
@@ -637,16 +931,24 @@ class TrackAnalyticsQueriesMixin:
                 MAX(release_year) AS year_max,
                 SUM(CASE WHEN release_year IS NULL THEN 1 ELSE 0 END) AS unknown_year_count,
                 SUM(CASE WHEN genre IS NULL OR TRIM(genre) = '' THEN 1 ELSE 0 END) AS unknown_genre_count,
-                GROUP_CONCAT(DISTINCT genre) AS genres_concat,
-                GROUP_CONCAT(DISTINCT source) AS sources_concat,
+                GROUP_CONCAT(genre, char(31)) AS genres_concat,
+                GROUP_CONCAT(source, char(31)) AS sources_concat,
                 MIN(id || char(31) || COALESCE(title, '')) AS sample_pair,
                 MAX(CASE WHEN preview_url IS NOT NULL AND TRIM(preview_url) != '' THEN preview_url END) AS sample_preview_url
             FROM tracks
             WHERE artist IN ({placeholders})
             GROUP BY artist
+            {having}
             """
-            rows = await self._sqlite.fetchall(sql, tuple(chunk))
+            rows = await self._sqlite.fetchall(sql, (*chunk, *having_params))
             for row in rows:
+                if wanted_genres and not self._genres_match_artist(
+                    _split_unit_sep_unique(row["genres_concat"]),
+                    wanted_genres,
+                    "any",
+                    unknown_genre_count=int(row["unknown_genre_count"] or 0),
+                ):
+                    continue
                 rows_by_artist[str(row["artist"])] = row
 
         present_names = [name for name in ordered_names if name in rows_by_artist]
@@ -672,12 +974,9 @@ class TrackAnalyticsQueriesMixin:
             return ()
         await self._sync_catalog_revision()
         epoch = self._cache_epoch
-        now = time.monotonic()
-        if (
-            self._genres_cache is not None
-            and (now - self._genres_timestamp) < 300.0
-        ):
-            return self._genres_cache[:limit]
+        cached = self._genres_cache.get("top_genres")
+        if cached is not None:
+            return cached[:limit]
 
         genre_rows = await self._sqlite.fetchall(
             """
@@ -698,34 +997,29 @@ class TrackAnalyticsQueriesMixin:
             for r in genre_rows
         )
         if epoch == self._cache_epoch:
-            self._genres_cache = genres
-            self._genres_timestamp = time.monotonic()
+            self._genres_cache["top_genres"] = genres
         return genres[:limit]
 
     async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
         await self._sync_catalog_revision()
-        if (
-            self._analytics_cache is not None
-            and (time.monotonic() - self._analytics_timestamp) < 300.0
-        ):
-            return self._analytics_cache
-        return None
+        return self._analytics_cache.get("catalog")
 
     async def get_catalog_analytics(self) -> CatalogAnalytics:
         """Return high-level analytics and distributions across the catalog."""
-        epoch = self._cache_epoch
         cached = await self.get_cached_catalog_analytics()
+        epoch = self._cache_epoch
         if cached is not None:
             return cached
 
         row = await self._sqlite.fetchone(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_tracks,
                 SUM(is_embedded) AS total_embedded,
                 COUNT(DISTINCT artist) AS total_artists,
                 SUM(CASE WHEN source = 'local' THEN 1 ELSE 0 END) AS total_local,
-                SUM(CASE WHEN source = 'itunes' THEN 1 ELSE 0 END) AS total_itunes
+                SUM(CASE WHEN source = 'itunes' THEN 1 ELSE 0 END) AS total_itunes,
+                SUM(CASE WHEN is_embedded = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL} THEN 1 ELSE 0 END) AS local_taste_count
             FROM tracks
             """
         )
@@ -734,6 +1028,7 @@ class TrackAnalyticsQueriesMixin:
         total_artists = int(row["total_artists"] or 0) if row else 0
         total_local = int(row["total_local"] or 0) if row else 0
         total_itunes = int(row["total_itunes"] or 0) if row else 0
+        local_taste_count = int(row["local_taste_count"] or 0) if row else 0
 
         genres = tuple(await self.get_top_genres(limit=20))
 
@@ -741,7 +1036,7 @@ class TrackAnalyticsQueriesMixin:
             """
             SELECT
                 CASE
-                    WHEN bpm IS NULL THEN 'Unknown'
+                    WHEN bpm IS NULL OR bpm = '' THEN 'Unknown'
                     WHEN bpm < 120 THEN '< 120'
                     WHEN bpm >= 120 AND bpm < 125 THEN '120-124'
                     WHEN bpm >= 125 AND bpm < 130 THEN '125-129'
@@ -811,14 +1106,12 @@ class TrackAnalyticsQueriesMixin:
             total_artists=total_artists,
             total_local=total_local,
             total_itunes=total_itunes,
-            local_taste_count=total_local,
+            local_taste_count=local_taste_count,
             genres=genres,
             bpm_buckets=bpm_buckets,
             sources=sources,
             top_keys=top_keys,
         )
         if epoch == self._cache_epoch:
-            self._analytics_cache = analytics
-            self._analytics_timestamp = time.monotonic()
+            self._analytics_cache["catalog"] = analytics
         return analytics
-

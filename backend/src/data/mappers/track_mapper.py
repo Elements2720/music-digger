@@ -42,28 +42,38 @@ def _row_field(row: Mapping[str, Any], key: str) -> Any:
         return None
 
 
+def _none_if_blank(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
 def row_to_track(row: Mapping[str, Any]) -> Track:
-    """Build a domain track from a SQLite row."""
-    external_id = row["external_id"]
-    if external_id is None and row["itunes_track_id"] is not None:
-        external_id = str(row["itunes_track_id"])
+    """Build a domain track from a SQLite row, coercing legacy blank strings to None."""
+    external_id = _none_if_blank(row["external_id"])
+    itunes_id = _none_if_blank(row["itunes_track_id"])
+    if external_id is None and itunes_id is not None:
+        external_id = str(itunes_id)
+    source = _none_if_blank(row["source"])
     return Track(
         id=row["id"],
         title=row["title"],
         artist=row["artist"],
-        duration_seconds=row["duration_sec"],
-        bpm=row["bpm"],
-        key=row["camelot_key"],
-        genre=row["genre"],
-        release_year=row["release_year"],
-        isrc=row["isrc"],
-        preview_url=row["preview_url"],
-        artwork_url=row["artwork_url"],
-        album=row["album"],
-        store_url=row["store_url"],
-        source=row["source"],
+        duration_seconds=_none_if_blank(row["duration_sec"]),
+        bpm=_none_if_blank(row["bpm"]),
+        key=_none_if_blank(row["camelot_key"]),
+        genre=_none_if_blank(row["genre"]),
+        release_year=_none_if_blank(row["release_year"]),
+        isrc=_none_if_blank(row["isrc"]),
+        preview_url=_none_if_blank(row["preview_url"]),
+        artwork_url=_none_if_blank(row["artwork_url"]),
+        album=_none_if_blank(row["album"]),
+        store_url=_none_if_blank(row["store_url"]),
+        source=str(source) if source is not None else "itunes",
         external_id=external_id,
-        local_path=_row_field(row, "local_path"),
+        local_path=_none_if_blank(_row_field(row, "local_path")),
     )
 
 

@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from domain.entities.analytics import SeedBreakdown, SeedSourceStat
+from domain.entities.analytics import (
+    MalformedSeedsPurgeResult,
+    SeedBreakdown,
+    SeedSourceStat,
+)
 from domain.entities.track import (
     SEED_CATEGORIES,
     SEED_STATUSES,
@@ -299,8 +303,8 @@ class SQLiteSeedRepository(ISeedRepository):
         if not norms:
             return 0
         deleted = 0
-        for start in range(0, len(norms), 500):
-            chunk = norms[start : start + 500]
+        for start in range(0, len(norms), 900):
+            chunk = norms[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             cursor = await self._sqlite.execute(
                 f"DELETE FROM seed_artists WHERE name_normalized IN ({placeholders})",
@@ -334,8 +338,14 @@ class SQLiteSeedRepository(ISeedRepository):
             clauses.append("category = ?")
             params.append(category)
         if query and query.strip():
-            clauses.append("name LIKE ?")
-            params.append(f"%{query.strip()}%")
+            clauses.append("name LIKE ? ESCAPE '\\'")
+            escaped = (
+                query.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            params.append(f"%{escaped}%")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         count_row = await self._sqlite.fetchone(
@@ -412,12 +422,9 @@ class SQLiteSeedRepository(ISeedRepository):
         category: str | None = None,
         exclude_sources: Sequence[str] = (),
     ) -> int:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if status:
-            self._validate_status(status)
-            clauses.append("status = ?")
-            params.append(status)
+        self._validate_status(status)
+        clauses: list[str] = ["status = ?"]
+        params: list[Any] = [status]
         if source:
             clauses.append("source = ?")
             params.append(source)
@@ -431,26 +438,83 @@ class SQLiteSeedRepository(ISeedRepository):
             clauses.append(f"source NOT IN ({placeholders})")
             params.extend(exclude_sources)
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         sql = f"DELETE FROM seed_artists {where}"
         cursor = await self._sqlite.execute(sql, tuple(params))
         return int(cursor.rowcount or 0)
 
     async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
-        clauses = [
-            "(name LIKE '%(%' OR name LIKE '%)%' OR name LIKE '%[%' OR name LIKE '%]%')"
-        ]
-        params: list[Any] = []
-        if status:
-            self._validate_status(status)
-            clauses.append("status = ?")
-            params.append(status)
-        where = " AND ".join(clauses)
-        cursor = await self._sqlite.execute(
-            f"DELETE FROM seed_artists WHERE {where}",
-            tuple(params),
+        report = await self.purge_malformed_seeds_report(
+            status=status, dry_run=False, sample_limit=0
         )
-        return int(cursor.rowcount or 0)
+        return int(report.purged or 0)
+
+    async def purge_malformed_seeds_report(
+        self,
+        *,
+        status: str | None = "pending",
+        dry_run: bool = False,
+        sample_limit: int = 25,
+    ) -> MalformedSeedsPurgeResult:
+        scope_clauses: list[str] = []
+        scope_params: list[Any] = []
+        if status is not None:
+            self._validate_status(status)
+            scope_clauses.append("status = ?")
+            scope_params.append(status)
+
+        scope_where = f"WHERE {' AND '.join(scope_clauses)}" if scope_clauses else ""
+        scanned_row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) AS total FROM seed_artists {scope_where}",
+            tuple(scope_params),
+        )
+        scanned = int(scanned_row["total"] or 0) if scanned_row is not None else 0
+
+        malformed_clauses = [
+            "(name LIKE '%(%' OR name LIKE '%)%' OR name LIKE '%[%' OR name LIKE '%]%')",
+            *scope_clauses,
+        ]
+        malformed_where = " AND ".join(malformed_clauses)
+        matched_row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) AS total FROM seed_artists WHERE {malformed_where}",
+            tuple(scope_params),
+        )
+        matched = int(matched_row["total"] or 0) if matched_row is not None else 0
+
+        sample_names: tuple[str, ...] = ()
+        if matched > 0 and sample_limit > 0:
+            sample_rows = await self._sqlite.fetchall(
+                f"""
+                SELECT name FROM seed_artists
+                WHERE {malformed_where}
+                ORDER BY priority_score DESC, name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                (*scope_params, sample_limit),
+            )
+            sample_names = tuple(
+                str(r["name"]) for r in sample_rows if r["name"] and str(r["name"]).strip()
+            )
+
+        if dry_run or matched == 0:
+            return MalformedSeedsPurgeResult(
+                scanned=scanned,
+                removed_seeds=matched,
+                sample_names=sample_names,
+                purged=0,
+            )
+
+        cursor = await self._sqlite.execute(
+            f"DELETE FROM seed_artists WHERE {malformed_where}",
+            tuple(scope_params),
+        )
+        deleted = int(cursor.rowcount or 0)
+        return MalformedSeedsPurgeResult(
+            scanned=scanned,
+            removed_seeds=deleted,
+            sample_names=sample_names,
+            purged=deleted,
+        )
 
     @staticmethod
     def _validate_status(status: str) -> None:

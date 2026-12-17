@@ -136,9 +136,15 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
             params.append(kind)
         if query and query.strip():
             clauses.append(
-                "(display_name LIKE ? OR artist_name LIKE ? OR track_title LIKE ?)"
+                "(display_name LIKE ? ESCAPE '\\' OR artist_name LIKE ? ESCAPE '\\' OR track_title LIKE ? ESCAPE '\\')"
             )
-            pattern = f"%{query.strip()}%"
+            escaped = (
+                query.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
             params.extend([pattern, pattern, pattern])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, params

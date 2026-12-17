@@ -7,6 +7,7 @@ into memory as a whole; searches use LanceDB's on-disk index.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -182,6 +183,7 @@ class LanceDBClient:
         self._read_only = read_only
         self._db: Any | None = None
         self._table: Any | None = None
+        self._table_lock = asyncio.Lock()
         self._maintenance_lock = asyncio.Lock()
         self._maintenance_task: asyncio.Task[bool] | None = None
 
@@ -227,17 +229,20 @@ class LanceDBClient:
         """Refresh the table handle so commits from other processes are visible."""
         if self._db is None:
             return
-        if self._table is not None:
-            checkout_latest = getattr(self._table, "checkout_latest", None)
-            if callable(checkout_latest):
-                try:
-                    await asyncio.to_thread(checkout_latest)
-                    return
-                except Exception:
-                    pass
-        table_names = await asyncio.to_thread(self._list_tables)
-        if self._table_name in table_names:
-            self._table = await asyncio.to_thread(self._db.open_table, self._table_name)
+        async with self._table_lock:
+            if self._table is not None:
+                checkout_latest = getattr(self._table, "checkout_latest", None)
+                if callable(checkout_latest):
+                    try:
+                        await asyncio.to_thread(checkout_latest)
+                        return
+                    except Exception as exc:
+                        LOGGER.debug("LanceDB checkout_latest fallback: %s", exc)
+            table_names = await asyncio.to_thread(self._list_tables)
+            if self._table_name in table_names:
+                self._table = await asyncio.to_thread(
+                    self._db.open_table, self._table_name
+                )
 
     async def close(self) -> None:
         """Wait for any active index maintenance task, then release references."""
@@ -266,33 +271,43 @@ class LanceDBClient:
             return 0
         for row in rows:
             vector = row.get("vector")
-            if not isinstance(vector, (list, tuple)):
+            if not isinstance(vector, (list, tuple, np.ndarray)):
                 raise TypeError("vector row must contain a list of numbers")
             if len(vector) != self._vector_dimension:
                 raise ValueError(
                     "embedding dimension mismatch: expected "
                     f"{self._vector_dimension}, got {len(vector)}"
                 )
+            arr64 = np.asarray(vector, dtype=np.float64)
+            if arr64.ndim != 1 or not np.all(np.isfinite(arr64)):
+                raise ValueError(
+                    f"vector row {row.get('id')!r} contains non-finite (NaN/Inf) values"
+                )
+            if not np.all(np.isfinite(arr64.astype(np.float16))):
+                raise ValueError(
+                    f"vector row {row.get('id')!r} overflows float16 to non-finite (Inf)"
+                )
 
-        table = await self._ensure_table()
-        merge = None
-        if hasattr(table, "merge_insert"):
-            try:
-                candidate = table.merge_insert("id")
-                candidate = candidate.when_matched_update_all()
-                candidate = candidate.when_not_matched_insert_all()
-                merge = candidate
-            except (AttributeError, NotImplementedError):
-                merge = None
+        async with self._maintenance_lock:
+            table = await self._ensure_table()
+            merge = None
+            if hasattr(table, "merge_insert"):
+                try:
+                    candidate = table.merge_insert("id")
+                    candidate = candidate.when_matched_update_all()
+                    candidate = candidate.when_not_matched_insert_all()
+                    merge = candidate
+                except (AttributeError, NotImplementedError):
+                    merge = None
 
-        if merge is not None:
-            await self._run_blocking_write(merge.execute, list(rows))
-        else:
-            # Compatibility fallback ONLY when merge_insert is absent/unsupported on the table object.
-            ids = [str(row["id"]) for row in rows]
-            quoted = ", ".join(self._quote(value) for value in ids)
-            await self._run_blocking_write(table.delete, f"id IN ({quoted})")
-            await self._run_blocking_write(table.add, list(rows))
+            if merge is not None:
+                await self._run_blocking_write(merge.execute, list(rows))
+            else:
+                # Compatibility fallback ONLY when merge_insert is absent/unsupported on the table object.
+                ids = [str(row["id"]) for row in rows]
+                quoted = ", ".join(self._quote(value) for value in ids)
+                await self._run_blocking_write(table.delete, f"id IN ({quoted})")
+                await self._run_blocking_write(table.add, list(rows))
 
         if self._auto_index_on_upsert:
             await self.maybe_create_index()
@@ -301,15 +316,16 @@ class LanceDBClient:
     @staticmethod
     async def _run_blocking_write(fn: Callable[..., Any], *args: Any) -> Any:
         """Run a blocking table write off-loop and wait for thread completion even if cancelled."""
-        write_future = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        write_future = asyncio.create_task(asyncio.to_thread(fn, *args))
         try:
             return await asyncio.shield(write_future)
         except asyncio.CancelledError:
             while not write_future.done():
-                try:
+                with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.shield(write_future)
-                except asyncio.CancelledError:
-                    pass
+            if not write_future.cancelled():
+                with contextlib.suppress(Exception):
+                    write_future.exception()
             raise
 
     async def search(
@@ -325,9 +341,14 @@ class LanceDBClient:
                 "embedding dimension mismatch: expected "
                 f"{self._vector_dimension}, got {len(vector)}"
             )
+        q_arr = np.asarray(vector, dtype=np.float32)
+        if q_arr.ndim != 1 or not np.all(np.isfinite(q_arr)):
+            raise ValueError("query vector contains non-finite (NaN/Inf) values")
         if limit <= 0:
             return ()
-        table = await self._ensure_table()
+        table = await self._get_existing_table()
+        if table is None:
+            return ()
         fetch = min(
             max(limit * RERANK_OVERFETCH, limit + RERANK_MIN_EXTRA),
             RERANK_MAX_CANDIDATES,
@@ -353,25 +374,170 @@ class LanceDBClient:
                 int(np.count_nonzero(~valid_mask)),
             )
             ids = [str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok]
-        return _rerank_candidates(
-            ids, mat, np.asarray(vector, dtype=np.float32), limit
-        )
+        return _rerank_candidates(ids, mat, q_arr, limit)
 
     async def get_vector(self, track_id: str) -> tuple[float, ...] | None:
         """Return one stored vector, or ``None`` when the id is absent."""
-        table = await self._ensure_table()
+        table = await self._get_existing_table()
+        if table is None:
+            return None
         try:
             arrow = await asyncio.to_thread(
                 table.to_lance().to_table,
                 filter=f"id = {self._quote(track_id)}",
                 columns=["vector"],
             )
-        except Exception:  # noqa: BLE001 - a missing row is a normal lookup miss
+        except Exception:
             return None
         rows = arrow.to_pylist()
-        if not rows:
+        if not rows or rows[0].get("vector") is None:
             return None
-        return tuple(float(value) for value in rows[0]["vector"])
+        vals = tuple(float(value) for value in rows[0]["vector"])
+        if not all(math.isfinite(v) for v in vals):
+            LOGGER.warning(
+                "Skipping corrupt non-finite stored vector for track %s",
+                track_id,
+            )
+            return None
+        return vals
+
+    async def fetch_seed_vectors(
+        self,
+        seed_track_ids: Sequence[str],
+        *,
+        batch_size: int = 500,
+    ) -> dict[str, tuple[float, ...]]:
+        """Stream seed vectors in bounded batches without creating tables or accumulating corrupt rows."""
+        if not seed_track_ids:
+            return {}
+        table = await self._get_existing_table()
+        if table is None:
+            return {}
+        unique_ids = list(dict.fromkeys(str(tid) for tid in seed_track_ids if tid))
+        if not unique_ids:
+            return {}
+        return await asyncio.to_thread(
+            self._fetch_seed_vectors_sync,
+            table,
+            unique_ids,
+            max(1, batch_size),
+        )
+
+    def _fetch_seed_vectors_sync(
+        self,
+        table: Any,
+        track_ids: Sequence[str],
+        batch_size: int,
+    ) -> dict[str, tuple[float, ...]]:
+        lance_ds = table.to_lance()
+        results: dict[str, tuple[float, ...]] = {}
+        for i in range(0, len(track_ids), batch_size):
+            chunk = track_ids[i : i + batch_size]
+            quoted_chunk = ", ".join(self._quote(tid) for tid in chunk)
+            try:
+                sub_table = lance_ds.to_table(
+                    filter=f"id IN ({quoted_chunk})",
+                    columns=["id", "vector"],
+                )
+            except Exception:
+                continue
+            ids = sub_table.column("id").to_pylist()
+            mat, valid_mask = _vector_column_to_numpy(
+                sub_table.column("vector"), self._vector_dimension
+            )
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null seed vector(s) from LanceDB",
+                    int(np.count_nonzero(~valid_mask)),
+                )
+            if mat.shape[0] == 0:
+                continue
+            valid_ids = [
+                str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
+            ]
+            finite_mask = np.all(np.isfinite(mat), axis=1)
+            if not np.all(finite_mask):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite seed vector(s) from LanceDB",
+                    int(np.count_nonzero(~finite_mask)),
+                )
+            if not np.any(finite_mask):
+                continue
+            kept_ids = [
+                tid for tid, ok in zip(valid_ids, finite_mask, strict=False) if ok
+            ]
+            for tid, row_vec in zip(kept_ids, mat[finite_mask].tolist(), strict=False):
+                results[tid] = tuple(float(v) for v in row_vec)
+        return results
+
+    async def scan_vectors_matrix(
+        self,
+        candidate_ids: set[str] | frozenset[str] | None = None,
+        *,
+        batch_size: int = 2048,
+    ) -> tuple[list[str], np.ndarray]:
+        """Stream eligible candidate vectors into a single float32 matrix without creating tables."""
+        if candidate_ids is not None and len(candidate_ids) == 0:
+            return ([], np.empty((0, self._vector_dimension), dtype=np.float32))
+        table = await self._get_existing_table()
+        if table is None:
+            return ([], np.empty((0, self._vector_dimension), dtype=np.float32))
+        return await asyncio.to_thread(
+            self._scan_vectors_matrix_sync,
+            table,
+            candidate_ids,
+            max(1, batch_size),
+        )
+
+    def _scan_vectors_matrix_sync(
+        self,
+        table: Any,
+        candidate_ids: set[str] | frozenset[str] | None,
+        batch_size: int,
+    ) -> tuple[list[str], np.ndarray]:
+        lance_ds = table.to_lance()
+        out_ids: list[str] = []
+        blocks: list[np.ndarray] = []
+        scanner = lance_ds.scanner(columns=["id", "vector"], batch_size=batch_size)
+        for record_batch in scanner.to_batches():
+            ids = record_batch.column("id").to_pylist()
+            if not ids:
+                continue
+            batch_arr, valid_mask = _vector_column_to_numpy(
+                record_batch.column("vector"), self._vector_dimension
+            )
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null vector(s) during candidate scan",
+                    int(np.count_nonzero(~valid_mask)),
+                )
+            if batch_arr.shape[0] == 0:
+                continue
+            valid_ids = [
+                str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
+            ]
+            finite_rows = np.all(np.isfinite(batch_arr), axis=1)
+            if not np.all(finite_rows):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite vector(s) during candidate scan",
+                    int(np.count_nonzero(~finite_rows)),
+                )
+            if candidate_ids is not None:
+                in_pool = np.array(
+                    [tid in candidate_ids for tid in valid_ids], dtype=bool
+                )
+                keep = finite_rows & in_pool
+            else:
+                keep = finite_rows
+            if not np.any(keep):
+                continue
+            out_ids.extend(
+                tid for tid, ok in zip(valid_ids, keep, strict=False) if ok
+            )
+            blocks.append(batch_arr[keep])
+        if not blocks:
+            return ([], np.empty((0, self._vector_dimension), dtype=np.float32))
+        return (out_ids, np.concatenate(blocks, axis=0))
 
     async def compute_taste_vector(
         self,
@@ -381,9 +547,11 @@ class LanceDBClient:
         batch_size: int = 500,
     ) -> tuple[float, ...] | None:
         """Compute L2-normalized weighted mean vector for ``seed_track_ids`` in bounded batches."""
-        if not seed_track_ids or await self.count() == 0:
+        if not seed_track_ids:
             return None
-        table = await self._ensure_table()
+        table = await self._get_existing_table()
+        if table is None or await self.count() == 0:
+            return None
         vec = await asyncio.to_thread(
             self._compute_taste_vector_sync,
             table,
@@ -402,12 +570,16 @@ class LanceDBClient:
         batch_size: int = 2048,
     ) -> dict[str, float]:
         """Score every stored vector against a precomputed unit ``taste_vector``."""
-        if len(taste_vector) != self._vector_dimension or await self.count() == 0:
+        if len(taste_vector) != self._vector_dimension:
             return {}
-        table = await self._ensure_table()
         arr = np.asarray(taste_vector, dtype=np.float32)
+        if arr.ndim != 1 or not np.all(np.isfinite(arr)):
+            return {}
         norm = float(np.linalg.norm(arr))
-        if norm <= 1e-9:
+        if not math.isfinite(norm) or norm <= 1e-9:
+            return {}
+        table = await self._get_existing_table()
+        if table is None or await self.count() == 0:
             return {}
         return await asyncio.to_thread(
             self._scan_similarity_sync, table, arr / norm, batch_size
@@ -421,17 +593,21 @@ class LanceDBClient:
         batch_size: int = 500,
     ) -> dict[str, float]:
         """Compute cosine similarity percent against ``taste_vector`` in bounded track batches."""
-        if not track_ids or len(taste_vector) != self._vector_dimension or await self.count() == 0:
+        if not track_ids or len(taste_vector) != self._vector_dimension:
             return {}
         arr = np.asarray(taste_vector, dtype=np.float32)
+        if arr.ndim != 1 or not np.all(np.isfinite(arr)):
+            return {}
         norm = float(np.linalg.norm(arr))
-        if norm <= 1e-9:
+        if not math.isfinite(norm) or norm <= 1e-9:
             return {}
         unit_vec = arr / norm
         unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
         if not unique_ids:
             return {}
-        table = await self._ensure_table()
+        table = await self._get_existing_table()
+        if table is None or await self.count() == 0:
+            return {}
         return await asyncio.to_thread(
             self._score_track_ids_sync,
             table,
@@ -461,24 +637,42 @@ class LanceDBClient:
                 batch_arr, valid_mask = _vector_column_to_numpy(
                     sub_table.column("vector"), self._vector_dimension
                 )
-            except Exception:  # noqa: BLE001, S112
+            except Exception:
                 continue
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null vector(s) in score_track_ids_against_vector",
+                    int(np.count_nonzero(~valid_mask)),
+                )
             if batch_arr.shape[0] == 0:
                 continue
             valid_ids = [
                 str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
             ]
-            row_norms = np.linalg.norm(batch_arr, axis=1, keepdims=True)
-            nonzero = row_norms[:, 0] > 1e-9
-            if not np.any(nonzero):
+            finite_rows = np.all(np.isfinite(batch_arr), axis=1)
+            if not np.all(finite_rows):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite vector(s) in score_track_ids_against_vector",
+                    int(np.count_nonzero(~finite_rows)),
+                )
+            row_norms = np.zeros((batch_arr.shape[0], 1), dtype=np.float32)
+            if np.any(finite_rows):
+                row_norms[finite_rows] = np.linalg.norm(
+                    batch_arr[finite_rows], axis=1, keepdims=True
+                )
+            keep_mask = finite_rows & (row_norms[:, 0] > 1e-9)
+            if not np.any(keep_mask):
                 continue
             kept_ids = [
-                tid for tid, keep in zip(valid_ids, nonzero, strict=False) if keep
+                tid for tid, keep in zip(valid_ids, keep_mask, strict=False) if keep
             ]
-            normed = batch_arr[nonzero] / row_norms[nonzero]
+            normed = batch_arr[keep_mask] / row_norms[keep_mask]
             dots = np.dot(normed, unit_vec)
             for tid, dot in zip(kept_ids, dots, strict=False):
-                results[tid] = round(float(max(0.0, min(1.0, dot))) * 100.0, 1)
+                fdot = float(dot)
+                if not math.isfinite(fdot):
+                    continue
+                results[tid] = round(max(0.0, min(1.0, fdot)) * 100.0, 1)
         return results
 
     async def compute_similarity_to_seed_ids(
@@ -495,9 +689,9 @@ class LanceDBClient:
         """
         if not seed_track_ids:
             return {}
-        if await self.count() == 0:
+        table = await self._get_existing_table()
+        if table is None or await self.count() == 0:
             return {}
-        table = await self._ensure_table()
         return await asyncio.to_thread(
             self._compute_similarity_sync, table, seed_track_ids, weights, batch_size
         )
@@ -529,17 +723,34 @@ class LanceDBClient:
                 batch_f32, valid_mask = _vector_column_to_numpy(
                     seed_table.column("vector"), self._vector_dimension
                 )
-            except Exception:  # noqa: BLE001, S112
+            except Exception:
                 continue
 
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null seed vector(s) in compute_taste_vector",
+                    int(np.count_nonzero(~valid_mask)),
+                )
             if batch_f32.shape[0] == 0:
                 continue
+            valid_ids = [
+                str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
+            ]
+            finite_rows = np.all(np.isfinite(batch_f32), axis=1)
+            if not np.all(finite_rows):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite seed vector(s) in compute_taste_vector",
+                    int(np.count_nonzero(~finite_rows)),
+                )
+            if not np.any(finite_rows):
+                continue
+            kept_f32 = batch_f32[finite_rows]
             valid_weights = [
-                float(weights[str(tid)]) if (weights and str(tid) in weights) else 1.0
-                for tid, ok in zip(ids, valid_mask, strict=False)
+                float(weights[tid]) if (weights and tid in weights) else 1.0
+                for tid, ok in zip(valid_ids, finite_rows, strict=False)
                 if ok
             ]
-            batch_arr = batch_f32.astype(np.float64)
+            batch_arr = kept_f32.astype(np.float64)
             batch_w = np.asarray(valid_weights, dtype=np.float64)
             unweighted_sum += np.sum(batch_arr, axis=0)
             weighted_sum += np.dot(batch_w, batch_arr)
@@ -555,7 +766,7 @@ class LanceDBClient:
             mean_vec = (weighted_sum / total_weight).astype(np.float32)
 
         norm = float(np.linalg.norm(mean_vec))
-        if norm <= 1e-9:
+        if not math.isfinite(norm) or norm <= 1e-9:
             return None
         return mean_vec / norm
 
@@ -587,16 +798,37 @@ class LanceDBClient:
             batch_arr, valid_mask = _vector_column_to_numpy(
                 record_batch.column("vector"), int(taste_vec.shape[0])
             )
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null vector(s) during similarity scan",
+                    int(np.count_nonzero(~valid_mask)),
+                )
+                ids = [tid for tid, ok in zip(ids, valid_mask, strict=False) if ok]
             if batch_arr.shape[0] == 0:
                 continue
-            if not np.all(valid_mask):
-                ids = [tid for tid, ok in zip(ids, valid_mask, strict=False) if ok]
+            finite_rows = np.all(np.isfinite(batch_arr), axis=1)
+            if not np.all(finite_rows):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite vector(s) during similarity scan",
+                    int(np.count_nonzero(~finite_rows)),
+                )
+                ids = [tid for tid, ok in zip(ids, finite_rows, strict=False) if ok]
+                batch_arr = batch_arr[finite_rows]
+                if batch_arr.shape[0] == 0:
+                    continue
             row_norms = np.linalg.norm(batch_arr, axis=1, keepdims=True)
             row_norms[row_norms <= 1e-9] = 1.0
             normed_batch = batch_arr / row_norms
             dots = np.dot(normed_batch, taste_vec)
             for track_id, dot in zip(ids, dots, strict=False):
-                pct = round(float(max(0.0, min(1.0, dot))) * 100.0, 1)
+                fdot = float(dot)
+                if not math.isfinite(fdot):
+                    LOGGER.warning(
+                        "Skipping non-finite similarity dot product for track %s",
+                        track_id,
+                    )
+                    continue
+                pct = round(max(0.0, min(1.0, fdot)) * 100.0, 1)
                 results[str(track_id)] = pct
         return results
 
@@ -604,9 +836,11 @@ class LanceDBClient:
         self, track_ids: Sequence[str]
     ) -> dict[str, tuple[float, ...]]:
         """Fetch vectors for a specific list of track IDs."""
-        if not track_ids or await self.count() == 0:
+        if not track_ids:
             return {}
-        table = await self._ensure_table()
+        table = await self._get_existing_table()
+        if table is None or await self.count() == 0:
+            return {}
         return await asyncio.to_thread(self._get_vectors_sync, table, track_ids)
 
     async def get_track_metadata(
@@ -618,19 +852,15 @@ class LanceDBClient:
         """Fetch ``(bpm, camelot_key)`` per track ID without reading vectors or mutating disk."""
         if not track_ids:
             return {}
-        if self._db is None:
-            raise RuntimeError("LanceDBClient is not connected")
-        if self._table is None:
-            table_names = await asyncio.to_thread(self._list_tables)
-            if self._table_name not in table_names:
-                return {}
-            self._table = await asyncio.to_thread(self._db.open_table, self._table_name)
+        table = await self._get_existing_table()
+        if table is None:
+            return {}
         unique_ids = list(dict.fromkeys(str(tid) for tid in track_ids if tid))
         if not unique_ids:
             return {}
         return await asyncio.to_thread(
             self._get_track_metadata_sync,
-            self._table,
+            table,
             unique_ids,
             max(1, batch_size),
         )
@@ -672,16 +902,36 @@ class LanceDBClient:
             mat, valid_mask = _vector_column_to_numpy(
                 sub_table.column("vector"), self._vector_dimension
             )
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null vector(s) in get_vectors",
+                    int(np.count_nonzero(~valid_mask)),
+                )
+            if mat.shape[0] == 0:
+                continue
             valid_ids = [
                 str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
             ]
-            for tid, row_vec in zip(valid_ids, mat.tolist(), strict=False):
+            finite_rows = np.all(np.isfinite(mat), axis=1)
+            if not np.all(finite_rows):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite vector(s) in get_vectors",
+                    int(np.count_nonzero(~finite_rows)),
+                )
+            if not np.any(finite_rows):
+                continue
+            kept_ids = [
+                tid for tid, ok in zip(valid_ids, finite_rows, strict=False) if ok
+            ]
+            for tid, row_vec in zip(kept_ids, mat[finite_rows].tolist(), strict=False):
                 results[tid] = tuple(row_vec)
         return results
 
     async def count(self) -> int:
-        """Return the number of vector rows without loading them."""
-        table = await self._ensure_table()
+        """Return the number of vector rows without loading them or creating tables."""
+        table = await self._get_existing_table()
+        if table is None:
+            return 0
         return int(await asyncio.to_thread(table.count_rows))
 
     async def clear_all(self) -> None:
@@ -690,12 +940,13 @@ class LanceDBClient:
             raise RuntimeError("LanceDBClient is opened in read-only mode")
         if self._db is None:
             raise RuntimeError("LanceDBClient is not connected")
-        table_names = await asyncio.to_thread(self._list_tables)
-        if self._table_name not in table_names:
+        async with self._maintenance_lock, self._table_lock:
+            table_names = await asyncio.to_thread(self._list_tables)
+            if self._table_name not in table_names:
+                self._table = None
+                return
+            await self._run_blocking_write(self._db.drop_table, self._table_name)
             self._table = None
-            return
-        await asyncio.to_thread(self._db.drop_table, self._table_name)
-        self._table = None
 
     async def delete_ids(self, ids: Sequence[str]) -> int:
         """Delete the rows for ``ids``; returns how many were requested."""
@@ -703,20 +954,18 @@ class LanceDBClient:
             raise RuntimeError("LanceDBClient is opened in read-only mode")
         if not ids or self._db is None:
             return 0
-        if self._table is None:
-            table_names = await asyncio.to_thread(self._list_tables)
-            if self._table_name not in table_names:
+        async with self._maintenance_lock:
+            table = await self._get_existing_table()
+            if table is None:
                 return 0
-            self._table = await asyncio.to_thread(self._db.open_table, self._table_name)
-
-        batch_size = 500
-        total_deleted = 0
-        for i in range(0, len(ids), batch_size):
-            chunk = ids[i : i + batch_size]
-            quoted = ", ".join(self._quote(value) for value in chunk)
-            await asyncio.to_thread(self._table.delete, f"id IN ({quoted})")
-            total_deleted += len(chunk)
-        return total_deleted
+            batch_size = 500
+            total_deleted = 0
+            for i in range(0, len(ids), batch_size):
+                chunk = ids[i : i + batch_size]
+                quoted = ", ".join(self._quote(value) for value in chunk)
+                await self._run_blocking_write(table.delete, f"id IN ({quoted})")
+                total_deleted += len(chunk)
+            return total_deleted
 
     async def maybe_create_index(self) -> bool:
         """Create an IVF-PQ index once the table exceeds 10,000 rows.
@@ -878,6 +1127,23 @@ class LanceDBClient:
                 LOGGER.warning("Could not optimize LanceDB IVF-PQ index", exc_info=True)
                 return False
 
+    async def _get_existing_table(self) -> Any | None:
+        """Return the opened table if it exists on disk, never creating a new table."""
+        if self._db is None:
+            raise RuntimeError("LanceDBClient is not connected")
+        if self._table is not None:
+            return self._table
+        async with self._table_lock:
+            if self._table is not None:
+                return self._table
+            table_names = await asyncio.to_thread(self._list_tables)
+            if self._table_name not in table_names:
+                return None
+            self._table = await asyncio.to_thread(
+                self._db.open_table, self._table_name
+            )
+            return self._table
+
     async def _ensure_table(self) -> Any:
         if self._db is None:
             raise RuntimeError("LanceDBClient is not connected")
@@ -885,13 +1151,22 @@ class LanceDBClient:
             return self._table
         if self._read_only:
             raise RuntimeError("LanceDBClient is opened in read-only mode")
-        schema = self._schema or _build_track_vector_schema(self._vector_dimension)
-        self._table = await asyncio.to_thread(
-            self._db.create_table,
-            self._table_name,
-            schema=schema,
-        )
-        return self._table
+        async with self._table_lock:
+            if self._table is not None:
+                return self._table
+            table_names = await asyncio.to_thread(self._list_tables)
+            if self._table_name in table_names:
+                self._table = await asyncio.to_thread(
+                    self._db.open_table, self._table_name
+                )
+                return self._table
+            schema = self._schema or _build_track_vector_schema(self._vector_dimension)
+            self._table = await asyncio.to_thread(
+                self._db.create_table,
+                self._table_name,
+                schema=schema,
+            )
+            return self._table
 
     @staticmethod
     def _quote(value: str) -> str:

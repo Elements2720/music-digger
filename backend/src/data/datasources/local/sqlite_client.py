@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
+
+from domain._validation import normalize_artist_key, normalize_track_key
+
+LOGGER = logging.getLogger(__name__)
+SCHEMA_USER_VERSION = 3
+_LIGATURE_CHARS = frozenset("øØłŁæÆœŒđĐðÐþÞßẞ")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS seed_artists (
@@ -318,10 +325,41 @@ BEGIN
     INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
     ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
 END;
+CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_upd AFTER UPDATE ON liked_artists
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
 CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_del AFTER DELETE ON liked_artists
 BEGIN
     INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
     ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+    title,
+    artist,
+    content='tracks',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_ins AFTER INSERT ON tracks
+BEGIN
+    INSERT INTO tracks_fts(rowid, title, artist)
+    VALUES (new.rowid, new.title, new.artist);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_del AFTER DELETE ON tracks
+BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist)
+    VALUES ('delete', old.rowid, old.title, old.artist);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tracks_fts_upd AFTER UPDATE OF title, artist ON tracks
+BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist)
+    VALUES ('delete', old.rowid, old.title, old.artist);
+    INSERT INTO tracks_fts(rowid, title, artist)
+    VALUES (new.rowid, new.title, new.artist);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_planned_sets_rev_ins AFTER INSERT ON planned_set_tracks
@@ -383,107 +421,347 @@ _CLEANUP_RUN_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _has_ligature_char(*values: Any) -> bool:
+    for val in values:
+        if isinstance(val, str) and any(ch in _LIGATURE_CHARS for ch in val):
+            return True
+    return False
+
+
+async def _has_composite_unique_index(
+    connection: aiosqlite.Connection,
+    table: str,
+    expected_columns: tuple[str, ...],
+) -> bool:
+    async with connection.execute(f"PRAGMA index_list({table})") as cursor:
+        idx_rows = await cursor.fetchall()
+    for idx in idx_rows:
+        is_unique = bool(idx[2])
+        if not is_unique:
+            continue
+        idx_name = str(idx[1])
+        async with connection.execute(f"PRAGMA index_info({idx_name})") as info_cur:
+            cols = tuple(str(r[2]) for r in await info_cur.fetchall())
+        if cols == expected_columns:
+            return True
+    return False
+
+
+async def _renormalize_ligature_keys(connection: aiosqlite.Connection) -> None:
+    """Re-normalize legacy rows containing Nordic/Latin non-NFKD ligatures."""
+    # 1. tracks.normalized_key
+    async with connection.execute(
+        "SELECT id, artist, title, normalized_key, is_embedded, is_heard, local_path FROM tracks"
+    ) as cursor:
+        track_rows = await cursor.fetchall()
+    for row in track_rows:
+        row_id = str(row["id"])
+        artist = str(row["artist"])
+        title = str(row["title"])
+        old_key = str(row["normalized_key"])
+        if not _has_ligature_char(old_key, artist, title):
+            continue
+        new_key = normalize_track_key(artist, title)
+        if new_key == old_key:
+            continue
+        async with connection.execute(
+            "SELECT id, is_embedded, is_heard, local_path FROM tracks WHERE normalized_key = ?",
+            (new_key,),
+        ) as dup_cur:
+            conflict = await dup_cur.fetchone()
+        if conflict is None:
+            await connection.execute(
+                "UPDATE tracks SET normalized_key = ? WHERE id = ?",
+                (new_key, row_id),
+            )
+        elif str(conflict["id"]) != row_id:
+            keeper_id = str(conflict["id"])
+            if bool(row["is_embedded"]) and not bool(conflict["is_embedded"]):
+                merged_heard = max(int(row["is_heard"] or 0), int(conflict["is_heard"] or 0))
+                merged_local = row["local_path"] or conflict["local_path"]
+                await connection.execute("DELETE FROM tracks WHERE id = ?", (keeper_id,))
+                await connection.execute(
+                    "UPDATE tracks SET normalized_key = ?, is_heard = ?, local_path = ? WHERE id = ?",
+                    (new_key, merged_heard, merged_local, row_id),
+                )
+            else:
+                merged_heard = max(int(row["is_heard"] or 0), int(conflict["is_heard"] or 0))
+                merged_local = conflict["local_path"] or row["local_path"]
+                await connection.execute(
+                    "UPDATE tracks SET is_heard = ?, local_path = ? WHERE id = ?",
+                    (merged_heard, merged_local, keeper_id),
+                )
+                await connection.execute("DELETE FROM tracks WHERE id = ?", (row_id,))
+
+    # 2. blacklist.normalized_key
+    async with connection.execute(
+        "SELECT id, kind, normalized_key, display_name, artist_name, track_title FROM blacklist"
+    ) as cursor:
+        bl_rows = await cursor.fetchall()
+    for row in bl_rows:
+        bl_id = int(row["id"])
+        kind = str(row["kind"])
+        old_key = str(row["normalized_key"])
+        artist_name = row["artist_name"]
+        track_title = row["track_title"]
+        display_name = str(row["display_name"])
+        if not _has_ligature_char(old_key, artist_name, track_title, display_name):
+            continue
+        if kind == "track":
+            if artist_name and track_title:
+                new_key = normalize_track_key(str(artist_name), str(track_title))
+            elif "|" in old_key:
+                part_a, part_t = old_key.split("|", 1)
+                new_key = f"{normalize_artist_key(part_a)}|{normalize_artist_key(part_t)}"
+            else:
+                new_key = normalize_artist_key(old_key)
+        else:
+            new_key = normalize_artist_key(str(artist_name or display_name or old_key))
+        if not new_key or new_key == old_key:
+            continue
+        async with connection.execute(
+            "SELECT id FROM blacklist WHERE kind = ? AND normalized_key = ?",
+            (kind, new_key),
+        ) as dup_cur:
+            conflict = await dup_cur.fetchone()
+        if conflict is None:
+            await connection.execute(
+                "UPDATE blacklist SET normalized_key = ? WHERE id = ?",
+                (new_key, bl_id),
+            )
+        elif int(conflict["id"]) != bl_id:
+            await connection.execute("DELETE FROM blacklist WHERE id = ?", (bl_id,))
+
+    # 3. liked_artists.normalized_key
+    async with connection.execute(
+        "SELECT id, artist_name, normalized_key FROM liked_artists"
+    ) as cursor:
+        liked_rows = await cursor.fetchall()
+    for row in liked_rows:
+        liked_id = int(row["id"])
+        artist_name = str(row["artist_name"])
+        old_key = str(row["normalized_key"])
+        if not _has_ligature_char(old_key, artist_name):
+            continue
+        new_key = normalize_artist_key(artist_name or old_key)
+        if not new_key or new_key == old_key:
+            continue
+        async with connection.execute(
+            "SELECT id FROM liked_artists WHERE normalized_key = ?",
+            (new_key,),
+        ) as dup_cur:
+            conflict = await dup_cur.fetchone()
+        if conflict is None:
+            await connection.execute(
+                "UPDATE liked_artists SET normalized_key = ? WHERE id = ?",
+                (new_key, liked_id),
+            )
+        elif int(conflict["id"]) != liked_id:
+            await connection.execute("DELETE FROM liked_artists WHERE id = ?", (liked_id,))
+
+    # 4. seed_artists.name_normalized
+    async with connection.execute(
+        "SELECT id, name, name_normalized, deezer_id, priority_score, category, status FROM seed_artists"
+    ) as cursor:
+        seed_rows = await cursor.fetchall()
+    for row in seed_rows:
+        seed_id = int(row["id"])
+        name = str(row["name"])
+        old_key = str(row["name_normalized"])
+        if not _has_ligature_char(old_key, name):
+            continue
+        new_key = normalize_artist_key(name or old_key)
+        if not new_key or new_key == old_key:
+            continue
+        async with connection.execute(
+            "SELECT id, deezer_id, priority_score, category, status FROM seed_artists WHERE name_normalized = ?",
+            (new_key,),
+        ) as dup_cur:
+            conflict = await dup_cur.fetchone()
+        if conflict is None:
+            await connection.execute(
+                "UPDATE seed_artists SET name_normalized = ? WHERE id = ?",
+                (new_key, seed_id),
+            )
+        elif int(conflict["id"]) != seed_id:
+            keeper_id = int(conflict["id"])
+            merged_prio = max(float(conflict["priority_score"] or 0.0), float(row["priority_score"] or 0.0))
+            merged_deezer = conflict["deezer_id"] or row["deezer_id"]
+            merged_cat = (
+                "electronic"
+                if (conflict["category"] == "electronic" or row["category"] == "electronic")
+                else str(conflict["category"])
+            )
+            merged_status = (
+                "fetched"
+                if (conflict["status"] == "fetched" or row["status"] == "fetched")
+                else str(conflict["status"])
+            )
+            await connection.execute("DELETE FROM seed_artists WHERE id = ?", (seed_id,))
+            await connection.execute(
+                """
+                UPDATE seed_artists
+                SET priority_score = ?, deezer_id = ?, category = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (merged_prio, merged_deezer, merged_cat, merged_status, keeper_id),
+            )
+
+
 async def _migrate(connection: aiosqlite.Connection) -> None:
-    """Apply additive migrations for databases created by earlier phases."""
-    migrations: dict[str, tuple[tuple[str, str], ...]] = {
-        "tracks": _TRACK_COLUMN_MIGRATIONS,
-        "dj_sets": _DJ_SET_COLUMN_MIGRATIONS,
-        "set_passages": _SET_PASSAGE_COLUMN_MIGRATIONS,
-        "cleanup_runs": _CLEANUP_RUN_COLUMN_MIGRATIONS,
-    }
-    migrated_any = False
-    for table, columns in migrations.items():
-        async with connection.execute(f"PRAGMA table_info({table})") as cursor:
-            existing = {row[1] for row in await cursor.fetchall()}
-        if not existing:
-            continue  # fresh table; the schema script creates everything
-        for name, ddl in columns:
-            if name not in existing:
-                await connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-                migrated_any = True
+    """Apply ordered PRAGMA user_version migrations and ensure full schema."""
+    async with connection.execute("PRAGMA user_version") as ver_cursor:
+        ver_row = await ver_cursor.fetchone()
+    user_version = int(ver_row[0]) if ver_row is not None else 0
 
-    # Ensure blacklist table enforces composite UNIQUE(kind, normalized_key)
-    async with connection.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='blacklist'"
-    ) as cursor:
-        bl_row = await cursor.fetchone()
-    if bl_row and bl_row[0] and "UNIQUE(kind, normalized_key)" not in bl_row[0]:
-        await connection.execute("PRAGMA foreign_keys = OFF")
-        await connection.execute("""
-            CREATE TABLE blacklist_migrated (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL CHECK (kind IN ('artist', 'track')),
-                normalized_key TEXT NOT NULL,
-                display_name TEXT NOT NULL,
-                artist_name TEXT,
-                track_title TEXT,
-                reason TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(kind, normalized_key)
-            )
-        """)
-        await connection.execute("""
-            INSERT OR IGNORE INTO blacklist_migrated (
-                id, kind, normalized_key, display_name, artist_name, track_title, reason, created_at
-            )
-            SELECT id, kind, normalized_key, display_name, artist_name, track_title, reason, created_at
-            FROM blacklist
-        """)
-        await connection.execute("DROP TABLE blacklist")
-        await connection.execute("ALTER TABLE blacklist_migrated RENAME TO blacklist")
-        await connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_blacklist_kind ON blacklist(kind)"
-        )
-        await connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_blacklist_normalized_key ON blacklist(normalized_key)"
-        )
-        await connection.execute("PRAGMA foreign_keys = ON")
-        migrated_any = True
+    if user_version < 1:
+        migrations: dict[str, tuple[tuple[str, str], ...]] = {
+            "tracks": _TRACK_COLUMN_MIGRATIONS,
+            "dj_sets": _DJ_SET_COLUMN_MIGRATIONS,
+            "set_passages": _SET_PASSAGE_COLUMN_MIGRATIONS,
+            "cleanup_runs": _CLEANUP_RUN_COLUMN_MIGRATIONS,
+        }
+        for table, columns in migrations.items():
+            async with connection.execute(f"PRAGMA table_info({table})") as cursor:
+                existing = {str(row[1]) for row in await cursor.fetchall()}
+            if not existing:
+                continue
+            for name, ddl in columns:
+                if name not in existing:
+                    await connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
+                    )
 
-    # Ensure seed_artists supports 'filtered_empty' and 'review_only' statuses
-    async with connection.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='seed_artists'"
-    ) as cursor:
-        sa_row = await cursor.fetchone()
-    if sa_row and sa_row[0] and "'filtered_empty'" not in sa_row[0]:
-        await connection.execute("PRAGMA foreign_keys = OFF")
-        await connection.execute("""
-            CREATE TABLE seed_artists_migrated (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                name_normalized TEXT NOT NULL UNIQUE,
-                deezer_id TEXT,
-                priority_score REAL NOT NULL DEFAULT 0.0
-                    CHECK (priority_score >= 0.0 AND priority_score <= 1.0),
-                category TEXT NOT NULL
-                    CHECK (category IN ('electronic', 'general')),
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
-                source TEXT NOT NULL DEFAULT 'unknown',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        await connection.execute("""
-            INSERT INTO seed_artists_migrated (
-                id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
-            )
-            SELECT id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
-            FROM seed_artists
-        """)
-        await connection.execute("DROP TABLE seed_artists")
-        await connection.execute("ALTER TABLE seed_artists_migrated RENAME TO seed_artists")
-        await connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_seed_artists_deezer_id ON seed_artists(deezer_id) WHERE deezer_id IS NOT NULL"
-        )
-        await connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_seed_artists_status_priority ON seed_artists(status, priority_score DESC)"
-        )
-        await connection.execute("PRAGMA foreign_keys = ON")
-        migrated_any = True
+        if connection.in_transaction:
+            await connection.commit()
 
-    if migrated_any:
+        # Rebuild pre-existing legacy blacklist table if composite UNIQUE(kind, normalized_key) is absent
+        async with connection.execute("PRAGMA table_info(blacklist)") as bl_cur:
+            has_blacklist = bool(await bl_cur.fetchall())
+        if has_blacklist and not await _has_composite_unique_index(
+            connection, "blacklist", ("kind", "normalized_key")
+        ):
+            if connection.in_transaction:
+                await connection.commit()
+            await connection.execute("PRAGMA foreign_keys = OFF")
+            await connection.execute(
+                """
+                CREATE TABLE blacklist_migrated (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL CHECK (kind IN ('artist', 'track')),
+                    normalized_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    artist_name TEXT,
+                    track_title TEXT,
+                    reason TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(kind, normalized_key)
+                )
+                """
+            )
+            await connection.execute(
+                """
+                INSERT OR IGNORE INTO blacklist_migrated (
+                    id, kind, normalized_key, display_name, artist_name, track_title, reason, created_at
+                )
+                SELECT id, kind, normalized_key, display_name, artist_name, track_title, reason, created_at
+                FROM blacklist
+                """
+            )
+            await connection.execute("DROP TABLE blacklist")
+            await connection.execute("ALTER TABLE blacklist_migrated RENAME TO blacklist")
+            await connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_blacklist_kind ON blacklist(kind)"
+            )
+            await connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_blacklist_normalized_key ON blacklist(normalized_key)"
+            )
+            if connection.in_transaction:
+                await connection.commit()
+            await connection.execute("PRAGMA foreign_keys = ON")
+
+        # Rebuild pre-existing legacy seed_artists table once on user_version < 1
+        async with connection.execute("PRAGMA table_info(seed_artists)") as sa_cur:
+            has_seed_artists = bool(await sa_cur.fetchall())
+        if has_seed_artists:
+            if connection.in_transaction:
+                await connection.commit()
+            await connection.execute("PRAGMA foreign_keys = OFF")
+            await connection.execute(
+                """
+                CREATE TABLE seed_artists_migrated (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    name_normalized TEXT NOT NULL UNIQUE,
+                    deezer_id TEXT,
+                    priority_score REAL NOT NULL DEFAULT 0.0
+                        CHECK (priority_score >= 0.0 AND priority_score <= 1.0),
+                    category TEXT NOT NULL
+                        CHECK (category IN ('electronic', 'general')),
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
+                    source TEXT NOT NULL DEFAULT 'unknown',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            await connection.execute(
+                """
+                INSERT OR IGNORE INTO seed_artists_migrated (
+                    id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
+                )
+                SELECT id, name, name_normalized, deezer_id, priority_score, category, status, source, created_at, updated_at
+                FROM seed_artists
+                """
+            )
+            await connection.execute("DROP TABLE seed_artists")
+            await connection.execute(
+                "ALTER TABLE seed_artists_migrated RENAME TO seed_artists"
+            )
+            await connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_seed_artists_deezer_id ON seed_artists(deezer_id) WHERE deezer_id IS NOT NULL"
+            )
+            await connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_seed_artists_status_priority ON seed_artists(status, priority_score DESC)"
+            )
+            if connection.in_transaction:
+                await connection.commit()
+            await connection.execute("PRAGMA foreign_keys = ON")
+
+        await connection.executescript(SCHEMA)
+        await connection.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+        await connection.execute("PRAGMA user_version = 1")
         await connection.commit()
+        user_version = 1
+    else:
+        async with connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks_fts'"
+        ) as fts_cur:
+            had_fts = await fts_cur.fetchone() is not None
+        await connection.executescript(SCHEMA)
+        if not had_fts:
+            await connection.execute(
+                "INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')"
+            )
+        if connection.in_transaction:
+            await connection.commit()
+
+    if user_version < 2:
+        await _renormalize_ligature_keys(connection)
+        if connection.in_transaction:
+            await connection.commit()
+        await connection.execute("PRAGMA user_version = 2")
+        await connection.commit()
+        user_version = 2
+
+    if user_version < SCHEMA_USER_VERSION:
+        await connection.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+        if connection.in_transaction:
+            await connection.commit()
+        await connection.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        await connection.commit()
+
     await connection.execute("PRAGMA foreign_keys = ON")
 
 
@@ -546,10 +824,8 @@ class SQLiteClient:
         await connection.execute("PRAGMA synchronous=NORMAL")
         await connection.execute("PRAGMA cache_size=-65536")
         await connection.execute("PRAGMA temp_store=MEMORY")
-        try:
+        with contextlib.suppress(aiosqlite.Error):
             await connection.execute("PRAGMA mmap_size=268435456")
-        except aiosqlite.Error:
-            pass
         if read_only:
             await connection.execute("PRAGMA query_only=ON")
 
@@ -561,10 +837,8 @@ class SQLiteClient:
         await connection.execute("PRAGMA synchronous=NORMAL")
         await connection.execute("PRAGMA cache_size=-65536")
         await connection.execute("PRAGMA temp_store=MEMORY")
-        try:
+        with contextlib.suppress(aiosqlite.Error):
             await connection.execute("PRAGMA mmap_size=268435456")
-        except aiosqlite.Error:
-            pass
 
     async def _validate_existing_tracks_schema(
         self, connection: aiosqlite.Connection
@@ -619,11 +893,7 @@ class SQLiteClient:
         try:
             if self._initialize_schema:
                 await self._configure_connection(connection, read_only=False)
-                # Migrate BEFORE the schema script: SCHEMA creates indexes that
-                # reference columns (e.g. `source`) which a Phase 2 database may lack.
                 await _migrate(connection)
-                await connection.executescript(SCHEMA)
-                await connection.commit()
             else:
                 await self._validate_existing_tracks_schema(connection)
                 await self._configure_existing_connection(connection)
@@ -651,10 +921,8 @@ class SQLiteClient:
         conn = self._connection
         self._connection = None
         for reader in readers:
-            try:
+            with contextlib.suppress(Exception):
                 await reader.close()
-            except Exception:
-                pass
         if conn is not None:
             await conn.close()
 
@@ -685,15 +953,16 @@ class SQLiteClient:
                 await connection.commit()
                 return cursor
             except BaseException:
-                rollback_task = asyncio.ensure_future(connection.rollback())
+                rollback_task = asyncio.create_task(connection.rollback())
                 try:
                     while not rollback_task.done():
-                        try:
+                        with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.shield(rollback_task)
-                        except asyncio.CancelledError:
-                            pass
                 except Exception:
-                    pass
+                    LOGGER.debug(
+                        "Suppressed secondary SQLite rollback failure",
+                        exc_info=True,
+                    )
                 finally:
                     if rollback_task.done() and not rollback_task.cancelled():
                         # Retrieve secondary rollback exception so Python doesn't log unretrieved task errors.
@@ -764,8 +1033,10 @@ class SQLiteClient:
                 outcome["committed"] = False
             committed = False
             try:
+                if not getattr(connection, "in_transaction", False):
+                    await connection.execute("BEGIN IMMEDIATE")
                 yield connection
-                commit_task = asyncio.ensure_future(connection.commit())
+                commit_task = asyncio.create_task(connection.commit())
                 try:
                     await asyncio.shield(commit_task)
                     committed = True
@@ -773,10 +1044,8 @@ class SQLiteClient:
                         outcome["committed"] = True
                 except asyncio.CancelledError:
                     while not commit_task.done():
-                        try:
+                        with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.shield(commit_task)
-                        except asyncio.CancelledError:
-                            pass
                     if not commit_task.cancelled() and commit_task.exception() is None:
                         committed = True
                         if outcome is not None:
@@ -784,10 +1053,18 @@ class SQLiteClient:
                     raise
             except BaseException:
                 if not committed:
-                    rollback_task = asyncio.ensure_future(connection.rollback())
-                    while not rollback_task.done():
-                        try:
-                            await asyncio.shield(rollback_task)
-                        except asyncio.CancelledError:
-                            pass
+                    rollback_task = asyncio.create_task(connection.rollback())
+                    try:
+                        while not rollback_task.done():
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await asyncio.shield(rollback_task)
+                    except Exception:
+                        LOGGER.warning(
+                            "Suppressed secondary SQLite rollback failure in transaction()",
+                            exc_info=True,
+                        )
+                    finally:
+                        if rollback_task.done() and not rollback_task.cancelled():
+                            with contextlib.suppress(Exception):
+                                rollback_task.exception()
                 raise

@@ -436,3 +436,57 @@ async def test_get_dashboard_counts_single_query(
         "general": 2,
     }
 
+
+async def test_purge_seeds_empty_status_guard_malformed_report_and_like_escaping(
+    repository: SQLiteSeedRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("100% Pure DJ", 0.9, "electronic", status="pending", source="user"),
+            SeedArtist("1000 Pure DJ", 0.85, "electronic", status="pending", source="user"),
+            SeedArtist("DJ_Under", 0.8, "electronic", status="pending", source="user"),
+            SeedArtist("Bad) [Pending 1", 0.75, "electronic", status="pending", source="crawl"),
+            SeedArtist("Bad [Pending 2]", 0.7, "electronic", status="pending", source="crawl"),
+            SeedArtist("Bad (Fetched)", 0.65, "electronic", status="fetched", source="crawl"),
+        ]
+    )
+
+    # LIKE wildcards '%' and '_' must be escaped literally
+    pct_hits, pct_total = await repository.list_seeds(query="100%")
+    assert pct_total == 1
+    assert [s.name for s in pct_hits] == ["100% Pure DJ"]
+
+    und_hits, und_total = await repository.list_seeds(query="_")
+    assert und_total == 1
+    assert [s.name for s in und_hits] == ["DJ_Under"]
+
+    # purge_seeds(status="") must raise ValueError instead of deleting the whole table
+    with pytest.raises(ValueError, match="status"):
+        await repository.purge_seeds(status="")
+    with pytest.raises(ValueError, match="status"):
+        await repository.purge_seeds(status="   ")
+    with pytest.raises(ValueError, match="status"):
+        await repository.purge_malformed_seeds_report(status="")
+    assert await repository.count() == 6
+
+    # Dry-run malformed report scans pending seeds without deleting
+    dry_report = await repository.purge_malformed_seeds_report(
+        status="pending", dry_run=True, sample_limit=1
+    )
+    assert dry_report.scanned == 5
+    assert dry_report.removed_seeds == 2
+    assert dry_report.purged == 0
+    assert dry_report.sample_names == ("Bad) [Pending 1",)
+    assert await repository.count() == 6
+
+    # Apply malformed report deletes only pending malformed rows
+    live_report = await repository.purge_malformed_seeds_report(
+        status="pending", dry_run=False, sample_limit=5
+    )
+    assert live_report.scanned == 5
+    assert live_report.removed_seeds == 2
+    assert live_report.purged == 2
+    assert set(live_report.sample_names) == {"Bad) [Pending 1", "Bad [Pending 2]"}
+    assert await repository.count() == 4
+    assert await repository.get_by_name("Bad (Fetched)") is not None
+

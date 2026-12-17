@@ -249,3 +249,113 @@ async def test_dismiss_without_blacklist_flag_never_counts(
     }
     assert await blacklist.get_blocked_artist_keys() == frozenset()
     assert await staged.count() == 0
+
+
+async def test_like_escape_blank_column_coercion_and_900_chunking(
+    sqlite_client: SQLiteClient,
+    tmp_path,
+) -> None:
+    from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
+    from domain.interfaces.repositories import CleanupRunRecord
+
+    staged, blacklist, tracks, _liked = _dismiss_repositories(sqlite_client, tmp_path)
+    cleanup_runs = SQLiteCleanupRunRepository(sqlite_client)
+
+    # 1. Legacy "" optional columns in staged_review_tracks coerce to None instead of raising ValueError
+    await sqlite_client.execute(
+        """
+        INSERT INTO staged_review_tracks (
+            id, external_id, title, artist, album, genre, release_year,
+            duration_sec, preview_url, artwork_url, store_url, isrc,
+            source, seed_name, reason
+        )
+        VALUES ('s_blank', '', '100% Tune', 'DJ_Under', '', '', NULL, NULL, '', '', '', '', '', '', 'review')
+        """
+    )
+    await staged.stage_tracks(
+        [(_staged_track("splain", "1000 Plain DJ"), "review", None)]
+    )
+
+    loaded = await staged.get_by_ids(["s_blank"])
+    assert "s_blank" in loaded
+    assert loaded["s_blank"].track.genre is None
+    assert loaded["s_blank"].track.album is None
+    assert loaded["s_blank"].track.preview_url is None
+    assert loaded["s_blank"].seed_name is None
+
+    # 2. LIKE escaping for '%' and '_' on staged_review and blacklist
+    pct_staged, pct_total = await staged.list_staged(artist_query="100%")
+    assert pct_total == 1 and [item.track.id for item in pct_staged] == ["s_blank"]
+    und_staged, und_total = await staged.list_staged(artist_query="_")
+    assert und_total == 1 and [item.track.id for item in und_staged] == ["s_blank"]
+
+    await blacklist.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="100 pure",
+            display_name="100% Pure",
+            artist_name="100% Pure",
+        )
+    )
+    await blacklist.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="1000 pure",
+            display_name="1000 Pure",
+            artist_name="1000 Pure",
+        )
+    )
+    await blacklist.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="dj under",
+            display_name="DJ_Under",
+            artist_name="DJ_Under",
+        )
+    )
+    assert await blacklist.count(query="100%") == 1
+    assert [e.display_name for e in await blacklist.list_all(query="100%")] == ["100% Pure"]
+    assert await blacklist.count(query="_") == 1
+    assert [e.display_name for e in await blacklist.list_all(query="_")] == ["DJ_Under"]
+
+    # 3. > 999 IDs chunked by 900 in staged_review.approve_tracks / dismiss_tracks & cleanup_runs
+    many_staged = [
+        (_staged_track(f"bulk:{i}", f"Bulk DJ {i % 5}"), "review", None)
+        for i in range(1050)
+    ]
+    await staged.stage_tracks(many_staged)
+    approve_ids = [f"bulk:{i}" for i in range(1050)]
+    app_res = await staged.approve_tracks(approve_ids, track_repo=tracks)
+    assert app_res["approved"] == 1050
+
+    run_rec = CleanupRunRecord(
+        run_id="run_big_chunk",
+        preview_digest="dig123",
+        criteria_json="{}",
+        status="running",
+        phase="deleting_tracks",
+        blacklist_artists=False,
+        reason=None,
+        total_tracks=1050,
+        total_artists=5,
+    )
+    await cleanup_runs.create_preview_run(run_rec, ())
+    deleted_cnt = await cleanup_runs.delete_sqlite_chunk_and_advance_cursor(
+        "run_big_chunk",
+        track_ids=approve_ids,
+        new_cursor=1050,
+        tracks_deleted_delta=1050,
+    )
+    assert deleted_cnt == 1050
+    await cleanup_runs.apply_seed_chunk_atomic(
+        "run_big_chunk",
+        new_cursor=1050,
+        artists_deleted_delta=5,
+        blocks_withheld_delta=0,
+        blacklist_entries=(),
+        unlike_normalized_keys=[f"liked_{i}" for i in range(1050)],
+        prune_seed_normalized_keys=[f"seed_{i}" for i in range(1050)],
+    )

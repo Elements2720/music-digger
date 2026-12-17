@@ -147,3 +147,142 @@ async def test_wait_seconds_succeeds_after_lock_release_and_times_out(tmp_path) 
         assert time.monotonic() - t0 < 0.5
     finally:
         await sqlite.close()
+
+
+async def test_same_instance_concurrent_tasks_contend_and_task_bound_reentrancy(
+    tmp_path,
+) -> None:
+    import asyncio
+
+    sqlite = SQLiteClient(tmp_path / "app.db")
+    await sqlite.connect()
+    try:
+        lock_file = tmp_path / "nested" / "catalog.write.lock"
+        shared_lock = CrossProcessCatalogWriteLock(sqlite, lock_file)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _holder() -> None:
+            async with (
+                shared_lock.acquire("outer_job"),
+                shared_lock.acquire("inner_step"),
+            ):
+                # Spawned child task must NOT inherit reentrancy from parent ContextVar
+                async def _spawned_child() -> None:
+                    async with shared_lock.acquire("child_write", wait_seconds=0.0):
+                        pass
+
+                child = asyncio.create_task(_spawned_child())
+                with pytest.raises(CatalogWriteBusyError):
+                    await child
+                entered.set()
+                await release.wait()
+
+        import contextlib
+
+        holder_task = asyncio.create_task(_holder())
+        wait_event_task = asyncio.create_task(entered.wait())
+        try:
+            done_wait, _ = await asyncio.wait(
+                {holder_task, wait_event_task},
+                timeout=2.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if holder_task in done_wait:
+                await holder_task
+            assert entered.is_set()
+
+            # Second concurrent task using the SAME CrossProcessCatalogWriteLock instance must contend
+            with pytest.raises(CatalogWriteBusyError):
+                async with shared_lock.acquire("peer_task_nowait", wait_seconds=0.0):
+                    pass
+            release.set()
+            await holder_task
+        finally:
+            wait_event_task.cancel()
+            release.set()
+            if not holder_task.done():
+                holder_task.cancel()
+            with contextlib.suppress(BaseException):
+                await holder_task
+            with contextlib.suppress(BaseException):
+                await wait_event_task
+
+        async with shared_lock.acquire("after_release", wait_seconds=0.0):
+            pass
+    finally:
+        await sqlite.close()
+
+
+async def test_cancelled_acquire_releases_filelock_in_nested_finally_and_permission_error_fails_fast(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+
+    import filelock
+
+    sqlite = SQLiteClient(tmp_path / "app.db")
+    await sqlite.connect()
+    try:
+        lock_file = tmp_path / "catalog.write.lock"
+        lock = CrossProcessCatalogWriteLock(sqlite, lock_file)
+        entered = asyncio.Event()
+        orig_execute = sqlite.execute
+        created_locks: list[filelock.AsyncFileLock] = []
+        released_count = 0
+        orig_async_lock = filelock.AsyncFileLock
+
+        class _SpyAsyncFileLock(orig_async_lock):  # type: ignore[misc,valid-type]
+            def __init__(self, *args, **kwargs) -> None:
+                assert kwargs.get("thread_local") is False
+                assert kwargs.get("preserve_lock_file") is True
+                super().__init__(*args, **kwargs)
+                created_locks.append(self)
+
+            async def release(self, force: bool = False) -> None:
+                nonlocal released_count
+                await super().release(force=force)
+                released_count += 1
+
+        async def cancel_on_delete(sql: str, parameters=()):
+            if "DELETE FROM catalog_write_locks" in sql:
+                raise asyncio.CancelledError()
+            return await orig_execute(sql, parameters)
+
+        async def _cancellable_holder() -> None:
+            async with lock.acquire("long_op"):
+                entered.set()
+                await asyncio.sleep(10.0)
+
+        monkeypatch.setattr(filelock, "AsyncFileLock", _SpyAsyncFileLock)
+        monkeypatch.setattr(sqlite, "execute", cancel_on_delete)
+        task = asyncio.create_task(_cancellable_holder())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(created_locks) == 1
+        assert released_count == 1
+        monkeypatch.setattr(sqlite, "execute", orig_execute)
+
+        # Second acquire creates a FRESH AsyncFileLock instance and succeeds immediately
+        async with lock.acquire("post_cancel_check", wait_seconds=0.0):
+            pass
+        assert len(created_locks) == 2
+        assert created_locks[0] is not created_locks[1]
+        assert released_count == 2
+        monkeypatch.undo()
+
+        # PermissionError / IsADirectoryError fails fast without spinning wait_seconds
+        dir_as_lock = tmp_path / "dir_lock"
+        dir_as_lock.mkdir()
+        bad_lock = CrossProcessCatalogWriteLock(sqlite, dir_as_lock)
+        t0 = time.monotonic()
+        with pytest.raises((PermissionError, IsADirectoryError)):
+            async with bad_lock.acquire("perm_fail", wait_seconds=2.0):
+                pass
+        assert time.monotonic() - t0 < 0.5
+    finally:
+        await sqlite.close()

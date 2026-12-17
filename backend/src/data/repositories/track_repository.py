@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import math
@@ -11,8 +12,10 @@ import re
 import sqlite3
 import time
 from collections.abc import Collection, Iterable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Literal
+
+from cachetools import TTLCache
 
 from domain.entities.analytics import (
     CatalogAnalytics,
@@ -34,14 +37,43 @@ from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 from ..datasources.local.lancedb_client import LanceDBClient
 from ..datasources.local.sqlite_client import SQLiteClient
 from ..mappers.track_mapper import row_to_track, track_to_row, track_to_vector_row
+from ..ml.taste_engine import SklearnTasteEngine, TasteProfile
 from ..normalization import (
     normalize_artist_key,
     normalize_text,
     normalize_track_key,
 )
+from .track_analytics_queries import TrackAnalyticsQueriesMixin
 
 LOGGER = logging.getLogger(__name__)
 _MAX_INLINE_HEARD_IDS = 256
+_HAS_LOCAL_SQL = "(source = 'local' OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+_NOT_BLACKLISTED_SQL = (
+    "NOT EXISTS ("
+    "SELECT 1 FROM blacklist AS bl "
+    "WHERE (bl.kind = 'artist' AND bl.normalized_key = "
+    "substr(tracks.normalized_key, 1, instr(tracks.normalized_key, '|') - 1)) "
+    "OR (bl.kind = 'track' AND bl.normalized_key = tracks.normalized_key)"
+    ")"
+)
+
+
+def _monotonic_timer() -> float:
+    return time.monotonic()
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@dataclass(slots=True)
+class _StagedVectorItem:
+    resolved_track: Track
+    final_row: dict[str, Any]
+    staged_row: dict[str, Any]
+    upsert_sql: str
+    was_embedded: bool
+    prior_meta: dict[str, Any] | None
 
 _UPSERT_SQL = """
 INSERT INTO tracks (
@@ -94,9 +126,6 @@ ON CONFLICT(id) DO UPDATE SET
 """
 
 
-from .track_analytics_queries import TrackAnalyticsQueriesMixin
-
-
 class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
     """Coordinate relational metadata with the disk-backed vector index."""
 
@@ -111,23 +140,22 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         self._sqlite = sqlite
         self._vectors = vectors
         self._blacklist = blacklist
-        self._taste_scores_cache: dict[
-            tuple[str, int], tuple[dict[str, float], int]
-        ] = {}
-        self._taste_scores_with_counts_cache: dict[
-            tuple[str, int], tuple[dict[str, tuple[float, int]], int]
-        ] = {}
-        self._taste_scores_timestamp: dict[tuple[str, int], float] = {}
-        self._taste_vector_cache: dict[
-            tuple[str, int, float, float, str], tuple[tuple[float, ...] | None, int]
-        ] = {}
-        self._taste_vector_timestamp: dict[
-            tuple[str, int, float, float, str], float
-        ] = {}
-        self._analytics_cache: CatalogAnalytics | None = None
-        self._analytics_timestamp: float = 0.0
-        self._genres_cache: tuple[GenreStat, ...] | None = None
-        self._genres_timestamp: float = 0.0
+        self._taste_engine = SklearnTasteEngine()
+        self._taste_scores_cache: TTLCache[
+            tuple[str, frozenset[str]], tuple[dict[str, float], int]
+        ] = TTLCache(maxsize=64, ttl=300.0, timer=_monotonic_timer)
+        self._taste_scores_with_counts_cache: TTLCache[
+            tuple[str, frozenset[str]], tuple[dict[str, tuple[float, int]], int]
+        ] = TTLCache(maxsize=64, ttl=300.0, timer=_monotonic_timer)
+        self._taste_profile_cache: TTLCache[
+            tuple[str, frozenset[str], float, float, str], TasteProfile
+        ] = TTLCache(maxsize=64, ttl=300.0, timer=_monotonic_timer)
+        self._analytics_cache: TTLCache[str, CatalogAnalytics] = TTLCache(
+            maxsize=4, ttl=300.0, timer=_monotonic_timer
+        )
+        self._genres_cache: TTLCache[str, tuple[GenreStat, ...]] = TTLCache(
+            maxsize=4, ttl=300.0, timer=_monotonic_timer
+        )
         self._cache_epoch: int = 0
         self._seen_catalog_revision: int = -1
 
@@ -135,13 +163,9 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         self._cache_epoch += 1
         self._taste_scores_cache.clear()
         self._taste_scores_with_counts_cache.clear()
-        self._taste_scores_timestamp.clear()
-        self._taste_vector_cache.clear()
-        self._taste_vector_timestamp.clear()
-        self._analytics_cache = None
-        self._analytics_timestamp = 0.0
-        self._genres_cache = None
-        self._genres_timestamp = 0.0
+        self._taste_profile_cache.clear()
+        self._analytics_cache.clear()
+        self._genres_cache.clear()
 
     def invalidate_all_caches(self) -> None:
         self._invalidate_taste_cache()
@@ -163,24 +187,35 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 await refresh_fn()
             self._seen_catalog_revision = rev
 
-    async def _bump_catalog_revision(self) -> None:
+    async def _adopt_or_bump_catalog_revision(
+        self, *, prev_rev: int | None = None
+    ) -> None:
         try:
-            await self._sync_catalog_revision()
-            await self._sqlite.execute(
-                """
-                INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
-                ON CONFLICT(scope) DO UPDATE SET
-                    revision = revision + 1,
-                    updated_at = CURRENT_TIMESTAMP
-                """
-            )
             row = await self._sqlite.fetchone(
                 "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
             )
-            if row is not None:
-                self._seen_catalog_revision = int(row["revision"])
+            current = int(row["revision"]) if row is not None else 0
+            if prev_rev is None or current <= prev_rev:
+                await self._sqlite.execute(
+                    """
+                    INSERT INTO cache_revisions(scope, revision) VALUES ('catalog', 1)
+                    ON CONFLICT(scope) DO UPDATE SET
+                        revision = revision + 1,
+                        updated_at = CURRENT_TIMESTAMP
+                    """
+                )
+                row = await self._sqlite.fetchone(
+                    "SELECT revision FROM cache_revisions WHERE scope = 'catalog'"
+                )
+                current = int(row["revision"]) if row is not None else 0
+            self._seen_catalog_revision = current
         except sqlite3.OperationalError as exc:
             LOGGER.debug("Skipping catalog revision bump: %s", exc)
+
+    async def _bump_catalog_revision(self) -> None:
+        await self._adopt_or_bump_catalog_revision(
+            prev_rev=self._seen_catalog_revision
+        )
 
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         return await self._vectors.ensure_index_up_to_date(wait=wait)
@@ -235,7 +270,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         prior_rows: Sequence[dict[str, Any]],
         cause: BaseException,
     ) -> None:
-        rollback_task = asyncio.ensure_future(
+        rollback_task = asyncio.create_task(
             self._rollback_vector_write(fresh_ids, prior_rows)
         )
         cancelled_while_rolling_back = False
@@ -270,55 +305,34 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             committed += len(rows)
         return committed == len(unique_ids)
 
+    async def _shield_vector_upsert(self, rows: list[dict[str, Any]]) -> int:
+        upsert_task = asyncio.create_task(self._vectors.upsert_many(rows))
+        try:
+            return await asyncio.shield(upsert_task)
+        except asyncio.CancelledError:
+            while not upsert_task.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(upsert_task)
+            if not upsert_task.cancelled():
+                with contextlib.suppress(Exception):
+                    upsert_task.exception()
+            raise
+
     async def _commit_vectors_atomically(
         self,
         vector_entries: Sequence[tuple[Track, dict[str, Any], dict[str, Any] | None]],
     ) -> None:
-        existing_meta = {
-            t.id: prior_meta
-            for t, _, prior_meta in vector_entries
-            if prior_meta is not None
-        }
         fresh_ids = [
-            t.id for t, _, prior_meta in vector_entries if prior_meta is None
+            t.id for t, _, prior_row in vector_entries if prior_row is None
         ]
-        prior_vectors = (
-            await self._vectors.get_vectors(list(existing_meta))
-            if existing_meta
-            else {}
-        )
-        missing_prior = [tid for tid in existing_meta if tid not in prior_vectors]
-        if missing_prior:
-            raise RuntimeError(
-                "Incomplete prior vector snapshot before LanceDB upsert for "
-                f"{len(missing_prior)} reindexed track(s): {', '.join(missing_prior[:5])}"
-            )
         prior_rows = [
-            {
-                "id": tid,
-                "bpm": existing_meta[tid]["bpm"],
-                "camelot_key": existing_meta[tid]["camelot_key"],
-                "genre": existing_meta[tid]["genre"],
-                "vector": list(vec),
-            }
-            for tid, vec in prior_vectors.items()
+            prior_row for _, _, prior_row in vector_entries if prior_row is not None
         ]
 
-        upsert_task = asyncio.ensure_future(
-            self._vectors.upsert_many(
+        try:
+            await self._shield_vector_upsert(
                 [track_to_vector_row(t) for t, _, _ in vector_entries]
             )
-        )
-        try:
-            try:
-                await asyncio.shield(upsert_task)
-            except asyncio.CancelledError:
-                while not upsert_task.done():
-                    try:
-                        await asyncio.shield(upsert_task)
-                    except asyncio.CancelledError:
-                        pass
-                raise
         except BaseException as write_exc:
             await self._await_rollback(fresh_ids, prior_rows, write_exc)
 
@@ -340,8 +354,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         """
                         UPDATE tracks
                         SET is_embedded = 1,
-                            bpm = ?,
-                            camelot_key = ?,
+                            bpm = COALESCE(?, NULLIF(bpm, '')),
+                            camelot_key = COALESCE(?, NULLIF(TRIM(camelot_key), '')),
                             genre = ?,
                             index_failures = 0,
                             updated_at = CURRENT_TIMESTAMP
@@ -355,17 +369,21 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         ),
                     )
         except BaseException as tx_exc:
-            sqlite_committed = tx_outcome["committed"]
-            if not sqlite_committed and isinstance(tx_exc, asyncio.CancelledError) and fresh_ids:
+            has_outcome_param = "outcome" in tx_kwargs
+            sqlite_committed = bool(tx_outcome["committed"])
+            if (
+                not has_outcome_param
+                and not sqlite_committed
+                and isinstance(tx_exc, asyncio.CancelledError)
+                and fresh_ids
+            ):
                 try:
-                    check_task = asyncio.ensure_future(
+                    check_task = asyncio.create_task(
                         self._are_fresh_tracks_committed(fresh_ids)
                     )
                     while not check_task.done():
-                        try:
+                        with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.shield(check_task)
-                        except asyncio.CancelledError:
-                            pass
                     if check_task.exception() is None:
                         sqlite_committed = bool(check_task.result())
                 except Exception:
@@ -382,10 +400,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if not tracks:
             return 0
 
+        await self._sync_catalog_revision()
+        prev_rev = self._seen_catalog_revision
+
         committed_ids: set[str] = set()
-        vector_entries_by_id: dict[
-            str, tuple[Track, dict[str, Any], dict[str, Any] | None]
-        ] = {}
+        pending_vectors: dict[str, _StagedVectorItem] = {}
+        vector_entries: list[tuple[Track, dict[str, Any], dict[str, Any] | None]] = []
+
         async with self._sqlite.transaction() as connection:
             for track in tracks:
                 row = track_to_row(track)
@@ -408,19 +429,35 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     continue
 
                 final_row = dict(row)
-                if canon_id in vector_entries_by_id:
-                    prior_entry = vector_entries_by_id[canon_id]
-                    prior_meta = prior_entry[2]
-                    was_embedded = prior_meta is not None
+                if canon_id in pending_vectors:
+                    prev_item = pending_vectors[canon_id]
+                    was_embedded = prev_item.was_embedded
+                    prior_meta = prev_item.prior_meta
                     staged_row = dict(row)
                     staged_row["is_embedded"] = 1 if was_embedded else 0
                     if prior_meta is not None:
                         staged_row["bpm"] = prior_meta["bpm"]
                         staged_row["camelot_key"] = prior_meta["camelot_key"]
                         staged_row["genre"] = prior_meta["genre"]
-                    if use_local_sql and prior_entry[1].get("genre") is not None:
-                        final_row["genre"] = prior_entry[1]["genre"]
-                        resolved_track = replace(resolved_track, genre=final_row["genre"])
+                    preserved_bpm = self._validate_lancedb_bpm(
+                        prev_item.final_row.get("bpm")
+                    )
+                    if final_row["bpm"] is None and preserved_bpm is not None:
+                        final_row["bpm"] = preserved_bpm
+                        resolved_track = replace(resolved_track, bpm=BPM(preserved_bpm))
+                    preserved_key = self._validate_lancedb_key(
+                        prev_item.final_row.get("camelot_key")
+                    )
+                    if final_row["camelot_key"] is None and preserved_key is not None:
+                        final_row["camelot_key"] = preserved_key
+                        resolved_track = replace(
+                            resolved_track, key=CamelotKey(preserved_key)
+                        )
+                    if use_local_sql and prev_item.final_row.get("genre") is not None:
+                        final_row["genre"] = prev_item.final_row["genre"]
+                        resolved_track = replace(
+                            resolved_track, genre=final_row["genre"]
+                        )
                 else:
                     async with connection.execute(
                         "SELECT is_embedded, bpm, camelot_key, genre FROM tracks WHERE id = ?",
@@ -436,7 +473,6 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     staged_row = dict(row)
                     staged_row["is_embedded"] = 1 if was_embedded else 0
                     if was_embedded and existing_row is not None:
-                        # Keep prior analyzed metadata intact until LanceDB + final commit both succeed.
                         prior_meta = {
                             "bpm": existing_row["bpm"],
                             "camelot_key": existing_row["camelot_key"],
@@ -445,31 +481,83 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         staged_row["bpm"] = existing_row["bpm"]
                         staged_row["camelot_key"] = existing_row["camelot_key"]
                         staged_row["genre"] = existing_row["genre"]
-                    if use_local_sql and existing_row is not None:
-                        if existing_row["genre"] is not None:
+                    if existing_row is not None:
+                        preserved_bpm = self._validate_lancedb_bpm(existing_row["bpm"])
+                        if final_row["bpm"] is None and preserved_bpm is not None:
+                            final_row["bpm"] = preserved_bpm
+                            resolved_track = replace(
+                                resolved_track, bpm=BPM(preserved_bpm)
+                            )
+                        preserved_key = self._validate_lancedb_key(
+                            existing_row["camelot_key"]
+                        )
+                        if (
+                            final_row["camelot_key"] is None
+                            and preserved_key is not None
+                        ):
+                            final_row["camelot_key"] = preserved_key
+                            resolved_track = replace(
+                                resolved_track, key=CamelotKey(preserved_key)
+                            )
+                        if use_local_sql and existing_row["genre"] not in (None, ""):
                             final_row["genre"] = existing_row["genre"]
                             resolved_track = replace(
                                 resolved_track, genre=existing_row["genre"]
                             )
-                        if final_row["bpm"] is None and existing_row["bpm"] not in (None, ""):
-                            final_row["bpm"] = existing_row["bpm"]
-                        if (
-                            final_row["camelot_key"] is None
-                            and isinstance(existing_row["camelot_key"], str)
-                            and existing_row["camelot_key"].strip()
-                        ):
-                            final_row["camelot_key"] = existing_row["camelot_key"]
+
                 await connection.execute(
                     upsert_sql, self._upsert_parameters(staged_row)
                 )
-                vector_entries_by_id[canon_id] = (resolved_track, final_row, prior_meta)
+                pending_vectors[canon_id] = _StagedVectorItem(
+                    resolved_track=resolved_track,
+                    final_row=final_row,
+                    staged_row=staged_row,
+                    upsert_sql=upsert_sql,
+                    was_embedded=was_embedded,
+                    prior_meta=prior_meta,
+                )
 
-        vector_entries = list(vector_entries_by_id.values())
+            if pending_vectors:
+                was_embedded_ids = [
+                    cid for cid, item in pending_vectors.items() if item.was_embedded
+                ]
+                prior_vectors = (
+                    await self._vectors.get_vectors(was_embedded_ids)
+                    if was_embedded_ids
+                    else {}
+                )
+                for cid, item in pending_vectors.items():
+                    if item.was_embedded and cid in prior_vectors:
+                        assert item.prior_meta is not None
+                        prior_row = {
+                            "id": cid,
+                            "bpm": item.prior_meta["bpm"],
+                            "camelot_key": item.prior_meta["camelot_key"],
+                            "genre": item.prior_meta["genre"],
+                            "vector": list(prior_vectors[cid]),
+                        }
+                        vector_entries.append(
+                            (item.resolved_track, item.final_row, prior_row)
+                        )
+                    else:
+                        if item.was_embedded:
+                            self.LOGGER.warning(
+                                "Track %s had is_embedded=1 in SQLite but vector is missing from LanceDB; self-healing as fresh vector write",
+                                cid,
+                            )
+                            await connection.execute(
+                                "UPDATE tracks SET is_embedded = 0 WHERE id = ?",
+                                (cid,),
+                            )
+                        vector_entries.append(
+                            (item.resolved_track, item.final_row, None)
+                        )
+
         if vector_entries:
             await self._commit_vectors_atomically(vector_entries)
 
         self._invalidate_taste_cache()
-        await self._bump_catalog_revision()
+        await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
         return len(committed_ids)
 
     async def get_by_id(self, track_id: str) -> Track | None:
@@ -532,8 +620,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             return ()
         unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
         by_id: dict[str, Track] = {}
-        for start in range(0, len(unique_ids), 500):
-            chunk = unique_ids[start : start + 500]
+        for start in range(0, len(unique_ids), 900):
+            chunk = unique_ids[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
                 f"SELECT * FROM tracks WHERE id IN ({placeholders})",
@@ -542,6 +630,227 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             for row in rows:
                 by_id[str(row["id"])] = row_to_track(row)
         return tuple(by_id[track_id] for track_id in track_ids if track_id in by_id)
+
+    async def resolve_canonical_ids(self, tracks: Sequence[Track]) -> tuple[str, ...]:
+        """Resolve persisted canonical track IDs for ``tracks`` matching id, normalized_key, or itunes_track_id."""
+        if not tracks:
+            return ()
+        wanted_ids = list(dict.fromkeys(t.id for t in tracks if t.id))
+        wanted_norms = list(
+            dict.fromkeys(normalize_track_key(t.artist, t.title) for t in tracks)
+        )
+        wanted_itunes = list(
+            dict.fromkeys(
+                str(t.external_id)
+                for t in tracks
+                if t.source == "itunes" and t.external_id
+            )
+        )
+
+        by_id: dict[str, str] = {}
+        for start in range(0, len(wanted_ids), 900):
+            chunk = wanted_ids[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id FROM tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for r in rows:
+                tid = str(r["id"])
+                by_id[tid] = tid
+
+        by_norm: dict[str, str] = {}
+        for start in range(0, len(wanted_norms), 900):
+            chunk = wanted_norms[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id, normalized_key FROM tracks WHERE normalized_key IN ({placeholders})",
+                tuple(chunk),
+            )
+            for r in rows:
+                by_norm[str(r["normalized_key"])] = str(r["id"])
+
+        by_itunes: dict[str, str] = {}
+        for start in range(0, len(wanted_itunes), 900):
+            chunk = wanted_itunes[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id, itunes_track_id FROM tracks WHERE itunes_track_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for r in rows:
+                if r["itunes_track_id"] is not None:
+                    by_itunes[str(r["itunes_track_id"])] = str(r["id"])
+
+        resolved: list[str] = []
+        for track in tracks:
+            if track.id and track.id in by_id:
+                resolved.append(by_id[track.id])
+                continue
+            nk = normalize_track_key(track.artist, track.title)
+            if nk in by_norm:
+                resolved.append(by_norm[nk])
+                continue
+            if (
+                track.source == "itunes"
+                and track.external_id
+                and str(track.external_id) in by_itunes
+            ):
+                resolved.append(by_itunes[str(track.external_id)])
+                continue
+            if track.id:
+                resolved.append(track.id)
+        return tuple(dict.fromkeys(resolved))
+
+    async def _query_scoped_index_candidates(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+    ) -> list[tuple[str, str, bool]]:
+        """Return ``[(track_id, artist_display, is_liked)]`` for scoped index candidates."""
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        wanted_artist_keys = frozenset(
+            k for k in (normalize_artist_key(a) for a in artists if a and a.strip()) if k
+        )
+        if len(artists) > 0 and not wanted_artist_keys:
+            return []
+        liked_norm = frozenset(
+            k
+            for k in (
+                normalize_artist_key(k) for k in liked_artist_keys if k and k.strip()
+            )
+            if k
+        )
+        if liked_only and not liked_norm:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not reindex:
+            clauses.extend(
+                (
+                    "is_embedded = 0",
+                    "source != 'local'",
+                    "(local_path IS NULL OR TRIM(local_path) = '')",
+                )
+            )
+        clauses.extend(
+            (
+                "preview_url IS NOT NULL",
+                "TRIM(preview_url) != ''",
+                "index_failures < ?",
+                _NOT_BLACKLISTED_SQL,
+            )
+        )
+        params.append(max_failures)
+
+        artist_expr = "substr(tracks.normalized_key, 1, instr(tracks.normalized_key, '|') - 1)"
+        if wanted_artist_keys and len(wanted_artist_keys) <= 900:
+            sorted_wanted = sorted(wanted_artist_keys)
+            placeholders = ", ".join("?" for _ in sorted_wanted)
+            clauses.append(f"{artist_expr} IN ({placeholders})")
+            params.extend(sorted_wanted)
+        if liked_only and len(liked_norm) <= 900:
+            sorted_liked = sorted(liked_norm)
+            placeholders = ", ".join("?" for _ in sorted_liked)
+            clauses.append(f"{artist_expr} IN ({placeholders})")
+            params.extend(sorted_liked)
+
+        rows = await self._sqlite.fetchall(
+            f"""
+            SELECT id, artist, normalized_key, genre, release_year
+            FROM tracks
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at, id
+            """,
+            tuple(params),
+        )
+
+        has_gate = bool(
+            min_year is not None
+            or allowed_genres
+            or electronic_only
+            or not allow_missing_genre
+        )
+        genres_tuple = tuple(allowed_genres) if allowed_genres else ()
+        blocked_artists, blocked_tracks = await self._blocked_keys()
+
+        liked_items: list[tuple[str, str, bool]] = []
+        other_items: list[tuple[str, str, bool]] = []
+        for r in rows:
+            tid = str(r["id"])
+            artist_display = str(r["artist"])
+            artist_key = normalize_artist_key(artist_display)
+            if artist_key in blocked_artists:
+                continue
+            if blocked_tracks and str(r["normalized_key"]) in blocked_tracks:
+                continue
+            if wanted_artist_keys and artist_key not in wanted_artist_keys:
+                continue
+            is_liked = artist_key in liked_norm
+            if liked_only and not is_liked:
+                continue
+            if has_gate and not track_passes_backlog_gate(
+                r["genre"],
+                r["release_year"],
+                min_year=min_year,
+                allowed_genres=genres_tuple,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            ):
+                continue
+            entry = (tid, artist_display, is_liked)
+            if prioritize_liked and is_liked:
+                liked_items.append(entry)
+            else:
+                other_items.append(entry)
+
+        merged = [*liked_items, *other_items]
+        if limit > 0:
+            merged = merged[:limit]
+        return merged
+
+    async def resolve_index_candidate_ids(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+    ) -> tuple[str, ...]:
+        """Resolve scoped/liked-prioritized candidate track IDs for indexing in SQL."""
+        entries = await self._query_scoped_index_candidates(
+            limit=limit,
+            max_failures=max_failures,
+            reindex=reindex,
+            artists=artists,
+            liked_only=liked_only,
+            prioritize_liked=prioritize_liked,
+            liked_artist_keys=liked_artist_keys,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
+        )
+        return tuple(dict.fromkeys(tid for tid, _, _ in entries))
 
     async def find_similar(
         self,
@@ -653,26 +962,62 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         needle = query.strip()
         if not needle:
             return ()
-        # Tokenize so "Artist - Title" queries match across the artist and
-        # title columns; every token must appear in title or artist (AND).
-        tokens = [t for t in re.split(r"[\s\-&/]+", needle) if t]
-        if not tokens:
+        raw_tokens = [t for t in re.split(r"[\s\-&/]+", needle) if t]
+        if not raw_tokens:
             return ()
-        clauses = " AND ".join("(title LIKE ? OR artist LIKE ?)" for _ in tokens)
+
+        fts_tokens = re.findall(r"[^\W_]+", needle, flags=re.UNICODE)
+        has_like_special = "%" in needle or "_" in needle
+
+        where_parts: list[str] = []
         parameters: list[object] = []
-        for token in tokens:
-            pattern = f"%{token}%"
-            parameters.extend((pattern, pattern))
+        if fts_tokens:
+            fts_expr = " ".join(
+                '"' + tok.replace('"', '""') + '"*' for tok in fts_tokens
+            )
+            where_parts.append(
+                "rowid IN (SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?)"
+            )
+            parameters.append(fts_expr)
+
+        if has_like_special or not fts_tokens:
+            for token in raw_tokens:
+                pattern = f"%{_escape_like(token)}%"
+                where_parts.append(
+                    "(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\')"
+                )
+                parameters.extend((pattern, pattern))
+
         parameters.append(limit)
-        rows = await self._sqlite.fetchall(
-            f"""
-            SELECT * FROM tracks
-            WHERE {clauses}
-            ORDER BY is_embedded DESC, artist COLLATE NOCASE, title COLLATE NOCASE
-            LIMIT ?
-            """,
-            tuple(parameters),
-        )
+        try:
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT * FROM tracks
+                WHERE {' AND '.join(where_parts)}
+                ORDER BY is_embedded DESC, artist COLLATE NOCASE, title COLLATE NOCASE
+                LIMIT ?
+                """,
+                tuple(parameters),
+            )
+        except sqlite3.OperationalError:
+            clauses = " AND ".join(
+                "(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\')"
+                for _ in raw_tokens
+            )
+            fallback_params: list[object] = []
+            for token in raw_tokens:
+                pat = f"%{_escape_like(token)}%"
+                fallback_params.extend((pat, pat))
+            fallback_params.append(limit)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT * FROM tracks
+                WHERE {clauses}
+                ORDER BY is_embedded DESC, artist COLLATE NOCASE, title COLLATE NOCASE
+                LIMIT ?
+                """,
+                tuple(fallback_params),
+            )
         return tuple(row_to_track(row) for row in rows)
 
     async def mark_heard(self, track_id: str) -> None:
@@ -775,10 +1120,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
     ) -> int:
-        blocked_artists, blocked_tracks = await self._blocked_keys()
-        bl_clauses, bl_params = self._blacklist_exclusion_sql(
-            blocked_artists, blocked_tracks
-        )
+        bl_clauses, bl_params = self._blacklist_exclusion_sql()
         clauses = [
             "is_embedded = 0",
             "index_failures < ?",
@@ -878,38 +1220,34 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         return (decoded[0], decoded[1])
 
     async def _blocked_keys(self) -> tuple[frozenset[str], frozenset[str]]:
-        if self._blacklist is None:
+        if self._blacklist is not None:
+            blocked_artists = await self._blacklist.get_blocked_artist_keys()
+            blocked_tracks = await self._blacklist.get_blocked_track_keys()
+            return blocked_artists, blocked_tracks
+        try:
+            rows = await self._sqlite.fetchall(
+                "SELECT kind, normalized_key FROM blacklist"
+            )
+            artists = frozenset(
+                str(r["normalized_key"]) for r in rows if r["kind"] == "artist"
+            )
+            tracks = frozenset(
+                str(r["normalized_key"]) for r in rows if r["kind"] == "track"
+            )
+            return artists, tracks
+        except sqlite3.OperationalError:
             return (frozenset(), frozenset())
-        blocked_artists = await self._blacklist.get_blocked_artist_keys()
-        blocked_tracks = await self._blacklist.get_blocked_track_keys()
-        return blocked_artists, blocked_tracks
 
     @staticmethod
     def _blacklist_exclusion_sql(
-        blocked_artists: Iterable[str],
-        blocked_tracks: Iterable[str],
+        blocked_artists: Iterable[str] = (),
+        blocked_tracks: Iterable[str] = (),
         *,
-        chunk_size: int = 400,
+        chunk_size: int = 900,
     ) -> tuple[list[str], list[Any]]:
-        """Build chunked SQL exclusion predicates that stay well below SQLite variable limits."""
-        clauses: list[str] = []
-        params: list[Any] = []
-        artist_keys = sorted({k for k in blocked_artists if k})
-        for i in range(0, len(artist_keys), chunk_size):
-            chunk = artist_keys[i : i + chunk_size]
-            artist_ors = []
-            for key in chunk:
-                artist_ors.append("substr(normalized_key, 1, ?) = ?")
-                params.extend((len(key) + 1, f"{key}|"))
-            clauses.append(f"NOT ({' OR '.join(artist_ors)})")
-
-        track_keys = sorted({k for k in blocked_tracks if k})
-        for i in range(0, len(track_keys), chunk_size):
-            chunk = track_keys[i : i + chunk_size]
-            placeholders = ", ".join("?" for _ in chunk)
-            clauses.append(f"normalized_key NOT IN ({placeholders})")
-            params.extend(chunk)
-        return clauses, params
+        """Return indexed NOT EXISTS SQL predicate against ``blacklist`` with zero bind explosion."""
+        del blocked_artists, blocked_tracks, chunk_size
+        return [_NOT_BLACKLISTED_SQL], []
 
     @staticmethod
     def _build_index_candidates_sql(
@@ -986,15 +1324,12 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         cursor_values = (
             self._decode_index_cursor(cursor) if cursor is not None else None
         )
-        blocked_artists, blocked_tracks = await self._blocked_keys()
         sql, params = self._build_index_candidates_sql(
             has_cursor=cursor_values is not None,
             reindex=reindex,
             max_failures=max_failures,
             fetch_limit=limit + 1,
             cursor_values=cursor_values,
-            blocked_artists=blocked_artists,
-            blocked_tracks=blocked_tracks,
         )
         rows = await self._sqlite.fetchall(sql, params)
         if len(rows) <= limit:
@@ -1015,10 +1350,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
     ) -> Sequence[Track]:
         if limit <= 0:
             return ()
-        blocked_artists, blocked_tracks = await self._blocked_keys()
-        bl_clauses, bl_params = self._blacklist_exclusion_sql(
-            blocked_artists, blocked_tracks
-        )
+        bl_clauses, bl_params = self._blacklist_exclusion_sql()
         clauses = [
             "is_embedded = 0",
             "preview_url IS NOT NULL",
@@ -1085,10 +1417,12 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if limit <= 0:
             return ()
         rows = await self._sqlite.fetchall(
-            """
+            f"""
             SELECT * FROM tracks
             WHERE preview_url IS NOT NULL
+              AND TRIM(preview_url) != ''
               AND index_failures < ?
+              AND {_NOT_BLACKLISTED_SQL}
             ORDER BY created_at, id
             LIMIT ?
             """,
@@ -1097,6 +1431,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         return tuple(row_to_track(row) for row in rows)
 
     async def reset_embeddings(self) -> int:
+        await self._sync_catalog_revision()
+        prev_rev = self._seen_catalog_revision
         cleared = await self.count_embedded()
         await self._vectors.clear_all()
         await self._sqlite.execute(
@@ -1108,7 +1444,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             """
         )
         self._invalidate_taste_cache()
-        await self._bump_catalog_revision()
+        await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
         return cleared
 
     @staticmethod
@@ -1245,9 +1581,6 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 continue
 
             async with self._sqlite.transaction() as connection:
-                if hasattr(connection, "in_transaction") and not connection.in_transaction:
-                    await connection.execute("BEGIN IMMEDIATE")
-
                 current_by_id: dict[str, Any] = {}
                 for start in range(0, len(batch_ids), 500):
                     chunk = batch_ids[start : start + 500]
@@ -1344,8 +1677,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         """
         if not track_ids:
             return 0
+        await self._sync_catalog_revision()
+        prev_rev = self._seen_catalog_revision
         total_deleted = 0
-        batch_size = 500
+        batch_size = 900
         for i in range(0, len(track_ids), batch_size):
             chunk = track_ids[i : i + batch_size]
             placeholders = ", ".join("?" for _ in chunk)
@@ -1356,7 +1691,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             total_deleted += cursor.rowcount or 0
         await self._vectors.delete_ids(track_ids)
         self._invalidate_taste_cache()
-        await self._bump_catalog_revision()
+        await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
         return total_deleted
 
     @staticmethod
@@ -1454,7 +1789,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         )
         return tuple(row_to_track(row) for row in rows)
 
-    async def _select_taste_seed_ids(
+    async def _select_taste_seeds(
         self,
         *,
         mode: Literal["local", "liked", "both"] = "both",
@@ -1462,62 +1797,85 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
         seed_artist: str | None = None,
-    ) -> tuple[list[str], dict[str, float] | None]:
-        """Pick only the embedded seed track IDs (and weights) defining the taste profile."""
+    ) -> tuple[list[str], list[float], list[str]]:
+        """Pick positive-weight non-blacklisted embedded seed track IDs, weights, and artist keys."""
         if seed_artist is not None and seed_artist.strip():
-            target_artist = normalize_artist_key(seed_artist)
+            target_artist = normalize_artist_key(seed_artist.strip())
             embedded_rows = await self._sqlite.fetchall(
-                "SELECT id, artist FROM tracks WHERE is_embedded = 1"
+                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
             )
-            artist_ids = [
-                str(r["id"])
-                for r in embedded_rows
-                if normalize_artist_key(str(r["artist"])) == target_artist
-            ]
-            return artist_ids, None
+            s_ids: list[str] = []
+            s_weights: list[float] = []
+            s_artists: list[str] = []
+            for r in embedded_rows:
+                ak = normalize_artist_key(str(r["artist"]))
+                if ak == target_artist:
+                    s_ids.append(str(r["id"]))
+                    s_weights.append(1.0)
+                    s_artists.append(ak)
+            return s_ids, s_weights, s_artists
+
+        liked_norm = frozenset(
+            k
+            for k in (
+                normalize_artist_key(k) for k in liked_artist_keys if k and k.strip()
+            )
+            if k
+        )
 
         if mode == "local":
+            if local_weight <= 0.0:
+                return [], [], []
             local_rows = await self._sqlite.fetchall(
-                "SELECT id FROM tracks WHERE is_embedded = 1 AND source = 'local'"
+                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL}"
             )
-            return [str(r["id"]) for r in local_rows], None
+            s_ids = [str(r["id"]) for r in local_rows]
+            s_weights = [float(local_weight)] * len(s_ids)
+            s_artists = [normalize_artist_key(str(r["artist"])) for r in local_rows]
+            return s_ids, s_weights, s_artists
 
         if mode == "liked":
-            if not liked_artist_keys:
-                return [], None
+            if not liked_norm or liked_weight <= 0.0:
+                return [], [], []
             embedded_rows = await self._sqlite.fetchall(
-                "SELECT id, artist FROM tracks WHERE is_embedded = 1"
+                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
             )
-            liked_ids = [
-                str(r["id"])
-                for r in embedded_rows
-                if normalize_artist_key(str(r["artist"])) in liked_artist_keys
-            ]
-            return liked_ids, None
+            s_ids = []
+            s_weights = []
+            s_artists = []
+            for r in embedded_rows:
+                ak = normalize_artist_key(str(r["artist"]))
+                if ak in liked_norm:
+                    s_ids.append(str(r["id"]))
+                    s_weights.append(float(liked_weight))
+                    s_artists.append(ak)
+            return s_ids, s_weights, s_artists
 
-        # "both": combine local tracks + liked-artist tracks with weights.
-        if not liked_artist_keys:
-            local_rows = await self._sqlite.fetchall(
-                "SELECT id FROM tracks WHERE is_embedded = 1 AND source = 'local'"
-            )
-            local_ids = [str(r["id"]) for r in local_rows]
-            if not local_ids:
-                return [], None
-            return local_ids, {tid: local_weight for tid in local_ids}
-
+        # "both": accumulate local_weight + liked_weight, dropping <= 0 weights.
         embedded_rows = await self._sqlite.fetchall(
-            "SELECT id, artist, source FROM tracks WHERE is_embedded = 1"
+            f"SELECT id, artist, source, local_path FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
-        weight_map: dict[str, float] = {}
+        s_ids = []
+        s_weights = []
+        s_artists = []
         for r in embedded_rows:
-            tid = str(r["id"])
-            if r["source"] == "local":
-                weight_map[tid] = local_weight
-            if normalize_artist_key(str(r["artist"])) in liked_artist_keys:
-                weight_map[tid] = liked_weight
-        return list(weight_map), weight_map if weight_map else None
+            is_local = str(r["source"]) == "local" or bool(
+                r["local_path"] and str(r["local_path"]).strip()
+            )
+            ak = normalize_artist_key(str(r["artist"]))
+            is_liked = ak in liked_norm
+            weight = 0.0
+            if is_local:
+                weight += float(local_weight)
+            if is_liked:
+                weight += float(liked_weight)
+            if weight > 0.0:
+                s_ids.append(str(r["id"]))
+                s_weights.append(weight)
+                s_artists.append(ak)
+        return s_ids, s_weights, s_artists
 
-    async def _get_or_compute_taste_vector(
+    async def _get_or_compute_taste_clusters(
         self,
         *,
         mode: Literal["local", "liked", "both"] = "both",
@@ -1525,26 +1883,23 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
         seed_artist: str | None = None,
-    ) -> tuple[tuple[float, ...] | None, int]:
-        """Return cached (L2-normalized taste centroid vector, seed_count)."""
+    ) -> TasteProfile:
+        """Return cached multi-cluster ``TasteProfile`` fitted via ``SklearnTasteEngine``."""
         clean_seed_artist = seed_artist.strip() if seed_artist else ""
         cache_key = (
             mode,
-            hash(liked_artist_keys),
+            frozenset(liked_artist_keys),
             float(liked_weight),
             float(local_weight),
             normalize_artist_key(clean_seed_artist) if clean_seed_artist else "",
         )
-        epoch = self._cache_epoch
         await self._sync_catalog_revision()
-        now = time.monotonic()
-        if (
-            cache_key in self._taste_vector_cache
-            and (now - self._taste_vector_timestamp.get(cache_key, 0.0)) < 300.0
-        ):
-            return self._taste_vector_cache[cache_key]
+        epoch = self._cache_epoch
+        cached = self._taste_profile_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
-        seed_ids, weights = await self._select_taste_seed_ids(
+        seed_ids, seed_weights, seed_artists = await self._select_taste_seeds(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
             liked_weight=liked_weight,
@@ -1552,18 +1907,44 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             seed_artist=seed_artist,
         )
         if not seed_ids:
-            result: tuple[tuple[float, ...] | None, int] = (None, 0)
+            empty = TasteProfile(clusters=(), seed_count=0)
             if epoch == self._cache_epoch:
-                self._taste_vector_cache[cache_key] = result
-                self._taste_vector_timestamp[cache_key] = time.monotonic()
-            return result
+                self._taste_profile_cache[cache_key] = empty
+            return empty
 
-        taste_vec = await self._vectors.compute_taste_vector(seed_ids, weights=weights)
-        result = (taste_vec, len(seed_ids))
+        vec_map = await self._vectors.fetch_seed_vectors(seed_ids, batch_size=500)
+        present_vecs: list[tuple[float, ...]] = []
+        present_weights: list[float] = []
+        present_artists: list[str] = []
+        for tid, w, ak in zip(seed_ids, seed_weights, seed_artists, strict=True):
+            vec = vec_map.get(tid)
+            if vec is not None:
+                present_vecs.append(vec)
+                present_weights.append(w)
+                present_artists.append(ak)
+
+        if not present_vecs:
+            empty = TasteProfile(clusters=(), seed_count=0)
+            if epoch == self._cache_epoch:
+                self._taste_profile_cache[cache_key] = empty
+            return empty
+
+        if len(present_vecs) >= 8:
+            profile = await asyncio.to_thread(
+                self._taste_engine.fit_profile,
+                present_vecs,
+                weights=present_weights,
+                artist_keys=present_artists,
+            )
+        else:
+            profile = self._taste_engine.fit_profile(
+                present_vecs,
+                weights=present_weights,
+                artist_keys=present_artists,
+            )
         if epoch == self._cache_epoch:
-            self._taste_vector_cache[cache_key] = result
-            self._taste_vector_timestamp[cache_key] = time.monotonic()
-        return result
+            self._taste_profile_cache[cache_key] = profile
+        return profile
 
     async def get_track_taste_ranking(
         self,
@@ -1580,45 +1961,30 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         bpm_min: float | None = None,
         bpm_max: float | None = None,
         seed_artist: str | None = None,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> dict[str, float]:
-        """Rank embedded catalog tracks against the taste profile.
-
-        Returns a mapping of track_id to similarity percentage (0.0 to 100.0).
-        ``genre``/``source``/``bpm_min``/``bpm_max``/``hide_heard``/``exclude_local``
-        narrow the ranked candidates (not the seeds); ``max_per_artist`` keeps at
-        most that many tracks per artist (0 = unlimited) after ranking. When
-        ``seed_artist`` is provided, that artist's embedded tracks become the
-        ranking seed.
-        """
+        """Rank embedded catalog tracks against the multi-cluster taste profile."""
         if liked_weight < 0.0 or local_weight < 0.0:
             raise ValueError("taste weights must be >= 0")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
         if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
             raise ValueError("bpm_min must be <= bpm_max")
+        if not math.isfinite(float(diversity)) or diversity < 0.0:
+            raise ValueError("diversity must be >= 0")
 
-        taste_vec, _ = await self._get_or_compute_taste_vector(
+        profile = await self._get_or_compute_taste_clusters(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
             liked_weight=liked_weight,
             local_weight=local_weight,
             seed_artist=seed_artist,
         )
-        if taste_vec is None:
+        if profile.is_empty:
             return {}
-        scores = await self._vectors.compute_similarity_to_vector(taste_vec)
-        if (
-            (genre is None or not genre.strip())
-            and (source is None or not source.strip())
-            and bpm_min is None
-            and bpm_max is None
-            and not hide_heard
-            and not exclude_local
-            and max_per_artist <= 0
-        ):
-            return scores
 
-        clauses = ["is_embedded = 1"]
+        clauses = ["is_embedded = 1", _NOT_BLACKLISTED_SQL]
         params: list[Any] = []
         if genre is not None and genre.strip():
             clauses.append("LOWER(genre) = LOWER(?)")
@@ -1632,30 +1998,77 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if bpm_max is not None:
             clauses.append("bpm IS NOT NULL AND bpm <= ?")
             params.append(bpm_max)
+        if hide_heard:
+            clauses.append("is_heard = 0")
         if exclude_local:
-            clauses.append("source != 'local'")
+            clauses.append(f"NOT {_HAS_LOCAL_SQL}")
 
-        select_cols = "id, artist" if max_per_artist > 0 else "id"
+        liked_norm = (
+            frozenset(
+                k
+                for k in (
+                    normalize_artist_key(k)
+                    for k in liked_artist_keys
+                    if k and k.strip()
+                )
+                if k
+            )
+            if exclude_liked_artists
+            else frozenset()
+        )
+        need_artist = max_per_artist > 0 or bool(liked_norm)
+        select_cols = "id, artist" if need_artist else "id"
         candidate_rows = await self._sqlite.fetchall(
             f"SELECT {select_cols} FROM tracks WHERE {' AND '.join(clauses)}",
             tuple(params),
         )
-        candidates = {str(r["id"]) for r in candidate_rows}
-        artist_by_tid = (
-            {str(r["id"]): str(r["artist"]) for r in candidate_rows}
-            if max_per_artist > 0
-            else {}
-        )
-        if hide_heard:
-            candidates -= await self.get_heard_ids()
-        ranked = [(tid, pct) for tid, pct in scores.items() if tid in candidates]
-        if max_per_artist <= 0:
-            return dict(ranked)
+        if not candidate_rows:
+            return {}
 
-        ranked.sort(key=lambda item: item[1], reverse=True)
+        candidates: set[str] = set()
+        artist_by_tid: dict[str, str] = {}
+        for r in candidate_rows:
+            tid = str(r["id"])
+            if need_artist:
+                art = str(r["artist"])
+                if liked_norm and normalize_artist_key(art) in liked_norm:
+                    continue
+                if max_per_artist > 0:
+                    artist_by_tid[tid] = art
+            candidates.add(tid)
+
+        if not candidates:
+            return {}
+
+        cand_ids, cand_mat = await self._vectors.scan_vectors_matrix(
+            candidates, batch_size=2048
+        )
+        if not cand_ids:
+            return {}
+
+        if len(cand_ids) >= 256 or diversity > 0.0:
+            ranked = await asyncio.to_thread(
+                self._taste_engine.rank_candidates,
+                profile,
+                cand_ids,
+                cand_mat,
+                diversity=diversity,
+            )
+        else:
+            ranked = self._taste_engine.rank_candidates(
+                profile,
+                cand_ids,
+                cand_mat,
+                diversity=diversity,
+            )
+
+        if max_per_artist <= 0:
+            return ranked
+
+        # Preserve ranked insertion order (MMR order when diversity > 0, descending score when 0)
         seen_per_artist: dict[str, int] = {}
         capped: dict[str, float] = {}
-        for tid, pct in ranked:
+        for tid, pct in ranked.items():
             artist_key = normalize_artist_key(artist_by_tid.get(tid, ""))
             if seen_per_artist.get(artist_key, 0) >= max_per_artist:
                 continue
@@ -1680,19 +2093,18 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         seed_artist: str | None = None,
         limit: int = 50,
         approx: bool = False,
+        exclude_liked_artists: bool = False,
+        diversity: float = 0.0,
     ) -> Sequence[tuple[str, float]]:
-        """Return up to ``limit`` (track_id, similarity_percent) taste matches.
-
-        When ``approx=True`` (opt-in for Dashboard Top Picks), queries the
-        LanceDB vector index directly against the cached taste centroid instead
-        of scanning the entire catalog.
-        """
+        """Return up to ``limit`` (track_id, similarity_percent) taste matches."""
         if liked_weight < 0.0 or local_weight < 0.0:
             raise ValueError("taste weights must be >= 0")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
         if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
             raise ValueError("bpm_min must be <= bpm_max")
+        if not math.isfinite(float(diversity)) or diversity < 0.0:
+            raise ValueError("diversity must be >= 0")
         if limit <= 0:
             return ()
 
@@ -1710,18 +2122,22 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 bpm_min=bpm_min,
                 bpm_max=bpm_max,
                 seed_artist=seed_artist,
+                exclude_liked_artists=exclude_liked_artists,
+                diversity=diversity,
             )
+            if diversity > 0.0:
+                return tuple(list(scores.items())[:limit])
             ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
             return tuple(ordered[:limit])
 
-        taste_vec, _ = await self._get_or_compute_taste_vector(
+        profile = await self._get_or_compute_taste_clusters(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
             liked_weight=liked_weight,
             local_weight=local_weight,
             seed_artist=seed_artist,
         )
-        if taste_vec is None:
+        if profile.is_empty:
             return ()
 
         clean_genre = genre.strip() if genre and genre.strip() else None
@@ -1736,12 +2152,30 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         )
         heard_ids = await self.get_heard_ids() if hide_heard else frozenset()
         where = self._vector_where(search_filter, heard_ids)
+        blocked_artists, blocked_tracks = await self._blocked_keys()
+        liked_norm = (
+            frozenset(
+                k
+                for k in (
+                    normalize_artist_key(k)
+                    for k in liked_artist_keys
+                    if k and k.strip()
+                )
+                if k
+            )
+            if exclude_liked_artists
+            else frozenset()
+        )
         needs_post_filter = bool(
             clean_genre
             or clean_source
             or hide_heard
             or exclude_local
+            or liked_norm
+            or blocked_artists
+            or blocked_tracks
             or max_per_artist > 0
+            or diversity > 0.0
         )
         candidate_limit = (
             min(1000, max(limit * 8, 200)) if needs_post_filter else limit
@@ -1750,28 +2184,74 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             candidate_limit = min(
                 3000, max(limit * 8, 200) + len(heard_ids)
             )
-        vector_matches = await self._vectors.search(
-            taste_vec, limit=candidate_limit, where=where
+
+        per_cluster_maps: list[dict[str, float]] = []
+        for cluster in profile.clusters:
+            probe_matches = await self._vectors.search(
+                cluster.centroid, limit=candidate_limit, where=where
+            )
+            per_cluster_maps.append(
+                {
+                    m.track_id: round(max(0.0, min(1.0, m.similarity)) * 100.0, 1)
+                    for m in probe_matches
+                }
+            )
+
+        combined = self._taste_engine.combine_cluster_scores(profile, per_cluster_maps)
+        if not combined:
+            return ()
+
+        ordered_candidates = sorted(
+            combined.items(), key=lambda kv: kv[1], reverse=True
         )
-        tracks = await self.get_many([m.track_id for m in vector_matches])
+        tracks = await self.get_many([tid for tid, _ in ordered_candidates])
         by_id = {t.id: t for t in tracks}
-        seen_per_artist: dict[str, int] = {}
-        results: list[tuple[str, float]] = []
-        for match in vector_matches:
-            track = by_id.get(match.track_id)
+
+        eligible_scores: dict[str, float] = {}
+        for tid, pct in ordered_candidates:
+            track = by_id.get(tid)
             if track is None:
                 continue
-            if exclude_local and track.source == "local":
+            akey = normalize_artist_key(track.artist)
+            if akey in blocked_artists:
+                continue
+            if (
+                blocked_tracks
+                and normalize_track_key(track.artist, track.title) in blocked_tracks
+            ):
+                continue
+            if exclude_local and (
+                track.source == "local"
+                or bool(track.local_path and track.local_path.strip())
+            ):
+                continue
+            if liked_norm and akey in liked_norm:
                 continue
             if not search_filter.matches(track, heard_ids):
                 continue
+            eligible_scores[tid] = pct
+
+        if not eligible_scores:
+            return ()
+
+        if diversity > 0.0 and len(eligible_scores) > 1:
+            shortlist_ids = list(eligible_scores)[:250]
+            cand_vecs = await self._vectors.fetch_seed_vectors(
+                shortlist_ids, batch_size=250
+            )
+            eligible_scores = self._taste_engine.rerank_mmr(
+                eligible_scores, cand_vecs, diversity=diversity
+            )
+
+        seen_per_artist: dict[str, int] = {}
+        results: list[tuple[str, float]] = []
+        for tid, pct in eligible_scores.items():
             if max_per_artist > 0:
-                akey = normalize_artist_key(track.artist)
+                akey = normalize_artist_key(by_id[tid].artist)
                 if seen_per_artist.get(akey, 0) >= max_per_artist:
                     continue
                 seen_per_artist[akey] = seen_per_artist.get(akey, 0) + 1
-            pct = round(max(0.0, min(1.0, match.similarity)) * 100.0, 1)
-            results.append((track.id, pct))
+            results.append((tid, pct))
             if len(results) >= limit:
                 break
         return tuple(results)
@@ -1784,37 +2264,36 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
     ) -> tuple[dict[str, tuple[float, int]], int]:
         """Compute mean taste match percentage AND scored-track count per artist."""
         await self._sync_catalog_revision()
-        cache_key = (mode, hash(liked_artist_keys))
+        cache_key = (mode, frozenset(liked_artist_keys))
         epoch = self._cache_epoch
-        now = time.monotonic()
-        if (
-            cache_key in self._taste_scores_with_counts_cache
-            and (now - self._taste_scores_timestamp.get(cache_key, 0.0)) < 300.0
-        ):
-            return self._taste_scores_with_counts_cache[cache_key]
+        cached = self._taste_scores_with_counts_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
-        taste_vec, seed_count = await self._get_or_compute_taste_vector(
+        profile = await self._get_or_compute_taste_clusters(
             mode=mode, liked_artist_keys=liked_artist_keys
         )
-        if taste_vec is None or seed_count == 0:
+        if profile.is_empty or profile.seed_count == 0:
             result: tuple[dict[str, tuple[float, int]], int] = ({}, 0)
             if epoch == self._cache_epoch:
                 self._taste_scores_cache[cache_key] = ({}, 0)
                 self._taste_scores_with_counts_cache[cache_key] = result
-                self._taste_scores_timestamp[cache_key] = time.monotonic()
             return result
 
-        track_scores = await self._vectors.compute_similarity_to_vector(taste_vec)
+        per_cluster = [
+            await self._vectors.compute_similarity_to_vector(cluster.centroid)
+            for cluster in profile.clusters
+        ]
+        track_scores = self._taste_engine.combine_cluster_scores(profile, per_cluster)
         if not track_scores:
-            result = ({}, seed_count)
+            result = ({}, profile.seed_count)
             if epoch == self._cache_epoch:
-                self._taste_scores_cache[cache_key] = ({}, seed_count)
+                self._taste_scores_cache[cache_key] = ({}, profile.seed_count)
                 self._taste_scores_with_counts_cache[cache_key] = result
-                self._taste_scores_timestamp[cache_key] = time.monotonic()
             return result
 
         embedded_rows = await self._sqlite.fetchall(
-            "SELECT id, artist FROM tracks WHERE is_embedded = 1"
+            f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
         artist_scores_accum: dict[str, list[float]] = {}
         for r in embedded_rows:
@@ -1832,11 +2311,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 artist_taste_scores[artist] = mean_pct
                 artist_taste_with_counts[artist] = (mean_pct, len(scores))
 
-        result = (artist_taste_with_counts, seed_count)
+        result = (artist_taste_with_counts, profile.seed_count)
         if epoch == self._cache_epoch:
-            self._taste_scores_cache[cache_key] = (artist_taste_scores, seed_count)
+            self._taste_scores_cache[cache_key] = (
+                artist_taste_scores,
+                profile.seed_count,
+            )
             self._taste_scores_with_counts_cache[cache_key] = result
-            self._taste_scores_timestamp[cache_key] = time.monotonic()
         return result
 
     async def get_artist_taste_scores(
@@ -1847,13 +2328,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
     ) -> tuple[dict[str, float], int]:
         """Compute mean taste match percentage per artist against taste profile."""
         await self._sync_catalog_revision()
-        cache_key = (mode, hash(liked_artist_keys))
-        now = time.monotonic()
-        if (
-            cache_key in self._taste_scores_cache
-            and (now - self._taste_scores_timestamp.get(cache_key, 0.0)) < 300.0
-        ):
-            return self._taste_scores_cache[cache_key]
+        cache_key = (mode, frozenset(liked_artist_keys))
+        cached = self._taste_scores_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         with_counts, seed_count = await self.get_artist_taste_scores_with_counts(
             mode=mode, liked_artist_keys=liked_artist_keys

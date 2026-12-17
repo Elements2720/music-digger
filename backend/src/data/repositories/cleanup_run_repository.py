@@ -370,12 +370,14 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
         deleted = 0
         async with self._sqlite.transaction() as conn:
             if track_ids:
-                placeholders = ", ".join("?" for _ in track_ids)
-                cur = await conn.execute(
-                    f"DELETE FROM tracks WHERE id IN ({placeholders})",
-                    tuple(track_ids),
-                )
-                deleted = int(cur.rowcount or 0)
+                for start in range(0, len(track_ids), 900):
+                    chunk = track_ids[start : start + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    cur = await conn.execute(
+                        f"DELETE FROM tracks WHERE id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                    deleted += int(cur.rowcount or 0)
             await conn.execute(
                 """
                 UPDATE cleanup_runs
@@ -458,18 +460,22 @@ class SQLiteCleanupRunRepository(ICleanupRunRepository):
                 )
                 blacklisted_delta += int(cur.rowcount or 0)
             if unlike_normalized_keys:
-                placeholders = ", ".join("?" for _ in unlike_normalized_keys)
-                await conn.execute(
-                    f"DELETE FROM liked_artists WHERE normalized_key IN ({placeholders})",
-                    tuple(unlike_normalized_keys),
-                )
+                for start in range(0, len(unlike_normalized_keys), 900):
+                    chunk = unlike_normalized_keys[start : start + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    await conn.execute(
+                        f"DELETE FROM liked_artists WHERE normalized_key IN ({placeholders})",
+                        tuple(chunk),
+                    )
             if prune_seed_normalized_keys:
-                placeholders = ", ".join("?" for _ in prune_seed_normalized_keys)
-                cur = await conn.execute(
-                    f"DELETE FROM seed_artists WHERE name_normalized IN ({placeholders})",
-                    tuple(prune_seed_normalized_keys),
-                )
-                seeds_removed_delta = int(cur.rowcount or 0)
+                for start in range(0, len(prune_seed_normalized_keys), 900):
+                    chunk = prune_seed_normalized_keys[start : start + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    cur = await conn.execute(
+                        f"DELETE FROM seed_artists WHERE name_normalized IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                    seeds_removed_delta += int(cur.rowcount or 0)
             await conn.execute(
                 """
                 UPDATE cleanup_runs

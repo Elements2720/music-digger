@@ -487,7 +487,9 @@ async def test_scan_functions_match_reference_list_conversion(tmp_path: Path) ->
             st = lance_ds.to_table(filter=f"id IN ({quoted})", columns=["id", "vector"])
             vecs = []
             ws = []
-            for tid, vec in zip(st.column("id").to_pylist(), st.column("vector").to_pylist()):
+            for tid, vec in zip(
+                st.column("id").to_pylist(), st.column("vector").to_pylist(), strict=False
+            ):
                 if vec is None:
                     continue
                 vecs.append(vec)
@@ -510,7 +512,7 @@ async def test_scan_functions_match_reference_list_conversion(tmp_path: Path) ->
                 norms = np.linalg.norm(arr, axis=1, keepdims=True)
                 norms[norms <= 1e-9] = 1.0
                 dots = np.dot(arr / norms, q_vec)
-                for tid, d in zip(ids, dots):
+                for tid, d in zip(ids, dots, strict=False):
                     out[str(tid)] = round(float(max(0.0, min(1.0, d))) * 100.0, 1)
             return out
 
@@ -518,16 +520,21 @@ async def test_scan_functions_match_reference_list_conversion(tmp_path: Path) ->
             quoted = ", ".join(client._quote(tid) for tid in target_ids)
             st = lance_ds.to_table(filter=f"id IN ({quoted})", columns=["id", "vector"])
             v_ids, v_vecs = [], []
-            for tid, vec in zip(st.column("id").to_pylist(), st.column("vector").to_pylist()):
+            for tid, vec in zip(
+                st.column("id").to_pylist(), st.column("vector").to_pylist(), strict=False
+            ):
                 if vec is not None:
                     v_ids.append(str(tid))
                     v_vecs.append(vec)
             arr = np.asarray(v_vecs, dtype=np.float32)
             norms = np.linalg.norm(arr, axis=1, keepdims=True)
             nz = norms[:, 0] > 1e-9
-            kept = [tid for tid, k in zip(v_ids, nz) if k]
+            kept = [tid for tid, k in zip(v_ids, nz, strict=False) if k]
             dots = np.dot(arr[nz] / norms[nz], q_vec)
-            return {tid: round(float(max(0.0, min(1.0, d))) * 100.0, 1) for tid, d in zip(kept, dots)}
+            return {
+                tid: round(float(max(0.0, min(1.0, d))) * 100.0, 1)
+                for tid, d in zip(kept, dots, strict=False)
+            }
 
         def ref_get_vecs() -> dict[str, tuple[float, ...]]:
             quoted = ", ".join(client._quote(tid) for tid in target_ids)
@@ -594,7 +601,7 @@ def test_rerank_skips_null_and_non_finite_rows() -> None:
     )
     raw_ids = ["t:null", "t:zero", "t:valid"]
     mat, mask = _vector_column_to_numpy(col, 4)
-    valid_ids = [tid for tid, ok in zip(raw_ids, mask) if ok]
+    valid_ids = [tid for tid, ok in zip(raw_ids, mask, strict=False) if ok]
     matches = _rerank_candidates(valid_ids, mat, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), limit=10)
     assert [m.track_id for m in matches] == ["t:valid"]
 
@@ -745,5 +752,138 @@ async def test_small_table_compacts_accumulated_fragments_without_ivf_threshold(
         assert ran is True
         assert len(table.to_lance().get_fragments()) == 1
         assert list(table.list_indices()) == []
+    finally:
+        await client.close()
+
+
+async def test_nan_inf_guards_corrupt_vector_warnings_no_table_on_pure_reads_and_write_serialization(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    import pyarrow as pa
+
+    client = LanceDBClient(
+        tmp_path / "lancedb_guards",
+        vector_dimension=4,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        # 1. Pure reads on an empty DB must NOT create the table on disk
+        assert await client.count() == 0
+        assert await client.search([1.0, 0.0, 0.0, 0.0], limit=5) == ()
+        assert await client.get_vector("t:1") is None
+        assert await client.get_vectors(["t:1"]) == {}
+        assert await client.fetch_seed_vectors(["t:1"]) == {}
+        assert await client.compute_taste_vector(["t:1"]) is None
+        assert await client.compute_similarity_to_vector([1.0, 0.0, 0.0, 0.0]) == {}
+        assert (
+            await client.score_track_ids_against_vector([1.0, 0.0, 0.0, 0.0], ["t:1"])
+            == {}
+        )
+        assert client._table is None
+        assert client._list_tables() == []
+
+        # 2. NaN / Inf rejected at upsert_many and search boundaries before touching disk
+        with pytest.raises(ValueError, match=r"non-finite|NaN|Inf"):
+            await client.upsert_many([{"id": "bad_nan", "vector": [1.0, float("nan"), 0.0, 0.0]}])
+        with pytest.raises(ValueError, match=r"non-finite|NaN|Inf"):
+            await client.upsert_many([{"id": "bad_inf", "vector": [1.0, float("inf"), 0.0, 0.0]}])
+        assert client._list_tables() == []
+
+        with pytest.raises(ValueError, match=r"non-finite|NaN|Inf"):
+            await client.search([float("nan"), 0.0, 0.0, 0.0], limit=5)
+        with pytest.raises(ValueError, match=r"non-finite|NaN|Inf"):
+            await client.search([float("-inf"), 0.0, 0.0, 0.0], limit=5)
+
+        # 3. Valid write succeeds, and corrupt stored NaN/Inf vectors log WARNING instead of scoring 100.0%
+        await client.upsert_many([{"id": "t:good", "vector": [1.0, 0.0, 0.0, 0.0]}])
+        table = client._table
+        assert table is not None
+        # Simulate pre-existing on-disk Lance fragment returning corrupt NaN/Inf vectors
+        corrupt_arrow = pa.Table.from_pydict(
+            {
+                "id": ["t:good", "t:corrupt_nan", "t:corrupt_inf"],
+                "vector": [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [float("nan"), 0.0, 0.0, 0.0],
+                    [float("inf"), 0.0, 0.0, 0.0],
+                ],
+            },
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.string()),
+                    pa.field("vector", pa.list_(pa.float16(), 4)),
+                ]
+            ),
+        )
+
+        class _CorruptScanner:
+            def to_batches(self):
+                return corrupt_arrow.to_batches()
+
+        class _CorruptLanceDataset:
+            def scanner(self, **_kwargs):
+                return _CorruptScanner()
+
+            def to_table(self, **_kwargs):
+                return corrupt_arrow
+
+        orig_to_lance = table.to_lance
+        table.to_lance = lambda: _CorruptLanceDataset()  # type: ignore[method-assign]
+        try:
+            with caplog.at_level(logging.WARNING):
+                sim_all = await client.compute_similarity_to_vector([1.0, 0.0, 0.0, 0.0])
+                sim_ids = await client.score_track_ids_against_vector(
+                    [1.0, 0.0, 0.0, 0.0], ["t:good", "t:corrupt_nan", "t:corrupt_inf"]
+                )
+                seeds_map = await client.fetch_seed_vectors(
+                    ["t:good", "t:corrupt_nan", "t:corrupt_inf"]
+                )
+        finally:
+            table.to_lance = orig_to_lance  # type: ignore[method-assign]
+
+        assert "t:corrupt_nan" not in sim_all
+        assert "t:corrupt_inf" not in sim_all
+        assert sim_all.get("t:good") == 100.0
+        assert "t:corrupt_nan" not in sim_ids
+        assert "t:corrupt_inf" not in sim_ids
+        assert sim_ids.get("t:good") == 100.0
+        assert "t:corrupt_nan" not in seeds_map
+        assert "t:corrupt_inf" not in seeds_map
+        assert "t:good" in seeds_map
+        assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+        # 4. Writes, deletes, and clear_all serialize against _maintenance_lock
+        await client._maintenance_lock.acquire()
+        write_done = False
+
+        async def _blocked_upsert() -> None:
+            nonlocal write_done
+            await client.upsert_many([{"id": "t:2", "vector": [0.0, 1.0, 0.0, 0.0]}])
+            write_done = True
+
+        t_up = asyncio.create_task(_blocked_upsert())
+        await asyncio.sleep(0.03)
+        assert write_done is False
+        client._maintenance_lock.release()
+        await t_up
+        assert write_done is True
+
+        await client._maintenance_lock.acquire()
+        clear_done = False
+
+        async def _blocked_clear() -> None:
+            nonlocal clear_done
+            await client.clear_all()
+            clear_done = True
+
+        t_cl = asyncio.create_task(_blocked_clear())
+        await asyncio.sleep(0.03)
+        assert clear_done is False
+        client._maintenance_lock.release()
+        await t_cl
+        assert clear_done is True
     finally:
         await client.close()

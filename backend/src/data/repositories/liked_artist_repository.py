@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 from collections.abc import Sequence
 
 from domain.entities.track import LikedArtist
@@ -10,6 +12,8 @@ from domain.interfaces.repositories import ILikedArtistRepository
 
 from ..datasources.local.sqlite_client import SQLiteClient
 from ..normalization import normalize_artist_key
+
+LOGGER = logging.getLogger(__name__)
 
 _UPSERT_SQL = """
 INSERT INTO liked_artists (artist_name, normalized_key)
@@ -26,9 +30,21 @@ class SQLiteLikedArtistRepository(ILikedArtistRepository):
         self._sqlite = sqlite
         self._lock = asyncio.Lock()
         self._liked_keys: frozenset[str] | None = None
+        self._cached_revision: int | None = None
 
     def _invalidate_cache(self) -> None:
         self._liked_keys = None
+        self._cached_revision = None
+
+    async def _current_db_revision(self) -> int:
+        try:
+            row = await self._sqlite.fetchone(
+                "SELECT revision FROM cache_revisions WHERE scope = 'liked_artists'"
+            )
+            return int(row["revision"]) if row is not None else 0
+        except sqlite3.OperationalError as exc:
+            LOGGER.debug("Skipping liked_artists revision read: %s", exc)
+            return 0
 
     async def like(self, artist_name: str) -> LikedArtist:
         """Like an artist idempotently and return the persisted LikedArtist."""
@@ -81,16 +97,19 @@ class SQLiteLikedArtistRepository(ILikedArtistRepository):
 
     async def get_liked_keys(self) -> frozenset[str]:
         """Return frozenset of normalized keys of all liked artists."""
-        if self._liked_keys is not None:
+        db_rev = await self._current_db_revision()
+        if self._liked_keys is not None and self._cached_revision == db_rev:
             return self._liked_keys
         async with self._lock:
-            if self._liked_keys is not None:
+            db_rev = await self._current_db_revision()
+            if self._liked_keys is not None and self._cached_revision == db_rev:
                 return self._liked_keys
             rows = await self._sqlite.fetchall(
                 "SELECT normalized_key FROM liked_artists"
             )
             keys = frozenset(str(r["normalized_key"]) for r in rows)
             self._liked_keys = keys
+            self._cached_revision = db_rev
             return keys
 
     async def count(self) -> int:

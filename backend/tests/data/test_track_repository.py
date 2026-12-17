@@ -1795,8 +1795,7 @@ async def test_cancel_during_lancedb_merge_waits_and_rolls_back_mixed_batch(
         )
     )
     try:
-        while not merge_entered.is_set():
-            await asyncio.sleep(0.005)
+        assert await asyncio.to_thread(merge_entered.wait, 2.0)
         task.cancel()
         await asyncio.sleep(0.02)
         assert not task.done(), "upsert_many must wait for underlying LanceDB write to settle"
@@ -1874,17 +1873,20 @@ async def test_partial_lancedb_write_failure_rolls_back_mixed_batch(
     assert reloaded.bpm == BPM(124.0)
 
 
-async def test_incomplete_or_failing_prior_snapshot_aborts_before_overwrite(
+async def test_missing_prior_vector_self_heals_and_failing_snapshot_aborts(
     repository: HybridTrackRepository,
 ) -> None:
+    import contextlib
+
     old_vec = _embedding(0.3)
+    new_vec = _embedding(0.9)
     await repository.upsert_many(
-        [_track("itunes:existing", title="Existing", artist="Art", embedding=old_vec)]
+        [_track("itunes:existing", title="Existing", artist="Art", bpm=BPM(124.0), embedding=old_vec)]
     )
 
-    # Case 1: incomplete snapshot ({} returned instead of existing vector)
-    async def empty_snapshot(_ids):  # type: ignore[no-untyped-def]
-        return {}
+    # Case 1: failing get_vectors (disk I/O error) must still abort before touching LanceDB
+    async def failing_snapshot(_ids):  # type: ignore[no-untyped-def]
+        raise OSError("lance fragment read error")
 
     write_called = False
     orig_get_vectors = repository._vectors.get_vectors
@@ -1895,17 +1897,60 @@ async def test_incomplete_or_failing_prior_snapshot_aborts_before_overwrite(
         write_called = True
         return await orig_upsert(rows)
 
-    repository._vectors.get_vectors = empty_snapshot  # type: ignore[method-assign]
+    repository._vectors.get_vectors = failing_snapshot  # type: ignore[method-assign]
     repository._vectors.upsert_many = spy_upsert  # type: ignore[method-assign]
     try:
-        with pytest.raises(RuntimeError, match="snapshot"):
+        with pytest.raises(OSError, match="lance fragment read error"):
             await repository.upsert_many(
-                [_track("itunes:existing", title="Existing", artist="Art", embedding=_embedding(0.9))]
+                [_track("itunes:existing", title="Existing", artist="Art", embedding=new_vec)]
             )
     finally:
         repository._vectors.get_vectors = orig_get_vectors  # type: ignore[method-assign]
         repository._vectors.upsert_many = orig_upsert  # type: ignore[method-assign]
     assert write_called is False
+
+    # Case 2: desynchronized row (is_embedded=1 in SQLite, missing from LanceDB) self-heals:
+    # sets is_embedded=0 in tx1, and if tx2 fails without outcome["committed"], deletes fresh LanceDB row
+    await repository._vectors.delete_ids(["itunes:existing"])
+    assert await repository._vectors.get_vector("itunes:existing") is None
+
+    real_tx = repository._sqlite.transaction
+    tx_calls = 0
+
+    @contextlib.asynccontextmanager
+    async def fail_tx2(*, outcome=None):  # type: ignore[no-untyped-def]
+        nonlocal tx_calls
+        tx_calls += 1
+        if tx_calls == 2:
+            if outcome is not None:
+                outcome["committed"] = False
+            raise asyncio.CancelledError()
+        async with real_tx(outcome=outcome) as conn:
+            yield conn
+
+    repository._sqlite.transaction = fail_tx2  # type: ignore[method-assign]
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await repository.upsert_many(
+                [_track("itunes:existing", title="Existing", artist="Art", embedding=new_vec)]
+            )
+    finally:
+        repository._sqlite.transaction = real_tx  # type: ignore[method-assign]
+
+    # Because tx1 set is_embedded=0 and tx2 did not commit, LanceDB rolled back and SQLite is retryable
+    assert await repository._vectors.get_vector("itunes:existing") is None
+    row_after_fail = await repository._sqlite.fetchone(
+        "SELECT is_embedded FROM tracks WHERE id = 'itunes:existing'"
+    )
+    assert row_after_fail is not None and int(row_after_fail["is_embedded"]) == 0
+
+    # Retrying now heals cleanly to is_embedded=1 with new_vec
+    await repository.upsert_many(
+        [_track("itunes:existing", title="Existing", artist="Art", embedding=new_vec)]
+    )
+    healed = await repository.get_by_id("itunes:existing")
+    assert healed is not None and healed.embedding is not None
+    assert healed.embedding.values == pytest.approx(new_vec.values, abs=1e-3)
 
 
 async def test_failed_fresh_cleanup_still_restores_existing_and_surfaces_error(
@@ -1937,7 +1982,7 @@ async def test_failed_fresh_cleanup_still_restores_existing_and_surfaces_error(
     orig_delete = repository._vectors.delete_ids
     repository._vectors.delete_ids = fail_delete  # type: ignore[method-assign]
     try:
-        with pytest.raises(RuntimeError, match="rollback|recovery|delete fresh failed"):
+        with pytest.raises(RuntimeError, match=r"rollback|recovery|delete fresh failed"):
             await repository.upsert_many(
                 [
                     _track("itunes:existing", title="Existing", artist="Art A", bpm=BPM(134.0), embedding=_embedding(0.9)),
@@ -3362,3 +3407,477 @@ async def test_sync_catalog_revision_only_ignores_sqlite_operational_error(
     monkeypatch.setattr(repository._sqlite, "fetchone", raise_runtime)
     with pytest.raises(RuntimeError, match="unexpected sqlite wrapper bug"):
         await repository._sync_catalog_revision()
+
+
+async def test_search_tracks_fts5_prefix_punctuation_and_like_escape(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("itunes:sol", title="Night Drive", artist="Solomun"),
+            _track("itunes:sym", title="Symphony", artist="Alar & Korolova"),
+            _track("itunes:pct1", title="100% Pure", artist="Club DJ"),
+            _track("itunes:pct2", title="1000 Pure", artist="Club DJ"),
+            _track("itunes:und1", title="Deep Cut", artist="DJ_Under"),
+            _track("itunes:und2", title="Deep Cut", artist="DJXUnder"),
+        ]
+    )
+
+    # FTS5 prefix match on 'solom' -> 'Solomun'
+    assert [t.id for t in await repository.search_tracks("solom")] == ["itunes:sol"]
+    assert [
+        t.id for t in await repository.search_tracks("Alar & Korolova - Symphony")
+    ] == ["itunes:sym"]
+    assert await repository.search_tracks("- & /") == ()
+    assert await repository.search_tracks(': "') == ()
+
+    # Escaped LIKE filter/fallback for literal '%' and '_'
+    assert [t.id for t in await repository.search_tracks("100%")] == ["itunes:pct1"]
+    assert [t.id for t in await repository.search_tracks("_")] == ["itunes:und1"]
+
+
+async def test_ttl_cache_cold_start_hit_upsert_no_post_refresh_tx2_coalesce_and_blank_mapper(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cachetools
+
+    sqlite = SQLiteClient(tmp_path / "ttl_test.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        assert isinstance(repo._taste_scores_cache, cachetools.TTLCache)
+
+        await repo.upsert_many(
+            [
+                _track(
+                    "local:seed",
+                    title="Seed",
+                    artist="Seed DJ",
+                    source="local",
+                    bpm=BPM(124.0),
+                    key=CamelotKey("8A"),
+                    embedding=_axis_vector(0, 1.0),
+                ),
+                _track(
+                    "itunes:1",
+                    title="Cand",
+                    artist="Cand DJ",
+                    bpm=BPM(126.0),
+                    key=CamelotKey("9A"),
+                    embedding=_axis_vector(0, 0.9),
+                ),
+            ]
+        )
+
+        # Cold-start repository instance MUST populate TTLCache on the VERY FIRST call
+        cold_repo = HybridTrackRepository(sqlite, vectors)
+        _ = await cold_repo.get_catalog_analytics()
+        assert await cold_repo.get_cached_catalog_analytics() is not None
+
+        liked_set = frozenset({"seed dj"})
+        _ = await cold_repo.get_artist_taste_scores(
+            mode="both", liked_artist_keys=liked_set
+        )
+        assert ("both", liked_set) in cold_repo._taste_scores_cache
+
+        # Synced repo must NOT call vectors.refresh() after its own upsert_many,
+        # and tx2 must preserve existing bpm/camelot_key via COALESCE when reindexing with None
+        refresh_calls = 0
+        orig_refresh = vectors.refresh
+
+        async def spy_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            await orig_refresh()
+
+        monkeypatch.setattr(vectors, "refresh", spy_refresh)
+        await cold_repo.upsert_many(
+            [
+                _track(
+                    "itunes:1",
+                    title="Cand",
+                    artist="Cand DJ",
+                    bpm=None,
+                    key=None,
+                    embedding=_axis_vector(0, 0.95),
+                )
+            ]
+        )
+        assert refresh_calls == 0
+
+        preserved = await cold_repo.get_by_id("itunes:1")
+        assert preserved is not None
+        assert preserved.bpm == BPM(126.0)
+        assert preserved.key == CamelotKey("9A")
+
+        # Legacy "" columns in tracks coerce cleanly to None in row_to_track
+        await sqlite.execute(
+            """
+            INSERT INTO tracks (
+                id, itunes_track_id, title, artist, normalized_key,
+                album, genre, preview_url, artwork_url, store_url,
+                bpm, camelot_key, source, external_id, isrc, local_path
+            )
+            VALUES (
+                'legacy:blank', '', 'Legacy', 'Legacy DJ', 'legacy dj|legacy',
+                '', '', '', '', '', '', '', '', '', '', ''
+            )
+            """
+        )
+        legacy = await cold_repo.get_by_id("legacy:blank")
+        assert legacy is not None
+        assert legacy.bpm is None
+        assert legacy.key is None
+        assert legacy.genre is None
+        assert legacy.album is None
+        assert legacy.local_path is None
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+async def test_batched_artwork_char31_genres_having_by_names_and_indexed_blacklist(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+
+    sqlite = SQLiteClient(tmp_path / "analytics_test.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        await repo.upsert_many(
+            [
+                _track(
+                    "itunes:h1",
+                    title="Remote Cut",
+                    artist="Hybrid DJ",
+                    genre="R&B, Soul",
+                    source="itunes",
+                    artwork_url="https://art.test/h1.jpg",
+                    release_year=2023,
+                    embedding=_axis_vector(0, 0.9),
+                ),
+                _track(
+                    "local:h2",
+                    title="Disk Cut",
+                    artist="Hybrid DJ",
+                    genre="Melodic Techno",
+                    source="local",
+                    local_path="C:/music/h2.mp3",
+                    artwork_url="https://art.test/h2.jpg",
+                    release_year=2022,
+                    embedding=_axis_vector(0, 0.95),
+                ),
+                _track(
+                    "itunes:a2",
+                    title="Other",
+                    artist="Second DJ",
+                    genre="Afro House",
+                    source="itunes",
+                    artwork_url="https://art.test/a2.jpg",
+                    release_year=2024,
+                    embedding=_axis_vector(0, 0.85),
+                ),
+            ]
+        )
+
+        # 1. _lookup_artist_artwork batches via single ROW_NUMBER() fetchall instead of N fetchone calls
+        async def fail_fetchone(*_a, **_kw):
+            raise AssertionError("_lookup_artist_artwork must not loop fetchone per artist")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite, "fetchone", fail_fetchone)
+            art_map = await repo._lookup_artist_artwork(["Hybrid DJ", "Second DJ"])
+        assert art_map["Hybrid DJ"] is not None
+        assert art_map["Second DJ"] == "https://art.test/a2.jpg"
+
+        # 2. char(31) GROUP_CONCAT preserves comma-containing genres & HAVING preserves 'local' in sources
+        by_names, total_scope = await repo.list_artists_summary_by_names(
+            ["Hybrid DJ"], source="itunes", include_artwork=True
+        )
+        assert total_scope == 2
+        assert len(by_names) == 1
+        assert "R&B, Soul" in by_names[0].genres
+        assert "local" in by_names[0].sources
+        assert by_names[0].track_count == 2
+
+        # 3. Indexed NOT EXISTS blacklist SQL uses 0 per-row bind variables even with >1200 blocked entries
+        await sqlite.executemany(
+            "INSERT INTO blacklist (kind, normalized_key, display_name) VALUES ('artist', ?, ?)",
+            [(f"blocked artist {i}", f"Blocked Artist {i}") for i in range(1200)],
+        )
+        bl.invalidate_cache()
+        assert await repo.count_indexable_pending() == 0
+        assert await repo.list_unembedded(limit=10) == ()
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+async def test_multi_cluster_taste_fixes_amdl_local_path_both_weights_blacklist_mmr_and_approx(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from domain._validation import normalize_artist_key
+    from domain.entities.track import BlacklistEntry
+
+    sqlite = SQLiteClient(tmp_path / "taste_multi.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        bl = SQLiteBlacklistRepository(sqlite)
+        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+
+        # 8 seeds across 2 distinct clusters (axis 0 = Techno, axis 3 = Afro House),
+        # including an AMDL-downloaded iTunes track with local_path on disk!
+        seeds_and_candidates = [
+            Track(
+                id="itunes:amdl_seed",
+                title="AMDL Downloaded",
+                artist="Disk Liked DJ",
+                source="itunes",
+                local_path="D:/Downloads/amdl_seed.m4a",
+                embedding=_axis_vector(0, 1.0),
+            ),
+            *[
+                _track(
+                    f"local:c0_{i}",
+                    title=f"Techno Seed {i}",
+                    artist=f"TechnoRoot{i}",
+                    source="local",
+                    local_path=f"D:/Music/c0_{i}.mp3",
+                    embedding=_axis_vector(0, 0.95 + i * 0.01),
+                )
+                for i in range(3)
+            ],
+            *[
+                _track(
+                    f"itunes:c1_{i}",
+                    title=f"Afro Seed {i}",
+                    artist="AfroLikedDJ",
+                    source="itunes",
+                    embedding=_axis_vector(3, 0.95 + i * 0.01),
+                )
+                for i in range(4)
+            ],
+            # Candidates: 3 near-identical clones on Cluster 0, 1 strong hit on Cluster 1, 1 orthogonal dud, 1 blocked
+            _track("cand:c0_top", title="Clone 1", artist="CandA1", embedding=_axis_vector(0, 0.99)),
+            _track("cand:c0_dup2", title="Clone 2", artist="CandA2", embedding=_axis_vector(0, 0.98)),
+            _track("cand:c0_dup3", title="Clone 3", artist="CandA3", embedding=_axis_vector(0, 0.97)),
+            _track("cand:c1_hit", title="Afro Hit", artist="CandAfro", embedding=_axis_vector(3, 0.94)),
+            _track("cand:dud", title="Dud", artist="CandDud", embedding=_axis_vector(6, -0.5)),
+            _track("cand:to_block", title="Blocked Hit", artist="BlockedCand", embedding=_axis_vector(0, 0.99)),
+        ]
+        await repo.upsert_many(seeds_and_candidates)
+        await bl.add(
+            BlacklistEntry(
+                id=None,
+                kind="artist",
+                normalized_key=normalize_artist_key("BlockedCand"),
+                display_name="BlockedCand",
+            )
+        )
+        repo.invalidate_all_caches()
+
+        # Never call get_vectors during taste scoring!
+        async def fail_get_vectors(*_a, **_kw):
+            raise AssertionError("taste scoring must stream via fetch_seed_vectors, never get_vectors")
+
+        monkeypatch.setattr(vectors, "get_vectors", fail_get_vectors)
+
+        # 1. CatalogAnalytics.local_taste_count counts AMDL local_path + local tracks (4 total), excluding blacklist
+        analytics = await repo.get_catalog_analytics()
+        assert analytics.local_taste_count == 4
+
+        # 2. mode='local' includes AMDL-downloaded track with local_path; exclude_local=True excludes it!
+        local_only_rank = await repo.get_track_taste_ranking(
+            mode="local", exclude_local=True
+        )
+        assert "itunes:amdl_seed" not in local_only_rank
+        assert "cand:to_block" not in local_only_rank
+        assert local_only_rank["cand:c0_top"] > 80.0
+
+        # 3. mode='both' accumulates local_weight + liked_weight, drops <= 0 weights, and forms K >= 2 clusters
+        liked_keys = frozenset(
+            {normalize_artist_key("Disk Liked DJ"), normalize_artist_key("AfroLikedDJ")}
+        )
+        both_rank = await repo.get_track_taste_ranking(
+            mode="both",
+            liked_artist_keys=liked_keys,
+            exclude_local=True,
+            exclude_liked_artists=True,
+            diversity=0.0,
+        )
+        assert "itunes:amdl_seed" not in both_rank
+        assert "itunes:c1_0" not in both_rank
+        assert "cand:to_block" not in both_rank
+        # Both Cluster 0 and Cluster 1 candidates score high (> 80%) thanks to multi-cluster KMeans
+        assert both_rank["cand:c0_top"] > 80.0
+        assert both_rank["cand:c1_hit"] > 80.0
+
+        # 4. MMR diversity > 0 promotes Cluster 1 hit ahead of redundant Cluster 0 clones & preserves dict order
+        mmr_rank = await repo.get_track_taste_ranking(
+            mode="both",
+            liked_artist_keys=liked_keys,
+            exclude_local=True,
+            exclude_liked_artists=True,
+            diversity=0.4,
+        )
+        mmr_ids = list(mmr_rank.keys())
+        assert mmr_ids.index("cand:c1_hit") < mmr_ids.index("cand:c0_dup3")
+
+        mmr_matches = await repo.find_taste_matches(
+            mode="both",
+            liked_artist_keys=liked_keys,
+            exclude_local=True,
+            exclude_liked_artists=True,
+            diversity=0.4,
+            limit=3,
+            approx=False,
+        )
+        assert [tid for tid, _ in mmr_matches] == mmr_ids[:3]
+
+        approx_matches = await repo.find_taste_matches(
+            mode="both",
+            liked_artist_keys=liked_keys,
+            exclude_local=True,
+            exclude_liked_artists=True,
+            diversity=0.4,
+            limit=3,
+            approx=True,
+        )
+        approx_ids = [tid for tid, _ in approx_matches]
+        assert "itunes:amdl_seed" not in approx_ids
+        assert "itunes:c1_0" not in approx_ids
+        assert "cand:to_block" not in approx_ids
+        assert "cand:c1_hit" in approx_ids
+
+        # 5. Artist taste scores & per-artist badges match across multi-cluster centroids
+        full_artist_scores, seed_cnt = await repo.get_artist_taste_scores(
+            mode="both", liked_artist_keys=liked_keys
+        )
+        assert seed_cnt == 8
+        assert "BlockedCand" not in full_artist_scores
+        repo.invalidate_all_caches()
+        badge_scores = await repo.get_artist_taste_scores_for_artists(
+            ["CandA1", "CandAfro"], mode="both", liked_artist_keys=liked_keys, track_batch_size=2
+        )
+        assert badge_scores["CandA1"] == full_artist_scores["CandA1"]
+        assert badge_scores["CandAfro"] == full_artist_scores["CandAfro"]
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+async def test_sql_resolve_canonical_ids_index_candidates_preview_queue_and_similar_artists(
+    repository: HybridTrackRepository,
+) -> None:
+    from domain._validation import normalize_artist_key
+
+    await repository.upsert_many(
+        [
+            _track(
+                "local:canon",
+                title="Canonical Tune",
+                artist="Solomun",
+                genre="Melodic Techno",
+                release_year=2023,
+                embedding=_axis_vector(0, 1.0),
+            ),
+            _track(
+                "itunes:other1",
+                title="Pending One",
+                artist="Other DJ",
+                genre="Techno",
+                release_year=2023,
+                preview_url="https://cdn.test/o1.m4a",
+                embedding=None,
+            ),
+            _track(
+                "itunes:liked1",
+                title="Pending Liked",
+                artist="Miss Monique",
+                genre="Progressive House",
+                release_year=2024,
+                preview_url="https://cdn.test/l1.m4a",
+                embedding=None,
+            ),
+            _track(
+                "itunes:pop_skip",
+                title="Pending Pop",
+                artist="Miss Monique",
+                genre="Pop",
+                release_year=2024,
+                preview_url="https://cdn.test/pop.m4a",
+                embedding=None,
+            ),
+            _track(
+                "itunes:sim1",
+                title="Sim Track",
+                artist="Adriatique",
+                genre="R&B, Soul",
+                release_year=2024,
+                bpm=BPM(124.0),
+                embedding=_axis_vector(0, 0.96),
+            ),
+        ]
+    )
+
+    # 1. resolve_canonical_ids maps deduplicated normalized_key to persisted 'local:canon'
+    remapped_probe = _track(
+        "itunes:999999",
+        title="CANONICAL TUNE",
+        artist="solomun",
+        source="itunes",
+    )
+    resolved = await repository.resolve_canonical_ids([remapped_probe])
+    assert resolved == ("local:canon",)
+
+    # 2. resolve_index_candidate_ids & preview_index_queue with prioritize_liked + electronic_only
+    liked_keys = frozenset({normalize_artist_key("Miss Monique")})
+    cand_ids = await repository.resolve_index_candidate_ids(
+        limit=10,
+        prioritize_liked=True,
+        liked_artist_keys=liked_keys,
+        electronic_only=True,
+    )
+    assert cand_ids == ("itunes:liked1", "itunes:other1")
+
+    liked_only_ids = await repository.resolve_index_candidate_ids(
+        limit=10,
+        liked_only=True,
+        liked_artist_keys=liked_keys,
+        electronic_only=True,
+    )
+    assert liked_only_ids == ("itunes:liked1",)
+
+    preview = await repository.preview_index_queue(
+        limit=10,
+        prioritize_liked=True,
+        liked_artist_keys=liked_keys,
+        electronic_only=True,
+    )
+    assert preview.total_tracks == 2
+    assert preview.total_artists == 2
+    assert preview.artists[0].artist == "Miss Monique"
+    assert preview.artists[0].is_liked is True
+    assert preview.artists[0].track_count == 1
+
+    # 3. find_similar_artists_by_seed_keys excludes seed artists & preserves comma-containing genres
+    used, sim_matches = await repository.find_similar_artists_by_seed_keys(
+        frozenset({"solomun"}),
+        liked_artist_keys=frozenset({"adriatique"}),
+        min_year=2022,
+        limit=10,
+    )
+    assert used == 1
+    assert len(sim_matches) == 1
+    assert sim_matches[0].artist == "Adriatique"
+    assert sim_matches[0].is_liked is True
+    assert sim_matches[0].genres == ("R&B, Soul",)

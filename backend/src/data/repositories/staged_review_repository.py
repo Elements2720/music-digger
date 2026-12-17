@@ -28,37 +28,52 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
+def _clean_opt_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text else None
+
+
+def _clean_opt_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        return float(text) if text else None
+    return float(value)
+
+
+def _clean_opt_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        return int(text) if text else None
+    return int(value)
+
+
 def _row_to_staged(row: Any) -> StagedReviewTrack:
     track = Track(
         id=str(row["id"]),
         title=str(row["title"]),
         artist=str(row["artist"]),
-        duration_seconds=float(row["duration_sec"])
-        if row["duration_sec"] is not None
-        else None,
-        genre=str(row["genre"]) if row["genre"] is not None else None,
-        release_year=int(row["release_year"])
-        if row["release_year"] is not None
-        else None,
-        isrc=str(row["isrc"]) if row["isrc"] is not None else None,
-        preview_url=str(row["preview_url"])
-        if row["preview_url"] is not None
-        else None,
-        artwork_url=str(row["artwork_url"])
-        if row["artwork_url"] is not None
-        else None,
-        album=str(row["album"]) if row["album"] is not None else None,
-        store_url=str(row["store_url"]) if row["store_url"] is not None else None,
-        source=str(row["source"] or "itunes"),
-        external_id=str(row["external_id"])
-        if row["external_id"] is not None
-        else None,
+        duration_seconds=_clean_opt_float(row["duration_sec"]),
+        genre=_clean_opt_str(row["genre"]),
+        release_year=_clean_opt_int(row["release_year"]),
+        isrc=_clean_opt_str(row["isrc"]),
+        preview_url=_clean_opt_str(row["preview_url"]),
+        artwork_url=_clean_opt_str(row["artwork_url"]),
+        album=_clean_opt_str(row["album"]),
+        store_url=_clean_opt_str(row["store_url"]),
+        source=_clean_opt_str(row["source"]) or "itunes",
+        external_id=_clean_opt_str(row["external_id"]),
     )
     return StagedReviewTrack(
         track=track,
         reason=str(row["reason"]),
-        seed_name=str(row["seed_name"]) if row["seed_name"] is not None else None,
-        created_at=str(row["created_at"]) if row["created_at"] is not None else None,
+        seed_name=_clean_opt_str(row["seed_name"]),
+        created_at=_clean_opt_str(row["created_at"]),
     )
 
 
@@ -113,8 +128,14 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
             clauses.append("reason = ?")
             params.append(reason.strip())
         if artist_query and artist_query.strip():
-            clauses.append("(artist LIKE ? OR title LIKE ?)")
-            pat = f"%{artist_query.strip()}%"
+            clauses.append("(artist LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')")
+            escaped = (
+                artist_query.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pat = f"%{escaped}%"
             params.extend([pat, pat])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -191,12 +212,7 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
         if not unique_ids:
             return {"approved": 0, "skipped_blacklisted": 0, "already_resolved": 0}
 
-        placeholders = ", ".join("?" for _ in unique_ids)
-        rows = await self._sqlite.fetchall(
-            f"SELECT * FROM staged_review_tracks WHERE id IN ({placeholders})",
-            tuple(unique_ids),
-        )
-        by_id = {str(r["id"]): _row_to_staged(r) for r in rows}
+        by_id = await self.get_by_ids(unique_ids)
         already_resolved = len(unique_ids) - len(by_id)
         if not by_id:
             return {
@@ -244,10 +260,7 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
                 ]
             )
 
-        await self._sqlite.execute(
-            f"DELETE FROM staged_review_tracks WHERE id IN ({placeholders})",
-            tuple(unique_ids),
-        )
+        await self.delete_by_ids(unique_ids)
         return {
             "approved": approved,
             "skipped_blacklisted": skipped_blacklisted,
@@ -268,12 +281,7 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
         if not unique_ids:
             return {"dismissed": 0, "blacklisted": 0, "blocks_withheld": 0, "already_resolved": 0}
 
-        placeholders = ", ".join("?" for _ in unique_ids)
-        rows = await self._sqlite.fetchall(
-            f"SELECT * FROM staged_review_tracks WHERE id IN ({placeholders})",
-            tuple(unique_ids),
-        )
-        by_id = {str(r["id"]): _row_to_staged(r) for r in rows}
+        by_id = await self.get_by_ids(unique_ids)
         already_resolved = len(unique_ids) - len(by_id)
 
         blacklisted = 0
@@ -317,10 +325,7 @@ class SQLiteStagedReviewRepository(IStagedReviewRepository):
                 blacklisted += 1
 
         if by_id:
-            await self._sqlite.execute(
-                f"DELETE FROM staged_review_tracks WHERE id IN ({placeholders})",
-                tuple(unique_ids),
-            )
+            await self.delete_by_ids(unique_ids)
         return {
             "dismissed": len(by_id),
             "blacklisted": blacklisted,
