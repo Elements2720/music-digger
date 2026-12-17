@@ -1045,14 +1045,14 @@ function ArtistsHub({
                         className="btn btn-primary !min-h-0 gap-1 py-1 font-mono text-[10px]"
                         onClick={() => void startSelectiveIndex()}
                       >
-                        <Zap size={12} /> ⚡ INDEX SELECTED ({checked.size})
+                        <Zap size={12} /> INDEX SELECTED ({checked.size})
                       </button>
                       <button
                         type="button"
                         className="btn btn-accent !min-h-0 gap-1 py-1 font-mono text-[10px]"
                         onClick={() => void startSelectiveFetchMore()}
                       >
-                        <Download size={12} /> 📥 FETCH MORE ({checked.size})
+                        <Download size={12} /> FETCH MORE ({checked.size})
                       </button>
                       <button
                         type="button"
@@ -1665,7 +1665,7 @@ function SeedsBlacklist() {
                       batchFetchSeedsMutation.mutate([...selectedSeeds])
                     }
                   >
-                    <Zap size={12} /> ⚡ FETCH &amp; INDEX SELECTED (
+                    <Zap size={12} /> FETCH &amp; INDEX SELECTED (
                     {selectedSeeds.size})
                   </button>
                   <button
@@ -1676,7 +1676,7 @@ function SeedsBlacklist() {
                       batchBlacklistSeedsMutation.mutate([...selectedSeeds])
                     }
                   >
-                    <ShieldOff size={12} /> 🚫 BLACKLIST SELECTED (
+                    <ShieldOff size={12} /> BLACKLIST SELECTED (
                     {selectedSeeds.size})
                   </button>
                 </>

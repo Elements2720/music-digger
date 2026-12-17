@@ -193,7 +193,7 @@ def _parse_safe_key(raw_key: str | None) -> CamelotKey | None:
     musical_match = _MUSICAL_KEY_REGEX.fullmatch(cleaned)
     if musical_match is not None:
         note = musical_match.group(1).lower()
-        accidental = musical_match.group(2)
+        accidental = musical_match.group(2).lower()
         mode_raw = (musical_match.group(3) or "").lower()
         pc = _PITCH_CLASS_BY_NOTE[note]
         if accidental in ("#", "♯"):

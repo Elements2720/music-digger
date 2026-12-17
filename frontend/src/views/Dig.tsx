@@ -842,7 +842,7 @@ export function DigView() {
                           selectiveFetchMutation.mutate([...selectedCandidates])
                         }
                       >
-                        <Zap size={12} /> ⚡ FETCH &amp; INDEX SELECTED (
+                        <Zap size={12} /> FETCH &amp; INDEX SELECTED (
                         {selectedCandidates.size})
                       </button>
                     ) : null}

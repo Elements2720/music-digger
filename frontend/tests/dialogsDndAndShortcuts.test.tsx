@@ -72,6 +72,7 @@ beforeEach(() => {
     playbackError: null,
   });
   useJobsStore.setState({ job: null, active: false, logLines: [], error: null });
+  useDownloadActivityStore.setState({ active: null, queued: [], failures: [] });
 });
 
 afterEach(() => {
@@ -438,4 +439,96 @@ test("App.tsx guards Space shortcut on SVG <g role='link'> and refreshes crateSt
   } finally {
     usePlayerStore.setState({ toggle: origToggle });
   }
+});
+
+test("SingleDownloadActivityStrip fires Sonner toast once while preserving DownloadButton RETRY state until user retries", async () => {
+  const seed = makeTrack("seed-dl", { title: "Seed DL" });
+  const target = makeTrack("m-dl-1", {
+    artist: "Target Artist",
+    title: "Target Cut",
+    has_local_file: false,
+  });
+  useDigTrailStore.setState({
+    seeds: [seed],
+    activeId: seed.id,
+    source: "recent",
+  });
+
+  let downloadAttempts = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    if (url.includes("/api/dig/")) {
+      return new Response(
+        JSON.stringify({
+          reference: seed,
+          matches: [{ track: target, similarity: 0.94 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes(`/api/catalog/tracks/${encodeURIComponent(target.id)}/download`) && method === "POST") {
+      downloadAttempts += 1;
+      if (downloadAttempts === 1) {
+        return new Response(JSON.stringify({ detail: "AMDL timeout" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          track: {
+            ...target,
+            has_local_file: true,
+            local_path: "D:/Music/Target Cut.m4a",
+          },
+          file_path: "D:/Music/Target Cut.m4a",
+          already_existed: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/jobs/current")) {
+      return new Response(JSON.stringify({ job: null, active: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/health")) {
+      return new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/dig?mode=match"]}>
+        <App />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  const dlBtn = await screen.findByRole("button", { name: "Download Target Cut" });
+  await user.click(dlBtn);
+
+  // Sonner toast surfaces the error
+  await screen.findByText(/Download failed: Target Artist — Target Cut — AMDL timeout/i);
+
+  // DownloadButton MUST retain RETRY state and error tooltip after SingleDownloadActivityStrip runs
+  const retryBtn = await screen.findByRole("button", {
+    name: "Retry download Target Artist — Target Cut",
+  });
+  assert.equal(retryBtn.textContent?.trim(), "RETRY");
+  assert.ok(retryBtn.getAttribute("title")?.includes("AMDL timeout"));
+
+  // Clicking RETRY clears failure, re-runs download, and updates button to LOCAL badge
+  await user.click(retryBtn);
+  await screen.findByText("LOCAL");
+  assert.equal(downloadAttempts, 2);
 });

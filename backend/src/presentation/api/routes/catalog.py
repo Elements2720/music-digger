@@ -870,15 +870,16 @@ async def bulk_delete_artists_endpoint(
             status_code=422,
             detail="Preview required: call POST /api/catalog/artists/bulk-cleanup/preview first and pass preview_id and preview_digest.",
         )
-    try:
-        res = await container.manage_catalog.execute_cleanup_run(
-            req.preview_id.strip(),
-            expected_preview_digest=req.preview_digest.strip(),
-            blacklist_override=req.blacklist,
-        )
-    except Exception as err:
-        _raise_cleanup_http_error(err)
-        raise
+    async with acquire_catalog_write_lock(container, "cleanup_execute"):
+        try:
+            res = await container.manage_catalog.execute_cleanup_run(
+                req.preview_id.strip(),
+                expected_preview_digest=req.preview_digest.strip(),
+                blacklist_override=req.blacklist,
+            )
+        except Exception as err:
+            _raise_cleanup_http_error(err)
+            raise
     return bulk_delete_artists_result_payload(res)
 
 
@@ -955,15 +956,16 @@ async def execute_bulk_cleanup_endpoint(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Execute bulk deletion strictly for a persisted preview run and digest."""
-    try:
-        res = await container.manage_catalog.execute_cleanup_run(
-            req.preview_id,
-            expected_preview_digest=req.preview_digest,
-            blacklist_override=req.blacklist,
-        )
-    except Exception as err:
-        _raise_cleanup_http_error(err)
-        raise
+    async with acquire_catalog_write_lock(container, "cleanup_execute"):
+        try:
+            res = await container.manage_catalog.execute_cleanup_run(
+                req.preview_id,
+                expected_preview_digest=req.preview_digest,
+                blacklist_override=req.blacklist,
+            )
+        except Exception as err:
+            _raise_cleanup_http_error(err)
+            raise
     return bulk_delete_artists_result_payload(res)
 
 
@@ -1028,11 +1030,12 @@ async def retry_cleanup_run_endpoint(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Resume an interrupted or failed cleanup run from persisted cursors."""
-    try:
-        res = await container.manage_catalog.retry_cleanup_run(run_id)
-    except Exception as err:
-        _raise_cleanup_http_error(err)
-        raise
+    async with acquire_catalog_write_lock(container, "cleanup_retry"):
+        try:
+            res = await container.manage_catalog.retry_cleanup_run(run_id)
+        except Exception as err:
+            _raise_cleanup_http_error(err)
+            raise
     return bulk_delete_artists_result_payload(res)
 
 

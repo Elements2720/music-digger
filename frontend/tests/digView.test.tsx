@@ -192,9 +192,11 @@ test("DigView FOR YOU surfaces selectiveFetchMutation error when starting fetch-
     await screen.findByText("Colyn");
 
     await user.click(screen.getByLabelText("Select candidate Colyn"));
-    await user.click(
-      screen.getByRole("button", { name: /FETCH & INDEX SELECTED/i }),
-    );
+    const digSelectiveBtn = screen.getByRole("button", {
+      name: /FETCH & INDEX SELECTED/i,
+    });
+    assert.ok(!digSelectiveBtn.textContent?.includes("⚡"));
+    await user.click(digSelectiveBtn);
 
     const errText = await screen.findByText(
       /409 Conflict: Another job is already running/i,

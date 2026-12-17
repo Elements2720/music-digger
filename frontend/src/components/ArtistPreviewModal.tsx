@@ -163,16 +163,27 @@ export function ArtistPreviewModal({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/75" />
         <Dialog.Content className="panel fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-24px)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col focus:outline-none">
-          <div className="panel-head flex-wrap gap-2">
-            <div className="min-w-0 flex-1">
-              <Dialog.Title className="truncate text-sm font-semibold text-heading">
-                {preview?.artist ?? trimmedArtist}
-              </Dialog.Title>
-              <Dialog.Description className="font-num mt-0.5 block truncate text-[11px] text-ink-dim">
-                {preview
-                  ? `Live remote preview · ${fmtCount(preview.accepted_count)} accept · ${fmtCount(preview.review_count)} review · ${fmtCount(preview.rejected_count)} filtered · ${fmtCount(preview.existing_track_count)} in catalog`
-                  : "Audition remote 30s previews before saving or indexing."}
-              </Dialog.Description>
+          <div className="panel-head !flex-col !items-stretch gap-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <Dialog.Title className="truncate text-sm font-semibold text-heading">
+                  {preview?.artist ?? trimmedArtist}
+                </Dialog.Title>
+                <Dialog.Description className="font-num mt-0.5 block text-[11px] leading-relaxed text-ink-dim">
+                  {preview
+                    ? `Live remote preview · ${fmtCount(preview.accepted_count)} accept · ${fmtCount(preview.review_count)} review · ${fmtCount(preview.rejected_count)} filtered · ${fmtCount(preview.existing_track_count)} in catalog`
+                    : "Audition remote 30s previews before saving or indexing."}
+                </Dialog.Description>
+              </div>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 shrink-0 p-2"
+                  aria-label="Close artist preview"
+                >
+                  <X size={16} />
+                </button>
+              </Dialog.Close>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -181,7 +192,7 @@ export function ArtistPreviewModal({
                 disabled={busy || !trimmedArtist}
                 onClick={() => fetchMutation.mutate(true)}
               >
-                <Zap size={12} /> ⚡ Fetch &amp; Index Now
+                <Zap size={12} /> Fetch &amp; Index Now
               </button>
               <button
                 type="button"
@@ -189,7 +200,7 @@ export function ArtistPreviewModal({
                 disabled={busy || !trimmedArtist}
                 onClick={() => fetchMutation.mutate(false)}
               >
-                <Download size={12} /> 📥 Fetch Only
+                <Download size={12} /> Fetch Only
               </button>
               <button
                 type="button"
@@ -197,17 +208,8 @@ export function ArtistPreviewModal({
                 disabled={busy || !trimmedArtist}
                 onClick={() => blacklistMutation.mutate()}
               >
-                <ShieldOff size={12} /> 🚫 Blacklist
+                <ShieldOff size={12} /> Blacklist
               </button>
-              <Dialog.Close asChild>
-                <button
-                  type="button"
-                  className="btn btn-ghost !min-h-0 p-2"
-                  aria-label="Close artist preview"
-                >
-                  <X size={16} />
-                </button>
-              </Dialog.Close>
             </div>
           </div>
 

@@ -1237,3 +1237,47 @@ async def test_job_schemas_bounds_comma_safe_lists_ssrf_unc_selective_scope_and_
         close_mgr._close_pilot_import_payload()
         assert live_spool.closed is True
 
+
+async def test_analyze_set_job_acquires_catalog_write_lock() -> None:
+    container = make_container()
+    lock_ops: list[str] = []
+    held = False
+    held_during_execute: list[bool] = []
+
+    class _SpyLock:
+        def acquire(self, op: str, **_kwargs: Any) -> Any:
+            class _Ctx:
+                async def __aenter__(self_inner) -> None:
+                    nonlocal held
+                    lock_ops.append(op)
+                    held = True
+
+                async def __aexit__(self_inner, *exc: object) -> None:
+                    nonlocal held
+                    held = False
+
+            return _Ctx()
+
+    container.catalog_write_lock = _SpyLock()
+    orig_exec = container.analyze_dj_set.execute
+
+    async def _wrapped_exec(*args: Any, **kwargs: Any) -> Any:
+        held_during_execute.append(held)
+        return await orig_exec(*args, **kwargs)
+
+    container.analyze_dj_set.execute = _wrapped_exec
+    manager = make_manager(container)
+
+    await manager.start(
+        "analyze-set",
+        {"source": "https://youtube.test/watch?v=1"},
+    )
+    await manager.wait()
+
+    snapshot = manager.snapshot()
+    assert snapshot is not None
+    assert snapshot["status"] == "done"
+    assert lock_ops == ["job:analyze-set"]
+    assert held_during_execute == [True]
+
+

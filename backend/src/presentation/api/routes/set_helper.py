@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from pathvalidate import is_valid_filename, sanitize_filename
 
 from domain.entities.set_plan import PlannedSet
 from domain.use_cases.dig_similar_tracks import (
@@ -290,11 +291,32 @@ async def export_planned_set_m3u8(
         raise HTTPException(status_code=404, detail=f"Planned set {set_id} not found")
 
     content = await helper.export_m3u8(pset.name, pset.track_ids)
-    raw_stem = re.sub(r'[\\/:*?"<>|\r\n]+', "_", pset.name.strip() or f"set_{set_id}")
-    ascii_stem = (
-        re.sub(r"[^A-Za-z0-9._ -]+", "_", raw_stem).strip("._ ")
-        or f"set_{set_id}"
-    )
+    fallback_stem = f"set-{set_id}"
+    raw_stem = str(
+        sanitize_filename(
+            pset.name,
+            replacement_text="_",
+            platform="universal",
+            max_len=200,
+        )
+    ).strip(" ._")
+    if not raw_stem or not is_valid_filename(
+        f"{raw_stem}.m3u8", platform="universal"
+    ):
+        raw_stem = fallback_stem
+    ascii_candidate = re.sub(r"[^A-Za-z0-9._ -]+", "_", raw_stem).strip(" ._")
+    ascii_stem = str(
+        sanitize_filename(
+            ascii_candidate,
+            replacement_text="_",
+            platform="universal",
+            max_len=200,
+        )
+    ).strip(" ._")
+    if not ascii_stem or not is_valid_filename(
+        f"{ascii_stem}.m3u8", platform="universal"
+    ):
+        ascii_stem = fallback_stem
     utf8_quoted = quote(f"{raw_stem}.m3u8", safe="")
 
     return Response(

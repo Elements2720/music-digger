@@ -221,3 +221,20 @@ def test_dig_seeds_purge_malformed_and_consistent_write_locks_and_pilot_errors(
     )
     assert pilot_res.exit_code == 1
     assert "Error:" in pilot_res.output
+
+
+def test_dig_analyze_set_acquires_catalog_write_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = make_container()
+    fake.set_downloader.apply_cookie_overrides = lambda **_kw: None
+    lock_ops = _patch_cli_container(monkeypatch, fake)
+    runner = CliRunner()
+
+    res = runner.invoke(
+        cli_app,
+        ["analyze-set", "https://youtube.test/watch?v=1"],
+    )
+    assert res.exit_code == 0, res.output
+    assert "analyze_set" in lock_ops
+

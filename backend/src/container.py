@@ -572,6 +572,7 @@ class Container:
             track_repository=track_repository,
             seed_repository=seed_repository,
             staged_review_repository=staged_review_repository,
+            blacklist_repository=blacklist_repository,
         )
         self.index_catalog = IndexCatalog(
             track_repository=track_repository,

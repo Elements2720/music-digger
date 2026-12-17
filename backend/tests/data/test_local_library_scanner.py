@@ -401,3 +401,42 @@ async def test_scan_injected_ffprobe_passes_show_streams_reads_stream_tags_and_s
     assert tracks[0].bpm is not None and tracks[0].bpm.value == pytest.approx(122.0)
     assert tracks[0].key is not None and tracks[0].key.notation == "11A"
 
+
+@pytest.mark.asyncio
+async def test_scan_parses_uppercase_flat_musical_keys(tmp_path: Path) -> None:
+    cases = {
+        "ebm.mp3": ("EBM", "2A"),
+        "bb.mp3": ("BB", "6B"),
+        "abm.mp3": ("ABM", "1A"),
+    }
+    for filename in cases:
+        (tmp_path / filename).write_bytes(b"dummy")
+
+    def fake_ffprobe(args: list[str]) -> str:
+        name = Path(args[-1]).name
+        raw_key, _ = cases[name]
+        return json.dumps(
+            {
+                "format": {
+                    "duration": "300.0",
+                    "tags": {
+                        "artist": "Test Artist",
+                        "title": name,
+                        "TKEY": raw_key,
+                    },
+                }
+            }
+        )
+
+    scanner = LocalLibraryScanner(ffprobe_runner=fake_ffprobe)
+    tracks = await scanner.scan(tmp_path, recursive=False)
+    by_title = {t.title: t for t in tracks}
+
+    assert by_title["ebm.mp3"].key is not None
+    assert by_title["ebm.mp3"].key.notation == "2A"
+    assert by_title["bb.mp3"].key is not None
+    assert by_title["bb.mp3"].key.notation == "6B"
+    assert by_title["abm.mp3"].key is not None
+    assert by_title["abm.mp3"].key.notation == "1A"
+
+

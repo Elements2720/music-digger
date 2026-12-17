@@ -32,15 +32,25 @@ function SingleDownloadActivityStrip() {
   const active = useDownloadActivityStore((s) => s.active);
   const queued = useDownloadActivityStore((s) => s.queued);
   const failures = useDownloadActivityStore((s) => s.failures);
-  const dismissFailure = useDownloadActivityStore((s) => s.dismissFailure);
+  const toastedFailuresRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (failures.length === 0) return;
-    for (const f of failures) {
-      toast.error(`Download failed: ${f.label} — ${f.error}`);
-      dismissFailure(f.trackId);
+    const currentKeys = new Set(
+      failures.map((f) => `${f.trackId}:${f.error}`),
+    );
+    for (const key of toastedFailuresRef.current) {
+      if (!currentKeys.has(key)) {
+        toastedFailuresRef.current.delete(key);
+      }
     }
-  }, [failures, dismissFailure]);
+    for (const f of failures) {
+      const key = `${f.trackId}:${f.error}`;
+      if (!toastedFailuresRef.current.has(key)) {
+        toastedFailuresRef.current.add(key);
+        toast.error(`Download failed: ${f.label} — ${f.error}`);
+      }
+    }
+  }, [failures]);
 
   if (!active && queued.length === 0) return null;
 

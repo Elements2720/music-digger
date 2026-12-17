@@ -181,3 +181,17 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
     dl_close.assert_awaited_once_with(shutting_down=True)
     release_cache.assert_called_once()
 
+
+async def test_container_wires_blacklist_repository_into_crawl_itunes_seeds(
+    tmp_path: Path,
+) -> None:
+    settings = Settings.from_env(tmp_path)
+    async with Container(settings) as container:
+        assert container.crawl_itunes_seeds is not None
+        assert container.blacklist_repository is not None
+        assert (
+            container.crawl_itunes_seeds._blacklist_repository
+            is container.blacklist_repository
+        )
+
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -225,15 +226,21 @@ def analyze_set(
                         detail=event.message,
                     )
 
-                dj_set = await container.analyze_dj_set.execute(
-                    source,
-                    destination_dir=container.settings.set_cache_dir,
-                    use_shazam=shazam,
-                    use_comments=comments,
-                    keep_audio=keep_audio,
-                    shazam_probes=shazam_probes,
-                    progress=on_progress,
+                lock_ctx = (
+                    container.catalog_write_lock.acquire("analyze_set")
+                    if container.catalog_write_lock is not None
+                    else nullcontext()
                 )
+                async with lock_ctx:
+                    dj_set = await container.analyze_dj_set.execute(
+                        source,
+                        destination_dir=container.settings.set_cache_dir,
+                        use_shazam=shazam,
+                        use_comments=comments,
+                        keep_audio=keep_audio,
+                        shazam_probes=shazam_probes,
+                        progress=on_progress,
+                    )
 
         identified = sum(1 for p in dj_set.passages if p.exact_id_match)
         table = Table(title="Set analyzed")

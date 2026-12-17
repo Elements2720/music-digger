@@ -370,7 +370,7 @@ class JobManager:
             await self._prime_memory(container)
             runner = getattr(self, f"_run_{job.kind.replace('-', '_')}")
             write_lock = getattr(container, "catalog_write_lock", None)
-            if write_lock is not None and job.kind != "analyze-set":
+            if write_lock is not None:
                 async with write_lock.acquire(f"job:{job.kind}"):
                     await runner(job, container, config)
             else:

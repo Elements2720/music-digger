@@ -2596,6 +2596,181 @@ async def test_built_spa_fallback_mounts_without_fastapi_error_and_preserves_api
         assert "text/html" in unbuilt_res.headers["content-type"]
 
 
+async def test_interactive_cleanup_routes_wait_for_catalog_write_lock_until_deadline(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from api_fakes import make_container, make_track
+
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.write_lock import CrossProcessCatalogWriteLock
+
+    sqlite = SQLiteClient(tmp_path / "cleanup_lock_route.db")
+    await sqlite.connect()
+    try:
+        lock = CrossProcessCatalogWriteLock(sqlite, tmp_path / "catalog.write.lock")
+        holder = CrossProcessCatalogWriteLock(sqlite, tmp_path / "catalog.write.lock")
+        container = make_container(
+            tracks=[
+                make_track("itunes:c1", title="One", artist="ArtistOne"),
+                make_track("itunes:c2", title="Two", artist="ArtistTwo"),
+                make_track("itunes:c3", title="Three", artist="ArtistThree"),
+            ]
+        )
+        container.catalog_write_lock = lock
+        container.settings = SimpleNamespace(catalog_write_lock_wait_seconds=0.8)
+
+        app = create_app(container=container)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        ) as local_client:
+            # 1) bulk-delete waits for transient lock holder
+            prev1 = (
+                await local_client.post(
+                    "/api/catalog/artists/bulk-cleanup/preview",
+                    json={"explicit_artists": ["ArtistOne"], "blacklist": False},
+                )
+            ).json()
+            entered1 = asyncio.Event()
+
+            async def _hold1() -> None:
+                async with holder.acquire("index"):
+                    entered1.set()
+                    await asyncio.sleep(0.12)
+
+            t1 = asyncio.create_task(_hold1())
+            await entered1.wait()
+            res1 = await local_client.post(
+                "/api/catalog/artists/bulk-delete",
+                json={
+                    "preview_id": prev1["preview_id"],
+                    "preview_digest": prev1["preview_digest"],
+                    "blacklist": False,
+                },
+            )
+            await t1
+            assert res1.status_code == 200, res1.text
+
+            # 2) bulk-cleanup execute waits for transient lock holder
+            prev2 = (
+                await local_client.post(
+                    "/api/catalog/artists/bulk-cleanup/preview",
+                    json={"explicit_artists": ["ArtistTwo"], "blacklist": False},
+                )
+            ).json()
+            entered2 = asyncio.Event()
+
+            async def _hold2() -> None:
+                async with holder.acquire("index"):
+                    entered2.set()
+                    await asyncio.sleep(0.12)
+
+            t2 = asyncio.create_task(_hold2())
+            await entered2.wait()
+            res2 = await local_client.post(
+                "/api/catalog/artists/bulk-cleanup",
+                json={
+                    "preview_id": prev2["preview_id"],
+                    "preview_digest": prev2["preview_digest"],
+                    "blacklist": False,
+                },
+            )
+            await t2
+            assert res2.status_code == 200, res2.text
+
+            # 3) runs/{run_id}/retry waits for transient lock holder
+            prev3 = (
+                await local_client.post(
+                    "/api/catalog/artists/bulk-cleanup/preview",
+                    json={"explicit_artists": ["ArtistThree"], "blacklist": False},
+                )
+            ).json()
+            await container.cleanup_run_repository.set_phase(
+                prev3["preview_id"], phase="deleting_vectors"
+            )
+            await container.cleanup_run_repository.mark_failed(
+                prev3["preview_id"], error_message="interrupted"
+            )
+            entered3 = asyncio.Event()
+
+            async def _hold3() -> None:
+                async with holder.acquire("index"):
+                    entered3.set()
+                    await asyncio.sleep(0.12)
+
+            t3 = asyncio.create_task(_hold3())
+            await entered3.wait()
+            res3 = await local_client.post(
+                f"/api/catalog/artists/bulk-cleanup/runs/{prev3['preview_id']}/retry"
+            )
+            await t3
+            assert res3.status_code == 200, res3.text
+    finally:
+        await sqlite.close()
+
+
+async def test_export_planned_set_m3u8_sanitizes_reserved_and_overlong_filenames() -> None:
+    import re
+    from urllib.parse import unquote
+
+    from api_fakes import make_container
+    from pathvalidate import is_valid_filename
+
+    from domain.entities.set_plan import PlannedSet
+
+    container = make_container()
+    app = create_app(container=container)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as local_client:
+        for bad_name in ("CON", "AUX", "NUL", "///"):
+            saved = await container.planned_set_repository.save(
+                PlannedSet(id=None, name=bad_name, track_ids=())
+            )
+            assert saved.id is not None
+            resp = await local_client.get(
+                f"/api/set-helper/sets/{saved.id}/export.m3u8"
+            )
+            assert resp.status_code == 200
+            disp = resp.headers["content-disposition"]
+            m_ascii = re.search(r'filename="([^"]+)"', disp)
+            m_utf8 = re.search(r"filename\*=UTF-8''([^;\s]+)", disp)
+            assert m_ascii is not None and m_utf8 is not None
+            ascii_fn = m_ascii.group(1)
+            utf8_fn = unquote(m_utf8.group(1))
+            assert ascii_fn == f"set-{saved.id}.m3u8"
+            assert utf8_fn == f"set-{saved.id}.m3u8"
+            assert is_valid_filename(ascii_fn, platform="universal")
+            assert is_valid_filename(utf8_fn, platform="universal")
+
+        saved_long = await container.planned_set_repository.save(
+            PlannedSet(id=None, name="A" * 300, track_ids=())
+        )
+        assert saved_long.id is not None
+        resp_long = await local_client.get(
+            f"/api/set-helper/sets/{saved_long.id}/export.m3u8"
+        )
+        assert resp_long.status_code == 200
+        disp_long = resp_long.headers["content-disposition"]
+        m_ascii_long = re.search(r'filename="([^"]+)"', disp_long)
+        m_utf8_long = re.search(r"filename\*=UTF-8''([^;\s]+)", disp_long)
+        assert m_ascii_long is not None and m_utf8_long is not None
+        ascii_long = m_ascii_long.group(1)
+        utf8_long = unquote(m_utf8_long.group(1))
+        assert len(ascii_long) <= 210
+        assert len(utf8_long) <= 210
+        assert ascii_long == f"{'A' * 200}.m3u8"
+        assert utf8_long == f"{'A' * 200}.m3u8"
+        assert is_valid_filename(ascii_long, platform="universal")
+
+
+
+
 
 
 

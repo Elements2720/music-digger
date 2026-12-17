@@ -167,12 +167,42 @@ test("SeedsBlacklist reveals track_title when kind === 'track' and opens Radix A
       assert.equal(blacklistPayloads[0].track_title, "Slowed Slop Edit");
     });
 
+    // Select pending seeds -> batch buttons render monochrome Lucide icons without emojis
+    await user.click(screen.getByRole("button", { name: "SELECT PENDING" }));
+    const batchSeedFetchBtn = screen.getByRole("button", {
+      name: /FETCH & INDEX SELECTED/i,
+    });
+    const batchSeedBlockBtn = screen.getByRole("button", {
+      name: /BLACKLIST SELECTED/i,
+    });
+    assert.ok(!batchSeedFetchBtn.textContent?.includes("⚡"));
+    assert.ok(!batchSeedBlockBtn.textContent?.includes("🚫"));
+
     // Click pending seed -> opens Radix Dialog ArtistPreviewModal
     await user.click(screen.getByRole("button", { name: "Preview Kevin de Vries" }));
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByText("Dance With Me");
 
-    await user.click(within(dialog).getByRole("button", { name: /Fetch & Index Now/i }));
+    const descEl = within(dialog).getByText(/Live remote preview ·/i);
+    assert.equal(
+      descEl.classList.contains("truncate"),
+      false,
+      "ArtistPreviewModal Dialog.Description must not truncate live preview counts",
+    );
+    const modalFetchIndexBtn = within(dialog).getByRole("button", {
+      name: /Fetch & Index Now/i,
+    });
+    const modalFetchOnlyBtn = within(dialog).getByRole("button", {
+      name: /Fetch Only/i,
+    });
+    const modalBlacklistBtn = within(dialog).getByRole("button", {
+      name: /^Blacklist$/i,
+    });
+    assert.ok(!modalFetchIndexBtn.textContent?.includes("⚡"));
+    assert.ok(!modalFetchOnlyBtn.textContent?.includes("📥"));
+    assert.ok(!modalBlacklistBtn.textContent?.includes("🚫"));
+
+    await user.click(modalFetchIndexBtn);
     await waitFor(() => {
       assert.equal(startedJobs.length, 1);
       assert.equal(startedJobs[0].kind, "fetch-artist");
@@ -264,8 +294,12 @@ test("ArtistsHub scopes allChecked to current page and routes INDEX SELECTED via
       "Select all artists should reflect current page rows only",
     );
 
-    // Click INDEX SELECTED -> starts targeted index job with selected artists
-    await user.click(screen.getByRole("button", { name: /INDEX SELECTED/i }));
+    // Click INDEX SELECTED -> starts targeted index job with selected artists (without emojis)
+    const indexSelectedBtn = screen.getByRole("button", { name: /INDEX SELECTED/i });
+    const fetchMoreBtn = screen.getByRole("button", { name: /FETCH MORE/i });
+    assert.ok(!indexSelectedBtn.textContent?.includes("⚡"));
+    assert.ok(!fetchMoreBtn.textContent?.includes("📥"));
+    await user.click(indexSelectedBtn);
     await waitFor(() => {
       assert.equal(startedJobs.length, 1);
       assert.equal(startedJobs[0].kind, "index");
