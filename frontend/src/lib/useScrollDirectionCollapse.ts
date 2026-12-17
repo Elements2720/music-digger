@@ -35,6 +35,15 @@ export function useScrollDirectionCollapse(pathname: string): {
     if (typeof window === "undefined") return undefined;
 
     const history = new WeakMap<EventTarget, ScrollCheckpoint>();
+    const initialDocY = Math.max(
+      0,
+      window.scrollY !== 0
+        ? window.scrollY
+        : (document.documentElement?.scrollTop ??
+          document.body?.scrollTop ??
+          0),
+    );
+    history.set(document, { lastY: initialDocY, anchorY: initialDocY });
 
     const onScroll = (event: Event) => {
       const target = event.target;

@@ -220,13 +220,13 @@ export function MobileChrome() {
       <div
         data-testid="mobile-chrome"
         data-collapsed={collapsed ? "true" : "false"}
-        className="fixed inset-x-0 bottom-0 z-30 px-3"
+        className="pointer-events-none fixed inset-x-0 bottom-0 z-30 px-3"
         style={{ paddingBottom: "max(10px, env(safe-area-inset-bottom))" }}
       >
         {playbackError ? (
           <div
             role="alert"
-            className="mb-1.5 flex items-center justify-between gap-2 rounded-card border border-danger/40 bg-panel px-3 py-2 font-mono text-[11px] text-danger shadow-lg"
+            className="pointer-events-auto mb-1.5 flex items-center justify-between gap-2 rounded-card border border-danger/40 bg-panel px-3 py-2 font-mono text-[11px] text-danger shadow-lg"
           >
             <span className="truncate">{playbackError}</span>
             <button
@@ -243,19 +243,19 @@ export function MobileChrome() {
         <LayoutGroup id="mobile-chrome-morph">
           <AnimatePresence mode="popLayout" initial={false}>
             {collapsed ? (
-              current ? (
-                <motion.div
-                  key="mobile-compact-pill-audio"
-                  layout
-                  initial={{ opacity: 0, y: 10, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 10, scale: 0.96 }}
-                  transition={MORPH_SPRING}
-                >
+              <motion.div
+                key="mobile-compact-pill"
+                layout
+                initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.96 }}
+                transition={MORPH_SPRING}
+              >
+                {current ? (
                   <div
                     data-testid="mobile-compact-pill"
                     {...bindCompactPillDrag()}
-                    className="relative mx-auto flex h-10 max-w-[340px] touch-none select-none items-center gap-2 overflow-hidden rounded-pill border border-white/14 px-2 shadow-lg"
+                    className="pointer-events-auto relative mx-auto flex h-10 max-w-[340px] touch-none select-none items-center gap-2 overflow-hidden rounded-pill border border-white/14 px-2 shadow-lg"
                     style={CHROME_GLASS_STYLE}
                   >
                     <span
@@ -307,23 +307,14 @@ export function MobileChrome() {
                       <ChevronUp size={11} aria-hidden="true" />
                     </button>
                   </div>
-                </motion.div>
-              ) : (
-                <motion.div
-                  key="mobile-compact-pill-empty"
-                  layout
-                  initial={{ opacity: 0, y: 10, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 10, scale: 0.96 }}
-                  transition={MORPH_SPRING}
-                >
+                ) : (
                   <button
                     type="button"
                     data-testid="mobile-compact-pill"
                     aria-label="Expand navigation bar"
                     onClick={() => setCollapsed(false)}
                     {...bindCompactPillDrag()}
-                    className="mx-auto flex h-9 touch-none select-none items-center gap-1.5 rounded-pill border border-white/14 px-3.5 shadow-lg transition-colors active:bg-white/10"
+                    className="pointer-events-auto mx-auto flex h-9 touch-none select-none items-center gap-1.5 rounded-pill border border-white/14 px-3.5 shadow-lg transition-colors active:bg-white/10"
                     style={CHROME_GLASS_STYLE}
                   >
                     <ActiveIcon
@@ -340,8 +331,8 @@ export function MobileChrome() {
                       aria-hidden="true"
                     />
                   </button>
-                </motion.div>
-              )
+                )}
+              </motion.div>
             ) : (
               <motion.div
                 key="mobile-chrome-expanded"
@@ -355,7 +346,7 @@ export function MobileChrome() {
                   <div
                     data-testid="mobile-mini-player"
                     {...bindMiniPlayerDrag()}
-                    className="relative mb-1.5 touch-none select-none overflow-hidden rounded-card border border-white/12 shadow-[0_24px_60px_-32px_rgba(0,0,0,1)]"
+                    className="pointer-events-auto relative mb-1.5 touch-none select-none overflow-hidden rounded-card border border-white/12 shadow-[0_24px_60px_-32px_rgba(0,0,0,1)]"
                     style={CHROME_GLASS_STYLE}
                   >
                     <span
@@ -413,7 +404,7 @@ export function MobileChrome() {
                 <nav
                   aria-label="Primary"
                   {...bindBottomNavDrag()}
-                  className="flex touch-none items-stretch gap-0.5 rounded-pill border border-white/12 p-1"
+                  className="pointer-events-auto flex touch-none items-stretch gap-0.5 rounded-pill border border-white/12 p-1"
                   style={{
                     background: "rgba(22, 22, 26, 0.82)",
                     backdropFilter: "blur(24px) saturate(160%)",
@@ -499,6 +490,10 @@ function MobileDeckSheet({
       return undefined;
     }
     const mql = window.matchMedia("(min-width: 1024px)");
+    if (mql.matches) {
+      onClose();
+      return undefined;
+    }
     const handleChange = (event: MediaQueryListEvent) => {
       if (event.matches) {
         onClose();

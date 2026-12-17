@@ -935,3 +935,89 @@ test("App wraps workspace in MotionConfig reducedMotion='user' and tightens mobi
     globalThis.EventSource = origEventSource;
   }
 });
+
+test("MobileChrome keeps full-width bottom wrapper pointer-events-none and opts only interactive cards and pills into pointer-events-auto", async () => {
+  setWindowScrollY(200);
+  const track = makeTrack("hit-1", {
+    title: "Side Gutter Test",
+    artist: "Anyma",
+  });
+  usePlayerStore.setState({
+    current: track,
+    playing: false,
+    duration: 30,
+    currentTime: 5,
+    playbackError: "Preview stream interrupted",
+  });
+
+  try {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/dig"]}>
+          <MobileChrome />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const chrome = screen.getByTestId("mobile-chrome");
+    assert.ok(
+      chrome.classList.contains("pointer-events-none"),
+      "mobile-chrome wrapper must carry pointer-events-none so side gutters never block underlying track actions",
+    );
+
+    // Upward scroll from pre-scrolled mount position (200 -> 180) must NOT falsely collapse chrome
+    setWindowScrollY(180);
+    fireEvent.scroll(window);
+    assert.equal(
+      chrome.getAttribute("data-collapsed"),
+      "false",
+      "upward scroll from pre-scrolled document offset must keep chrome expanded",
+    );
+
+    // Expanded interactive surfaces carry pointer-events-auto
+    const errorAlert = within(chrome).getByRole("alert");
+    const miniPlayer = screen.getByTestId("mobile-mini-player");
+    const primaryNav = screen.getByRole("navigation", { name: "Primary" });
+    assert.ok(
+      errorAlert.classList.contains("pointer-events-auto"),
+      "playbackError alert must carry pointer-events-auto",
+    );
+    assert.ok(
+      miniPlayer.classList.contains("pointer-events-auto"),
+      "mobile-mini-player must carry pointer-events-auto",
+    );
+    assert.ok(
+      primaryNav.classList.contains("pointer-events-auto"),
+      "Primary bottom nav must carry pointer-events-auto",
+    );
+
+    // Collapse with active track loaded -> audio Compact Pill carries pointer-events-auto
+    setWindowScrollY(240);
+    fireEvent.scroll(window);
+    await waitFor(() => {
+      assert.equal(chrome.getAttribute("data-collapsed"), "true");
+    });
+    const audioPill = screen.getByTestId("mobile-compact-pill");
+    assert.ok(
+      audioPill.classList.contains("pointer-events-auto"),
+      "audio Compact Floating Pill must carry pointer-events-auto",
+    );
+
+    // Clear active track while collapsed -> empty workspace Compact Pill also carries pointer-events-auto
+    act(() => {
+      usePlayerStore.setState({ current: null, playbackError: null });
+    });
+    const emptyPill = screen.getByTestId("mobile-compact-pill");
+    assert.ok(
+      emptyPill.classList.contains("pointer-events-auto"),
+      "empty workspace Compact Floating Pill must carry pointer-events-auto",
+    );
+    assert.ok(
+      chrome.classList.contains("pointer-events-none"),
+      "mobile-chrome wrapper must retain pointer-events-none when collapsed",
+    );
+  } finally {
+    setWindowScrollY(0);
+  }
+});
