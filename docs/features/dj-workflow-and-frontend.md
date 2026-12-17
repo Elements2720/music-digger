@@ -1,115 +1,94 @@
-# DJ Workflow, Audio Search, Downloader & React Frontend
+# DJ Workflow, Multi-Cluster Taste, Controlled Discovery & React Frontend
 
-Documents end-to-end music discovery, catalog curation, similarity search, multi-probe DJ set analysis, Set Builder workflows, AMDL track downloading, and the "Octave Editorial" React frontend.
+Documents end-to-end music discovery, spherical Multi-Cluster Taste ranking (`SklearnTasteEngine`), Live Artist Preview & Controlled Snowball Expansion, similarity/vibe search, `ruptures` + Hungarian DJ set analysis, HiGHS ATSP Set Builder workflows, AMDL track downloading, and the Pillar 3 "Octave Editorial" React frontend.
 
-## 1. Catalog Discovery, Metadata & Local Import
+## 1. Catalog Discovery, Metadata, Controlled Snowball & Local Import
 
-### Seed Generation & Crawling
-- **Deezer Crawler (`DeezerSeedCrawler`, `BuildSeedList`, `dig seed-crawl`)**:
+### Seed Generation, Controlled Snowball & Live Artist Preview
+- **Deezer Crawler & Related Graph (`DeezerSeedCrawler`, `BuildSeedList`, `dig seed-crawl`)**:
   - Source: [deezer_seed_crawler.py](../../backend/src/data/datasources/remote/deezer_seed_crawler.py)
-  - Walks `/artist/{id}/related` breadth-first from curated `CORE_ELECTRONIC_ARTISTS` plus Deezer chart feeds for general-genre balance (~75% electronic, ~25% general), rate-limited via `AsyncTokenBucket` (8 req/s).
-  - Supports `--use-local-seeds`, `--use-liked-seeds`, `--electronic-limit`, `--general-limit`.
-- **Local LLM Seeds (`MultiLLMClient`, `BuildSeedList`, `dig seed-llm`)**:
+  - Walks `/artist/{id}/related` breadth-first from `CORE_ELECTRONIC_ARTISTS` plus Deezer chart feeds (~75% electronic, ~25% general) via an 8 req/s `AsyncTokenBucket` + `tenacity` retries (mapping Deezer `code=800` to `ProviderNotFoundError` and guarding non-ASCII-numeric `external_id`s).
+  - Exposes `list_related_artists(artist_name, limit=10)` for on-demand snowball discovery.
+- **Controlled Snowball Expansion (`ManageCatalog.discover_related_from_taste`, `POST /api/catalog/liked-artists/discover-related`)**:
+  - Expands outward from local-disk artists, liked artists, or both (`source_mode: "local" | "liked" | "both"`, `max_roots`, `related_per_root`) using **Deezer's related-artist graph + local SQLite repositories ONLY (zero background iTunes calls)**, filtering out blacklisted artists and annotating catalog track counts / seed status (`RelatedArtistCandidate`).
+  - Acquires **no** `catalog_write_lock` when `save_as_pending_seeds=false`; when `true`, finishes all Deezer HTTP requests before acquiring `catalog_write_lock` solely around `seed_repository.record_discovery`.
+- **Read-Only Live Artist Preview (`ManageCatalog.preview_remote_artist`, `GET /api/catalog/preview-artist`, [ArtistPreviewModal.tsx](../../frontend/src/components/ArtistPreviewModal.tsx))**:
+  - Performs 1 cached `ITunesProvider.list_artist_tracks` (`artistTerm`) call + optional `DeezerSeedCrawler.list_related_artists`, tagging every track with `classify_fetched_track` dispositions (`accept` / `review` / `reject`) and playable 30s `preview_url`s with **zero DB writes and zero `catalog_write_lock` contention** (`ArtistBlacklistedError -> 409`, `ProviderNotFoundError -> 404`, `ProviderRateLimitError -> 429`, `ProviderError -> 502`).
+  - In `ArtistPreviewModal` (built on `radix-ui` `Dialog`), users audition 30s tracks through `PlayerDock` and explicitly choose **`⚡ Fetch & Index Now`**, **`📥 Fetch Only`**, or **`🚫 Blacklist`**.
+- **Local LLM Seeds & Comment Extraction (`MultiLLMClient`, `dig seed-llm`)**:
   - Source: [multi_llm_client.py](../../backend/src/data/llm/multi_llm_client.py)
-  - OpenAI-compatible async client (`POST {LLM_BASE_URL}/chat/completions`) for Ollama, LM Studio, vLLM, or llama.cpp with defensive JSON fence stripping. Sends bearer auth only on LLM requests (never shared with third-party catalog clients).
-- **Direct iTunes Genre Seeds (`CrawlITunesSeeds`, `dig seed-itunes`)**:
-  - Source: [crawl_itunes_seeds.py](../../backend/src/domain/use_cases/crawl_itunes_seeds.py), [itunes_provider.py](../../backend/src/data/datasources/remote/itunes_provider.py)
-  - Options: `--terms`, `--tracks-per-term`, `--min-year`, `--electronic-only/--all-genres`, `--expand-compilations/--no-expand-compilations`, genre preset mapping from [genres.py](../../backend/src/domain/genres.py).
-  - Enforces the hard **18 requests/minute** ceiling via `AsyncTokenBucket`, deduplication/caching, and exponential backoff + `Retry-After` handling.
-
-### Metadata Fetch & Local Library Import
-- **Artist & Metadata Fetch (`FetchCatalogMetadata`, `FetchArtistTracks`, `dig fetch-metadata`, `dig fetch-artist`)**:
-  - Pulls preview URLs and catalog metadata into SQLite. `dig fetch-artist <name> --tracks <n> --auto-index` immediately invokes `IndexCatalog` for that artist.
-- **Local Library Import (`ImportLocalLibrary`, `dig import-local`)**:
+  - Uses the official **`openai.AsyncOpenAI`** SDK with Pydantic structured-output schemas + **`json_repair.loads()`** prose/400 fallback, system/user message separation, 16k-char comment cap, `ftfy.fix_text` mojibake repair, and start-only `TrackReference.start_seconds`.
+- **Direct iTunes Genre Seeds & Metadata Fetch (`CrawlITunesSeeds`, `FetchCatalogMetadata`, `FetchArtistTracks`)**:
+  - Source: [itunes_provider.py](../../backend/src/data/datasources/remote/itunes_provider.py)
+  - Enforces the hard **`<= 18 req/min`** ceiling via `AsyncTokenBucket` (with `penalize()` on rate-limit backoff and cancellation-safe token sleep), `cachetools.TTLCache`, `tenacity` jittered retries (`Retry-After <= 120s`), distinct `search_tracks` vs. `list_artist_tracks` (`artistTerm`), and `ftfy.fix_text`.
+  - `FetchCatalogMetadata` supports targeted `seed_names` + `auto_index: bool` (resolving canonical stored IDs via `resolve_canonical_ids` so deduplicated `existing_id` tracks are indexed reliably, reporting `tracks_indexed`, and stopping cleanly with `rate_limited=True` on `ProviderRateLimitError`).
+- **In-Process `mutagen` Local Library Import (`ImportLocalLibrary`, `dig import-local`)**:
   - Source: [import_local_library.py](../../backend/src/domain/use_cases/import_local_library.py), [local_library_scanner.py](../../backend/src/data/datasources/local/local_library_scanner.py)
-  - Scans local folders (`recursive=True`, `min_duration=60.0` .. `max_duration=900.0`), decodes core audio windows (`TimeRange`), extracts BPM/key in `ProcessPoolExecutor` (`cpu_workers=4` default in `ImportLocalLibrary`), skips tracks already embedded by ID or `local_path` (`get_embedded_ids` + `get_embedded_local_paths`) when `reindex=False`, preserves existing iTunes metadata on conflict (`_LOCAL_UPSERT_SQL`), embeds with CLAP, optionally parses/seeds artists, and schedules LanceDB index maintenance.
+  - Reads audio container duration and ID3/MP4/Vorbis tags (`artist`, `title`, `album`, `genre`, `date`, safe BPM `40..220`, musical/Camelot `TKEY` -> `CamelotKey`) in-process via **`mutagen.File(path)`** + `ftfy.fix_text` (~200× faster than per-file `ffprobe` on Windows, while preserving the optional `ffprobe_runner` unit-test seam).
+  - Runs bounded `ProcessPoolExecutor` tasks concurrently with `worker_initializer=configure_analysis_worker_process`, preserves scanned ID3 BPM/key (`features.bpm or track.bpm`), applies `> 45.0 s` RMS energy-gated core-audio CLAP window pooling, preserves iTunes row ownership via `_LOCAL_UPSERT_SQL`, and shuts down executors off-loop.
 
-### Curation, Blacklist & Taste Profile
-- **Catalog Management (`ManageCatalog`, `/api/catalog/*`, [Library.tsx](../../frontend/src/views/Library.tsx))**:
-  - Single track deletion (`DELETE /api/catalog/tracks/{id}`), artist inspection (`GET /api/catalog/artists/{name}/tracks`), artist & bulk-artist deletion, and bulk cleanup preview/apply (`POST /api/catalog/artists/bulk-cleanup/preview`, `POST /api/catalog/artists/bulk-cleanup`).
-  - **Artist Blacklist**: Persisted in SQLite; prevents excluded artists from re-entering during seed/fetch/Colab export workflows (`GET|POST /api/catalog/blacklist`, `dig blacklist-list`, `dig blacklist-remove`).
-  - **Liked Artists & Taste Centroid**: Artists marked liked (`POST|DELETE /api/catalog/liked-artists/{name}`, `dig like-artist`) build a mean CLAP taste vector cached in `HybridTrackRepository` for `<TopPicks />` (`GET /api/catalog/taste-ranking?approx=true|false`, widening `find_taste_matches(approx=True)` `candidate_limit` up to `3000` when `len(heard_ids) > 256`) and `GET /api/catalog/liked-artists/similar`.
-  - **Artist Triage & Cleanup (`ArtistCleanupPanel`, `STAGING REVIEW`, `PURGE MALFORMED )[` )**: Phases A–D of [2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md](../superpowers/specs/2026-11-28-artist-triage-cleanup-and-fetch-guard-design.md) are **implemented** (`cleanup_runs` undo receipts, `preview_digest`, `protect_colab`, `artist_matches_name_pattern`, numbered Library paging, staged triage; rollout pending).
+## 2. Spherical Multi-Cluster Taste Profile (`SklearnTasteEngine`), CSLS & MMR
 
-## 2. Audio & Vibe Similarity Search
+Source: [taste_engine.py](../../backend/src/data/ml/taste_engine.py), [track_repository.py](../../backend/src/data/repositories/track_repository.py), [track_analytics_queries.py](../../backend/src/data/repositories/track_analytics_queries.py)
+
+- **Seed Integrity & Weighting**:
+  - `_HAS_LOCAL_SQL` treats both `source = 'local'` imports **and** AMDL-downloaded catalog tracks (`local_path IS NOT NULL AND TRIM(local_path) != ''`) as on-disk local tracks across taste seeds, `CatalogAnalytics.local_taste_count`, and `exclude_local=True` (exact and `approx=True`).
+  - In `mode="both"`, tracks belonging to both local disk and a liked artist **sum** `local_weight + liked_weight` instead of overwriting; non-positive (`weight <= 0.0`) and blacklisted artists/tracks are excluded from both taste seeds and candidate rankings; seed embeddings stream in chunks via `LanceDBClient.fetch_seed_vectors`.
+  - Applies per-artist diminishing returns (`eff_weight = base_weight / sqrt(artist_seed_count)` when `N >= 4`) so one prolific 80-track artist cannot drown out 10 liked artists with 3 tracks each.
+- **Spherical Multi-Prototype `KMeans` (`K = 1..6`)**:
+  - Replaces single-centroid collapse (averaging Afro House + Peak-Time Techno + Indie Dance into dead space) with **`scikit-learn` `KMeans(n_clusters=K, random_state=0, n_init=10)`** over L2-normalized seeds (`K = min(6, unique_vectors, max(1, N // 4))`; fast-pathing `K == 1` via exact weighted `np.average` when `N < 8` or `unique_vectors == 1`), L2-renormalizing cluster centers and scoring candidates by prior-modulated max-cluster cosine (`0.96 + 0.04 * (prior_k / max_prior)`).
+  - Used consistently across `get_track_taste_ranking`, `find_taste_matches` (`approx=false|true`, probing all $K$ cluster centroids at `limit=candidate_limit`), `get_artist_taste_scores_with_counts`, and `get_artist_taste_scores_for_artists` (Library artist badges).
+- **Streamed CSLS Anti-Hubness & MMR Diversity (`GET /api/catalog/taste-ranking`)**:
+  - Applies bounded-memory **Cross-Domain Similarity Local Scaling (CSLS)** (`csls_k = 10` when candidate pool `M >= 32` against a deterministic `<= 256`-vector reference sample in `<= 2,048`-row batches, `< 2 MB` RAM) to penalize generic acoustic "hub" tracks.
+  - Supports **`exclude_liked_artists=true`** (`NEW ARTISTS ONLY` in `Dig.tsx`) and **`diversity=0.0..0.5`** (`DIVERSE MIX`, `diversity=0.15` greedy Maximal Marginal Relevance over the top 250 shortlist), preserving MMR selection order end-to-end while displaying each track's true `taste_percent`.
+
+## 3. Audio & Vibe Similarity Search
 
 - **Seed Track Similarity (`DigSimilarTracks`, `GET /api/dig/{track_id}`, `dig dig`)**:
-  - Searches `track_vectors` by cosine similarity with configurable `bpm_tolerance`, `harmonic` / `harmonic_mode` (`strict` exact/relative/±1 Camelot neighbors with `12 ↔ 1` wrap-around, or `energy_boost`), `max_key_distance`, `include_unknown_key`, `max_per_artist`, genre presets, and `exclude_heard`.
-  - **Key distance** (`CamelotKey.distance_to`, mirrored by `keyDistance` in `frontend/src/lib/camelot.ts`): wheel steps (0–6) plus 1 when the letter differs. The harmonic allow-list is every key within a maximum distance of the seed: `strict` = 1, `energy_boost` = 2, and `max_key_distance` (0–7) overrides both. `include_unknown_key=true` also keeps tracks whose key is `NULL` (`SearchFilter.include_unknown_key`).
-  - **Key matching settings** (Settings → `03 / DIGGING`): `maxKeyDistance` (0–4, default 1; replaces the former `harmonicMode`), `keyMatchMode` (`filter` default / `rank`), `includeUnknownKeys` (default off). In `rank` mode the UI sends `harmonic=false` and lists results within `maxKeyDistance` first instead of removing the rest.
-  - **Result order** (`SORT` select in Match a Track, default from `defaultDigSort`): `similarity` (API order), `fifths` (key distance, then audio similarity) or `pitch` (semitones between key signatures, relative major/minor = 0, same mode first, then audio similarity). Sorting is done in the browser on the fetched results by `sortMatches`; tracks without a key go last and the play queue follows the displayed order.
-  - **Key notation** (`keyNotation`: `camelot` default / `musical`; `showRelativeKey`): `formatKeyLabel` renders `8A`, `A min`, `8A / 8B` or `A min / C maj` in `KeyPill`, the Dig catalog key select, Builder transitions/chart and Mix passage pills. Stored keys, API payloads, select values and `/dig?camelot=` deep links stay Camelot.
-  - **Set Builder agreement**: `evaluate_transition` scores a one-step move to the other side of the wheel (e.g. `8A → 9B`) as `diag+1` / `diag-1` with harmonic score 78 instead of `clash` (28), matching the distance-2 tier Dig returns.
+  - Searches `track_vectors` by exact-reranked cosine similarity (`EmbeddingVector.cosine_similarity` uses C-accelerated `math.sumprod` & `math.hypot`) with `bpm_tolerance`, `harmonic` / `max_key_distance` (`CamelotKey.distance_to`), `include_unknown_key`, `max_per_artist`, genre/year filters, and `exclude_heard`.
+  - Supports `camelot` / `musical` key notation (`showRelativeKey`) and client-side `similarity` / `fifths` / `pitch` sorting (`sortMatches`).
 - **Natural-Language Vibe Search (`VibeSearch`, `POST /api/vibe-search`)**:
-  - Source: [vibe_search.py](../../backend/src/domain/use_cases/vibe_search.py)
-  - Embeds text prompts (e.g., `"dark hypnotic peak-time techno"`) via `IAudioEmbedder.embed_text` (`asyncio.to_thread`) into the shared 512-dim CLAP space and searches LanceDB using absolute `SearchFilter` bounds.
-- **Heard State (`PATCH /api/tracks/{track_id}/heard`, `dig mark-heard`)**:
-  - Tracks marked heard update SQLite (`is_heard`) and optimistic Zustand state (`useLikesStore`).
-  - The heard route and the audio stream route check the track with `get_many([id])` (SQLite only); neither loads the embedding vector.
-  - Read endpoints (`search_tracks`, `filter_catalog`, `recent_tracks`, `dig`, `vibe_search`, `get_artist_tracks`, `set_detail`, `suggest_next_track`, `find_bridge_tracks`, `get_planned_set`) look up heard flags only for the track IDs on the current page via `get_heard_ids_for(ids)`.
+  - Embeds text prompts into the shared 512-dim CLAP space via `IAudioEmbedder.embed_text` and searches LanceDB with validated BPM/key/genre filters (`Dig.tsx` validates `BPM MIN <= BPM MAX` inline and clears validation errors immediately on edit).
+- **Canonical Normalization (`domain/_validation.py`)**:
+  - Folds Nordic/Latin ligatures (`ø→o`, `ł→l`, `æ→ae`, `œ→oe`, `đ→d`, `ß→ss`, `ð→d`, `þ→th`) in pure stdlib prior to `NFKD` stripping so artists like `SØNIN`, `Øostil`, `Łukasz`, and `Æ:THER` match reliably across seeds, blacklist, likes, and deduplication.
 
-## 3. Multi-Probe DJ Set Analysis & Matching
+## 4. `PyAV` + `ruptures` + Hungarian Multi-Probe DJ Set Analysis
 
-- **Set Analysis (`AnalyzeDJSet`, `dig analyze-set`, `POST /api/jobs` kind `analyze-set`)**:
-  - Source: [analyze_dj_set.py](../../backend/src/domain/use_cases/analyze_dj_set.py), [ytdlp_downloader.py](../../backend/src/data/datasources/remote/ytdlp_downloader.py), [set_segmenter.py](../../backend/src/data/ml/set_segmenter.py), [shazam_client.py](../../backend/src/data/datasources/remote/shazam_client.py)
-  - Downloads full sets via `yt-dlp` (or accepts local files) and decodes **window by window** (`TimeRange`) rather than buffering whole multi-hour files into RAM.
-  - Segments transitions, extracts BPM/key/CLAP vectors per passage, and runs **multi-probe Shazam recognition** (`--shazam-probes 1..5`, default `3` at ~50%/30%/70% passage offsets via `_safe_interior()` to avoid crossfades).
-  - `ShazamFingerprinter` limits concurrency (`MAX_CONCURRENCY=3`, `JITTER_SECONDS=0.25`, `15.0s` timeout) and opens a circuit breaker after `max_consecutive_failures=5` so endpoint failures never abort analysis; `_merge_duplicate_passages()` collapses adjacent identical IDs.
-  - Stores set records (`dj_sets`) and passages (`set_passages` with `embedding BLOB`) in SQLite and set-level vectors in LanceDB `set_vectors`.
-- **Set Discovery (`FindSimilarForSet`, `GET /api/sets/{set_id}`)**:
-  - Source: [find_similar_for_set.py](../../backend/src/domain/use_cases/find_similar_for_set.py)
-  - Supports `view=tracklist`, `view=tracks` (deduplicated per-passage catalog track aggregation keeping best similarity per track), and `view=sets` (`similar_sets` whole-set vector search).
+- **Streaming Decode & `ruptures` Segmentation (`SetSegmenter`)**:
+  - Source: [set_segmenter.py](../../backend/src/data/ml/set_segmenter.py), [analyze_dj_set.py](../../backend/src/domain/use_cases/analyze_dj_set.py), [tracklist_aligner.py](../../backend/src/data/ml/tracklist_aligner.py)
+  - Streams DJ sets via **PyAV** (`thread_count = 1`, exact framing across `hop <= window` and `hop > window`, `<= 16`-window incremental CLAP batches keeping 3-hour set RAM ~45 MB).
+  - Computes a **single STFT** power & log-mel spectrogram per block for `chroma_stft`, `mfcc`, and `onset_strength`, and detects track transitions via **`ruptures.KernelCPD(kernel="linear", min_size=min_frames)`** (subdividing spans `> max_passage_seconds`).
+- **Multi-Probe Shazam & Optimal Hungarian Tracklist Alignment**:
+  - `ShazamFingerprinter` encodes PCM16 WAV probes in memory via **`soundfile.write`** (`np.nan_to_num`) with `MAX_CONCURRENCY=3`, inner `_circuit_open` re-check, and 5-failure circuit breaker.
+  - `HungarianTracklistAligner` (`ITracklistAligner`) solves 1-to-1 optimal bipartite assignment between segmented passages and start-only YouTube/LLM `TrackReference.start_seconds` timestamps via **`scipy.optimize.linear_sum_assignment`** within `[-lead_tolerance_seconds, passage.duration_seconds)` with slack dummy columns (preventing out-of-window forced matches), and merges adjacent duplicate passages using **`rapidfuzz.fuzz.token_set_ratio`** + L2-normalized embedding pooling.
+  - `YtDlpSetDownloader` probes local file durations via `mutagen` (with `ffprobe` fallback), caps `max_comments`, unwraps playlist dicts, and respects `.env` / CLI `--cookies` & `--cookies-from-browser` (HTTP API `analyze-set` validates literal IPs/UNC paths + async DNS resolution against SSRF and rejects HTTP cookie overrides).
 
-## 4. DJ Set Helper / Set Builder
+## 5. DJ Set Builder & Exact HiGHS ATSP Auto-Sequencing
 
-- Source: [dj_set_helper.py](../../backend/src/domain/use_cases/dj_set_helper.py), [set_helper.py](../../backend/src/presentation/api/routes/set_helper.py), [Builder.tsx](../../frontend/src/views/Builder.tsx), [SetCrateDrawer.tsx](../../frontend/src/components/SetCrateDrawer.tsx)
-- **Transition Planning Capabilities**:
-  - `POST /api/set-helper/evaluate` — transition compatibility evaluation across ordered tracks
-  - `POST /api/set-helper/suggest-next` — next-track suggestions balancing key, BPM, and CLAP similarity. The composite score is 40% harmony, 30% BPM, 30% audio; `suggest_next` passes `TrackMatch.similarity_percent` (0–100) as the audio term, so a 0.93-cosine candidate in the same key and BPM scores `audio_score 93.0`, `score 97.9`.
-  - `POST /api/set-helper/bridge` — intermediate bridge tracks connecting two target tracks
-  - `suggest_next` and `find_bridge` drop blacklisted artists and tracks by comparing `normalize_artist_key` / `normalize_track_key` (`domain/_validation.py`) with the stored blacklist keys — the same functions every blacklist writer uses, so names with accents or punctuation (`Âme`, `M.A.N.D.Y.`) are filtered.
-  - `POST /api/set-helper/auto-sequence` — optimizes tracklist ordering via 2-opt search
-- **Saved Planned Sets & M3U8 Export**:
-  - CRUD via `GET|POST /api/set-helper/sets` and `GET|PUT|DELETE /api/set-helper/sets/{set_id}` (`SQLitePlannedSetRepository`).
-  - `DJSetHelper.auto_sequence`, `evaluate_sequence`, `export_m3u8`, and `GET /api/set-helper/sets/{set_id}` load track metadata in one SQLite-only batch via `get_many(track_ids)` instead of per-track `get_by_id` vector reads.
-  - Export via `GET /api/set-helper/sets/{set_id}/export.m3u8` (using RFC 5987 `filename*` UTF-8 headers with ASCII fallback so non-ASCII Arabic/Cyrillic/CJK/emoji set names download safely) or client-side `.m3u8` export in `SetCrateDrawer` (honoring `m3u8PathMode`, `m3u8PathPrefix`, and `m3u8IncludeMetadata` settings).
+- Source: [dj_set_helper.py](../../backend/src/domain/use_cases/dj_set_helper.py), [sequence_optimizer.py](../../backend/src/data/ml/sequence_optimizer.py), [set_helper.py](../../backend/src/presentation/api/routes/set_helper.py), [Builder.tsx](../../frontend/src/views/Builder.tsx), [SetCrateDrawer.tsx](../../frontend/src/components/SetCrateDrawer.tsx)
+- **CLAP Audio-Aware Transition Scoring & Exact ATSP Solver (`SciPySequenceOptimizer`)**:
+  - `DJSetHelper` deduplicates track IDs, honors `source_filter="local"` when `local_only=True`, and computes actual CLAP **`audio_similarity`** (`0..100`) from track embeddings across **`auto_sequence`**, **`evaluate_sequence`**, and **`find_bridge`** (40% harmony, 30% BPM, 30% CLAP audio when both embeddings exist).
+  - `auto_sequence` delegates off-loop (`asyncio.to_thread`) to `SciPySequenceOptimizer(ISequenceOptimizer)`: solves the exact **Asymmetric Open Hamiltonian Path** via **`scipy.optimize.milp` (HiGHS C++ solver)** in ~150 ms for `N <= 45` (including `N == 2` when `not lock_first`), falling back to **`networkx` `simulated_annealing_tsp`** on `nx.DiGraph` for `N > 45`.
+- **Builder UI & M3U8 Export**:
+  - `Builder.tsx` displays `fmtPercent(res.average_score)` accurately, renders bridge transition notes from both `eval_from_a` and `eval_to_b`, formats reference keys via `keyLabel(...)`, exports dirty crates locally without overwriting unsaved edits, uses a `radix-ui` `DropdownMenu` for `AUTO-SEQUENCE`, and supports pointer/touch/keyboard drag-and-drop reordering via **`@dnd-kit/sortable`** (shared with `SetCrateDrawer.tsx`).
+  - Server-side `GET /api/set-helper/sets/{set_id}/export.m3u8` (`audio/x-mpegurl`) strips `\r`/`\n` and sanitizes filenames via **`pathvalidate.sanitize_filename`** + RFC 5987 UTF-8 `filename*` headers.
 
-## 5. Track Downloader, Clean Server Shutdown & Range Audio Streaming
+## 6. Track Downloader, Host/Origin Security & Clean Windows Shutdown
 
-- Source: [download_tracks.py](../../backend/src/domain/use_cases/download_tracks.py), [amdl_http_downloader.py](../../backend/src/data/datasources/remote/amdl_http_downloader.py), [server.py](../../backend/src/presentation/api/server.py), [app.py](../../backend/src/presentation/api/app.py)
-- **`AmdlHttpTrackDownloader`**:
-  - Drives headless Chromium via Playwright (`PLAYWRIGHT_*`, `AMDL_*`) against `am-dl.pages.dev` with Chromium sandboxing enabled by default (`PLAYWRIGHT_NO_SANDBOX=0`; `--no-sandbox` omitted unless explicitly opted in), generation-guarded 120s idle close (closing only idle browser handles when `shutting_down=False`, never killing active FFmpeg jobs), `TargetClosedError` single-retry recovery, startup-race rejection/cleanup (`_startup_tasks`), and gated warm page reuse (`_page`) after clean success.
-  - Browser launch/close and active page usage stay serialized, and an interrupted or half-closed browser context is never reused.
-  - Remuxes into an out-dir `.staging_*.m4a` temp file (`os.close(fd)` immediately before FFmpeg), verifies duration sanity (`>= 65%` of expected length) and FFmpeg decode check, disambiguates colliding `<artist> - <title>.m4a` filenames with `[<track_id>]` when the destination already belongs to another track, then swaps onto destination via `os.replace` (killing `_active_procs` synchronously + awaiting reap on cancel/shutdown so pre-existing files remain intact).
-  - Emits coarse `on_stage` callbacks (`launching_browser`, `waiting_on_provider`, `remuxing`, `verifying`), logs real per-track stages/failures, and maps both Python `TimeoutError` and `playwright.async_api.TimeoutError` to stage-specific errors.
-- **Clean Deadline-Bounded `dig serve` Shutdown & Host/Origin Protection**:
-  - `GracefulUvicornServer` holds the original `FastAPI` `app` explicitly (avoiding Uvicorn's `ProxyHeadersMiddleware` wrapper) and enforces a single 5.0s deadline across `shutdown_runtime()`, `JobManager.shutdown()`, Uvicorn drain, and `lifespan` teardown via non-blocking `await_within_deadline` (`asyncio.wait`, never `asyncio.wait_for`), exiting cleanly on Windows without force-kill timers.
-  - `host_origin_policy.py` resolves `LocalApiPolicy` at app build time from `.env` + `os.environ` without importing `Container` or mutating `os.environ`: `TrustedHostMiddleware` rejects untrusted `Host` headers (`400`, defaults `127.0.0.1`, `localhost`, `[::1]`, `testserver`), and an unsafe-method (`POST`/`PUT`/`PATCH`/`DELETE`) middleware rejects cross-origin browser requests (`403`, defaults Vite `:5173` + active `dig serve` `:port`, allowing CLI requests with no `Origin` and avoiding `CORSMiddleware`). Tailscale/LAN access requires explicit exact host/origin entries in `LOCAL_API_ALLOWED_HOSTS` / `LOCAL_API_ALLOWED_ORIGINS` (no wildcards).
-- **Zero Per-Track LanceDB Access & Benchmark (`bench_download_pipeline.py`)**:
-  - Single, batch, HTTP (`download_track`, `get_track_audio`, `POST /api/catalog/tracks/lookup`), and CLI `dig download` paths use `ITrackRepository.get_metadata_by_id()` / `get_many()` and `set_local_path()` (SQLite-only, relying on `trg_tracks_rev_upd`, zero per-track LanceDB reads/writes/refresh even when `_seen_catalog_revision` is stale).
-  - Isolated 10k-row benchmark (`backend/scripts/bench_download_pipeline.py`): `lancedb_calls_under_stale_revision` dropped from `{refresh: 5, get_vector: 5, get_vectors: 4, upsert_many: 4}` to all `0`; warm 3-track wall time dropped from `2.5234s` (`0.8411s/track`) to `0.6303s` (`0.2101s/track`, `goto_s`: `1.5496s -> 0.0000s`).
-- **Download & Streaming APIs / UI Queue**:
-  - Single/batch triggers: `dig download <track_id>`, `POST /api/catalog/tracks/{track_id}/download`, and `POST /api/jobs` (`download-tracks` streaming coarse stages + `"success" | "partial" | "failed"` outcomes).
-  - Audio playback: `GET /api/catalog/tracks/{track_id}/audio` (alias `/api/tracks/{track_id}/audio`) streams local audio files with HTTP `206` byte-range support; `PlayerDock` plays local files when downloaded or remote preview streams otherwise.
-  - `downloadActivityStore.ts` + `SingleDownloadBanner` (`App.tsx`) + `DownloadButton` (`ui.tsx`) provide a **same-tab FIFO single-track queue** (`concurrency = 1`, duplicate-click dedup, visible `"Downloading Artist — Title"` + `"Queued"` + failure reasons, continue-on-failure, preserving `acquire_catalog_write_lock`; does not coordinate across browser tabs or unblock unrelated writes during a batch job).
-  - `Builder.tsx` refreshes live crate items via chunked `POST /api/catalog/tracks/lookup` + `crateStore.mergeTracks()` without overwriting concurrent crate edits; `Pipeline.tsx` displays `LAST RESULT` counts and `data-testid="job-errors"` even when `job.status === "error"`.
+- **`AmdlHttpTrackDownloader`** ([amdl_http_downloader.py](../../backend/src/data/datasources/remote/amdl_http_downloader.py)):
+  - Sanitizes output filenames via **`pathvalidate.sanitize_filename`** (blocking Windows `CON`/`AUX`/`NUL` device names and enforcing `<= 240` char paths), locks destination path reservation against TOCTOU overwrites, rejects `< 90 s` preview clips (`>= 65%` duration guard), remuxes atomically via `.staging_*.m4a` + `os.replace`, and awaits cancelled `_startup_tasks` cleanly on `close(shutting_down=True)`.
+  - Zero per-track LanceDB access (`get_metadata_by_id`/`set_local_path`); on single or batch download completion, `downloadActivityStore.ts` invalidates/updates React Query `['tracks']`/`['artists']` caches and `playerStore.current` so every mounted view flips `↓ DL` → `LOCAL` immediately.
+- **Host/Origin Security & Clean `dig serve` Shutdown**:
+  - `host_origin_policy.py` enforces `TrustedHostMiddleware` (`www_redirect=False`, default `127.0.0.1`, `localhost`, `[::1]` -> `400`; strict `LOCAL_API_ALLOWED_HOSTS` validator rejecting wildcards `*`, ports, and schemes) and pure-ASGI `OriginEnforcementMiddleware` (default Vite `:5173` + active `serve_port` -> `403`).
+  - `GracefulUvicornServer` shuts down asyncio's `_default_executor`, SSE streams (`fastapi.sse.EventSourceResponse`), `JobManager`, Playwright, and `Container` within a bounded deadline without 300s threadpool hangs on Windows.
 
-## 6. Octave Editorial React Frontend (`frontend/src/`)
+## 7. Pillar 3 Octave Editorial React Frontend (`frontend/src/`)
 
-- **Stack**: React 19, TypeScript 5.8, Vite 6 (`host: 127.0.0.1`, `/api -> 127.0.0.1:8000`, `VITE_ALLOWED_HOSTS` omitted unless non-empty after trim), Tailwind 4, Zustand 5, React Router 7, Lucide icons, local WOFF2 fonts (`inter-var-latin`, `jetbrains-mono-var-latin`), compiled into `frontend/dist` and served by FastAPI (`dig serve`).
-- **Routes ([App.tsx](../../frontend/src/App.tsx))**:
-  - `/` (`Dashboard.tsx`) — Catalog health KPIs, analytics charts, `<TopPicks />`
-  - `/dig` (`Dig.tsx`) — Track-seed similarity (with `SORT` by audio match, circle of fifths or pitch distance) & Vibe text search, filters, Dig Trail navigation
-  - `/builder` (`Builder.tsx`) — Planned set workspace (suggest next, bridge, auto-sequence, save/export `.m3u8`)
-  - `/mix` (`Mix.tsx`) — Analyzed DJ sets, passage tracklists, similar catalog tracks & similar sets
-  - `/library` (`Library.tsx`) — Numbered pagination (`artistsPerPage` `25..200`, default `50` in `settingsHelpers.ts`), async taste badges, inline `▶` audition (`playRequestSeqRef`), track inspector modal, `ArtistCleanupPanel` (preview-bound selection & rule cleanup, `KEEP` exclusions, Colab/planned-set guards, retry banner), `STAGING REVIEW` queue (`Approve` / `Dismiss & Block`), `PURGE MALFORMED )[` seed cleanup
-  - `/pipeline` (`Pipeline.tsx`) — Job launcher (with Turbo options & parameter forms in `pipelineParams.ts`), live SSE job progress/telemetry, Opt-in Colab Pilot export/import (`pilotImportState.ts`, active/partial export list + `DISCARD`)
-  - `/settings` (`Settings.tsx`) — M3U8 export configuration, `artistsPerPage` selector (`25..200`), key notation / default result order / key matching (`03 / DIGGING`), player seek step, API & hardware status
-- **Zustand State Stores (`frontend/src/stores/`)**:
-  - `playerStore.ts` — Audio playback element binding, queue navigation, repeat/mute/volume/seek/nudge. Persists `current`, `queue`, `volume`, `muted` and `repeat` under the `player` key through `skipUnchangedWrites` (`persistGuard.ts`), which forwards a write only when one of those fields (compared with `Object.is`) or the persist version changed, so playback-time ticks do not rewrite `localStorage`.
-  - `crateStore.ts` — Set Crate drawer items, move/remove/clear controls, energy curve visualization
-  - `digTrailStore.ts` — `sessionStorage`-backed Dig Trail (`MAX_SEEDS = 30`, source `"recent" | "local" | "taste"`)
-  - `likesStore.ts` — Optimistic `heardIds` / `pendingIds` synchronized sequentially with `/api/tracks/{id}/heard` (`bulkHeard` delegates to pure `bulkHeard.ts` `executeBulkHeard`, returning `BulkHeardResult`; interactive routes wait up to `CATALOG_WRITE_LOCK_WAIT_SECONDS` default 10 s for the catalog write lock before returning HTTP 409, and `bulkHeard` stops immediately on the first 409 so `Library.tsx` shows skipped tracks instead of stacking multi-second waits; **Wave B debt**: heard/likes still sit under the exclusive write lock while background jobs hold it).
-  - `jobsStore.ts` — SSE stream (`/api/jobs/stream`) subscriber for job lifecycle & bottleneck/Colab metrics
-  - `settingsStore.ts` — Persistent M3U8, playback and key preferences (`persist` version 2; `migrateSettings` in `settingsHelpers.ts` maps the former `harmonicMode` to `maxKeyDistance`)
-- **Global Controls**: Persistent `Shell`, `MobileChrome`, `PlayerDock`, `SetCrateDrawer`, and keyboard shortcuts (`Space`, `M`, `Left`/`Right`, `Shift+Left`/`Right`, `C`).
+- **Stack**: React 19.1, TypeScript 5.8, Vite 6.4, Tailwind 4, Zustand 5 (client UI state), **`@tanstack/react-query` 5** (server state), **`openapi-typescript` + `openapi-fetch`** (`src/api/schema.d.ts` generated from `backend/scripts/export_openapi.py`, `src/api/client.ts`), **`radix-ui`** (`Dialog`, `Slider`, `DropdownMenu`, `Switch`, `Tooltip`), **`@dnd-kit/sortable`**, **`@tanstack/react-virtual`** (`VirtualList.tsx`), **`sonner`** (`<Toaster />`), **`zod` 4** (`SettingsSchema`), Vitest 5 + Testing Library JSDOM + ESLint 10.
+- **Native `<audio>` + Radix `Slider` Invariant (`PlayerDock.tsx`, `MobileChrome.tsx`, `playerStore.ts`)**:
+  - Retains native HTML5 `<audio>` so remote Apple `*.mzstatic.com` 30s previews stream without WebAudio CORS failures, while replacing custom pointer scrubbers with `radix-ui` `Slider` and fixing mute sync, clean `stop()`, `loadedmetadata`-deferred `autoSkipIntro`, and generation-guarded `play()` race handling.
+- **Selective Library, Taste & Pipeline Workflows**:
+  - `/dig` (`Dig.tsx`): `FOR YOU` (`NEW ARTISTS ONLY`, `DIVERSE MIX`, and `EXPAND FROM TASTE` snowball panel with click-to-preview `ArtistPreviewModal` + multi-select `Fetch & Index`), `SIMILAR TO TRACK`, and `TEXT VIBE`.
+  - `/library` (`Library.tsx`): Server-paginated `ArtistsHub` (`⚡ INDEX SELECTED`, `📥 FETCH MORE`, `ArtistCleanupPanel`), `SeedsBlacklist` (artist & track blacklisting with `track_title`, seed search/status/category filter pills, pending seed checkboxes, click-to-preview `ArtistPreviewModal`, `⚡ FETCH & INDEX SELECTED (N)`, `🚫 BLACKLIST SELECTED`, `PURGE MALFORMED )[`), `STAGING REVIEW`, and Radix `Dialog` `ArtistModal` with load-all track pagination.
+  - `/pipeline` (`Pipeline.tsx`): Targeted `index` parameters (`artists`, `liked_only`, `prioritize_liked`), `fetch-metadata` `auto_index`, live `INDEX QUEUE PREVIEW`, virtualized SSE log stream, and `FormData` multipart Colab Pilot import.
+  - `/settings` (`Settings.tsx`): Radix `Slider` & `Switch` controls, `.density-row`/`.density-hide` row density, and Zod-validated settings persistence (`swallowStorageErrors(skipUnchangedWrites(...))`) & JSON import/export.

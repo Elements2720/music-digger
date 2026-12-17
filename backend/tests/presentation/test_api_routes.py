@@ -2548,5 +2548,54 @@ async def test_task_2c_multipart_pilot_sse_discovery_taste_mmr_and_complete_open
         assert real_purge.json()["purged"] == 1
 
 
+async def test_built_spa_fallback_mounts_without_fastapi_error_and_preserves_api_404(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import presentation.api.app as app_module
+
+    fake_frontend = tmp_path / "frontend"
+    dist_dir = fake_frontend / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+
+    index_html = "<!doctype html><html><body>DigDeeper Built SPA</body></html>"
+    index_file = dist_dir / "index.html"
+    index_file.write_text(index_html, encoding="utf-8")
+    (dist_dir / "favicon.svg").write_text("<svg/>", encoding="utf-8")
+    (assets_dir / "main.js").write_text("console.log('ok');", encoding="utf-8")
+
+    monkeypatch.setattr(app_module, "FRONTEND_DIR", fake_frontend)
+    built_app = create_app(container=make_container())
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=built_app),
+        base_url="http://127.0.0.1",
+    ) as spa_client:
+        for route in ("/", "/dig", "/builder", "/library/nested"):
+            spa_res = await spa_client.get(route)
+            assert spa_res.status_code == 200
+            assert "DigDeeper Built SPA" in spa_res.text
+
+        icon_res = await spa_client.get("/favicon.svg")
+        assert icon_res.status_code == 200
+        assert icon_res.text == "<svg/>"
+
+        asset_res = await spa_client.get("/assets/main.js")
+        assert asset_res.status_code == 200
+        assert "console.log('ok');" in asset_res.text
+
+        api_missing = await spa_client.get("/api/nonexistent")
+        assert api_missing.status_code == 404
+        assert api_missing.headers["content-type"].startswith("application/json")
+        assert api_missing.json() == {"detail": "API endpoint not found"}
+
+        index_file.unlink()
+        unbuilt_res = await spa_client.get("/dig")
+        assert unbuilt_res.status_code == 503
+        assert "text/html" in unbuilt_res.headers["content-type"]
+
+
+
 
 

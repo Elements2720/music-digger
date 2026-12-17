@@ -327,8 +327,8 @@
 - Modify: `backend/tests/presentation/test_library_pagination_races.py` (only if minor selector adjustment is needed for Radix Dialog / `FormData` upload while preserving every E2E assertion!)
 - Create: `docs/superpowers/reviews/2026-12-16-post-audit-remediation-review.md`
 
-- [ ] **Step 1: Synchronize all documentation (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`, `docs/features/*.md`, `.env.example`) with verified shipped libraries, schemas, security rules, commands, and test counts**
-- [ ] **Step 2: Run the complete fresh verification gate in current turn**
+- [x] **Step 1: Synchronize all documentation (`AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`, `docs/features/*.md`, `.env.example`) with verified shipped libraries, schemas, security rules, commands, and test counts**
+- [x] **Step 2: Run the complete fresh verification gate in current turn**
   - `G:\AI\Projects\muisc-digger\backend\.venv\Scripts\python.exe -m pytest backend/tests/domain/test_domain_purity.py -q`
   - `G:\AI\Projects\muisc-digger\backend\.venv\Scripts\python.exe -m pytest -m "not browser" -q`
   - `G:\AI\Projects\muisc-digger\backend\.venv\Scripts\ruff.exe check --config backend/pyproject.toml backend/src backend/tests`
