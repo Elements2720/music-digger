@@ -47,9 +47,9 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
 
 ## 3. Bounded `cachetools.TTLCache` & Cross-Process `cache_revisions`
 
-`HybridTrackRepository` and `TrackAnalyticsQueriesMixin` cache expensive catalog aggregates in bounded **`cachetools.TTLCache(maxsize=64, ttl=300.0, timer=...)`** instances (using immutable `frozenset` keys directly rather than `hash()`):
+`HybridTrackRepository` and `TrackAnalyticsQueriesMixin` cache expensive catalog aggregates in five bounded **`cachetools.TTLCache`** instances (`ttl=300.0, timer=_monotonic_timer`, using immutable `frozenset` keys directly rather than `hash()`):
 
-- Catalog analytics (`get_analytics`), genre summaries (`get_genre_summary`), artist summaries, multi-cluster taste models (`_get_or_compute_taste_clusters`), and artist taste scores (`_taste_scores_cache`).
+- `_taste_scores_cache` (`get_artist_taste_scores`), `_taste_scores_with_counts_cache` (`get_artist_taste_scores_with_counts`), and `_taste_profile_cache` (`_get_or_compute_taste_clusters`) at `maxsize=64, ttl=300.0`; `_analytics_cache` (`get_catalog_analytics`) and `_genres_cache` (`get_top_genres`) at `maxsize=4, ttl=300.0`. `list_artists_summary` queries SQLite directly and consumes the cached artist taste scores.
 - **Cross-Process Revision Sync & `_cache_epoch` Guard**:
   - SQLite triggers maintain `cache_revisions` scopes `'catalog'`, `'blacklist'`, and `'liked_artists'` (read by `HybridTrackRepository`, `SQLiteBlacklistRepository`, and `SQLiteLikedArtistRepository.get_liked_keys()`).
   - Cache reads capture `_cache_epoch` *after* `_sync_catalog_revision()` and skip populating the `TTLCache` if `_cache_epoch` advanced during computation.
@@ -66,8 +66,8 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
 
 ## 5. `@tanstack/react-query` Server State & `@tanstack/react-virtual` Rendering
 
-- **`@tanstack/react-query` (`queryClient.ts`)**:
-  - `<App />` wraps all views in `<QueryClientProvider>`, replacing ad-hoc per-view `useEffect`/`AbortController` fetches and 10 manual race `useRef`s in `Library.tsx` (`ArtistsHub`).
+- **`@tanstack/react-query` (`queryClient.ts`, `main.tsx`)**:
+  - `main.tsx` wraps `<BrowserRouter><App /></BrowserRouter>` in `<QueryClientProvider client={queryClient}>` (while `App.tsx` mounts `<AppTooltipProvider>` and `<Toaster />`), replacing ad-hoc per-view `useEffect`/`AbortController` fetches and 10 manual race `useRef`s in `Library.tsx` (`ArtistsHub`).
   - Split Dashboard (`GET /api/catalog/dashboard/summary`, `GET /api/catalog/analytics`, `GET /api/catalog/genres`, `GET /api/catalog/taste-ranking?approx=true`), shared `['health']` query in `Shell.tsx`, `keepPreviousData` numbered pagination in `Library.tsx` (with `"Next ›"` disabled and click-guarded while `isFetching || isDebouncing`), and targeted cache updates/invalidations on heard toggles (`likesStore.ts` `isTrackHeard(track)`) and downloads (`downloadActivityStore.ts`).
 - **`@tanstack/react-virtual` (`VirtualList.tsx`)**:
   - Virtualizes heavy unpaginated scrollable lists (`ArtistModal` tracklists, `Dig` 200-row match results, `Seeds`/`Blacklist` tables, and `Pipeline` live job logs) with `useVirtualizer({ ..., useFlushSync: false })` for React 19 compatibility.
