@@ -1,27 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { Compass, Disc3, Search, Sparkles, X, Zap } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Disc3, Search, Sparkles, X } from "lucide-react";
 import { api } from "../api/client";
-import type {
-  DigResponse,
-  TasteRankingResponse,
-  Track,
-  VibeSearchResponse,
-} from "../types/apiTypes";
+import { ArtistPreviewModal } from "../components/ArtistPreviewModal";
+import { DigSeedPanel } from "../components/DigSeedPanel";
+import { SeedCard } from "../components/SeedCard";
 import {
   EmptyState,
   ErrorState,
   Loading,
+  PanelHead,
   TrackRow,
 } from "../components/ui";
-import { DigSeedPanel } from "../components/DigSeedPanel";
-import { SeedCard } from "../components/SeedCard";
-import { useDigTrailStore } from "../stores/digTrailStore";
-import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
 import { formatKeyLabel, isCamelotKey, keySortNote, sortMatches } from "../lib/camelot";
 import type { DigSort } from "../lib/camelot";
-import { sanitizeDigSort } from "../stores/settingsHelpers";
 import { normalizePct } from "../lib/format";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { useDigTrailStore } from "../stores/digTrailStore";
+import { useJobsStore } from "../stores/jobsStore";
+import { sanitizeDigSort } from "../stores/settingsHelpers";
+import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
+import type { Track, VibeSearchResponse } from "../types/apiTypes";
 
 type SubMode = "match" | "foryou" | "vibe";
 
@@ -52,8 +52,10 @@ export function DigView() {
       ? rawMode
       : "match";
   const artistParam = params.get("artist")?.trim() ?? "";
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const seedParam = params.get("seed")?.trim() ?? "";
+  const camelotParam = params.get("camelot")?.trim() ?? "";
+  const bpmMinParam = params.get("bpm_min")?.trim() ?? "";
+  const bpmMaxParam = params.get("bpm_max")?.trim() ?? "";
 
   // match-a-track
   const seeds = useDigTrailStore((s) => s.seeds);
@@ -62,11 +64,8 @@ export function DigView() {
   const setActiveSeed = useDigTrailStore((s) => s.setActive);
   const source = useDigTrailStore((s) => s.source);
   const setSource = useDigTrailStore((s) => s.setSource);
-  const activeSeed = useMemo(
-    () => seeds.find((t) => t.id === activeId) ?? null,
-    [seeds, activeId],
-  );
-  const [digResult, setDigResult] = useState<DigResponse | null>(null);
+  const startJob = useJobsStore((s) => s.start);
+
   const profile = useActiveProfile();
   const profiles = useSettingsStore((s) => s.profiles);
   const setActiveProfile = useSettingsStore((s) => s.setActiveProfile);
@@ -77,24 +76,11 @@ export function DigView() {
   const keyMatchMode = useSettingsStore((s) => s.keyMatchMode);
   const includeUnknownKeys = useSettingsStore((s) => s.includeUnknownKeys);
   const keyNotation = useSettingsStore((s) => s.keyNotation);
+
   const [harmonic, setHarmonic] = useState(() => useSettingsStore.getState().defaultHarmonic);
   const [digSort, setDigSort] = useState<DigSort>(
     () => useSettingsStore.getState().defaultDigSort,
   );
-  // Filter mode asks the backend to drop out-of-range keys; rank mode keeps
-  // every track and only re-orders the fetched results.
-  const filterByKey = harmonic && keyMatchMode === "filter";
-  const requestMaxKeyDistance = filterByKey ? maxKeyDistance : undefined;
-  const requestIncludeUnknownKey = filterByKey && includeUnknownKeys;
-  const rankWithin = harmonic && keyMatchMode === "rank" ? maxKeyDistance : null;
-  const referenceKey = digResult?.reference.key ?? null;
-  const referenceHasKey = isCamelotKey(referenceKey);
-  // Re-orders what was fetched; changing the sort never triggers a request.
-  const sortedMatches = useMemo(
-    () => sortMatches(digResult?.matches ?? [], referenceKey, digSort, { rankWithin }),
-    [digResult, referenceKey, digSort, rankWithin],
-  );
-  const sortedQueue = useMemo(() => sortedMatches.map((m) => m.track), [sortedMatches]);
   const [bpmToleranceInput, setBpmToleranceInput] = useState(() =>
     String(useSettingsStore.getState().defaultBpmTolerance),
   );
@@ -104,65 +90,142 @@ export function DigView() {
   const [excludeHeard, setExcludeHeard] = useState(
     () => useSettingsStore.getState().hideHeard,
   );
-  const [digNonce, setDigNonce] = useState(0);
+
   const bpmTolerance = useMemo(() => {
     const n = Number(bpmToleranceInput);
     return bpmToleranceInput.trim() === "" || !Number.isFinite(n)
       ? 6
       : Math.min(30, Math.max(0, Math.round(n)));
   }, [bpmToleranceInput]);
+
   const limit = useMemo(() => {
     const n = Number(limitInput);
     return limitInput.trim() === "" || !Number.isFinite(n)
       ? (profile?.defaultLimit ?? 20)
       : Math.min(200, Math.max(1, Math.round(n)));
   }, [limitInput, profile?.defaultLimit]);
-  // the last dig actually requested, so a re-render never re-queries the same seed
-  const fetchedKey = useRef<string | null>(null);
-  // seed preloaded from a deep link (?mode=match&seed=<id>) — runs once per seed
-  const seedRequested = useRef<string | null>(null);
 
-  // for you
+  const filterByKey = harmonic && keyMatchMode === "filter";
+  const requestMaxKeyDistance = filterByKey ? maxKeyDistance : undefined;
+  const requestIncludeUnknownKey = filterByKey && includeUnknownKeys;
+  const rankWithin = harmonic && keyMatchMode === "rank" ? maxKeyDistance : null;
+
+  const activeSeedFromTrail = useMemo(
+    () => seeds.find((t) => t.id === activeId) ?? null,
+    [seeds, activeId],
+  );
+  const effectiveSeedId =
+    activeSeedFromTrail?.id ?? (mode === "match" && seedParam ? seedParam : null);
+
+  const digFilterState = useMemo(
+    () => ({
+      limit,
+      bpmTolerance,
+      filterByKey,
+      requestMaxKeyDistance,
+      requestIncludeUnknownKey,
+      maxPerArtist,
+      genre: digGenre.trim() || undefined,
+      minYear: digMinYear ? Number(digMinYear) : undefined,
+      excludeHeard: excludeHeard || undefined,
+    }),
+    [
+      bpmTolerance,
+      digGenre,
+      digMinYear,
+      excludeHeard,
+      filterByKey,
+      limit,
+      maxPerArtist,
+      requestIncludeUnknownKey,
+      requestMaxKeyDistance,
+    ],
+  );
+
+  const { debounced: debouncedDigFilters, flush: flushDigFilters } = useDebouncedValue(
+    digFilterState,
+    250,
+    (a, b) => JSON.stringify(a) === JSON.stringify(b),
+  );
+
+  const digQuery = useQuery({
+    queryKey: ["dig", effectiveSeedId, debouncedDigFilters],
+    queryFn: ({ signal }) =>
+      api.dig(
+        effectiveSeedId!,
+        {
+          limit: debouncedDigFilters.limit,
+          bpm_tolerance: debouncedDigFilters.bpmTolerance,
+          harmonic: debouncedDigFilters.filterByKey,
+          max_key_distance: debouncedDigFilters.requestMaxKeyDistance,
+          include_unknown_key: debouncedDigFilters.requestIncludeUnknownKey || undefined,
+          max_per_artist: debouncedDigFilters.maxPerArtist,
+          genre: debouncedDigFilters.genre,
+          min_year: debouncedDigFilters.minYear,
+          exclude_heard: debouncedDigFilters.excludeHeard,
+        },
+        { signal },
+      ),
+    enabled: mode === "match" && Boolean(effectiveSeedId),
+  });
+
+  // Sync deep-linked `?mode=match&seed=<id>` into external Zustand trail store
+  useEffect(() => {
+    if (mode !== "match" || !seedParam) return;
+    if (useDigTrailStore.getState().seeds.some((t) => t.id === seedParam)) {
+      if (useDigTrailStore.getState().activeId !== seedParam) {
+        setActiveSeed(seedParam);
+      }
+      return;
+    }
+    if (digQuery.data?.reference && digQuery.data.reference.id === seedParam) {
+      pushSeed(digQuery.data.reference);
+    }
+  }, [mode, seedParam, digQuery.data?.reference, pushSeed, setActiveSeed]);
+
+  const activeSeed = activeSeedFromTrail ?? digQuery.data?.reference ?? null;
+  const digResult = digQuery.data ?? null;
+  const referenceKey = digResult?.reference.key ?? null;
+  const referenceHasKey = isCamelotKey(referenceKey);
+
+  const sortedMatches = useMemo(
+    () => sortMatches(digResult?.matches ?? [], referenceKey, digSort, { rankWithin }),
+    [digResult, referenceKey, digSort, rankWithin],
+  );
+  const sortedQueue = useMemo(() => sortedMatches.map((m) => m.track), [sortedMatches]);
+
+  // for you + controlled discovery
   const [tasteMode, setTasteMode] = useState<"both" | "local" | "liked">(
     () => profile?.defaultMode ?? "both",
   );
-  const [taste, setTaste] = useState<TasteRankingResponse | null>(null);
+  const [newArtistsOnly, setNewArtistsOnly] = useState(false);
+  const [diverseMix, setDiverseMix] = useState(false);
+  const [expandOpen, setExpandOpen] = useState(false);
+  const [expandSourceMode, setExpandSourceMode] = useState<"both" | "local" | "liked">("both");
+  const [selectedCandidates, setSelectedCandidates] = useState<Set<string>>(new Set());
+  const [previewArtist, setPreviewArtist] = useState<string | null>(null);
+  const [discoveryNotice, setDiscoveryNotice] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!profile) return;
-    setTasteMode(profile.defaultMode);
-    setLimitInput(String(profile.defaultLimit));
-    setDigGenre(profile.genre ?? "");
-  }, [profile]);
-
-  // vibe
-  const [vibeQuery, setVibeQuery] = useState("");
-  const [vibeResult, setVibeResult] = useState<VibeSearchResponse | null>(null);
-  const [filterKey, setFilterKey] = useState("");
-  const [filterBpmMin, setFilterBpmMin] = useState("");
-  const [filterBpmMax, setFilterBpmMax] = useState("");
-  const [filterGenre, setFilterGenre] = useState("");
-  const [filterSource, setFilterSource] = useState("");
-  const [filterResult, setFilterResult] = useState<Track[] | null>(null);
-  const [vibeRangeError, setVibeRangeError] = useState<string | null>(null);
-  const vibeDeepLinkKey = useRef<string | null>(null);
-
-  const setMode = (m: SubMode) => {
-    // a pending match/foryou request must not bleed its busy state into the new mode
-    setBusy(false);
-    const next = new URLSearchParams(params);
-    next.set("mode", m);
-    setParams(next, { replace: true });
-  };
-
-  useEffect(() => {
-    if (mode !== "foryou") return;
-    let alive = true;
-    setBusy(true);
-    setError(null);
-    const controller = new AbortController();
-    api
-      .tasteRanking(
+  const tasteQuery = useQuery({
+    queryKey: [
+      "taste-ranking",
+      tasteMode,
+      profile?.id,
+      profile?.defaultLimit,
+      profile?.genre,
+      profile?.bpmMin,
+      profile?.bpmMax,
+      profile?.likedWeight,
+      profile?.localWeight,
+      artistParam,
+      maxPerArtist,
+      hideHeard,
+      excludeLocal,
+      newArtistsOnly,
+      diverseMix,
+    ],
+    queryFn: ({ signal }) =>
+      api.tasteRanking(
         {
           mode: tasteMode,
           limit: profile?.defaultLimit ?? 30,
@@ -175,218 +238,199 @@ export function DigView() {
           max_per_artist: maxPerArtist,
           hide_heard: hideHeard,
           exclude_local: excludeLocal,
+          exclude_liked_artists: newArtistsOnly || undefined,
+          diversity: diverseMix ? 0.15 : undefined,
         },
-        { signal: controller.signal },
-      )
-      .then((res) => alive && setTaste(res))
-      .catch((err: unknown) => {
-        // aborts are expected when the effect re-runs — do not surface them
-        if (alive && err instanceof Error && err.name !== "AbortError")
-          setError(err.message);
-      })
-      .finally(() => {
-        if (alive) setBusy(false);
+        { signal },
+      ),
+    enabled: mode === "foryou",
+  });
+
+  const discoverQuery = useQuery({
+    queryKey: ["discover-related", expandSourceMode],
+    queryFn: ({ signal }) =>
+      api.discoverRelatedArtists(
+        {
+          source_mode: expandSourceMode,
+          max_roots: 12,
+          related_per_root: 8,
+          save_as_pending_seeds: false,
+        },
+        { signal },
+      ),
+    enabled: mode === "foryou" && expandOpen,
+  });
+
+  const selectiveFetchMutation = useMutation({
+    mutationFn: async (artists: string[]) => {
+      await startJob("fetch-artist", {
+        artists,
+        tracks_per_artist: 50,
+        auto_index: true,
+        electronic_only: true,
       });
-    return () => {
-      alive = false;
-      controller.abort();
-    };
-  }, [mode, tasteMode, profile, artistParam, maxPerArtist, hideHeard, excludeLocal]);
+      return artists;
+    },
+    onSuccess: (artists) => {
+      setSelectedCandidates(new Set());
+      setDiscoveryNotice(
+        `Fetch & Index started for ${artists.length} discovered artist(s) — follow in Pipeline.`,
+      );
+    },
+  });
 
-  const runDig = (track: Track) => {
-    setError(null);
-    pushSeed(track);
-  };
+  // vibe & catalog
+  const [vibeQuery, setVibeQuery] = useState("");
+  const [filterKey, setFilterKey] = useState(() => camelotParam);
+  const [filterBpmMin, setFilterBpmMin] = useState(() => bpmMinParam);
+  const [filterBpmMax, setFilterBpmMax] = useState(() => bpmMaxParam);
+  const [filterGenre, setFilterGenre] = useState("");
+  const [filterSource, setFilterSource] = useState("");
+  const [vibeRangeError, setVibeRangeError] = useState<string | null>(null);
+  const [manualVibeResult, setManualVibeResult] = useState<VibeSearchResponse | null>(null);
+  const [manualFilterResult, setManualFilterResult] = useState<Track[] | null>(null);
+  const [hasManualVibeSearch, setHasManualVibeSearch] = useState(false);
 
-  const makeDigKey = (id: string) =>
-    `${id}|${bpmTolerance}|${filterByKey}|${limit}|${digGenre}|${digMinYear}|${excludeHeard}|${requestMaxKeyDistance ?? ""}|${requestIncludeUnknownKey}|${maxPerArtist}|${digNonce}`;
+  const hasVibeDeepLink =
+    mode === "vibe" &&
+    !hasManualVibeSearch &&
+    Boolean(camelotParam || bpmMinParam || bpmMaxParam);
 
-  // One place fetches matches: the active trail seed, the BPM window or the
-  // harmonic switch changing. Debounced so dragging the slider is one request.
-  const seedId = activeSeed?.id ?? null;
-  useEffect(() => {
-    if (mode !== "match" || !seedId) return;
-    const key = makeDigKey(seedId);
-    if (fetchedKey.current === key) return;
-    let alive = true;
-    setBusy(true);
-    setError(null);
-    const timer = window.setTimeout(() => {
-      fetchedKey.current = key;
-      api
-        .dig(seedId, {
-          limit,
-          bpm_tolerance: bpmTolerance,
-          harmonic: filterByKey,
-          max_key_distance: requestMaxKeyDistance,
-          include_unknown_key: requestIncludeUnknownKey || undefined,
-          max_per_artist: maxPerArtist,
-          genre: digGenre.trim() || undefined,
-          min_year: digMinYear ? Number(digMinYear) : undefined,
-          exclude_heard: excludeHeard || undefined,
-        })
-        .then((res) => {
-          if (alive) setDigResult(res);
-        })
-        .catch((err: unknown) => {
-          if (alive && err instanceof Error) setError(err.message);
-        })
-        .finally(() => {
-          if (alive) setBusy(false);
+  const deepLinkFilterQuery = useQuery({
+    queryKey: ["filter-catalog", "deep-link", camelotParam, bpmMinParam, bpmMaxParam],
+    queryFn: ({ signal }) =>
+      api.filterCatalog(
+        {
+          key: camelotParam || undefined,
+          bpm_min: bpmMinParam ? Number(bpmMinParam) : undefined,
+          bpm_max: bpmMaxParam ? Number(bpmMaxParam) : undefined,
+          limit: 60,
+        },
+        { signal },
+      ),
+    enabled: hasVibeDeepLink,
+  });
+
+  const vibeMutation = useMutation({
+    mutationFn: async (opts: {
+      query: string;
+      min: number | null;
+      max: number | null;
+      key: string;
+      genre: string;
+      src: string;
+    }) => {
+      if (opts.query) {
+        const res = await api.vibeSearch({
+          query: opts.query,
+          limit: 30,
+          bpm_min: opts.min ?? undefined,
+          bpm_max: opts.max ?? undefined,
+          camelot_keys: opts.key ? [opts.key] : undefined,
+          exclude_heard: hideHeard || undefined,
+          genre: opts.genre || undefined,
         });
-    }, 250);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [
-    mode,
-    seedId,
-    bpmTolerance,
-    filterByKey,
-    requestMaxKeyDistance,
-    requestIncludeUnknownKey,
-    maxPerArtist,
-    limit,
-    digGenre,
-    digMinYear,
-    excludeHeard,
-    digNonce,
-  ]);
-
-  // Deep link: /dig?mode=match&seed=<track id> — load the seed and dig it once.
-  const seedParam = params.get("seed");
-  useEffect(() => {
-    if (mode !== "match" || !seedParam || seedRequested.current === seedParam)
-      return;
-    seedRequested.current = seedParam;
-    if (useDigTrailStore.getState().seeds.some((t) => t.id === seedParam)) {
-      setActiveSeed(seedParam);
-      return;
-    }
-    let alive = true;
-    setBusy(true);
-    setError(null);
-    const expectedKey = makeDigKey(seedParam);
-    api
-      .dig(seedParam, {
-        limit,
-        bpm_tolerance: bpmTolerance,
-        harmonic: filterByKey,
-        max_key_distance: requestMaxKeyDistance,
-        include_unknown_key: requestIncludeUnknownKey || undefined,
-        max_per_artist: maxPerArtist,
-        genre: digGenre.trim() || undefined,
-        min_year: digMinYear ? Number(digMinYear) : undefined,
-        exclude_heard: excludeHeard || undefined,
-      })
-      .then((res) => {
-        if (!alive) return;
-        fetchedKey.current = expectedKey;
-        pushSeed(res.reference);
-        setDigResult(res);
-      })
-      .catch((err: unknown) => {
-        if (alive && err instanceof Error) setError(err.message);
-      })
-      .finally(() => {
-        if (alive) setBusy(false);
+        return { kind: "vibe" as const, vibe: res };
+      }
+      const res = await api.filterCatalog({
+        q: opts.genre || undefined,
+        key: opts.key || undefined,
+        bpm_min: opts.min ?? undefined,
+        bpm_max: opts.max ?? undefined,
+        source: opts.src || undefined,
+        limit: 60,
       });
-    return () => {
-      alive = false;
-    };
-    // Intentionally triggered only on route mode + seedParam changes.
-  }, [mode, seedParam]);
+      return { kind: "filter" as const, tracks: res.tracks };
+    },
+    onSuccess: (res) => {
+      setHasManualVibeSearch(true);
+      if (res.kind === "vibe") {
+        setManualVibeResult(res.vibe);
+        setManualFilterResult(null);
+      } else {
+        setManualFilterResult(res.tracks);
+        setManualVibeResult(null);
+      }
+    },
+  });
 
-  const runVibe = async () => {
-    const min = filterBpmMin ? Number(filterBpmMin) : null;
-    const max = filterBpmMax ? Number(filterBpmMax) : null;
+  const runVibe = () => {
+    const min = filterBpmMin.trim() ? Number(filterBpmMin) : null;
+    const max = filterBpmMax.trim() ? Number(filterBpmMax) : null;
     if (min != null && max != null && min > max) {
       setVibeRangeError("BPM MIN is above BPM MAX — swap the values");
-      setFilterResult(null);
-      setVibeResult(null);
+      setManualFilterResult(null);
+      setManualVibeResult(null);
+      setHasManualVibeSearch(true);
       return;
     }
     setVibeRangeError(null);
-    setBusy(true);
-    setError(null);
-    try {
-      if (vibeQuery.trim()) {
-        const res = await api.vibeSearch({
-          query: vibeQuery.trim(),
-          limit: 30,
-          bpm_min: min ?? undefined,
-          bpm_max: max ?? undefined,
-          camelot_keys: filterKey ? [filterKey] : undefined,
-          exclude_heard: hideHeard || undefined,
-          genre: filterGenre.trim() || undefined,
-        });
-        setVibeResult(res);
-        setFilterResult(null);
-      } else {
-        const res = await api.filterCatalog({
-          q: filterGenre.trim() || undefined,
-          key: filterKey || undefined,
-          bpm_min: min ?? undefined,
-          bpm_max: max ?? undefined,
-          source: filterSource || undefined,
-          limit: 60,
-        });
-        setFilterResult(res.tracks);
-        setVibeResult(null);
-      }
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
+    vibeMutation.mutate({
+      query: vibeQuery.trim(),
+      min,
+      max,
+      key: filterKey,
+      genre: filterGenre.trim(),
+      src: filterSource,
+    });
   };
 
-  // Deep links: /dig?mode=vibe&camelot=12A or &bpm_min=125&bpm_max=129 — prefill & run.
-  const camelotParam = params.get("camelot");
-  const bpmMinParam = params.get("bpm_min");
-  const bpmMaxParam = params.get("bpm_max");
-  useEffect(() => {
-    if (mode !== "vibe") return;
-    if (!camelotParam && !bpmMinParam && !bpmMaxParam) return;
-    const reqKey = `${camelotParam ?? ""}|${bpmMinParam ?? ""}|${bpmMaxParam ?? ""}`;
-    if (vibeDeepLinkKey.current === reqKey) return;
-    vibeDeepLinkKey.current = reqKey;
+  const setMode = (m: SubMode) => {
+    const next = new URLSearchParams(params);
+    next.set("mode", m);
+    setParams(next, { replace: true });
+  };
 
-    let alive = true;
-    setFilterKey(camelotParam ?? "");
-    setFilterBpmMin(bpmMinParam ?? "");
-    setFilterBpmMax(bpmMaxParam ?? "");
-    setVibeRangeError(null);
-    setBusy(true);
-    setError(null);
-    api
-      .filterCatalog({
-        key: camelotParam || undefined,
-        bpm_min: bpmMinParam ? Number(bpmMinParam) : undefined,
-        bpm_max: bpmMaxParam ? Number(bpmMaxParam) : undefined,
-        limit: 60,
-      })
-      .then((res) => {
-        if (!alive) return;
-        setFilterResult(res.tracks);
-        setVibeResult(null);
-      })
-      .catch((err: unknown) => {
-        if (alive && err instanceof Error) setError(err.message);
-      })
-      .finally(() => {
-        if (alive) setBusy(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [mode, camelotParam, bpmMinParam, bpmMaxParam]);
+  const runDig = (track: Track) => {
+    pushSeed(track);
+  };
 
   const modeHint = useMemo(
     () => MODES.find((m) => m.id === mode)?.hint ?? "",
     [mode],
   );
+
+  const filterResult = hasManualVibeSearch
+    ? manualFilterResult
+    : (deepLinkFilterQuery.data?.tracks ?? null);
+  const vibeResult = hasManualVibeSearch ? manualVibeResult : null;
+
+  const activeError = useMemo(() => {
+    if (mode === "match" && digQuery.isError) {
+      return digQuery.error instanceof Error ? digQuery.error.message : "Dig failed";
+    }
+    if (mode === "foryou" && tasteQuery.isError) {
+      return tasteQuery.error instanceof Error
+        ? tasteQuery.error.message
+        : "Taste ranking failed";
+    }
+    if (mode === "vibe") {
+      if (vibeMutation.isError) {
+        return vibeMutation.error instanceof Error
+          ? vibeMutation.error.message
+          : "Search failed";
+      }
+      if (hasVibeDeepLink && deepLinkFilterQuery.isError) {
+        return deepLinkFilterQuery.error instanceof Error
+          ? deepLinkFilterQuery.error.message
+          : "Filter failed";
+      }
+    }
+    return null;
+  }, [
+    mode,
+    digQuery.isError,
+    digQuery.error,
+    tasteQuery.isError,
+    tasteQuery.error,
+    vibeMutation.isError,
+    vibeMutation.error,
+    hasVibeDeepLink,
+    deepLinkFilterQuery.isError,
+    deepLinkFilterQuery.error,
+  ]);
+
+  const taste = tasteQuery.data ?? null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -410,19 +454,28 @@ export function DigView() {
             onClick={() => setMode(m.id)}
             className="tab shrink-0 gap-2 whitespace-nowrap"
           >
-            {m.id === "match" ? <Disc3 size={14} /> : m.id === "foryou" ? <Sparkles size={14} /> : <Search size={14} />}
+            {m.id === "match" ? (
+              <Disc3 size={14} />
+            ) : m.id === "foryou" ? (
+              <Sparkles size={14} />
+            ) : (
+              <Search size={14} />
+            )}
             {m.label}
           </button>
         ))}
       </div>
 
-      {error ? (
+      {activeError ? (
         <ErrorState
-          message={error}
+          message={activeError}
           onRetry={() => {
-            setError(null);
-            if (mode === "match") setDigNonce((n) => n + 1);
-            else if (mode === "vibe") void runVibe();
+            if (mode === "match") void digQuery.refetch();
+            else if (mode === "foryou") void tasteQuery.refetch();
+            else if (mode === "vibe") {
+              if (hasVibeDeepLink) void deepLinkFilterQuery.refetch();
+              else runVibe();
+            }
           }}
         />
       ) : null}
@@ -446,8 +499,11 @@ export function DigView() {
                 onVibe={() => {
                   const next = new URLSearchParams(params);
                   next.set("mode", "vibe");
-                  if (activeSeed.key) next.set("camelot", activeSeed.key);
-                  vibeDeepLinkKey.current = null;
+                  if (activeSeed.key) {
+                    next.set("camelot", activeSeed.key);
+                    setFilterKey(activeSeed.key);
+                  }
+                  setHasManualVibeSearch(false);
                   setParams(next, { replace: true });
                 }}
               />
@@ -471,7 +527,8 @@ export function DigView() {
               className="panel flex flex-wrap items-end gap-3 p-3"
               onSubmit={(e) => {
                 e.preventDefault();
-                setDigNonce((n) => n + 1);
+                flushDigFilters();
+                void digQuery.refetch();
               }}
             >
               <label className="filter-field font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
@@ -567,7 +624,7 @@ export function DigView() {
               </button>
             </form>
 
-            {busy ? <Loading label="DIGGING…" /> : null}
+            {digQuery.isFetching ? <Loading label="DIGGING…" /> : null}
             {digResult ? (
               digResult.matches.length === 0 ? (
                 <EmptyState
@@ -587,7 +644,7 @@ export function DigView() {
                   ))}
                 </div>
               )
-            ) : activeSeed && !busy ? (
+            ) : activeSeed && !digQuery.isFetching ? (
               <EmptyState
                 title="NO MATCHES YET"
                 hint="This seed has no neighbours in the local index."
@@ -633,6 +690,38 @@ export function DigView() {
                   <X size={12} />
                 </button>
               ) : null}
+              <button
+                type="button"
+                aria-pressed={newArtistsOnly}
+                onClick={() => setNewArtistsOnly((v) => !v)}
+                className={`btn !min-h-9 px-2.5 py-1 font-mono text-[10px] ${
+                  newArtistsOnly ? "btn-accent" : "btn-ghost"
+                }`}
+                title="Exclude already-liked artists to surface pure new discoveries"
+              >
+                NEW ARTISTS ONLY
+              </button>
+              <button
+                type="button"
+                aria-pressed={diverseMix}
+                onClick={() => setDiverseMix((v) => !v)}
+                className={`btn !min-h-9 px-2.5 py-1 font-mono text-[10px] ${
+                  diverseMix ? "btn-accent" : "btn-ghost"
+                }`}
+                title="Apply Maximal Marginal Relevance (MMR) diversity across taste clusters"
+              >
+                DIVERSE MIX
+              </button>
+              <button
+                type="button"
+                aria-expanded={expandOpen}
+                onClick={() => setExpandOpen((v) => !v)}
+                className={`btn !min-h-9 gap-1 px-2.5 py-1 font-mono text-[10px] ${
+                  expandOpen ? "btn-primary" : "btn-accent"
+                }`}
+              >
+                <Compass size={12} /> EXPAND FROM TASTE
+              </button>
               {profile?.bpmMin != null || profile?.bpmMax != null ? (
                 <span className="pill font-num">
                   {profile?.bpmMin ?? "—"}–{profile?.bpmMax ?? "—"} BPM
@@ -644,7 +733,16 @@ export function DigView() {
                   aria-label="Taste profile"
                   className="h-9 rounded-pill border-0 bg-transparent pr-5 text-[12px] text-heading outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
                   value={profile?.id ?? ""}
-                  onChange={(event) => setActiveProfile(event.target.value)}
+                  onChange={(event) => {
+                    const nextId = event.target.value;
+                    setActiveProfile(nextId);
+                    const nextProf = profiles.find((p) => p.id === nextId);
+                    if (nextProf) {
+                      setTasteMode(nextProf.defaultMode);
+                      setLimitInput(String(nextProf.defaultLimit));
+                      setDigGenre(nextProf.genre ?? "");
+                    }
+                  }}
                 >
                   {profiles.map((p) => (
                     <option key={p.id} value={p.id} className="bg-panel text-ink">
@@ -655,7 +753,130 @@ export function DigView() {
               </label>
             </div>
           </div>
-          {busy && !taste ? <Loading label="RANKING YOUR TASTE…" /> : null}
+
+          {discoveryNotice ? (
+            <p className="font-mono text-xs text-accent" role="status">
+              {discoveryNotice}
+            </p>
+          ) : null}
+
+          {expandOpen ? (
+            <section className="panel" aria-label="Expand from taste">
+              <PanelHead
+                title="SNOWBALL DISCOVERY — RELATED ARTISTS"
+                right={
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="seg">
+                      {(["both", "local", "liked"] as const).map((src) => (
+                        <button
+                          key={src}
+                          type="button"
+                          aria-pressed={expandSourceMode === src}
+                          onClick={() => setExpandSourceMode(src)}
+                        >
+                          {src.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+                    {selectedCandidates.size > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary !min-h-0 gap-1 px-2.5 py-1.5 font-mono text-[10px]"
+                        disabled={selectiveFetchMutation.isPending}
+                        onClick={() =>
+                          selectiveFetchMutation.mutate([...selectedCandidates])
+                        }
+                      >
+                        <Zap size={12} /> ⚡ FETCH &amp; INDEX SELECTED (
+                        {selectedCandidates.size})
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      onClick={() => void discoverQuery.refetch()}
+                      disabled={discoverQuery.isFetching}
+                    >
+                      REFRESH
+                    </button>
+                  </div>
+                }
+              />
+              {discoverQuery.isLoading ? (
+                <Loading label="DISCOVERING RELATED ARTISTS…" />
+              ) : discoverQuery.isError ? (
+                <ErrorState
+                  message={
+                    discoverQuery.error instanceof Error
+                      ? discoverQuery.error.message
+                      : "Could not discover related artists"
+                  }
+                  onRetry={() => void discoverQuery.refetch()}
+                />
+              ) : !discoverQuery.data || discoverQuery.data.items.length === 0 ? (
+                <p className="p-4 text-sm text-ink-dim">
+                  No related artist candidates found yet — like artists or import local
+                  tracks first.
+                </p>
+              ) : (
+                <ul className="scroll-thin max-h-[340px] divide-y divide-line overflow-y-auto">
+                  {discoverQuery.data.items.map((cand) => {
+                    const checked = selectedCandidates.has(cand.artist);
+                    return (
+                      <li
+                        key={cand.artist}
+                        className="density-row flex flex-wrap items-center gap-2.5 px-3 py-2"
+                      >
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 shrink-0 accent-accent"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedCandidates((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(cand.artist)) next.delete(cand.artist);
+                              else next.add(cand.artist);
+                              return next;
+                            })
+                          }
+                          aria-label={`Select candidate ${cand.artist}`}
+                        />
+                        <button
+                          type="button"
+                          className="min-w-0 flex-1 text-left"
+                          onClick={() => setPreviewArtist(cand.artist)}
+                          aria-label={`Preview ${cand.artist}`}
+                        >
+                          <span className="block truncate text-sm text-heading hover:text-accent">
+                            {cand.artist}
+                          </span>
+                          <span className="font-num block truncate text-[11px] text-ink-dim">
+                            {cand.shared_root_count} shared root
+                            {cand.shared_root_count === 1 ? "" : "s"}
+                            {cand.matched_roots.length > 0
+                              ? ` (${cand.matched_roots.slice(0, 3).join(", ")})`
+                              : ""}
+                            {cand.in_catalog_tracks > 0
+                              ? ` · ${cand.in_catalog_tracks} in catalog`
+                              : ""}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost !min-h-0 px-2.5 py-1.5 font-mono text-[10px]"
+                          onClick={() => setPreviewArtist(cand.artist)}
+                        >
+                          PREVIEW 30S
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          ) : null}
+
+          {tasteQuery.isFetching && !taste ? <Loading label="RANKING YOUR TASTE…" /> : null}
           {taste ? (
             taste.matches.length === 0 ? (
               <EmptyState
@@ -689,8 +910,7 @@ export function DigView() {
             className="panel flex flex-col gap-3 p-4"
             onSubmit={(e) => {
               e.preventDefault();
-              if (vibeRangeError) return;
-              void runVibe();
+              runVibe();
             }}
           >
             <div className="flex gap-2">
@@ -701,8 +921,14 @@ export function DigView() {
                 onChange={(e) => setVibeQuery(e.target.value)}
                 aria-label="Vibe query"
               />
-              <button type="submit" className="btn btn-primary" disabled={busy}>
-                {busy ? "SEARCHING…" : "SEARCH"}
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={vibeMutation.isPending || deepLinkFilterQuery.isFetching}
+              >
+                {vibeMutation.isPending || deepLinkFilterQuery.isFetching
+                  ? "SEARCHING…"
+                  : "SEARCH"}
               </button>
             </div>
 
@@ -733,7 +959,10 @@ export function DigView() {
                   min={0}
                   max={200}
                   value={filterBpmMin}
-                  onChange={(e) => setFilterBpmMin(e.target.value)}
+                  onChange={(e) => {
+                    setFilterBpmMin(e.target.value);
+                    if (vibeRangeError) setVibeRangeError(null);
+                  }}
                   aria-invalid={Boolean(vibeRangeError)}
                   aria-label="BPM minimum"
                 />
@@ -747,7 +976,10 @@ export function DigView() {
                   min={0}
                   max={200}
                   value={filterBpmMax}
-                  onChange={(e) => setFilterBpmMax(e.target.value)}
+                  onChange={(e) => {
+                    setFilterBpmMax(e.target.value);
+                    if (vibeRangeError) setVibeRangeError(null);
+                  }}
                   aria-invalid={Boolean(vibeRangeError)}
                   aria-label="BPM maximum"
                 />
@@ -788,16 +1020,20 @@ export function DigView() {
                   setFilterBpmMax("");
                   setFilterGenre("");
                   setFilterSource("");
-                  setFilterResult(null);
-                  setVibeResult(null);
+                  setManualFilterResult(null);
+                  setManualVibeResult(null);
+                  setHasManualVibeSearch(true);
                   setVibeRangeError(null);
-                  setError(null);
                 }}
               >
                 RESET
               </button>
               {vibeRangeError ? (
-                <p role="alert" className="font-mono text-[10px] uppercase tracking-[0.1em]" style={{ color: "var(--color-danger)" }}>
+                <p
+                  role="alert"
+                  className="font-mono text-[10px] uppercase tracking-[0.1em]"
+                  style={{ color: "var(--color-danger)" }}
+                >
                   {vibeRangeError}
                 </p>
               ) : (
@@ -848,6 +1084,14 @@ export function DigView() {
           )}
         </section>
       ) : null}
+
+      <ArtistPreviewModal
+        artist={previewArtist}
+        open={Boolean(previewArtist)}
+        onClose={() => setPreviewArtist(null)}
+        onSelectArtist={(nextArtist) => setPreviewArtist(nextArtist)}
+        onActionComplete={(msg) => setDiscoveryNotice(msg)}
+      />
     </div>
   );
 }

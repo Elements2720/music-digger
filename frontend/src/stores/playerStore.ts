@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import type { Track } from "../types/apiTypes";
-import { useLikesStore } from "./likesStore";
+import { isTrackHeard, useLikesStore } from "./likesStore";
 import { skipUnchangedWrites } from "./persistGuard";
 import { useSettingsStore } from "./settingsStore";
 
@@ -222,7 +222,7 @@ export const usePlayerStore = create<PlayerState>()(
     if (!settings.autoMarkHeard || !current) return;
     if (t < settings.heardThresholdSec) return;
     const likes = useLikesStore.getState();
-    if (!likes.heardIds.has(current.id) && !likes.pendingIds.has(current.id)) {
+    if (!isTrackHeard(current, likes.overrides) && !likes.pendingIds.has(current.id)) {
       void likes.toggleHeard(current.id, true);
     }
   },

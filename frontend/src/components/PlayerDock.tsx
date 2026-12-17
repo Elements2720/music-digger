@@ -16,7 +16,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useCrateStore } from "../stores/crateStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
-import { useLikesStore } from "../stores/likesStore";
+import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { Artwork, DownloadButton, KeyPill } from "./ui";
@@ -48,11 +48,10 @@ export function PlayerDock() {
   } = usePlayerStore();
   const crate = useCrateStore((s) => s.tracks);
   const toggleCrate = useCrateStore((s) => s.toggle);
-  const heardIds = useLikesStore((s) => s.heardIds);
   const toggleHeard = useLikesStore((s) => s.toggleHeard);
   const pushSeed = useDigTrailStore((s) => s.push);
   const seekStepSec = useSettingsStore((s) => s.seekStepSec);
-  const heard = current ? heardIds.has(current.id) : false;
+  const heard = useIsTrackHeard(current);
 
   const seekRef = useRef<HTMLDivElement | null>(null);
 

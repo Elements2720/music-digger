@@ -12,7 +12,7 @@ import {
   SlidersHorizontal,
   Workflow,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { create } from "zustand";
 import { api } from "../api/client";
@@ -35,15 +35,28 @@ interface ShellState {
   setCollapsed: (next: boolean) => void;
 }
 
+function readShellCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem("shell-collapsed") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeShellCollapsed(next: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem("shell-collapsed", next ? "1" : "0");
+  } catch {
+    /* ignore restricted/quota storage errors */
+  }
+}
+
 export const useShellStore = create<ShellState>()((set) => ({
-  collapsed:
-    typeof window === "undefined"
-      ? false
-      : window.localStorage.getItem("shell-collapsed") === "1",
+  collapsed: readShellCollapsed(),
   setCollapsed: (next) => {
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("shell-collapsed", next ? "1" : "0");
-    }
+    writeShellCollapsed(next);
     set({ collapsed: next });
   },
 }));
@@ -51,21 +64,17 @@ export const useShellStore = create<ShellState>()((set) => ({
 // ------------------------------------------------------------ api status
 
 export function ApiStatus({ compact = false }: { compact?: boolean }) {
-  const [online, setOnline] = useState<boolean | null>(null);
-  useEffect(() => {
-    let alive = true;
-    const check = () =>
-      api
-        .health()
-        .then(() => alive && setOnline(true))
-        .catch(() => alive && setOnline(false));
-    void check();
-    const timer = window.setInterval(check, 30000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, []);
+  const healthQuery = useQuery({
+    queryKey: ["health"],
+    queryFn: ({ signal }) => api.health({ signal }),
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  const online = healthQuery.isSuccess
+    ? true
+    : healthQuery.isError
+      ? false
+      : null;
 
   const tone =
     online === true

@@ -1,8 +1,10 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Headphones, Pause, Play, Plus, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { Link } from "react-router-dom";
-import { useLikesStore } from "../stores/likesStore";
+import { setActiveQueryClient } from "../lib/queryClient";
+import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
 import { useCrateStore } from "../stores/crateStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
@@ -20,7 +22,10 @@ export function useModalFocusTrap(
   onClose: () => void,
 ) {
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -89,20 +94,17 @@ export function ConfirmActionButton({
   confirmAriaLabel?: string;
 }) {
   const [armed, setArmed] = useState(false);
+  const isArmed = armed && !disabled;
 
   useEffect(() => {
-    if (!armed) return;
+    if (!isArmed) return;
     const timer = window.setTimeout(() => setArmed(false), 4000);
     return () => window.clearTimeout(timer);
-  }, [armed]);
-
-  useEffect(() => {
-    if (disabled && armed) setArmed(false);
-  }, [disabled, armed]);
+  }, [isArmed]);
 
   const handleClick = () => {
     if (disabled) return;
-    if (!armed) {
+    if (!isArmed) {
       setArmed(true);
       return;
     }
@@ -115,11 +117,11 @@ export function ConfirmActionButton({
       type="button"
       onClick={handleClick}
       disabled={disabled}
-      title={armed ? `Click again to confirm` : title}
-      aria-label={armed ? (confirmAriaLabel ?? confirmLabel) : ariaLabel}
-      className={armed ? "btn btn-primary" : className}
+      title={isArmed ? `Click again to confirm` : title}
+      aria-label={isArmed ? (confirmAriaLabel ?? confirmLabel) : ariaLabel}
+      className={isArmed ? "btn btn-primary" : className}
     >
-      {armed ? confirmLabel : label}
+      {isArmed ? confirmLabel : label}
     </button>
   );
 }
@@ -245,6 +247,10 @@ export function DownloadButton({
   track: Track;
   className?: string;
 }) {
+  const qc = useQueryClient();
+  useEffect(() => {
+    setActiveQueryClient(qc);
+  }, [qc]);
   const active = useDownloadActivityStore((s) => s.active);
   const queued = useDownloadActivityStore((s) => s.queued);
   const failures = useDownloadActivityStore((s) => s.failures);
@@ -400,17 +406,16 @@ export function PanelHead({
 // ------------------------------------------------------------ track rows
 
 function useTrackActions() {
-  const heard = useLikesStore((s) => s.heardIds);
   const toggleHeardLocal = useLikesStore((s) => s.toggleHeard);
   const addToCrate = useCrateStore((s) => s.add);
-  const inCrate = useCrateStore((s) => s.tracks);
+  const inCrateNowSelector = useCrateStore;
   const play = usePlayerStore((s) => s.play);
 
-  const toggleHeard = (track: Track) => {
-    void toggleHeardLocal(track.id, !heard.has(track.id));
+  const toggleHeard = (track: Track, currentlyHeard: boolean) => {
+    void toggleHeardLocal(track.id, !currentlyHeard);
   };
 
-  return { heard, toggleHeard, addToCrate, inCrate, play };
+  return { toggleHeard, addToCrate, inCrateNowSelector, play };
 }
 
 export function TrackRow({
@@ -428,11 +433,10 @@ export function TrackRow({
   showMatch?: number | null;
   note?: ReactNode;
 }) {
-  const { heard, toggleHeard, addToCrate, inCrate, play } = useTrackActions();
-  const current = usePlayerStore((s) => s.current);
-  const isCurrent = current?.id === track.id;
-  const isHeardNow = heard.has(track.id);
-  const inCrateNow = inCrate.some((t) => t.id === track.id);
+  const { toggleHeard, addToCrate, play } = useTrackActions();
+  const isCurrent = usePlayerStore((s) => s.current?.id === track.id);
+  const isHeardNow = useIsTrackHeard(track);
+  const inCrateNow = useCrateStore((s) => s.tracks.some((t) => t.id === track.id));
 
   return (
     <div
@@ -491,7 +495,7 @@ export function TrackRow({
       <div className="track-actions ml-auto flex shrink-0 basis-full items-center justify-end gap-0.5 sm:basis-auto sm:justify-start sm:gap-1">
         <button
           type="button"
-          onClick={() => toggleHeard(track)}
+          onClick={() => toggleHeard(track, isHeardNow)}
           className={`btn btn-ghost !min-h-0 !border-0 !bg-transparent p-1.5 hover:!bg-fill ${
             isHeardNow ? "text-accent" : "text-ink-faint"
           }`}

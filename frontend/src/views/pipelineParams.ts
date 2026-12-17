@@ -27,6 +27,13 @@ export const JOBS: JobSpec[] = [
     fields: [
       { key: "limit", label: "LIMIT (0 = ALL)", type: "number", default_: 0, min: 0 },
       {
+        key: "artists",
+        label: "TARGET ARTISTS (COMMA-SEPARATED, BLANK = ALL)",
+        type: "text",
+        default_: "",
+        placeholder: "Solomun, Anyma…",
+      },
+      {
         key: "track_batch_size",
         label: "TRACK BATCH SIZE",
         type: "number",
@@ -57,6 +64,18 @@ export const JOBS: JobSpec[] = [
       {
         key: "turbo",
         label: "TURBO MODE — 8 WORKERS · AUTO WINDOWS · BATCH 32 · 24 DOWNLOADS",
+        type: "checkbox",
+        default_: false,
+      },
+      {
+        key: "liked_only",
+        label: "LIKED ARTISTS ONLY",
+        type: "checkbox",
+        default_: false,
+      },
+      {
+        key: "prioritize_liked",
+        label: "PRIORITIZE LIKED ARTISTS FIRST",
         type: "checkbox",
         default_: false,
       },
@@ -206,6 +225,12 @@ export const JOBS: JobSpec[] = [
       { key: "min_year", label: "MINIMUM RELEASE YEAR", type: "number", default_: "", min: 1900, max: 2100 },
       { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: true },
       { key: "retry_failed", label: "RETRY SEEDS MARKED FAILED", type: "checkbox", default_: false },
+      {
+        key: "auto_index",
+        label: "AUTO-INDEX EMBEDDINGS IMMEDIATELY",
+        type: "checkbox",
+        default_: false,
+      },
     ],
   },
   {
@@ -262,20 +287,6 @@ export const JOBS: JobSpec[] = [
       { key: "shazam", label: "SHAZAM UNIDENTIFIED PASSAGES", type: "checkbox", default_: true },
       { key: "comments", label: "PARSE TRACKLIST FROM COMMENTS", type: "checkbox", default_: true },
       { key: "keep_audio", label: "KEEP DOWNLOADED AUDIO", type: "checkbox", default_: false },
-      {
-        key: "cookies_file",
-        label: "COOKIES.TXT (OPTIONAL)",
-        type: "text",
-        default_: "",
-        placeholder: "C:\\path\\cookies.txt",
-      },
-      {
-        key: "cookies_from_browser",
-        label: "COOKIES FROM BROWSER (OPTIONAL)",
-        type: "text",
-        default_: "",
-        placeholder: "firefox, edge, chrome…",
-      },
     ],
   },
   {
@@ -346,7 +357,7 @@ export function buildJobParams(
                 : s;
         } else {
           params[f.key] =
-            f.key === "track_ids" || f.key === "terms"
+            f.key === "track_ids" || f.key === "terms" || f.key === "artists"
               ? s
                   .split(",")
                   .map((x) => x.trim())

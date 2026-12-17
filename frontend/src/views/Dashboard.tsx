@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useCallback, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { api } from "../api/client";
 import type {
   CatalogAnalytics,
   DashboardSummaryResponse,
-  Track,
 } from "../types/apiTypes";
 import {
   AlbumCard,
@@ -55,19 +55,18 @@ function CamelotWheel({
 }) {
   const navigate = useNavigate();
   const [focusIdx, setFocusIdx] = useState(0);
-  const wheelRef = useRef<SVGSVGElement | null>(null);
   const real = keys.filter((k) => k.camelot_key);
   const max = real.length ? Math.max(...real.map((k) => k.track_count)) : 0;
   const total = real.reduce((sum, k) => sum + k.track_count, 0);
   const countFor = (key: string) =>
     real.find((k) => k.camelot_key === key)?.track_count ?? 0;
 
-  const moveFocus = (nextIdx: number) => {
+  const moveFocus = useCallback((svg: SVGSVGElement | null, nextIdx: number) => {
     const wrapped = ((nextIdx % 24) + 24) % 24;
     setFocusIdx(wrapped);
-    const items = wheelRef.current?.querySelectorAll<SVGGElement>(".wheel-seg");
+    const items = svg?.querySelectorAll<SVGGElement>(".wheel-seg");
     items?.[wrapped]?.focus();
-  };
+  }, []);
 
   return (
     <section className="panel overflow-hidden" aria-label="Camelot wheel">
@@ -92,7 +91,6 @@ function CamelotWheel({
         <div className="grid gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
           <div className="mx-auto w-full max-w-[320px]">
             <svg
-              ref={wheelRef}
               viewBox="0 0 320 320"
               role="group"
               aria-label="Camelot wheel, 24 keys"
@@ -130,10 +128,10 @@ function CamelotWheel({
                           navigate(`/dig?mode=vibe&camelot=${key}`);
                         } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
                           e.preventDefault();
-                          moveFocus(idx + 1);
+                          moveFocus(e.currentTarget.ownerSVGElement, idx + 1);
                         } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
                           e.preventDefault();
-                          moveFocus(idx - 1);
+                          moveFocus(e.currentTarget.ownerSVGElement, idx - 1);
                         }
                       }}
                     >
@@ -385,20 +383,15 @@ function ShelfArrows({
 }
 
 function TopPicks() {
-  const [tracks, setTracks] = useState<Track[] | null>(null);
-  const [failed, setFailed] = useState(false);
   const ref = useRef<HTMLDivElement | null>(null);
+  const picksQuery = useQuery({
+    queryKey: ["taste-ranking", "dashboard-top-picks"],
+    queryFn: ({ signal }) =>
+      api.tasteRanking({ mode: "both", limit: 16, approx: true }, { signal }),
+  });
 
-  useEffect(() => {
-    let alive = true;
-    api
-      .tasteRanking({ mode: "both", limit: 16, approx: true })
-      .then((res) => alive && setTracks(res.matches))
-      .catch(() => alive && setFailed(true));
-    return () => {
-      alive = false;
-    };
-  }, []);
+  const tracks = picksQuery.data?.matches ?? null;
+  const failed = picksQuery.isError;
 
   const scroll = (dir: -1 | 1) => {
     ref.current?.scrollBy({ left: dir * 360, behavior: "smooth" });
@@ -589,83 +582,45 @@ const KPIS: Kpi[] = [
 ];
 
 export function DashboardView() {
-  const [data, setData] = useState<DashboardSummaryResponse | null>(null);
-  const [analytics, setAnalytics] = useState<CatalogAnalytics | null>(null);
-  const [analyticsLoading, setAnalyticsLoading] = useState(false);
-  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
-  const [refreshing, setRefreshing] = useState(false);
+  const [forceAnalyticsFetch, setForceAnalyticsFetch] = useState(false);
   const job = useJobsStore((s) => s.job);
   const active = useJobsStore((s) => s.active);
-  const analyticsAbortRef = useRef<AbortController | null>(null);
 
-  const loadAnalytics = useCallback((signal?: AbortSignal) => {
-    setAnalyticsLoading(true);
-    setAnalyticsError(null);
-    api
-      .analytics(signal ? { signal } : undefined)
-      .then((a) => {
-        if (signal?.aborted) return;
-        setAnalytics(a);
-        setAnalyticsError(null);
-      })
-      .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        if (signal?.aborted) return;
-        setAnalyticsError(
-          err instanceof Error ? err.message : "Could not load catalog analytics",
-        );
-      })
-      .finally(() => {
-        if (!signal?.aborted) setAnalyticsLoading(false);
-      });
-  }, []);
+  const summaryQuery = useQuery({
+    queryKey: ["dashboard", "summary"],
+    queryFn: ({ signal }) => api.dashboardSummary({ signal }),
+  });
 
-  useEffect(() => {
-    let alive = true;
-    const summaryCtrl = new AbortController();
-    analyticsAbortRef.current?.abort();
-    const analyticsCtrl = new AbortController();
-    analyticsAbortRef.current = analyticsCtrl;
+  const shouldFetchAnalytics =
+    summaryQuery.isSuccess &&
+    (summaryQuery.data.analytics === null || forceAnalyticsFetch);
 
-    setRefreshing(true);
-    api
-      .dashboardSummary({ signal: summaryCtrl.signal })
-      .then((res) => {
-        if (!alive) return;
-        setData(res);
-        setError(null);
-        if (res.analytics !== null && reloadKey === 0) {
-          setAnalytics(res.analytics);
-          setAnalyticsLoading(false);
-          setAnalyticsError(null);
-        } else {
-          if (res.analytics !== null) setAnalytics(res.analytics);
-          loadAnalytics(analyticsCtrl.signal);
-        }
-      })
-      .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        if (alive && err instanceof Error) setError(err.message);
-      })
-      .finally(() => alive && setRefreshing(false));
+  const analyticsQuery = useQuery({
+    queryKey: ["dashboard", "analytics"],
+    queryFn: ({ signal }) => api.analytics({ signal }),
+    enabled: shouldFetchAnalytics,
+  });
 
-    return () => {
-      alive = false;
-      summaryCtrl.abort();
-      analyticsCtrl.abort();
-      analyticsAbortRef.current?.abort();
-    };
-  }, [reloadKey, loadAnalytics]);
+  const data = summaryQuery.data ?? null;
+  const analytics = analyticsQuery.data ?? data?.analytics ?? null;
+  const analyticsLoading = analyticsQuery.isFetching;
+  const analyticsError = analyticsQuery.isError
+    ? analyticsQuery.error instanceof Error
+      ? analyticsQuery.error.message
+      : "Could not load catalog analytics"
+    : null;
+  const refreshing = summaryQuery.isFetching || analyticsQuery.isFetching;
 
-  if (error) {
+  if (summaryQuery.isError && !data) {
     return (
       <ErrorState
-        message={error}
+        message={
+          summaryQuery.error instanceof Error
+            ? summaryQuery.error.message
+            : "Failed to load dashboard"
+        }
         onRetry={() => {
-          setError(null);
-          setReloadKey((k) => k + 1);
+          void summaryQuery.refetch();
         }}
       />
     );
@@ -769,10 +724,8 @@ export function DashboardView() {
               type="button"
               className="btn btn-ghost !min-h-0 px-2.5 py-1 font-mono text-[10px]"
               onClick={() => {
-                analyticsAbortRef.current?.abort();
-                const ctrl = new AbortController();
-                analyticsAbortRef.current = ctrl;
-                loadAnalytics(ctrl.signal);
+                setForceAnalyticsFetch(true);
+                void analyticsQuery.refetch();
               }}
             >
               RETRY ANALYTICS
@@ -792,7 +745,11 @@ export function DashboardView() {
           <button
             type="button"
             className="btn btn-ghost !min-h-0 px-2.5 py-1.5 font-mono text-[10px]"
-            onClick={() => setReloadKey((k) => k + 1)}
+            onClick={() => {
+              setForceAnalyticsFetch(true);
+              void summaryQuery.refetch();
+              void analyticsQuery.refetch();
+            }}
             disabled={refreshing}
           >
             <RefreshCw size={12} className={refreshing ? "animate-spin" : undefined} />

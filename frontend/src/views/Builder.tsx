@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
   ArrowUp,
@@ -13,18 +12,9 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { api } from "../api/client";
-import { useSettingsStore } from "../stores/settingsStore";
-import { chunkTrackIds, deriveDownloadOutcome } from "./downloadResultState";
-import { buildM3u8, downloadPlaylist, remapM3u8 } from "../lib/m3u8";
-import type {
-  BridgeSuggestion,
-  EvaluateSequenceResponse,
-  NextTrackSuggestion,
-  PlannedSet,
-  Track,
-  TransitionEvaluation,
-} from "../types/apiTypes";
 import {
   ConfirmActionButton,
   EmptyState,
@@ -33,10 +23,20 @@ import {
   PanelHead,
   TrackRow,
 } from "../components/ui";
-import { useCrateStore } from "../stores/crateStore";
-import { useJobsStore } from "../stores/jobsStore";
 import { formatKeyLabel } from "../lib/camelot";
 import { fmtBpm, fmtClock, fmtPercent } from "../lib/format";
+import { buildM3u8, downloadPlaylist, remapM3u8 } from "../lib/m3u8";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { useCrateStore } from "../stores/crateStore";
+import { useJobsStore } from "../stores/jobsStore";
+import { useSettingsStore } from "../stores/settingsStore";
+import type {
+  BridgeSuggestion,
+  PlannedSet,
+  Track,
+  TransitionEvaluation,
+} from "../types/apiTypes";
+import { chunkTrackIds } from "./downloadResultState";
 
 const FLOWS = [
   { id: "steady", label: "Steady", hint: "Locks BPM, calm energy" },
@@ -93,6 +93,13 @@ function transitionText(t: TransitionEvaluation | null | undefined): string | nu
   return parts.join(" · ");
 }
 
+function bridgeTransitionText(b: BridgeSuggestion): string | null {
+  const fromA = transitionText(b.eval_from_a);
+  const toB = transitionText(b.eval_to_b);
+  if (fromA && toB) return `A→Bridge: ${fromA} · Bridge→B: ${toB}`;
+  return fromA ?? toB ?? null;
+}
+
 // ------------------------------------------------ progression chart
 
 function ProgressionChart({ tracks }: { tracks: Track[] }) {
@@ -111,14 +118,23 @@ function ProgressionChart({ tracks }: { tracks: Track[] }) {
   const plotW = w - padX * 2;
   const plotH = h - padY * 2;
   const stepX = tracks.length > 1 ? plotW / (tracks.length - 1) : 0;
-  let lastKnown = min;
-  const points = raw.map((bpm, idx) => {
-    const value = bpm ?? lastKnown;
-    lastKnown = value;
-    const x = padX + idx * stepX;
-    const y = padY + plotH - ((value - min) / span) * plotH;
-    return { x, y, bpm: value };
-  });
+
+  const { points } = raw.reduce<{
+    lastKnown: number;
+    points: Array<{ x: number; y: number; bpm: number }>;
+  }>(
+    (acc, bpm, idx) => {
+      const value = bpm ?? acc.lastKnown;
+      const x = padX + idx * stepX;
+      const y = padY + plotH - ((value - min) / span) * plotH;
+      return {
+        lastKnown: value,
+        points: [...acc.points, { x, y, bpm: value }],
+      };
+    },
+    { lastKnown: min, points: [] },
+  );
+
   const line = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
   const area =
     points.length > 0
@@ -211,6 +227,7 @@ function ProgressionChart({ tracks }: { tracks: Track[] }) {
 // ------------------------------------------------ builder view
 
 export function BuilderView() {
+  const qc = useQueryClient();
   const keyNotation = useSettingsStore((s) => s.keyNotation);
   const keyLabel = (key: string | null | undefined) =>
     formatKeyLabel(key, { notation: keyNotation, showRelative: false });
@@ -222,13 +239,17 @@ export function BuilderView() {
   const job = useJobsStore((s) => s.job);
   const startJob = useJobsStore((s) => s.start);
   const lastSettledDownloadKeyRef = useRef<string | null>(null);
+
   const [flow, setFlow] = useState<Flow>("ramp_up");
-  const [evaluation, setEvaluation] = useState<EvaluateSequenceResponse | null>(null);
-  const [saved, setSaved] = useState<PlannedSet[]>([]);
   const [name, setName] = useState("");
-  const [loadedSetId, setLoadedSetId] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [loadedSetSnapshot, setLoadedSetSnapshot] = useState<{
+    id: number;
+    name: string;
+    trackIds: string[];
+  } | null>(null);
+  const loadedSetId = loadedSetSnapshot?.id ?? null;
+
+  const [actionError, setActionError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [tab, setTab] = useState<"next" | "bridge">("next");
   const [sequenceOpen, setSequenceOpen] = useState(false);
@@ -236,27 +257,76 @@ export function BuilderView() {
 
   const [referenceId, setReferenceId] = useState("");
   const [localOnly, setLocalOnly] = useState(false);
-  const [suggestions, setSuggestions] = useState<NextTrackSuggestion[] | null>(null);
   const [bridgeA, setBridgeA] = useState("");
   const [bridgeB, setBridgeB] = useState("");
   const [bridges, setBridges] = useState<BridgeSuggestion[] | null>(null);
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<Track[] | null>(null);
-  const [searching, setSearching] = useState(false);
 
   const { hash } = useLocation();
-  const [savedLoading, setSavedLoading] = useState(false);
 
-  const refreshSaved = () => {
-    setSavedLoading(true);
-    api
-      .listPlannedSets()
-      .then(setSaved)
-      .catch(() => undefined)
-      .finally(() => setSavedLoading(false));
-  };
+  const savedSetsQuery = useQuery({
+    queryKey: ["planned-sets"],
+    queryFn: () => api.listPlannedSets(),
+  });
+  const saved = savedSetsQuery.data ?? [];
 
-  useEffect(refreshSaved, []);
+  const effectiveReferenceId = useMemo(() => {
+    if (crate.length === 0) return "";
+    return crate.some((t) => t.id === referenceId)
+      ? referenceId
+      : crate[crate.length - 1].id;
+  }, [crate, referenceId]);
+
+  const effectiveBridgeA = useMemo(() => {
+    if (crate.length === 0) return "";
+    return crate.some((t) => t.id === bridgeA) ? bridgeA : crate[0].id;
+  }, [crate, bridgeA]);
+
+  const effectiveBridgeB = useMemo(() => {
+    if (crate.length === 0) return "";
+    return crate.some((t) => t.id === bridgeB)
+      ? bridgeB
+      : crate[crate.length - 1].id;
+  }, [crate, bridgeB]);
+
+  const crateIds = useMemo(() => crate.map((t) => t.id), [crate]);
+  const crateKey = useMemo(() => crateIds.join("|"), [crateIds]);
+  const { debounced: debouncedCrateKey } = useDebouncedValue(crateKey, 350);
+  const debouncedCrateIds = useMemo(
+    () => (debouncedCrateKey ? debouncedCrateKey.split("|") : []),
+    [debouncedCrateKey],
+  );
+
+  const evaluateQuery = useQuery({
+    queryKey: ["set-evaluate", debouncedCrateKey, flow],
+    queryFn: () => api.evaluate({ track_ids: debouncedCrateIds, flow }),
+    enabled: debouncedCrateIds.length >= 2,
+  });
+
+  const suggestQuery = useQuery({
+    queryKey: ["set-suggest-next", effectiveReferenceId, flow, localOnly],
+    queryFn: () =>
+      api.suggestNext({
+        from_track_id: effectiveReferenceId,
+        flow,
+        local_only: localOnly,
+        limit: 8,
+      }),
+    enabled: Boolean(effectiveReferenceId) && tab === "next",
+  });
+
+  const isCrateDirty = useMemo(() => {
+    if (!loadedSetSnapshot) return true;
+    const savedIds = loadedSetSnapshot.trackIds;
+    if (savedIds.length !== crate.length) return true;
+    for (let i = 0; i < crate.length; i += 1) {
+      if (savedIds[i] !== crate[i].id) return true;
+    }
+    const trimmed = name.trim();
+    if (trimmed && trimmed !== loadedSetSnapshot.name) return true;
+    return false;
+  }, [crate, loadedSetSnapshot, name]);
 
   useEffect(() => {
     if (!job || job.kind !== "download-tracks") return;
@@ -279,38 +349,15 @@ export function BuilderView() {
     }
 
     if (loadedSetId != null) {
-      refreshSaved();
+      void qc.invalidateQueries({ queryKey: ["planned-sets"] });
     }
-
-    const parsed = deriveDownloadOutcome(job);
-    if (job.status === "error") {
-      setError(parsed.errors[0] ?? parsed.statusLabel ?? "Batch download failed");
-    } else if (parsed.outcome === "partial") {
-      setStatus(
-        `Batch download finished with partial failures (${parsed.errors.length} failed)`,
-      );
-    } else if (job.status === "done") {
-      setStatus("Batch download finished — crate refreshed");
-    }
-  }, [job, loadedSetId, mergeCrate]);
+  }, [job, loadedSetId, mergeCrate, qc]);
 
   useEffect(() => {
     if (hash === "#saved") {
       document.getElementById("saved")?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }, [hash, saved.length]);
-
-  useEffect(() => {
-    if (crate.length === 0) {
-      if (referenceId) setReferenceId("");
-      if (bridgeA) setBridgeA("");
-      if (bridgeB) setBridgeB("");
-      return;
-    }
-    if (!crate.some((t) => t.id === referenceId)) setReferenceId(crate[crate.length - 1].id);
-    if (!crate.some((t) => t.id === bridgeA)) setBridgeA(crate[0].id);
-    if (!crate.some((t) => t.id === bridgeB)) setBridgeB(crate[crate.length - 1].id);
-  }, [crate, referenceId, bridgeA, bridgeB]);
 
   useEffect(() => {
     if (!sequenceOpen) return;
@@ -330,77 +377,118 @@ export function BuilderView() {
 
   const totalSeconds = crate.reduce((acc, t) => acc + (t.duration_seconds ?? 0), 0);
   const missingLocal = useMemo(() => crate.filter((t) => !t.has_local_file), [crate]);
-  const crateKey = crate.map((t) => t.id).join("|");
 
-  useEffect(() => {
-    if (crate.length < 2) {
-      setEvaluation(null);
-      return;
-    }
-    let alive = true;
-    const timer = window.setTimeout(() => {
-      api
-        .evaluate({ track_ids: crate.map((t) => t.id), flow })
-        .then((res) => alive && setEvaluation(res))
-        .catch(() => alive && setEvaluation(null));
-    }, 350);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-    // Intentionally debounced on crateKey + flow.
-  }, [crateKey, flow]);
-
-  const autoSequence = async (selectedFlow: Flow = flow) => {
-    if (crate.length < 2) return;
-    setBusy(true);
-    setError(null);
-    setSequenceOpen(false);
-    try {
+  const autoSequenceMutation = useMutation({
+    mutationFn: async (selectedFlow: Flow) => {
       const res = await api.autoSequence({
         track_ids: crate.map((t) => t.id),
         flow: selectedFlow,
         lock_first: true,
       });
+      return { res, selectedFlow };
+    },
+    onMutate: () => {
+      setActionError(null);
+      setSequenceOpen(false);
+    },
+    onSuccess: ({ res, selectedFlow }) => {
       const byId = new Map(crate.map((t) => [t.id, t]));
       const ordered = res.ordered_track_ids
         .map((id) => byId.get(id))
         .filter((t): t is NonNullable<typeof t> => Boolean(t));
       replaceAll(ordered);
       setStatus(
-        `Sequenced ${ordered.length} tracks (${flowLabel(selectedFlow)}, avg score ${fmtPercent(res.average_score * 100)})`,
+        `Sequenced ${ordered.length} tracks (${flowLabel(selectedFlow)}, avg score ${fmtPercent(res.average_score)})`,
       );
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
 
-  const saveSet = async () => {
-    if (crate.length === 0) return;
-    const trimmed = name.trim();
-    const label = trimmed || `${new Date().toISOString().slice(0, 10)} — ${crate.length} tracks`;
-    setBusy(true);
-    setError(null);
-    try {
+  const saveSetMutation = useMutation({
+    mutationFn: async () => {
+      const trimmed = name.trim();
+      const label =
+        trimmed || `${new Date().toISOString().slice(0, 10)} — ${crate.length} tracks`;
       const trackIds = crate.map((t) => t.id);
       if (loadedSetId != null) {
-        await api.updatePlannedSet(loadedSetId, { name: label, track_ids: trackIds });
-        setStatus(`Updated "${label}"`);
-      } else {
-        const created = await api.createPlannedSet({ name: label, track_ids: trackIds });
-        setLoadedSetId(created.id);
-        setStatus(`Saved "${created.name}"`);
+        const updated = await api.updatePlannedSet(loadedSetId, {
+          name: label,
+          track_ids: trackIds,
+        });
+        return { set: updated, created: false, label, trackIds };
       }
+      const created = await api.createPlannedSet({ name: label, track_ids: trackIds });
+      return { set: created, created: true, label: created.name, trackIds };
+    },
+    onMutate: () => {
+      setActionError(null);
+    },
+    onSuccess: ({ set: savedSet, created, label, trackIds }) => {
+      setLoadedSetSnapshot({ id: savedSet.id, name: label, trackIds });
       setName(label);
-      refreshSaved();
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
+      setStatus(created ? `Saved "${label}"` : `Updated "${label}"`);
+      void qc.invalidateQueries({ queryKey: ["planned-sets"] });
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const bridgeMutation = useMutation({
+    mutationFn: async ({ aId, bId, statusNote }: { aId: string; bId: string; statusNote?: string }) => {
+      const res = await api.bridge({
+        track_a_id: aId,
+        track_b_id: bId,
+        local_only: localOnly,
+        limit: 6,
+      });
+      return { bridges: res.bridges, statusNote };
+    },
+    onMutate: () => {
+      setActionError(null);
+    },
+    onSuccess: ({ bridges: nextBridges, statusNote }) => {
+      setBridges(nextBridges);
+      if (statusNote) setStatus(statusNote);
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const searchMutation = useMutation({
+    mutationFn: async (q: string) => api.searchTracks(q, 10),
+    onMutate: () => {
+      setActionError(null);
+    },
+    onSuccess: (res) => {
+      setSearchResults(res.tracks);
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const deleteSetMutation = useMutation({
+    mutationFn: async (id: number) => {
+      await api.deletePlannedSet(id);
+      return id;
+    },
+    onSuccess: (id) => {
+      if (loadedSetId === id) setLoadedSetSnapshot(null);
+      void qc.invalidateQueries({ queryKey: ["planned-sets"] });
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const busy =
+    autoSequenceMutation.isPending ||
+    saveSetMutation.isPending ||
+    bridgeMutation.isPending;
 
   const exportM3u8 = async (id: number) => {
     try {
@@ -408,7 +496,7 @@ export function BuilderView() {
       downloadPlaylist(`set-${id}.m3u8`, text);
       setStatus("Playlist exported (.m3u8)");
     } catch (err) {
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
@@ -424,7 +512,7 @@ export function BuilderView() {
 
   const downloadMissing = async () => {
     if (missingLocal.length === 0) return;
-    setError(null);
+    setActionError(null);
     try {
       await startJob("download-tracks", {
         track_ids: missingLocal.map((t) => t.id),
@@ -432,125 +520,43 @@ export function BuilderView() {
       });
       setStatus(`Downloading ${missingLocal.length} missing track(s) — see Pipeline`);
     } catch (err) {
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
-  const suggest = async () => {
-    if (!referenceId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.suggestNext({
-        from_track_id: referenceId,
-        flow,
-        local_only: localOnly,
-        limit: 8,
-      });
-      setSuggestions(res.suggestions);
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
+  const findBridge = () => {
+    if (!effectiveBridgeA || !effectiveBridgeB || effectiveBridgeA === effectiveBridgeB) return;
+    bridgeMutation.mutate({ aId: effectiveBridgeA, bId: effectiveBridgeB });
   };
 
-  useEffect(() => {
-    if (!referenceId || tab !== "next") return;
-    let alive = true;
-    const timer = window.setTimeout(() => {
-      api
-        .suggestNext({
-          from_track_id: referenceId,
-          flow,
-          local_only: localOnly,
-          limit: 8,
-        })
-        .then((res) => alive && setSuggestions(res.suggestions))
-        .catch(() => alive && setSuggestions([]));
-    }, 300);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [referenceId, flow, localOnly, tab]);
-
-  const findBridge = async () => {
-    if (!bridgeA || !bridgeB || bridgeA === bridgeB) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.bridge({
-        track_a_id: bridgeA,
-        track_b_id: bridgeB,
-        local_only: localOnly,
-        limit: 6,
-      });
-      setBridges(res.bridges);
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const bridgeBetween = async (index: number) => {
+  const bridgeBetween = (index: number) => {
     const a = crate[index];
     const b = crate[index + 1];
     if (!a || !b) return;
     setBridgeA(a.id);
     setBridgeB(b.id);
     setTab("bridge");
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.bridge({
-        track_a_id: a.id,
-        track_b_id: b.id,
-        local_only: localOnly,
-        limit: 6,
-      });
-      setBridges(res.bridges);
-      setStatus(`Bridge options for ${a.title} → ${b.title}`);
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const search = async () => {
-    if (!query.trim()) return;
-    setSearching(true);
-    try {
-      const res = await api.searchTracks(query.trim(), 10);
-      setSearchResults(res.tracks);
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setSearching(false);
-    }
+    bridgeMutation.mutate({
+      aId: a.id,
+      bId: b.id,
+      statusNote: `Bridge options for ${a.title} → ${b.title}`,
+    });
   };
 
   const loadSet = async (s: PlannedSet) => {
     try {
       const detail = await api.getPlannedSet(s.id);
-      replaceAll(detail.tracks ?? []);
-      setLoadedSetId(detail.id);
+      const loadedTracks = detail.tracks ?? [];
+      replaceAll(loadedTracks);
+      setLoadedSetSnapshot({
+        id: detail.id,
+        name: detail.name,
+        trackIds: loadedTracks.map((t) => t.id),
+      });
       setName(detail.name);
       setStatus(`Loaded "${detail.name}" into the crate`);
     } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    }
-  };
-
-  const deleteSet = async (id: number) => {
-    try {
-      await api.deletePlannedSet(id);
-      if (loadedSetId === id) setLoadedSetId(null);
-      refreshSaved();
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
@@ -560,6 +566,7 @@ export function BuilderView() {
     useCrateStore.getState().move(crate[index].id, to);
   };
 
+  const evaluation = crate.length >= 2 ? (evaluateQuery.data ?? null) : null;
   const transitions = evaluation?.transitions ?? [];
   const avgFlow =
     transitions.length > 0
@@ -567,8 +574,17 @@ export function BuilderView() {
           transitions.reduce((acc, t) => acc + t.score, 0) / transitions.length,
         )
       : null;
-  const referenceIndex = crate.findIndex((t) => t.id === referenceId);
+  const referenceIndex = crate.findIndex((t) => t.id === effectiveReferenceId);
   const reference = referenceIndex >= 0 ? crate[referenceIndex] : null;
+  const suggestions = effectiveReferenceId
+    ? (suggestQuery.data?.suggestions ?? null)
+    : null;
+
+  const suggestError =
+    tab === "next" && suggestQuery.isError && suggestQuery.error instanceof Error
+      ? suggestQuery.error.message
+      : null;
+  const error = actionError ?? suggestError;
 
   return (
     <div className="flex flex-col gap-4">
@@ -583,8 +599,11 @@ export function BuilderView() {
         <ErrorState
           message={error}
           onRetry={() => {
-            setError(null);
-            refreshSaved();
+            setActionError(null);
+            void savedSetsQuery.refetch();
+            if (tab === "next" && effectiveReferenceId) {
+              void suggestQuery.refetch();
+            }
           }}
         />
       ) : null}
@@ -622,7 +641,9 @@ export function BuilderView() {
         <button
           type="button"
           className="btn btn-primary"
-          onClick={() => void saveSet()}
+          onClick={() => {
+            if (crate.length > 0) saveSetMutation.mutate();
+          }}
           disabled={busy || crate.length === 0}
         >
           <Save size={14} /> {loadedSetId != null ? "UPDATE SET" : "SAVE SET"}
@@ -649,7 +670,9 @@ export function BuilderView() {
                   type="button"
                   role="menuitem"
                   className="flex w-full flex-col items-start gap-0.5 rounded-sm px-2.5 py-2 text-left hover:bg-fill"
-                  onClick={() => void autoSequence(f.id)}
+                  onClick={() => {
+                    if (crate.length >= 2) autoSequenceMutation.mutate(f.id);
+                  }}
                 >
                   <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-heading">
                     {f.label}
@@ -664,7 +687,9 @@ export function BuilderView() {
           type="button"
           className="btn"
           onClick={() =>
-            loadedSetId != null ? void exportM3u8(loadedSetId) : exportCrate()
+            loadedSetId != null && !isCrateDirty
+              ? void exportM3u8(loadedSetId)
+              : exportCrate()
           }
           disabled={crate.length === 0}
         >
@@ -683,9 +708,8 @@ export function BuilderView() {
         <ConfirmActionButton
           onConfirm={() => {
             clearCrate();
-            setLoadedSetId(null);
+            setLoadedSetSnapshot(null);
             setName("");
-            setEvaluation(null);
             setStatus("Crate cleared");
           }}
           label={
@@ -810,7 +834,7 @@ export function BuilderView() {
                         <button
                           type="button"
                           className="btn btn-ghost !min-h-7 px-2.5 py-1 font-mono text-[9px]"
-                          onClick={() => void bridgeBetween(i)}
+                          onClick={() => bridgeBetween(i)}
                           title={`Find a bridge between ${t.title} and ${next.title}`}
                         >
                           <Plus size={11} /> BRIDGE
@@ -878,14 +902,11 @@ export function BuilderView() {
             className="flex gap-2 border-b border-line px-3 py-2"
             onSubmit={(e) => {
               e.preventDefault();
-              void search();
+              if (query.trim()) searchMutation.mutate(query.trim());
             }}
           >
             <div className="input-icon-wrap min-w-0 flex-1">
-              <Search
-                size={13}
-                aria-hidden
-              />
+              <Search size={13} aria-hidden />
               <input
                 className="input !min-h-0 py-2 text-xs"
                 placeholder="Search catalog to add…"
@@ -897,9 +918,9 @@ export function BuilderView() {
             <button
               type="submit"
               className="btn btn-ghost !min-h-0 px-2.5 py-2 font-mono text-[10px]"
-              disabled={searching}
+              disabled={searchMutation.isPending}
             >
-              {searching ? "…" : "SEARCH"}
+              {searchMutation.isPending ? "…" : "SEARCH"}
             </button>
           </form>
 
@@ -948,7 +969,7 @@ export function BuilderView() {
                 <select
                   id="ref-track"
                   className="input !min-h-0 !w-auto max-w-full flex-1 py-1.5 text-xs"
-                  value={referenceId}
+                  value={effectiveReferenceId}
                   onChange={(e) => setReferenceId(e.target.value)}
                 >
                   {crate.length === 0 ? <option value="">No tracks in set</option> : null}
@@ -961,8 +982,8 @@ export function BuilderView() {
                 <button
                   type="button"
                   className="btn btn-ghost !min-h-0 gap-1 px-2 py-1.5 font-mono text-[10px]"
-                  onClick={() => void suggest()}
-                  disabled={busy || !referenceId}
+                  onClick={() => void suggestQuery.refetch()}
+                  disabled={busy || suggestQuery.isFetching || !effectiveReferenceId}
                 >
                   <Sparkles size={12} /> SUGGEST
                 </button>
@@ -971,7 +992,7 @@ export function BuilderView() {
                 <p className="font-num truncate border-b border-line px-3 py-1.5 text-[10px] text-ink-dim">
                   Transitioning from: #{referenceIndex + 1}: {reference.artist} —{" "}
                   {reference.title}
-                  {reference.key ? ` (${reference.key}` : " ("}
+                  {reference.key ? ` (${keyLabel(reference.key)}` : " ("}
                   {reference.bpm ? `, ${fmtBpm(reference.bpm)} BPM)` : ", — BPM)"}
                 </p>
               ) : null}
@@ -1009,7 +1030,7 @@ export function BuilderView() {
                   A
                   <select
                     className="input mt-1 !min-h-0 py-1.5 text-xs"
-                    value={bridgeA}
+                    value={effectiveBridgeA}
                     onChange={(e) => setBridgeA(e.target.value)}
                     aria-label="Bridge start track"
                     disabled={crate.length === 0}
@@ -1026,7 +1047,7 @@ export function BuilderView() {
                   B
                   <select
                     className="input mt-1 !min-h-0 py-1.5 text-xs"
-                    value={bridgeB}
+                    value={effectiveBridgeB}
                     onChange={(e) => setBridgeB(e.target.value)}
                     aria-label="Bridge end track"
                     disabled={crate.length === 0}
@@ -1049,8 +1070,13 @@ export function BuilderView() {
                 <button
                   type="button"
                   className="btn btn-ghost !min-h-0 gap-1 px-2 py-1.5 font-mono text-[10px]"
-                  onClick={() => void findBridge()}
-                  disabled={busy || !bridgeA || !bridgeB || bridgeA === bridgeB}
+                  onClick={findBridge}
+                  disabled={
+                    busy ||
+                    !effectiveBridgeA ||
+                    !effectiveBridgeB ||
+                    effectiveBridgeA === effectiveBridgeB
+                  }
                 >
                   FIND BRIDGE
                 </button>
@@ -1064,9 +1090,7 @@ export function BuilderView() {
                     track={b.bridge_track}
                     queue={bridges.map((x) => x.bridge_track)}
                     showMatch={Math.round(b.combined_score)}
-                    note={transitionText(
-                      (b as unknown as { evaluation?: TransitionEvaluation }).evaluation,
-                    )}
+                    note={bridgeTransitionText(b)}
                     trailing={
                       <button
                         type="button"
@@ -1089,14 +1113,14 @@ export function BuilderView() {
           <span className="eyebrow">SAVED SETS</span>
           {saved.length > 0 ? <span className="pill font-num">{saved.length}</span> : null}
         </div>
-        {savedLoading && saved.length === 0 ? (
+        {savedSetsQuery.isLoading && saved.length === 0 ? (
           <Loading />
         ) : saved.length === 0 ? (
           <p className="p-4 text-sm text-ink-dim">No saved sets yet.</p>
         ) : (
           <ul className="divide-y divide-line">
             {saved.map((s) => (
-              <li key={s.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
+              <li key={s.id} className="density-row flex flex-wrap items-center gap-2 px-3 py-2">
                 <button
                   type="button"
                   className="min-w-0 flex-1 text-left"
@@ -1124,7 +1148,7 @@ export function BuilderView() {
                   .M3U8
                 </button>
                 <ConfirmActionButton
-                  onConfirm={() => deleteSet(s.id)}
+                  onConfirm={() => deleteSetMutation.mutate(s.id)}
                   label={<Trash2 size={13} />}
                   confirmLabel="DEL?"
                   className="btn btn-danger !min-h-0 py-1.5"

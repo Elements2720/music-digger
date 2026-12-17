@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   CheckSquare,
+  Download,
   Headphones,
   Heart,
   Pause,
@@ -13,27 +18,16 @@ import {
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../api/client";
-import { buildArtistFetchJobParams } from "./pipelineParams";
-import {
-  buildPageWindow,
-  clampPage,
-  computePageRange,
-} from "./artistPagination";
 import {
   ArtistCleanupPanel,
   type ArtistCleanupInitialFilters,
 } from "../components/ArtistCleanupPanel";
-import type {
-  ArtistSummary,
-  ArtistTracksResponse,
-  BlacklistResponse,
-  HardwareResponse,
-  SeedsResponse,
-  SimilarArtistsResponse,
-  StagedReviewResponse,
-} from "../types/apiTypes";
+import { ArtistPreviewModal } from "../components/ArtistPreviewModal";
 import {
   Artwork,
   ConfirmActionButton,
@@ -47,19 +41,27 @@ import {
   useModalFocusTrap,
 } from "../components/ui";
 import { fmtCount, fmtPercent } from "../lib/format";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useCrateStore } from "../stores/crateStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
-import { useLikesStore } from "../stores/likesStore";
+import { useJobsStore } from "../stores/jobsStore";
+import { isTrackHeard, useLikesStore } from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import type { ArtistSummary } from "../types/apiTypes";
+import {
+  buildPageWindow,
+  clampPage,
+  computePageRange,
+} from "./artistPagination";
+import { buildArtistFetchJobParams } from "./pipelineParams";
 
 type SubTab = "artists" | "cleanup" | "staging" | "seeds" | "hardware";
 
-// One shared desktop grid template for the Artists Hub header AND every row:
-// identical string, fixed px data columns, only artist/genres flexible —
-// so every column edge is shared and nothing re-solves per row.
 const ARTIST_GRID =
   "lg:grid lg:grid-cols-[28px_minmax(160px,1.4fr)_56px_92px_84px_minmax(140px,1fr)_64px_80px_200px] lg:items-center lg:gap-x-3";
+
+const MODAL_PAGE_SIZE = 100;
 
 function ArtistModal({
   summary,
@@ -70,58 +72,69 @@ function ArtistModal({
   onClose: () => void;
   onChanged?: () => void;
 }) {
-  const [data, setData] = useState<ArtistTracksResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const startJob = useJobsStore((s) => s.start);
   const [filter, setFilter] = useState("");
+  const [modalPage, setModalPage] = useState(1);
+  const [loadAll, setLoadAll] = useState(false);
   const [fetchState, setFetchState] = useState<"idle" | "busy" | "done" | "error">("idle");
   const [fetchMessage, setFetchMessage] = useState<string | null>(null);
   const [bulkBusyMessage, setBulkBusyMessage] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
 
   useModalFocusTrap(true, modalRef, onClose);
 
-  const loadTracks = useCallback(() => {
-    setError(null);
-    api
-      .artistTracks(summary.artist)
-      .then(setData)
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, [summary.artist]);
+  const effectiveLimit = loadAll
+    ? Math.min(1000, Math.max(MODAL_PAGE_SIZE, summary.track_count))
+    : MODAL_PAGE_SIZE;
+  const effectiveOffset = loadAll ? 0 : (modalPage - 1) * MODAL_PAGE_SIZE;
 
-  useEffect(() => {
-    loadTracks();
-  }, [loadTracks]);
+  const tracksQuery = useQuery({
+    queryKey: [
+      "tracks",
+      "artist",
+      summary.artist,
+      effectiveLimit,
+      effectiveOffset,
+    ],
+    queryFn: ({ signal }) =>
+      api.artistTracks(summary.artist, effectiveLimit, effectiveOffset, {
+        signal,
+      }),
+    placeholderData: keepPreviousData,
+  });
 
-  const heardIds = useLikesStore((s) => s.heardIds);
+  const overrides = useLikesStore((s) => s.overrides);
   const bulkHeard = useLikesStore((s) => s.bulkHeard);
+
+  const tracks = tracksQuery.data?.tracks ?? [];
+  const needle = filter.trim().toLowerCase();
+  const visible = needle
+    ? tracks.filter(
+        (t) =>
+          t.title.toLowerCase().includes(needle) ||
+          t.artist.toLowerCase().includes(needle),
+      )
+    : tracks;
+  const allHeard =
+    tracks.length > 0 && tracks.every((track) => isTrackHeard(track, overrides));
+
   const handleBulkHeard = async () => {
     setBulkBusyMessage(null);
-    const res = await bulkHeard(
-      tracks.map((t) => t.id),
-      !allHeard,
-    );
+    const res = await bulkHeard(tracks, !allHeard);
     if (res.aborted) {
       setBulkBusyMessage(
         `Catalog is busy — ${res.skipped_ids.length} track(s) skipped. Try again when indexing finishes.`,
       );
     }
   };
-  const tracks = data?.tracks ?? [];
-  const needle = filter.trim().toLowerCase();
-  const visible = needle
-    ? tracks.filter(
-        (t) =>
-          t.title.toLowerCase().includes(needle) || t.artist.toLowerCase().includes(needle),
-      )
-    : tracks;
-  const allHeard =
-    tracks.length > 0 && tracks.every((track) => heardIds.has(track.id));
 
   const fetchMore = async () => {
     setFetchState("busy");
     setFetchMessage(null);
     try {
-      await api.startJob(
+      await startJob(
         "fetch-artist",
         buildArtistFetchJobParams({
           artist: summary.artist,
@@ -136,21 +149,36 @@ function ArtistModal({
     }
   };
 
-  const removeTrack = async (trackId: string) => {
-    try {
+  const removeTrackMutation = useMutation({
+    mutationFn: async (trackId: string) => {
       await api.deleteTrack(trackId);
+      return trackId;
+    },
+    onSuccess: (trackId) => {
+      setDeleteError(null);
       useCrateStore.getState().remove(trackId);
       usePlayerStore.getState().removeTrack(trackId);
       useDigTrailStore.getState().remove(trackId);
       useLikesStore.getState().removeTrack(trackId);
-      setData((prev) =>
-        prev ? { ...prev, tracks: prev.tracks.filter((t) => t.id !== trackId) } : prev,
-      );
+      void qc.invalidateQueries({ queryKey: ["tracks"] });
+      void qc.invalidateQueries({ queryKey: ["artists"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard"] });
       onChanged?.();
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    }
-  };
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setDeleteError(err.message);
+    },
+  });
+
+  const totalArtistPages = Math.max(
+    1,
+    Math.ceil(Math.max(summary.track_count, tracks.length) / MODAL_PAGE_SIZE),
+  );
+  const error =
+    deleteError ??
+    (tracksQuery.isError && tracksQuery.error instanceof Error
+      ? tracksQuery.error.message
+      : null);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
@@ -170,7 +198,7 @@ function ArtistModal({
                 {summary.artist}
               </span>
               <span className="font-num shrink-0 text-[11px] text-ink-faint">
-                {fmtCount(tracks.length)} tracks
+                {fmtCount(Math.max(summary.track_count, tracks.length))} tracks
               </span>
             </span>
             <span className="font-num block truncate text-[11px] text-ink-dim">
@@ -233,10 +261,7 @@ function ArtistModal({
         </div>
         <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
           <div className="input-icon-wrap min-w-0 flex-1">
-            <Search
-              size={13}
-              aria-hidden
-            />
+            <Search size={13} aria-hidden />
             <input
               className="input !min-h-0 py-2 text-xs"
               placeholder="Filter tracks…"
@@ -252,7 +277,10 @@ function ArtistModal({
         {fetchMessage ? (
           <p
             className="border-b border-line px-3 py-2 text-[11px]"
-            style={{ color: fetchState === "error" ? "var(--color-danger)" : "var(--color-accent)" }}
+            style={{
+              color:
+                fetchState === "error" ? "var(--color-danger)" : "var(--color-accent)",
+            }}
             role="status"
           >
             {fetchMessage}
@@ -268,9 +296,17 @@ function ArtistModal({
           </p>
         ) : null}
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-          {error ? <ErrorState message={error} onRetry={loadTracks} /> : null}
-          {!data && !error ? <Loading /> : null}
-          {data && visible.length === 0 ? (
+          {error ? (
+            <ErrorState
+              message={error}
+              onRetry={() => {
+                setDeleteError(null);
+                void tracksQuery.refetch();
+              }}
+            />
+          ) : null}
+          {tracksQuery.isLoading && !tracksQuery.data ? <Loading /> : null}
+          {tracksQuery.data && visible.length === 0 ? (
             <p className="p-4 text-sm text-ink-dim">No tracks match that filter.</p>
           ) : null}
           {visible.map((t) => (
@@ -280,7 +316,7 @@ function ArtistModal({
               queue={visible}
               trailing={
                 <ConfirmActionButton
-                  onConfirm={() => removeTrack(t.id)}
+                  onConfirm={() => removeTrackMutation.mutate(t.id)}
                   label={<X size={15} />}
                   confirmLabel="DEL?"
                   className="btn btn-ghost !min-h-0 !border-0 !bg-transparent p-1.5 text-danger hover:!bg-fill"
@@ -292,6 +328,43 @@ function ArtistModal({
             />
           ))}
         </div>
+        {!loadAll && totalArtistPages > 1 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
+            <span>
+              Page {modalPage} / {totalArtistPages}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="btn btn-ghost !min-h-0 px-2 py-1"
+                disabled={modalPage <= 1 || tracksQuery.isFetching}
+                onClick={() => setModalPage((p) => Math.max(1, p - 1))}
+              >
+                ‹ Prev
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost !min-h-0 px-2 py-1"
+                disabled={modalPage >= totalArtistPages || tracksQuery.isFetching}
+                onClick={() =>
+                  setModalPage((p) => Math.min(totalArtistPages, p + 1))
+                }
+              >
+                Next ›
+              </button>
+              {summary.track_count <= 1000 ? (
+                <button
+                  type="button"
+                  className="btn btn-accent !min-h-0 px-2.5 py-1"
+                  disabled={tracksQuery.isFetching}
+                  onClick={() => setLoadAll(true)}
+                >
+                  LOAD ALL ({fmtCount(summary.track_count)})
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -302,169 +375,44 @@ function ArtistsHub({
 }: {
   onOpenCleanup: (filters: ArtistCleanupInitialFilters) => void;
 }) {
+  const qc = useQueryClient();
+  const startJob = useJobsStore((s) => s.start);
   const artistsPerPage = useSettingsStore((s) => s.artistsPerPage);
-  const playerTrack = usePlayerStore((s) => s.current);
+
+  // Narrow playerStore selectors so playback time ticks never re-render ArtistsHub.
+  const currentArtist = usePlayerStore((s) => s.current?.artist ?? null);
   const playerPlaying = usePlayerStore((s) => s.playing);
   const playTrack = usePlayerStore((s) => s.play);
   const togglePlay = usePlayerStore((s) => s.toggle);
 
   const [q, setQ] = useState("");
   const [likedOnly, setLikedOnly] = useState(false);
-  const [data, setData] = useState<ArtistSummary[] | null>(null);
-  const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const pageRef = useRef(1);
   const [jumpInput, setJumpInput] = useState("1");
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ArtistSummary | null>(null);
   const [selectionCleanupOpen, setSelectionCleanupOpen] = useState(false);
   const [genre, setGenre] = useState("");
-  const [genres, setGenres] = useState<string[]>([]);
   const [source, setSource] = useState("");
   const [minYear, setMinYear] = useState("");
   const [sort, setSort] = useState("tracks_desc");
   const [tasteMode, setTasteMode] = useState<"both" | "local" | "liked">("both");
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const selectedArtists = useMemo(() => [...checked], [checked]);
-  const [similar, setSimilar] = useState<SimilarArtistsResponse | null>(null);
   const [similarOpen, setSimilarOpen] = useState(false);
   const [fetchOpen, setFetchOpen] = useState(false);
   const [fetchName, setFetchName] = useState("");
   const [fetchBusy, setFetchBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
-
-  const queryKey = JSON.stringify({
-    q,
-    likedOnly,
-    genre,
-    source,
-    minYear,
-    sort,
-    tasteMode,
-    artistsPerPage,
-  });
-  const currentQueryKeyRef = useRef(queryKey);
-  currentQueryKeyRef.current = queryKey;
-  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
-  const loadedQueryKeyRef = useRef<string | null>(null);
-  const isPageOneReady = loadedQueryKey === queryKey;
-
-  const pageControllerRef = useRef<AbortController | null>(null);
-  const badgeControllersRef = useRef<Set<AbortController>>(new Set());
-  const debounceTimerRef = useRef<number | null>(null);
-  const filterGenRef = useRef(0);
-  const pageSeqRef = useRef(0);
   const playRequestSeqRef = useRef(0);
 
-  const abortAllBadges = useCallback(() => {
-    for (const ctrl of badgeControllersRef.current) ctrl.abort();
-    badgeControllersRef.current.clear();
-  }, []);
+  const resetToFirstPage = () => {
+    setPage(1);
+    setJumpInput("1");
+  };
 
-  const enrichBadges = useCallback(
-    (rows: ArtistSummary[], filterGen: number) => {
-      if (sort === "taste_desc" || sort === "taste_asc") return;
-      const needed = rows
-        .filter((r) => r.taste_match_percent == null && r.embedded_count > 0)
-        .map((r) => r.artist);
-      if (needed.length === 0) return;
-
-      const ctrl = new AbortController();
-      badgeControllersRef.current.add(ctrl);
-      api
-        .artistTasteBadges(
-          { artists: needed, taste_mode: tasteMode },
-          { signal: ctrl.signal },
-        )
-        .then((res) => {
-          if (filterGen !== filterGenRef.current) return;
-          const scores = res.scores ?? {};
-          setData((prev) =>
-            prev
-              ? prev.map((row) =>
-                  scores[row.artist] !== undefined
-                    ? { ...row, taste_match_percent: scores[row.artist] }
-                    : row,
-                )
-              : prev,
-          );
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          badgeControllersRef.current.delete(ctrl);
-        });
-    },
-    [sort, tasteMode],
-  );
-
-  const fetchPage = useCallback(
-    (targetPage: number, _append = false) => {
-      const reqQueryKey = queryKey;
-      const safePage = Math.max(1, Math.floor(targetPage));
-      const offset = (safePage - 1) * artistsPerPage;
-      loadedQueryKeyRef.current = null;
-      setLoadedQueryKey(null);
-      filterGenRef.current += 1;
-      abortAllBadges();
-      setLoadingMore(true);
-
-      pageControllerRef.current?.abort();
-      const ctrl = new AbortController();
-      pageControllerRef.current = ctrl;
-      const seq = ++pageSeqRef.current;
-      const filterGen = filterGenRef.current;
-      const includeTaste = sort === "taste_desc" || sort === "taste_asc";
-
-      api
-        .artists(
-          {
-            q: q || undefined,
-            liked_only: likedOnly || undefined,
-            genre: genre || undefined,
-            source: source || undefined,
-            min_year: minYear ? Number(minYear) : undefined,
-            sort,
-            taste_mode: tasteMode,
-            limit: artistsPerPage,
-            offset,
-            include_taste: includeTaste,
-          },
-          { signal: ctrl.signal },
-        )
-        .then((res) => {
-          if (seq !== pageSeqRef.current) return;
-          const clamped = clampPage(safePage, res.total, artistsPerPage);
-          if (clamped !== safePage && res.total > 0) {
-            setPage(clamped);
-            setJumpInput(String(clamped));
-            fetchPage(clamped, false);
-            return;
-          }
-          setPage(clamped);
-          setJumpInput(String(clamped));
-          setData(res.artists);
-          if (reqQueryKey === currentQueryKeyRef.current) {
-            loadedQueryKeyRef.current = reqQueryKey;
-            setLoadedQueryKey(reqQueryKey);
-          }
-          setTotal(res.total);
-          setError(null);
-          enrichBadges(res.artists, filterGen);
-        })
-        .catch((err: unknown) => {
-          if (err instanceof DOMException && err.name === "AbortError") return;
-          if (seq !== pageSeqRef.current) return;
-          if (err instanceof Error) setError(err.message);
-        })
-        .finally(() => {
-          if (seq === pageSeqRef.current) setLoadingMore(false);
-        });
-    },
-    [
-      abortAllBadges,
-      artistsPerPage,
-      enrichBadges,
+  const filterState = useMemo(
+    () => ({
       q,
       likedOnly,
       genre,
@@ -472,80 +420,129 @@ function ArtistsHub({
       minYear,
       sort,
       tasteMode,
-      queryKey,
+      artistsPerPage,
+    }),
+    [artistsPerPage, genre, likedOnly, minYear, q, sort, source, tasteMode],
+  );
+
+  const {
+    debounced: debouncedFilters,
+    isDebouncing,
+    flush: flushFilters,
+  } = useDebouncedValue(
+    filterState,
+    250,
+    (a, b) => JSON.stringify(a) === JSON.stringify(b),
+  );
+
+  const includeTaste =
+    debouncedFilters.sort === "taste_desc" ||
+    debouncedFilters.sort === "taste_asc";
+
+  const artistsQuery = useQuery({
+    queryKey: ["artists", debouncedFilters, page],
+    queryFn: ({ signal }) =>
+      api.artists(
+        {
+          q: debouncedFilters.q || undefined,
+          liked_only: debouncedFilters.likedOnly || undefined,
+          genre: debouncedFilters.genre || undefined,
+          source: debouncedFilters.source || undefined,
+          min_year: debouncedFilters.minYear
+            ? Number(debouncedFilters.minYear)
+            : undefined,
+          sort: debouncedFilters.sort,
+          taste_mode: debouncedFilters.tasteMode,
+          limit: debouncedFilters.artistsPerPage,
+          offset: (page - 1) * debouncedFilters.artistsPerPage,
+          include_taste: includeTaste,
+        },
+        { signal },
+      ),
+    placeholderData: keepPreviousData,
+  });
+
+  const rawRows = artistsQuery.data?.artists ?? null;
+  const total = artistsQuery.data?.total ?? 0;
+
+  const neededBadgeArtists = useMemo(() => {
+    if (includeTaste || !rawRows || artistsQuery.isPlaceholderData || isDebouncing) {
+      return [];
+    }
+    return rawRows
+      .filter((r) => r.taste_match_percent == null && r.embedded_count > 0)
+      .map((r) => r.artist);
+  }, [artistsQuery.isPlaceholderData, includeTaste, isDebouncing, rawRows]);
+
+  const badgesQuery = useQuery({
+    queryKey: [
+      "artists",
+      "taste-badges",
+      debouncedFilters.tasteMode,
+      neededBadgeArtists,
     ],
+    queryFn: ({ signal }) =>
+      api.artistTasteBadges(
+        {
+          artists: neededBadgeArtists,
+          taste_mode: debouncedFilters.tasteMode,
+        },
+        { signal },
+      ),
+    enabled: neededBadgeArtists.length > 0,
+  });
+
+  const data = useMemo(() => {
+    if (!rawRows) return null;
+    const scores = badgesQuery.data?.scores;
+    if (!scores) return rawRows;
+    return rawRows.map((row) =>
+      scores[row.artist] !== undefined
+        ? { ...row, taste_match_percent: scores[row.artist] }
+        : row,
+    );
+  }, [badgesQuery.data?.scores, rawRows]);
+
+  const genresQuery = useQuery({
+    queryKey: ["genres"],
+    queryFn: ({ signal }) => api.genres(50, { signal }),
+  });
+  const genres = useMemo(
+    () => (genresQuery.data?.genres ?? []).map((g) => g.genre),
+    [genresQuery.data?.genres],
   );
 
-  const load = useCallback(() => {
-    fetchPage(pageRef.current, false);
-  }, [fetchPage]);
+  const similarQuery = useQuery({
+    queryKey: ["similar-artists"],
+    queryFn: ({ signal }) => api.similarArtists({ limit: 24 }, { signal }),
+    enabled: similarOpen,
+  });
 
-  const goToPage = useCallback(
-    (nextPage: number) => {
-      const clamped = clampPage(nextPage, total, artistsPerPage);
-      pageRef.current = clamped;
-      setPage(clamped);
-      setJumpInput(String(clamped));
-      fetchPage(clamped, false);
-    },
-    [artistsPerPage, fetchPage, total],
-  );
+  const isNavBusy =
+    isDebouncing || artistsQuery.isFetching || !artistsQuery.data;
 
-  useEffect(() => {
-    pageRef.current = 1;
-    setPage(1);
-    setJumpInput("1");
-    loadedQueryKeyRef.current = null;
-    setLoadedQueryKey(null);
-    const timer = window.setTimeout(() => {
-      debounceTimerRef.current = null;
-      fetchPage(1, false);
-    }, 250);
-    debounceTimerRef.current = timer;
-    return () => {
-      window.clearTimeout(timer);
-      debounceTimerRef.current = null;
-      pageControllerRef.current?.abort();
-      pageSeqRef.current += 1;
-      loadedQueryKeyRef.current = null;
-      setLoadingMore(false);
-      abortAllBadges();
-    };
-  }, [abortAllBadges, fetchPage]);
+  const goToPage = (nextPage: number) => {
+    if (isNavBusy) return;
+    const clamped = clampPage(nextPage, total, artistsPerPage);
+    setPage(clamped);
+    setJumpInput(String(clamped));
+  };
 
-  useEffect(() => {
-    return () => {
-      pageControllerRef.current?.abort();
-      abortAllBadges();
-    };
-  }, [abortAllBadges]);
-
-  useEffect(() => {
-    api
-      .genres(50)
-      .then((res) => setGenres((res.genres ?? []).map((g) => g.genre)))
-      .catch(() => undefined);
-  }, []);
-
-  const loadSimilar = useCallback(() => {
-    setSimilar(null);
-    api
-      .similarArtists({ limit: 24 })
-      .then(setSimilar)
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, []);
-
-  useEffect(() => {
-    if (similarOpen) loadSimilar();
-  }, [similarOpen, loadSimilar]);
+  const refreshArtists = () => {
+    void qc.invalidateQueries({ queryKey: ["artists"] });
+    if (similarOpen) {
+      void qc.invalidateQueries({ queryKey: ["similar-artists"] });
+    }
+  };
 
   const startFetch = async (artist: string) => {
     const clean = artist.trim();
     if (!clean) return;
     setFetchBusy(true);
     setStatus(null);
+    setActionError(null);
     try {
-      await api.startJob(
+      await startJob(
         "fetch-artist",
         buildArtistFetchJobParams({
           artist: clean,
@@ -556,9 +553,50 @@ function ArtistsHub({
       setFetchName("");
       setFetchOpen(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start fetch");
+      setActionError(err instanceof Error ? err.message : "Could not start fetch");
     } finally {
       setFetchBusy(false);
+    }
+  };
+
+  const startSelectiveIndex = async () => {
+    if (selectedArtists.length === 0) return;
+    setActionError(null);
+    setStatus(null);
+    try {
+      await startJob("index", {
+        artists: selectedArtists,
+        limit: 0,
+      });
+      setStatus(
+        `Targeted index started for ${selectedArtists.length} artist(s) — follow it in Pipeline.`,
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not start targeted index",
+      );
+    }
+  };
+
+  const startSelectiveFetchMore = async () => {
+    if (selectedArtists.length === 0) return;
+    setActionError(null);
+    setStatus(null);
+    try {
+      await startJob("fetch-artist", {
+        artists: selectedArtists,
+        tracks_per_artist: 50,
+        auto_index: true,
+        electronic_only: true,
+        ...(minYear ? { min_year: Number(minYear) } : {}),
+      });
+      setStatus(
+        `Fetch started for ${selectedArtists.length} selected artist(s) — follow it in Pipeline.`,
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not start artist fetch",
+      );
     }
   };
 
@@ -566,10 +604,9 @@ function ArtistsHub({
     try {
       if (a.is_liked) await api.unlikeArtist(a.artist);
       else await api.likeArtist(a.artist);
-      load();
-      if (similarOpen) loadSimilar();
+      refreshArtists();
     } catch (err) {
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
@@ -583,7 +620,7 @@ function ArtistsHub({
   };
 
   const playArtistSample = async (a: ArtistSummary) => {
-    if (playerTrack?.artist === a.artist) {
+    if (currentArtist === a.artist) {
       togglePlay();
       return;
     }
@@ -591,7 +628,9 @@ function ArtistsHub({
     try {
       const res = await api.artistTracks(a.artist);
       if (reqSeq !== playRequestSeqRef.current) return;
-      const playable = res.tracks.find((t) => Boolean(t.preview_url || t.local_path)) ?? res.tracks[0];
+      const playable =
+        res.tracks.find((t) => Boolean(t.preview_url || t.local_path)) ??
+        res.tracks[0];
       if (playable) {
         playTrack(playable, res.tracks);
       } else {
@@ -599,7 +638,7 @@ function ArtistsHub({
       }
     } catch (err) {
       if (reqSeq !== playRequestSeqRef.current) return;
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
@@ -607,19 +646,44 @@ function ArtistsHub({
     try {
       await api.deleteArtist(a.artist, true, "manual delete");
       setSelected(null);
-      load();
-      if (similarOpen) loadSimilar();
+      setChecked((prev) => {
+        if (!prev.has(a.artist)) return prev;
+        const next = new Set(prev);
+        next.delete(a.artist);
+        return next;
+      });
+      refreshArtists();
       setStatus(`Deleted "${a.artist}" and added to blacklist.`);
     } catch (err) {
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
-  const toggleSimilar = () => {
-    setSimilarOpen((v) => !v);
+  const pageArtistNames = useMemo(
+    () => (data ?? []).map((a) => a.artist),
+    [data],
+  );
+  const allChecked =
+    pageArtistNames.length > 0 &&
+    pageArtistNames.every((name) => checked.has(name));
+
+  const toggleCurrentPageSelection = () => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (allChecked) {
+        for (const name of pageArtistNames) next.delete(name);
+      } else {
+        for (const name of pageArtistNames) next.add(name);
+      }
+      return next;
+    });
   };
 
-  const allChecked = !!data && data.length > 0 && checked.size === data.length;
+  const error =
+    actionError ??
+    (artistsQuery.isError && artistsQuery.error instanceof Error
+      ? artistsQuery.error.message
+      : null);
 
   return (
     <div className="flex flex-col gap-3">
@@ -627,11 +691,8 @@ function ArtistsHub({
         className="panel flex flex-col gap-2 p-3"
         onSubmit={(e) => {
           e.preventDefault();
-          if (debounceTimerRef.current !== null) {
-            window.clearTimeout(debounceTimerRef.current);
-            debounceTimerRef.current = null;
-          }
-          load();
+          flushFilters();
+          void artistsQuery.refetch();
         }}
       >
         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
@@ -641,14 +702,20 @@ function ArtistsHub({
               className="input"
               placeholder="Search artists…"
               value={q}
-              onChange={(e) => setQ(e.target.value)}
+              onChange={(e) => {
+                setQ(e.target.value);
+                resetToFirstPage();
+              }}
               aria-label="Filter artists"
             />
           </div>
           <select
             className="input w-full sm:!w-auto sm:max-w-[150px]"
             value={source}
-            onChange={(e) => setSource(e.target.value)}
+            onChange={(e) => {
+              setSource(e.target.value);
+              resetToFirstPage();
+            }}
             aria-label="Source filter"
           >
             <option value="">ALL SOURCES</option>
@@ -659,7 +726,10 @@ function ArtistsHub({
           <select
             className="input w-full sm:!w-auto sm:max-w-[170px]"
             value={genre}
-            onChange={(e) => setGenre(e.target.value)}
+            onChange={(e) => {
+              setGenre(e.target.value);
+              resetToFirstPage();
+            }}
             aria-label="Genre filter"
           >
             <option value="">ALL GENRES</option>
@@ -675,13 +745,19 @@ function ArtistsHub({
             inputMode="numeric"
             placeholder="Min Year"
             value={minYear}
-            onChange={(e) => setMinYear(e.target.value)}
+            onChange={(e) => {
+              setMinYear(e.target.value);
+              resetToFirstPage();
+            }}
             aria-label="Minimum release year"
           />
           <select
             className="input w-full sm:!w-auto sm:max-w-[170px]"
             value={sort}
-            onChange={(e) => setSort(e.target.value)}
+            onChange={(e) => {
+              setSort(e.target.value);
+              resetToFirstPage();
+            }}
             aria-label="Sort artists"
           >
             <option value="tracks_desc">MOST TRACKS</option>
@@ -691,9 +767,10 @@ function ArtistsHub({
           <select
             className="input col-span-2 w-full sm:col-span-1 sm:!w-auto sm:max-w-[180px]"
             value={tasteMode}
-            onChange={(e) =>
-              setTasteMode(e.target.value as "both" | "local" | "liked")
-            }
+            onChange={(e) => {
+              setTasteMode(e.target.value as "both" | "local" | "liked");
+              resetToFirstPage();
+            }}
             aria-label="Taste mode"
           >
             <option value="both">TASTE: AUTO (BOTH)</option>
@@ -706,7 +783,10 @@ function ArtistsHub({
             type="button"
             className="btn btn-ghost min-h-10 px-2.5 py-1.5 font-mono text-[10px] sm:!min-h-0"
             aria-pressed={likedOnly}
-            onClick={() => setLikedOnly((v) => !v)}
+            onClick={() => {
+              setLikedOnly((v) => !v);
+              resetToFirstPage();
+            }}
             style={
               likedOnly
                 ? { borderColor: "var(--color-accent)", color: "var(--color-accent)" }
@@ -719,7 +799,7 @@ function ArtistsHub({
             type="button"
             className="btn btn-ghost min-h-10 px-2.5 py-1.5 font-mono text-[10px] sm:!min-h-0"
             aria-pressed={similarOpen}
-            onClick={toggleSimilar}
+            onClick={() => setSimilarOpen((v) => !v)}
             style={
               similarOpen
                 ? { borderColor: "var(--color-accent)", color: "var(--color-accent)" }
@@ -797,25 +877,25 @@ function ArtistsHub({
               <button
                 type="button"
                 className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
-                onClick={loadSimilar}
+                onClick={() => void similarQuery.refetch()}
               >
                 REFRESH
               </button>
             }
           />
-          {!similar ? (
+          {similarQuery.isLoading ? (
             <Loading label="FINDING NEIGHBOURS…" />
-          ) : similar.items.length === 0 ? (
+          ) : !similarQuery.data || similarQuery.data.items.length === 0 ? (
             <p className="p-4 text-sm text-ink-dim">
               Like a few artists first — this view suggests neighbours from your taste
               profile.
             </p>
           ) : (
             <ul className="divide-y divide-line">
-              {similar.items.map((a) => (
+              {similarQuery.data.items.map((a) => (
                 <li
                   key={a.artist}
-                  className="flex flex-wrap items-center gap-2 px-3 py-2 sm:gap-3"
+                  className="density-row flex flex-wrap items-center gap-2 px-3 py-2 sm:gap-3"
                 >
                   <span className="min-w-0 flex-1">
                     <span className="block break-words text-sm text-heading">
@@ -883,314 +963,349 @@ function ArtistsHub({
         </section>
       ) : null}
 
-      {error ? <ErrorState message={error} onRetry={load} /> : null}
+      {error ? (
+        <ErrorState
+          message={error}
+          onRetry={() => {
+            setActionError(null);
+            void artistsQuery.refetch();
+          }}
+        />
+      ) : null}
       {!data ? (
         <Loading label="LOADING ARTISTS…" />
       ) : data.length === 0 ? (
         <EmptyState title="NO ARTISTS" hint="Index or download some tracks first." />
       ) : (
         <div className="panel" data-testid="artist-list">
-        <div className="scroll-thin min-w-0 overflow-x-auto">
-          <div className="min-w-0 lg:min-w-[1040px]">
-          <div className={`flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 ${ARTIST_GRID}`}>
-            <input
-              type="checkbox"
-              className="h-4 w-4 shrink-0 accent-accent"
-              checked={allChecked}
-              onChange={() =>
-                setChecked(allChecked ? new Set() : new Set(data.map((a) => a.artist)))
-              }
-              aria-label="Select all artists"
-            />
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <span className="eyebrow">{fmtCount(total)} ARTISTS</span>
-              <button
-                type="button"
-                className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
-                onClick={() =>
-                  setChecked(allChecked ? new Set() : new Set(data.map((a) => a.artist)))
-                }
-              >
-                <CheckSquare size={13} /> {allChecked ? "CLEAR" : "SELECT ALL"}
-              </button>
-              {checked.size > 0 ? (
-                <button
-                  type="button"
-                  className="btn btn-danger !min-h-0 py-1 font-mono text-[10px]"
-                  onClick={() => setSelectionCleanupOpen(true)}
-                >
-                  <Trash2 size={13} /> CLEANUP SELECTED ({checked.size})
-                </button>
-              ) : null}
-            </div>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Tracks
-            </span>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Embedded
-            </span>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Years
-            </span>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Genres
-            </span>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Taste
-            </span>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Sources
-            </span>
-            <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
-              Actions
-            </span>
-          </div>
-          {data.map((a) => {
-            const embeddedPct =
-              a.track_count > 0 ? (a.embedded_count / a.track_count) * 100 : 0;
-            return (
+          <div className="scroll-thin min-w-0 overflow-x-auto">
+            <div className="min-w-0 lg:min-w-[1040px]">
               <div
-                key={a.artist}
-                className={`flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 last:border-b-0 hover:bg-panel-2/60 sm:gap-3 ${ARTIST_GRID} lg:py-1`}
+                className={`flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 ${ARTIST_GRID}`}
               >
                 <input
                   type="checkbox"
                   className="h-4 w-4 shrink-0 accent-accent"
-                  checked={checked.has(a.artist)}
-                  onChange={() => toggleChecked(a.artist)}
-                  aria-label={`Select ${a.artist}`}
+                  checked={allChecked}
+                  onChange={toggleCurrentPageSelection}
+                  aria-label="Select all artists"
                 />
-                <button
-                  type="button"
-                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                  onClick={() => setSelected(a)}
-                  aria-label={`Open ${a.artist}`}
-                >
-                  <Artwork
-                    track={{
-                      id: a.sample_track_id,
-                      title: a.sample_track_title,
-                      artist: a.artist,
-                      artwork_url: a.artwork_url,
-                    }}
-                    size={40}
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm text-heading">{a.artist}</span>
-                    <span className="font-num block text-[11px] text-ink-dim lg:hidden">
-                      {fmtCount(a.track_count)} tracks · {fmtCount(a.embedded_count)} (
-                      {fmtPercent(embeddedPct)}) embedded
-                      {a.year_min != null
-                        ? ` · ${a.year_min}–${a.year_max ?? a.year_min}`
-                        : ""}
-                    </span>
-                    <span className="mt-1 flex flex-wrap items-center gap-1 lg:hidden">
-                      {a.genres.slice(0, 2).map((g) => (
-                        <span key={g} className="pill font-num uppercase text-ink-dim">
-                          {g}
-                        </span>
-                      ))}
-                      {a.sources.slice(0, 1).map((s) => (
-                        <span key={s} className="pill font-num uppercase text-ink-faint">
-                          {s}
-                        </span>
-                      ))}
-                      {a.taste_match_percent != null ? (
-                        <TasteBadge percent={a.taste_match_percent} />
-                      ) : null}
-                    </span>
-                  </span>
-                </button>
-                <div className="hidden lg:contents">
-                  <span className="font-num text-[12px] text-heading">
-                    {fmtCount(a.track_count)}
-                  </span>
-                  <span className="font-num whitespace-nowrap text-[11px] text-ink-dim">
-                    {fmtCount(a.embedded_count)} ({fmtPercent(embeddedPct)})
-                  </span>
-                  <span className="font-num text-[11px] text-ink-dim">
-                    {a.year_min != null ? `${a.year_min}–${a.year_max ?? a.year_min}` : "—"}
-                  </span>
-                  <span className="flex min-w-0 items-center gap-1 overflow-hidden">
-                    {a.genres.slice(0, 2).map((g) => (
-                      <span
-                        key={g}
-                        className="pill max-w-[74px] truncate font-num uppercase text-ink-dim"
-                      >
-                        {g}
-                      </span>
-                    ))}
-                    {a.genres.length > 2 ? (
-                      <span className="font-num text-[9px] text-ink-faint">
-                        +{a.genres.length - 2}
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className="flex overflow-hidden">
-                    {a.taste_match_percent != null ? (
-                      <TasteBadgeCompact percent={a.taste_match_percent} className="w-16 justify-center" />
-                    ) : (
-                      <span className="font-num w-16 text-[10px] text-ink-faint">—</span>
-                    )}
-                  </span>
-                  <span className="flex gap-1 overflow-hidden">
-                    {a.sources.slice(0, 1).map((s) => (
-                      <span
-                        key={s}
-                        className="pill max-w-[70px] truncate font-num uppercase text-ink-faint"
-                      >
-                        {s}
-                      </span>
-                    ))}
-                  </span>
-                </div>
-                <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1 lg:w-auto lg:flex-nowrap lg:justify-start">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="eyebrow">{fmtCount(total)} ARTISTS</span>
                   <button
                     type="button"
-                    className="btn btn-ghost !min-h-0 p-1.5"
-                    onClick={() => void playArtistSample(a)}
-                    aria-label={
-                      playerTrack?.artist === a.artist && playerPlaying
-                        ? `Pause ${a.artist}`
-                        : `Play ${a.artist}`
-                    }
-                    title={`Audition ${a.artist}`}
+                    className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
+                    onClick={toggleCurrentPageSelection}
                   >
-                    {playerTrack?.artist === a.artist && playerPlaying ? (
-                      <Pause size={13} />
-                    ) : (
-                      <Play size={13} />
-                    )}
+                    <CheckSquare size={13} /> {allChecked ? "CLEAR" : "SELECT ALL"}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-accent !min-h-0 px-2 py-1.5 font-mono text-[9px]"
-                    onClick={() => void startFetch(a.artist)}
-                    title={`Fetch more tracks for ${a.artist}`}
-                  >
-                    FETCH
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost !min-h-0 p-1.5"
-                    onClick={() => void toggleLike(a)}
-                    aria-label={a.is_liked ? `Unlike ${a.artist}` : `Like ${a.artist}`}
-                    aria-pressed={a.is_liked}
-                  >
-                    <Heart
-                      size={14}
-                      className={a.is_liked ? "heart-on" : "text-ink-faint"}
-                      fill={a.is_liked ? "currentColor" : "none"}
-                    />
-                  </button>
-                  <ConfirmActionButton
-                    onConfirm={() => deleteArtist(a)}
-                    label={<Trash2 size={14} />}
-                    confirmLabel="DEL?"
-                    className="btn btn-ghost !min-h-0 p-1.5 text-danger"
-                    ariaLabel={`Delete ${a.artist}`}
-                    confirmAriaLabel={`Confirm deleting ${a.artist}`}
-                    title="Delete artist and blacklist"
-                  />
-                  <Link
-                    to={`/dig?mode=foryou&artist=${encodeURIComponent(a.artist)}`}
-                    className="btn btn-ghost !min-h-0 px-2 py-1.5 font-mono text-[9px]"
-                    title="Dig tracks by this artist and similar taste"
-                  >
-                    DIG
-                  </Link>
-                </div>
-              </div>
-            );
-          })}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5">
-          {(() => {
-            const range = computePageRange(page, total, artistsPerPage);
-            const tokens = buildPageWindow(range.page, range.totalPages);
-            return (
-              <>
-                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
-                  {isPageOneReady
-                    ? `Showing ${fmtCount(range.start)}–${fmtCount(range.end)} of ${fmtCount(total)}`
-                    : "Loading filtered results…"}
-                </span>
-                <div className="flex flex-wrap items-center gap-1">
-                  <button
-                    type="button"
-                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
-                    onClick={() => goToPage(1)}
-                    disabled={!isPageOneReady || loadingMore || range.page <= 1}
-                  >
-                    « First
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
-                    onClick={() => goToPage(range.page - 1)}
-                    disabled={!isPageOneReady || loadingMore || range.page <= 1}
-                  >
-                    ‹ Prev
-                  </button>
-                  {tokens.map((tok, i) =>
-                    tok === "ellipsis" ? (
-                      <span key={`e-${i}`} className="px-1 font-mono text-[10px] text-ink-faint">
-                        …
-                      </span>
-                    ) : (
+                  {checked.size > 0 ? (
+                    <>
                       <button
-                        key={tok}
                         type="button"
-                        className={`btn !min-h-0 px-2 py-1 font-mono text-[10px] ${
-                          tok === range.page ? "btn-accent" : "btn-ghost"
-                        }`}
-                        onClick={() => goToPage(tok)}
-                        disabled={!isPageOneReady || loadingMore || tok === range.page}
+                        className="btn btn-primary !min-h-0 gap-1 py-1 font-mono text-[10px]"
+                        onClick={() => void startSelectiveIndex()}
                       >
-                        {tok}
+                        <Zap size={12} /> ⚡ INDEX SELECTED ({checked.size})
                       </button>
-                    ),
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
-                    onClick={() => goToPage(range.page + 1)}
-                    disabled={!isPageOneReady || loadingMore || range.page >= range.totalPages}
-                  >
-                    Next ›
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
-                    onClick={() => goToPage(range.totalPages)}
-                    disabled={!isPageOneReady || loadingMore || range.page >= range.totalPages}
-                  >
-                    Last »
-                  </button>
-                  <form
-                    className="ml-2 flex items-center gap-1"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const n = Number(jumpInput);
-                      if (Number.isFinite(n)) goToPage(n);
-                    }}
+                      <button
+                        type="button"
+                        className="btn btn-accent !min-h-0 gap-1 py-1 font-mono text-[10px]"
+                        onClick={() => void startSelectiveFetchMore()}
+                      >
+                        <Download size={12} /> 📥 FETCH MORE ({checked.size})
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger !min-h-0 py-1 font-mono text-[10px]"
+                        onClick={() => setSelectionCleanupOpen(true)}
+                      >
+                        <Trash2 size={13} /> CLEANUP SELECTED ({checked.size})
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Tracks
+                </span>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Embedded
+                </span>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Years
+                </span>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Genres
+                </span>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Taste
+                </span>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Sources
+                </span>
+                <span className="hidden font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint lg:block">
+                  Actions
+                </span>
+              </div>
+              {data.map((a) => {
+                const embeddedPct =
+                  a.track_count > 0 ? (a.embedded_count / a.track_count) * 100 : 0;
+                const isArtistPlaying = currentArtist === a.artist && playerPlaying;
+                return (
+                  <div
+                    key={a.artist}
+                    className={`density-row flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 last:border-b-0 hover:bg-panel-2/60 sm:gap-3 ${ARTIST_GRID} lg:py-1`}
                   >
                     <input
-                      type="number"
-                      min={1}
-                      max={range.totalPages}
-                      value={jumpInput}
-                      onChange={(e) => setJumpInput(e.target.value)}
-                      aria-label="Jump to page"
-                      className="input !h-7 !w-14 !px-1.5 font-mono text-[10px]"
+                      type="checkbox"
+                      className="h-4 w-4 shrink-0 accent-accent"
+                      checked={checked.has(a.artist)}
+                      onChange={() => toggleChecked(a.artist)}
+                      aria-label={`Select ${a.artist}`}
                     />
-                  </form>
-                </div>
-              </>
-            );
-          })()}
-        </div>
+                    <button
+                      type="button"
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      onClick={() => setSelected(a)}
+                      aria-label={`Open ${a.artist}`}
+                    >
+                      <Artwork
+                        track={{
+                          id: a.sample_track_id,
+                          title: a.sample_track_title,
+                          artist: a.artist,
+                          artwork_url: a.artwork_url,
+                        }}
+                        size={40}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm text-heading">
+                          {a.artist}
+                        </span>
+                        <span className="font-num block text-[11px] text-ink-dim lg:hidden">
+                          {fmtCount(a.track_count)} tracks · {fmtCount(a.embedded_count)} (
+                          {fmtPercent(embeddedPct)}) embedded
+                          {a.year_min != null
+                            ? ` · ${a.year_min}–${a.year_max ?? a.year_min}`
+                            : ""}
+                        </span>
+                        <span className="mt-1 flex flex-wrap items-center gap-1 lg:hidden">
+                          {a.genres.slice(0, 2).map((g) => (
+                            <span
+                              key={g}
+                              className="pill font-num uppercase text-ink-dim"
+                            >
+                              {g}
+                            </span>
+                          ))}
+                          {a.sources.slice(0, 1).map((s) => (
+                            <span
+                              key={s}
+                              className="pill font-num uppercase text-ink-faint"
+                            >
+                              {s}
+                            </span>
+                          ))}
+                          {a.taste_match_percent != null ? (
+                            <TasteBadge percent={a.taste_match_percent} />
+                          ) : null}
+                        </span>
+                      </span>
+                    </button>
+                    <div className="hidden lg:contents">
+                      <span className="font-num text-[12px] text-heading">
+                        {fmtCount(a.track_count)}
+                      </span>
+                      <span className="font-num whitespace-nowrap text-[11px] text-ink-dim">
+                        {fmtCount(a.embedded_count)} ({fmtPercent(embeddedPct)})
+                      </span>
+                      <span className="font-num text-[11px] text-ink-dim">
+                        {a.year_min != null
+                          ? `${a.year_min}–${a.year_max ?? a.year_min}`
+                          : "—"}
+                      </span>
+                      <span className="flex min-w-0 items-center gap-1 overflow-hidden">
+                        {a.genres.slice(0, 2).map((g) => (
+                          <span
+                            key={g}
+                            className="pill max-w-[74px] truncate font-num uppercase text-ink-dim"
+                          >
+                            {g}
+                          </span>
+                        ))}
+                        {a.genres.length > 2 ? (
+                          <span className="font-num text-[9px] text-ink-faint">
+                            +{a.genres.length - 2}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="flex overflow-hidden">
+                        {a.taste_match_percent != null ? (
+                          <TasteBadgeCompact
+                            percent={a.taste_match_percent}
+                            className="w-16 justify-center"
+                          />
+                        ) : (
+                          <span className="font-num w-16 text-[10px] text-ink-faint">
+                            —
+                          </span>
+                        )}
+                      </span>
+                      <span className="flex gap-1 overflow-hidden">
+                        {a.sources.slice(0, 1).map((s) => (
+                          <span
+                            key={s}
+                            className="pill max-w-[70px] truncate font-num uppercase text-ink-faint"
+                          >
+                            {s}
+                          </span>
+                        ))}
+                      </span>
+                    </div>
+                    <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1 lg:w-auto lg:flex-nowrap lg:justify-start">
+                      <button
+                        type="button"
+                        className="btn btn-ghost !min-h-0 p-1.5"
+                        onClick={() => void playArtistSample(a)}
+                        aria-label={
+                          isArtistPlaying ? `Pause ${a.artist}` : `Play ${a.artist}`
+                        }
+                        title={`Audition ${a.artist}`}
+                      >
+                        {isArtistPlaying ? <Pause size={13} /> : <Play size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-accent !min-h-0 px-2 py-1.5 font-mono text-[9px]"
+                        onClick={() => void startFetch(a.artist)}
+                        title={`Fetch more tracks for ${a.artist}`}
+                      >
+                        FETCH
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost !min-h-0 p-1.5"
+                        onClick={() => void toggleLike(a)}
+                        aria-label={a.is_liked ? `Unlike ${a.artist}` : `Like ${a.artist}`}
+                        aria-pressed={a.is_liked}
+                      >
+                        <Heart
+                          size={14}
+                          className={a.is_liked ? "heart-on" : "text-ink-faint"}
+                          fill={a.is_liked ? "currentColor" : "none"}
+                        />
+                      </button>
+                      <ConfirmActionButton
+                        onConfirm={() => deleteArtist(a)}
+                        label={<Trash2 size={14} />}
+                        confirmLabel="DEL?"
+                        className="btn btn-ghost !min-h-0 p-1.5 text-danger"
+                        ariaLabel={`Delete ${a.artist}`}
+                        confirmAriaLabel={`Confirm deleting ${a.artist}`}
+                        title="Delete artist and blacklist"
+                      />
+                      <Link
+                        to={`/dig?mode=foryou&artist=${encodeURIComponent(a.artist)}`}
+                        className="btn btn-ghost !min-h-0 px-2 py-1.5 font-mono text-[9px]"
+                        title="Dig tracks by this artist and similar taste"
+                      >
+                        DIG
+                      </Link>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2.5">
+            {(() => {
+              const range = computePageRange(page, total, artistsPerPage);
+              const tokens = buildPageWindow(range.page, range.totalPages);
+              return (
+                <>
+                  <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
+                    {!isNavBusy
+                      ? `Showing ${fmtCount(range.start)}–${fmtCount(range.end)} of ${fmtCount(total)}`
+                      : "Loading filtered results…"}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      onClick={() => goToPage(1)}
+                      disabled={isNavBusy || range.page <= 1}
+                    >
+                      « First
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      onClick={() => goToPage(range.page - 1)}
+                      disabled={isNavBusy || range.page <= 1}
+                    >
+                      ‹ Prev
+                    </button>
+                    {tokens.map((tok, i) =>
+                      tok === "ellipsis" ? (
+                        <span
+                          key={`e-${i}`}
+                          className="px-1 font-mono text-[10px] text-ink-faint"
+                        >
+                          …
+                        </span>
+                      ) : (
+                        <button
+                          key={tok}
+                          type="button"
+                          className={`btn !min-h-0 px-2 py-1 font-mono text-[10px] ${
+                            tok === range.page ? "btn-accent" : "btn-ghost"
+                          }`}
+                          onClick={() => goToPage(tok)}
+                          disabled={isNavBusy || tok === range.page}
+                        >
+                          {tok}
+                        </button>
+                      ),
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      onClick={() => goToPage(range.page + 1)}
+                      disabled={isNavBusy || range.page >= range.totalPages}
+                    >
+                      Next ›
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      onClick={() => goToPage(range.totalPages)}
+                      disabled={isNavBusy || range.page >= range.totalPages}
+                    >
+                      Last »
+                    </button>
+                    <form
+                      className="ml-2 flex items-center gap-1"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const n = Number(jumpInput);
+                        if (Number.isFinite(n)) goToPage(n);
+                      }}
+                    >
+                      <input
+                        type="number"
+                        min={1}
+                        max={range.totalPages}
+                        value={jumpInput}
+                        onChange={(e) => setJumpInput(e.target.value)}
+                        aria-label="Jump to page"
+                        className="input !h-7 !w-14 !px-1.5 font-mono text-[10px]"
+                      />
+                    </form>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
         </div>
       )}
       {selectionCleanupOpen && checked.size > 0 ? (
@@ -1200,7 +1315,7 @@ function ArtistsHub({
           onExecuted={() => {
             setSelectionCleanupOpen(false);
             setChecked(new Set());
-            load();
+            refreshArtists();
           }}
         />
       ) : null}
@@ -1208,7 +1323,7 @@ function ArtistsHub({
         <ArtistModal
           summary={selected}
           onClose={() => setSelected(null)}
-          onChanged={load}
+          onChanged={refreshArtists}
         />
       ) : null}
     </div>
@@ -1216,36 +1331,138 @@ function ArtistsHub({
 }
 
 function SeedsBlacklist() {
-  const [seeds, setSeeds] = useState<SeedsResponse | null>(null);
-  const [blacklist, setBlacklist] = useState<BlacklistResponse | null>(null);
+  const qc = useQueryClient();
+  const startJob = useJobsStore((s) => s.start);
+
+  const [seedQ, setSeedQ] = useState("");
+  const [seedStatus, setSeedStatus] = useState<string>("");
+  const [seedCategory, setSeedCategory] = useState<string>("");
+  const [selectedSeeds, setSelectedSeeds] = useState<Set<string>>(new Set());
+  const [previewArtist, setPreviewArtist] = useState<string | null>(null);
+
   const [name, setName] = useState("");
+  const [trackTitle, setTrackTitle] = useState("");
   const [kind, setKind] = useState<"artist" | "track">("artist");
   const [bq, setBq] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const load = useCallback(() => {
-    api
-      .seeds({ limit: 100 })
-      .then(setSeeds)
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-    api
-      .blacklist({ q: bq || undefined, limit: 100 })
-      .then(setBlacklist)
-      .catch(() => undefined);
-  }, [bq]);
+  const { debounced: debouncedSeedQ } = useDebouncedValue(seedQ.trim(), 250);
+  const { debounced: debouncedBq } = useDebouncedValue(bq.trim(), 250);
 
-  useEffect(load, [load]);
+  const seedsQuery = useQuery({
+    queryKey: ["seeds", debouncedSeedQ, seedStatus, seedCategory],
+    queryFn: ({ signal }) =>
+      api.seeds(
+        {
+          q: debouncedSeedQ || undefined,
+          status: seedStatus || undefined,
+          category: seedCategory || undefined,
+          limit: 100,
+        },
+        { signal },
+      ),
+  });
 
-  const addBlacklist = async () => {
-    if (!name.trim()) return;
-    try {
-      await api.addBlacklist({ kind, name: name.trim(), reason: "manual" });
-      setName("");
-      load();
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    }
+  const blacklistQuery = useQuery({
+    queryKey: ["blacklist", debouncedBq],
+    queryFn: ({ signal }) =>
+      api.blacklist({ q: debouncedBq || undefined, limit: 100 }, { signal }),
+  });
+
+  const invalidateSeedsAndBlacklist = () => {
+    void qc.invalidateQueries({ queryKey: ["seeds"] });
+    void qc.invalidateQueries({ queryKey: ["blacklist"] });
+    void qc.invalidateQueries({ queryKey: ["artists"] });
   };
+
+  const addBlacklistMutation = useMutation({
+    mutationFn: async () => {
+      const cleanName = name.trim();
+      const cleanTrack = trackTitle.trim();
+      if (!cleanName) throw new Error("Artist name is required");
+      if (kind === "track" && !cleanTrack) {
+        throw new Error("Track title is required when blocking a track");
+      }
+      return api.addBlacklist({
+        kind,
+        name: cleanName,
+        ...(kind === "track" ? { track_title: cleanTrack } : {}),
+        reason: "manual",
+      });
+    },
+    onSuccess: () => {
+      setActionError(null);
+      setName("");
+      setTrackTitle("");
+      invalidateSeedsAndBlacklist();
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const batchFetchSeedsMutation = useMutation({
+    mutationFn: async (seedNames: string[]) => {
+      await startJob("fetch-metadata", {
+        seed_names: seedNames,
+        artists_limit: Math.max(1, seedNames.length),
+        auto_index: true,
+        electronic_only: true,
+      });
+      return seedNames.length;
+    },
+    onSuccess: (count) => {
+      setActionError(null);
+      setSelectedSeeds(new Set());
+      setStatusMsg(
+        `Fetch & Index started for ${count} selected seed(s) — follow in Pipeline.`,
+      );
+      invalidateSeedsAndBlacklist();
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const batchBlacklistSeedsMutation = useMutation({
+    mutationFn: async (seedNames: string[]) => {
+      for (const sName of seedNames) {
+        await api.addBlacklist({
+          kind: "artist",
+          name: sName,
+          reason: "seed batch blacklist",
+        });
+        await api.deleteSeed(sName).catch(() => undefined);
+      }
+      return seedNames.length;
+    },
+    onSuccess: (count) => {
+      setActionError(null);
+      setSelectedSeeds(new Set());
+      setStatusMsg(`Blacklisted ${count} seed(s).`);
+      invalidateSeedsAndBlacklist();
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const seeds = seedsQuery.data ?? null;
+  const blacklist = blacklistQuery.data ?? null;
+  const pendingSeedNames = useMemo(
+    () => (seeds?.seeds ?? []).filter((s) => s.status === "pending").map((s) => s.name),
+    [seeds?.seeds],
+  );
+  const allPendingSelected =
+    pendingSeedNames.length > 0 &&
+    pendingSeedNames.every((n) => selectedSeeds.has(n));
+
+  const error =
+    actionError ??
+    (seedsQuery.isError && seedsQuery.error instanceof Error
+      ? seedsQuery.error.message
+      : null);
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -1254,11 +1471,17 @@ function SeedsBlacklist() {
           <ErrorState
             message={error}
             onRetry={() => {
-              setError(null);
-              load();
+              setActionError(null);
+              void seedsQuery.refetch();
+              void blacklistQuery.refetch();
             }}
           />
         </div>
+      ) : null}
+      {statusMsg ? (
+        <p className="font-mono text-xs text-accent lg:col-span-2" role="status">
+          {statusMsg}
+        </p>
       ) : null}
 
       <section className="panel self-start">
@@ -1267,25 +1490,53 @@ function SeedsBlacklist() {
           right={
             <span className="flex flex-wrap gap-1">
               <ConfirmActionButton
-                onConfirm={() => api.purgeSeeds({ status: "failed" }).then(load).catch((e) => setError(e instanceof Error ? e.message : "Purge failed"))}
+                onConfirm={() =>
+                  api
+                    .purgeSeeds({ status: "failed" })
+                    .then(invalidateSeedsAndBlacklist)
+                    .catch((e) =>
+                      setActionError(e instanceof Error ? e.message : "Purge failed"),
+                    )
+                }
                 label="PURGE FAILED"
                 confirmLabel="CONFIRM?"
                 className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
               />
               <ConfirmActionButton
-                onConfirm={() => api.purgeMalformedSeeds(false).then(load).catch((e) => setError(e instanceof Error ? e.message : "Purge failed"))}
+                onConfirm={() =>
+                  api
+                    .purgeMalformedSeeds(false)
+                    .then(invalidateSeedsAndBlacklist)
+                    .catch((e) =>
+                      setActionError(e instanceof Error ? e.message : "Purge failed"),
+                    )
+                }
                 label="PURGE MALFORMED )["
                 confirmLabel="CONFIRM?"
                 className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
               />
               <ConfirmActionButton
-                onConfirm={() => api.purgeSeeds({ category: "general" }).then(load).catch((e) => setError(e instanceof Error ? e.message : "Purge failed"))}
+                onConfirm={() =>
+                  api
+                    .purgeSeeds({ category: "general" })
+                    .then(invalidateSeedsAndBlacklist)
+                    .catch((e) =>
+                      setActionError(e instanceof Error ? e.message : "Purge failed"),
+                    )
+                }
                 label="PURGE GENERAL"
                 confirmLabel="CONFIRM?"
                 className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
               />
               <ConfirmActionButton
-                onConfirm={() => api.purgeSeeds({ status: "pending" }).then(load).catch((e) => setError(e instanceof Error ? e.message : "Purge failed"))}
+                onConfirm={() =>
+                  api
+                    .purgeSeeds({ status: "pending" })
+                    .then(invalidateSeedsAndBlacklist)
+                    .catch((e) =>
+                      setActionError(e instanceof Error ? e.message : "Purge failed"),
+                    )
+                }
                 label="PURGE PENDING"
                 confirmLabel="CONFIRM?"
                 className="btn btn-danger !min-h-0 py-1 font-mono text-[10px]"
@@ -1293,23 +1544,174 @@ function SeedsBlacklist() {
             </span>
           }
         />
+
+        <div className="flex flex-col gap-2 border-b border-line p-3">
+          <div className="input-icon-wrap">
+            <Search size={13} aria-hidden />
+            <input
+              className="input !min-h-9 py-1.5 text-xs"
+              placeholder="Search seeds…"
+              value={seedQ}
+              onChange={(e) => setSeedQ(e.target.value)}
+              aria-label="Search seeds"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: "", label: "ALL STATUS" },
+                { id: "pending", label: "PENDING" },
+                { id: "fetched", label: "FETCHED" },
+                { id: "failed", label: "FAILED" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id || "all-status"}
+                type="button"
+                aria-pressed={seedStatus === opt.id}
+                onClick={() => setSeedStatus(opt.id)}
+                className={`pill cursor-pointer ${
+                  seedStatus === opt.id ? "pill-active" : "text-ink-dim"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+            <span className="mx-1 text-line-strong">·</span>
+            {(
+              [
+                { id: "", label: "ALL CAT" },
+                { id: "electronic", label: "ELECTRONIC" },
+                { id: "general", label: "GENERAL" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id || "all-cat"}
+                type="button"
+                aria-pressed={seedCategory === opt.id}
+                onClick={() => setSeedCategory(opt.id)}
+                className={`pill cursor-pointer ${
+                  seedCategory === opt.id ? "pill-active" : "text-ink-dim"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {pendingSeedNames.length > 0 || selectedSeeds.size > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {pendingSeedNames.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                  onClick={() =>
+                    setSelectedSeeds((prev) => {
+                      const next = new Set(prev);
+                      if (allPendingSelected) {
+                        for (const n of pendingSeedNames) next.delete(n);
+                      } else {
+                        for (const n of pendingSeedNames) next.add(n);
+                      }
+                      return next;
+                    })
+                  }
+                >
+                  <CheckSquare size={12} />{" "}
+                  {allPendingSelected ? "CLEAR PENDING" : "SELECT PENDING"}
+                </button>
+              ) : null}
+              {selectedSeeds.size > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary !min-h-0 gap-1 px-2.5 py-1 font-mono text-[10px]"
+                    disabled={batchFetchSeedsMutation.isPending}
+                    onClick={() =>
+                      batchFetchSeedsMutation.mutate([...selectedSeeds])
+                    }
+                  >
+                    <Zap size={12} /> ⚡ FETCH &amp; INDEX SELECTED (
+                    {selectedSeeds.size})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger !min-h-0 gap-1 px-2.5 py-1 font-mono text-[10px]"
+                    disabled={batchBlacklistSeedsMutation.isPending}
+                    onClick={() =>
+                      batchBlacklistSeedsMutation.mutate([...selectedSeeds])
+                    }
+                  >
+                    <ShieldOff size={12} /> 🚫 BLACKLIST SELECTED (
+                    {selectedSeeds.size})
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
         {!seeds ? (
           <Loading />
         ) : seeds.seeds.length === 0 ? (
-          <p className="p-4 text-sm text-ink-dim">No seeds yet — run seed-crawl.</p>
+          <p className="p-4 text-sm text-ink-dim">No seeds match this filter.</p>
         ) : (
           <ul className="scroll-thin max-h-[420px] divide-y divide-line overflow-y-auto">
             {seeds.seeds.map((s) => (
-              <li key={s.name} className="flex items-center gap-2 px-3 py-2">
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm text-heading">{s.name}</span>
+              <li
+                key={s.name}
+                className="density-row flex items-center gap-2 px-3 py-2"
+              >
+                {s.status === "pending" ? (
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 shrink-0 accent-accent"
+                    checked={selectedSeeds.has(s.name)}
+                    onChange={() =>
+                      setSelectedSeeds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(s.name)) next.delete(s.name);
+                        else next.add(s.name);
+                        return next;
+                      })
+                    }
+                    aria-label={`Select seed ${s.name}`}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 text-left"
+                  onClick={() => setPreviewArtist(s.name)}
+                  aria-label={`Preview ${s.name}`}
+                  title="Preview remote 30s audio clips before fetching"
+                >
+                  <span className="block truncate text-sm text-heading hover:text-accent">
+                    {s.name}
+                  </span>
                   <span className="font-num block text-[11px] uppercase text-ink-dim">
                     {s.category} · {s.status}
                     {s.source ? ` · ${s.source}` : ""}
                   </span>
-                </span>
+                </button>
                 <ConfirmActionButton
-                  onConfirm={() => api.deleteSeed(s.name).then(load).catch((e) => setError(e instanceof Error ? e.message : "Delete failed"))}
+                  onConfirm={() =>
+                    api
+                      .deleteSeed(s.name)
+                      .then(() => {
+                        setSelectedSeeds((prev) => {
+                          if (!prev.has(s.name)) return prev;
+                          const next = new Set(prev);
+                          next.delete(s.name);
+                          return next;
+                        });
+                        invalidateSeedsAndBlacklist();
+                      })
+                      .catch((e) =>
+                        setActionError(
+                          e instanceof Error ? e.message : "Delete failed",
+                        ),
+                      )
+                  }
                   label={<Trash2 size={14} />}
                   confirmLabel="DEL?"
                   className="btn btn-ghost !min-h-0 p-2 text-danger"
@@ -1328,7 +1730,9 @@ function SeedsBlacklist() {
           className="flex flex-wrap gap-2 p-3"
           onSubmit={(e) => {
             e.preventDefault();
-            void addBlacklist();
+            if (!name.trim()) return;
+            if (kind === "track" && !trackTitle.trim()) return;
+            addBlacklistMutation.mutate();
           }}
         >
           <select
@@ -1342,12 +1746,31 @@ function SeedsBlacklist() {
           </select>
           <input
             className="input min-w-[160px] flex-1"
-            placeholder="Artist name to block…"
+            placeholder={
+              kind === "track" ? "Artist name…" : "Artist name to block…"
+            }
             value={name}
             onChange={(e) => setName(e.target.value)}
             aria-label="Artist name to block"
           />
-          <button type="submit" className="btn">
+          {kind === "track" ? (
+            <input
+              className="input min-w-[160px] flex-1"
+              placeholder="Track title to block…"
+              value={trackTitle}
+              onChange={(e) => setTrackTitle(e.target.value)}
+              aria-label="Track title to block"
+            />
+          ) : null}
+          <button
+            type="submit"
+            className="btn"
+            disabled={
+              addBlacklistMutation.isPending ||
+              !name.trim() ||
+              (kind === "track" && !trackTitle.trim())
+            }
+          >
             <Plus size={14} /> BLOCK
           </button>
         </form>
@@ -1369,13 +1792,25 @@ function SeedsBlacklist() {
         ) : (
           <ul className="scroll-thin max-h-[360px] divide-y divide-line overflow-y-auto">
             {blacklist.entries.map((b) => (
-              <li key={b.id} className="flex items-center gap-2 px-3 py-2">
+              <li
+                key={b.id}
+                className="density-row flex items-center gap-2 px-3 py-2"
+              >
                 <span className="min-w-0 flex-1 truncate text-sm text-heading">
                   {b.display_name}
                 </span>
                 <span className="pill font-num uppercase text-ink-faint">{b.kind}</span>
                 <ConfirmActionButton
-                  onConfirm={() => api.removeBlacklistEntry(b.id).then(load).catch((e) => setError(e instanceof Error ? e.message : "Failed to unblock"))}
+                  onConfirm={() =>
+                    api
+                      .removeBlacklistEntry(b.id)
+                      .then(invalidateSeedsAndBlacklist)
+                      .catch((e) =>
+                        setActionError(
+                          e instanceof Error ? e.message : "Failed to unblock",
+                        ),
+                      )
+                  }
                   label={<X size={14} />}
                   confirmLabel="UNBLOCK?"
                   className="btn btn-ghost !min-h-0 p-2"
@@ -1387,44 +1822,84 @@ function SeedsBlacklist() {
           </ul>
         )}
       </section>
+
+      <ArtistPreviewModal
+        artist={previewArtist}
+        open={Boolean(previewArtist)}
+        onClose={() => setPreviewArtist(null)}
+        onSelectArtist={(nextArtist) => setPreviewArtist(nextArtist)}
+        onActionComplete={(msg) => setStatusMsg(msg)}
+      />
     </div>
   );
 }
 
 function HardwarePanel() {
-  const [hw, setHw] = useState<HardwareResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const [actionError, setActionError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
-  const loadHw = useCallback(() => {
-    setError(null);
-    api
-      .hardware()
-      .then(setHw)
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, []);
+  const hwQuery = useQuery({
+    queryKey: ["hardware"],
+    queryFn: ({ signal }) => api.hardware({ signal }),
+  });
 
-  useEffect(loadHw, [loadHw]);
-
-  const reset = async () => {
-    try {
-      const res = await api.resetEmbeddings(true);
+  const resetMutation = useMutation({
+    mutationFn: () => api.resetEmbeddings(true),
+    onSuccess: (res) => {
+      setActionError(null);
       setStatus(`Cleared ${res.cleared} embeddings`);
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    }
-  };
+      void qc.invalidateQueries({ queryKey: ["dashboard"] });
+      void qc.invalidateQueries({ queryKey: ["artists"] });
+      void qc.invalidateQueries({ queryKey: ["tracks"] });
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
 
-  if (error) return <ErrorState message={error} onRetry={loadHw} />;
+  const error =
+    actionError ??
+    (hwQuery.isError && hwQuery.error instanceof Error
+      ? hwQuery.error.message
+      : null);
+
+  if (error) {
+    return (
+      <ErrorState
+        message={error}
+        onRetry={() => {
+          setActionError(null);
+          void hwQuery.refetch();
+        }}
+      />
+    );
+  }
+  const hw = hwQuery.data;
   if (!hw) return <Loading label="PROBING HARDWARE…" />;
 
   const rows: [string, string][] = [
     ["TORCH", hw.torch_version ?? "—"],
-    ["CUDA", hw.cuda_available ? `available${hw.cuda_version ? ` (${hw.cuda_version})` : ""}` : "not available"],
+    [
+      "CUDA",
+      hw.cuda_available
+        ? `available${hw.cuda_version ? ` (${hw.cuda_version})` : ""}`
+        : "not available",
+    ],
     ["GPU", hw.gpu_name ?? "—"],
-    ["VRAM", hw.vram_total_mb != null ? `${(hw.vram_total_mb / 1024).toFixed(1)} GB` : "—"],
-    ["FFMPEG", hw.has_ffmpeg ? hw.ffmpeg_version ?? "available" : "missing"],
-    ["RAM", hw.ram_total_mb != null ? `${(hw.ram_total_mb / 1024).toFixed(1)} GB` : "—"],
+    [
+      "VRAM",
+      hw.vram_total_mb != null
+        ? `${(hw.vram_total_mb / 1024).toFixed(1)} GB`
+        : "—",
+    ],
+    ["FFMPEG", hw.has_ffmpeg ? (hw.ffmpeg_version ?? "available") : "missing"],
+    [
+      "RAM",
+      hw.ram_total_mb != null
+        ? `${(hw.ram_total_mb / 1024).toFixed(1)} GB`
+        : "—",
+    ],
     ["GPU READY", hw.gpu_ready ? "yes" : "no"],
   ];
 
@@ -1449,7 +1924,7 @@ function HardwarePanel() {
             new index run.
           </p>
           <ConfirmActionButton
-            onConfirm={reset}
+            onConfirm={() => resetMutation.mutate()}
             label={
               <>
                 <RotateCcw size={14} /> RESET EMBEDDINGS
@@ -1457,6 +1932,7 @@ function HardwarePanel() {
             }
             confirmLabel="CONFIRM RESET?"
             className="btn btn-danger"
+            disabled={resetMutation.isPending}
           />
         </div>
         {status ? (
@@ -1470,62 +1946,84 @@ function HardwarePanel() {
 }
 
 function StagingReview() {
-  const [data, setData] = useState<StagedReviewResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const [actionError, setActionError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
 
-  const load = useCallback(() => {
-    api
-      .stagingList({ limit: 100 })
-      .then(setData)
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, []);
+  const stagingQuery = useQuery({
+    queryKey: ["staging"],
+    queryFn: ({ signal }) => api.stagingList({ limit: 100 }, { signal }),
+  });
 
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const approve = async (trackId: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.stagingApprove({ track_ids: [trackId], promote_seed: true });
+  const approveMutation = useMutation({
+    mutationFn: (trackId: string) =>
+      api.stagingApprove({ track_ids: [trackId], promote_seed: true }),
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
       setStatus(`Approved ${res.approved} track(s) into catalog.`);
-      load();
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
+      void qc.invalidateQueries({ queryKey: ["staging"] });
+      void qc.invalidateQueries({ queryKey: ["artists"] });
+      void qc.invalidateQueries({ queryKey: ["tracks"] });
+      void qc.invalidateQueries({ queryKey: ["seeds"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard"] });
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
 
-  const dismiss = async (trackId: string, blacklistArtist: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.stagingDismiss({
+  const dismissMutation = useMutation({
+    mutationFn: ({
+      trackId,
+      blacklistArtist,
+    }: {
+      trackId: string;
+      blacklistArtist: boolean;
+    }) =>
+      api.stagingDismiss({
         track_ids: [trackId],
         blacklist_artist: blacklistArtist,
         reason: "staging review dismiss",
-      });
+      }),
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
       setStatus(
         `Dismissed ${res.dismissed} track(s) · ${res.blacklisted} blacklisted.`,
       );
-      load();
-    } catch (err) {
-      if (err instanceof Error) setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
+      void qc.invalidateQueries({ queryKey: ["staging"] });
+      void qc.invalidateQueries({ queryKey: ["blacklist"] });
+      void qc.invalidateQueries({ queryKey: ["seeds"] });
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const busy = approveMutation.isPending || dismissMutation.isPending;
+  const data = stagingQuery.data ?? null;
+  const error =
+    actionError ??
+    (stagingQuery.isError && stagingQuery.error instanceof Error
+      ? stagingQuery.error.message
+      : null);
 
   return (
     <div className="panel">
       <PanelHead title={`STAGING REVIEW QUEUE (${data?.total ?? 0})`} />
-      {error ? <ErrorState message={error} /> : null}
+      {error ? (
+        <ErrorState
+          message={error}
+          onRetry={() => {
+            setActionError(null);
+            void stagingQuery.refetch();
+          }}
+        />
+      ) : null}
       {status ? (
-        <p className="border-b border-line px-3 py-2 font-mono text-xs text-accent" role="status">
+        <p
+          className="border-b border-line px-3 py-2 font-mono text-xs text-accent"
+          role="status"
+        >
           {status}
         </p>
       ) : null}
@@ -1538,7 +2036,10 @@ function StagingReview() {
       ) : (
         <ul className="divide-y divide-line">
           {data.items.map((item) => (
-            <li key={item.track.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
+            <li
+              key={item.track.id}
+              className="density-row flex flex-wrap items-center gap-3 px-3 py-2.5"
+            >
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-heading">
                   {item.track.artist} — {item.track.title}
@@ -1552,7 +2053,7 @@ function StagingReview() {
                 type="button"
                 className="btn btn-accent !min-h-0 px-2.5 py-1 font-mono text-[10px]"
                 disabled={busy}
-                onClick={() => void approve(item.track.id)}
+                onClick={() => approveMutation.mutate(item.track.id)}
               >
                 APPROVE
               </button>
@@ -1560,9 +2061,14 @@ function StagingReview() {
                 type="button"
                 className="btn btn-danger !min-h-0 px-2.5 py-1 font-mono text-[10px]"
                 disabled={busy}
-                onClick={() => void dismiss(item.track.id, true)}
+                onClick={() =>
+                  dismissMutation.mutate({
+                    trackId: item.track.id,
+                    blacklistArtist: true,
+                  })
+                }
               >
-                DISMISS & BLOCK
+                DISMISS &amp; BLOCK
               </button>
             </li>
           ))}
@@ -1606,7 +2112,8 @@ export function LibraryView() {
                   ? {
                       borderColor: "var(--color-accent)",
                       color: "var(--color-heading)",
-                      background: "color-mix(in srgb, var(--color-accent) 30%, transparent)",
+                      background:
+                        "color-mix(in srgb, var(--color-accent) 30%, transparent)",
                     }
                   : undefined
               }
@@ -1625,7 +2132,10 @@ export function LibraryView() {
         />
       ) : null}
       {sub === "cleanup" ? (
-        <ArtistCleanupPanel initialFilters={cleanupFilters} />
+        <ArtistCleanupPanel
+          key={JSON.stringify(cleanupFilters)}
+          initialFilters={cleanupFilters}
+        />
       ) : null}
       {sub === "staging" ? <StagingReview /> : null}
       {sub === "seeds" ? <SeedsBlacklist /> : null}

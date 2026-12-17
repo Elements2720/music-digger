@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, test } from "vitest";
+import { useJobsStore } from "../src/stores/jobsStore.ts";
+import { useSettingsStore } from "../src/stores/settingsStore.ts";
+import { LibraryView } from "../src/views/Library.tsx";
+
+const originalFetch = globalThis.fetch;
+
+function toRequest(input: RequestInfo | URL, init?: RequestInit): Request {
+  if (input instanceof Request) return init ? new Request(input, init) : input;
+  const raw = String(input);
+  const url = raw.startsWith("http") ? raw : `http://127.0.0.1:8000${raw}`;
+  return new Request(url, init);
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  useSettingsStore.setState({ artistsPerPage: 25 });
+  useJobsStore.setState({ job: null, active: false, logLines: [], error: null });
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = originalFetch;
+});
+
+function renderLibrary() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/library"]}>
+        <LibraryView />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+test("SeedsBlacklist reveals track_title when kind === 'track' and opens Radix ArtistPreviewModal on seed click", async () => {
+  const blacklistPayloads: Array<Record<string, unknown>> = [];
+  const startedJobs: Array<{ kind: string; params: Record<string, unknown> }> = [];
+  const origStart = useJobsStore.getState().start;
+  useJobsStore.setState({
+    start: async (kind, params) => {
+      startedJobs.push({ kind, params });
+    },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    if (req.url.includes("/api/catalog/artists")) {
+      return new Response(JSON.stringify({ artists: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/genres")) {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/seeds")) {
+      return new Response(
+        JSON.stringify({
+          seeds: [
+            {
+              name: "Kevin de Vries",
+              category: "electronic",
+              status: "pending",
+              source: "deezer",
+              priority_score: 0.9,
+              external_id: "42",
+            },
+          ],
+          total: 1,
+          breakdown: { total: 1, pending: 1, fetched: 0, failed: 0, by_source: [] },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (req.url.includes("/api/catalog/blacklist") && req.method === "GET") {
+      return new Response(JSON.stringify({ entries: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/blacklist") && req.method === "POST") {
+      const body = (await req.json()) as Record<string, unknown>;
+      blacklistPayloads.push(body);
+      return new Response(
+        JSON.stringify({
+          id: 1,
+          kind: String(body.kind),
+          normalized_key: "test",
+          display_name: String(body.name),
+          artist_name: String(body.name),
+          track_title: (body.track_title as string | null) ?? null,
+          reason: "manual",
+          created_at: "2026-12-16T00:00:00Z",
+          purged_tracks: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (req.url.includes("/api/catalog/preview-artist")) {
+      return new Response(
+        JSON.stringify({
+          artist: "Kevin de Vries",
+          tracks: [
+            {
+              id: "itunes:kdv1",
+              title: "Dance With Me",
+              artist: "Kevin de Vries",
+              disposition: "accept",
+              reason: "electronic",
+              genre: "Melodic Techno",
+              release_year: 2023,
+              duration_seconds: 30,
+              preview_url: "https://example.com/kdv1.m4a",
+              artwork_url: null,
+              album: "Dance With Me - Single",
+              store_url: null,
+              source: "itunes",
+              in_catalog: false,
+            },
+          ],
+          accepted_count: 1,
+          review_count: 0,
+          rejected_count: 0,
+          related_artists: ["Anyma"],
+          existing_track_count: 0,
+          is_liked: false,
+          seed_status: "pending",
+          artwork_url: null,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await user.click(screen.getByRole("tab", { name: "SEEDS & BLACKLIST" }));
+    await screen.findByText("Kevin de Vries");
+
+    // Switch blacklist kind to TRACK -> track_title field appears and is sent
+    await user.selectOptions(screen.getByLabelText("Block kind"), "track");
+    const artistInput = screen.getByLabelText("Artist name to block");
+    const trackTitleInput = screen.getByLabelText("Track title to block");
+    await user.type(artistInput, "Bad Producer");
+    await user.type(trackTitleInput, "Slowed Slop Edit");
+    await user.click(screen.getByRole("button", { name: /BLOCK/i }));
+
+    await waitFor(() => {
+      assert.equal(blacklistPayloads.length, 1);
+      assert.equal(blacklistPayloads[0].kind, "track");
+      assert.equal(blacklistPayloads[0].name, "Bad Producer");
+      assert.equal(blacklistPayloads[0].track_title, "Slowed Slop Edit");
+    });
+
+    // Click pending seed -> opens Radix Dialog ArtistPreviewModal
+    await user.click(screen.getByRole("button", { name: "Preview Kevin de Vries" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByText("Dance With Me");
+
+    await user.click(within(dialog).getByRole("button", { name: /Fetch & Index Now/i }));
+    await waitFor(() => {
+      assert.equal(startedJobs.length, 1);
+      assert.equal(startedJobs[0].kind, "fetch-artist");
+      assert.deepEqual(startedJobs[0].params.artists, ["Kevin de Vries"]);
+      assert.equal(startedJobs[0].params.auto_index, true);
+    });
+  } finally {
+    useJobsStore.setState({ start: origStart });
+  }
+});
+
+test("ArtistsHub scopes allChecked to current page and routes INDEX SELECTED via jobsStore without extra Open aria-labels", async () => {
+  const startedJobs: Array<{ kind: string; params: Record<string, unknown> }> = [];
+  const origStart = useJobsStore.getState().start;
+  useJobsStore.setState({
+    start: async (kind, params) => {
+      startedJobs.push({ kind, params });
+    },
+  });
+
+  const makeArtist = (name: string) => ({
+    artist: name,
+    track_count: 4,
+    embedded_count: 2,
+    genres: ["Techno"],
+    sources: ["itunes"],
+    sample_track_id: `id:${name}`,
+    sample_track_title: `Sample ${name}`,
+    year_min: 2022,
+    year_max: 2024,
+    taste_match_percent: 80,
+    scored_track_count: 2,
+    sample_preview_url: null,
+    artwork_url: null,
+    is_liked: false,
+  });
+
+  const page1Artists = Array.from({ length: 25 }, (_, idx) =>
+    makeArtist(`Artist ${String(idx + 1).padStart(2, "0")}`),
+  );
+  const page2Artists = [makeArtist("Artist 26"), makeArtist("Artist 27")];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    if (req.url.includes("/api/catalog/genres")) {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/artists")) {
+      const u = new URL(req.url);
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      const pageRows = offset === 0 ? page1Artists : page2Artists;
+      return new Response(JSON.stringify({ artists: pageRows, total: 27 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ scores: {} }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByText("Artist 01");
+    const selectAllCheckbox = screen.getByLabelText("Select all artists") as HTMLInputElement;
+    assert.equal(selectAllCheckbox.checked, false);
+
+    // Select all on Page 1
+    await user.click(selectAllCheckbox);
+    assert.equal(selectAllCheckbox.checked, true);
+
+    // Verify no extra aria-label^="Open " button inside [data-testid="artist-list"]
+    const artistList = screen.getByTestId("artist-list");
+    const openBtns = artistList.querySelectorAll('button[aria-label^="Open "]');
+    assert.equal(openBtns.length, 25);
+
+    // Navigate to Page 2 -> allChecked must be false on Page 2 while keeping Page 1 selection
+    await user.click(screen.getByRole("button", { name: "Next ›" }));
+    await screen.findByText("Artist 26");
+    assert.equal(
+      (screen.getByLabelText("Select all artists") as HTMLInputElement).checked,
+      false,
+      "Select all artists should reflect current page rows only",
+    );
+
+    // Click INDEX SELECTED -> starts targeted index job with selected artists
+    await user.click(screen.getByRole("button", { name: /INDEX SELECTED/i }));
+    await waitFor(() => {
+      assert.equal(startedJobs.length, 1);
+      assert.equal(startedJobs[0].kind, "index");
+      assert.deepEqual(
+        startedJobs[0].params.artists,
+        page1Artists.map((a) => a.artist),
+      );
+    });
+  } finally {
+    useJobsStore.setState({ start: origStart });
+  }
+});

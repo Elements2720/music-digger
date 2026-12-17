@@ -1,12 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AudioWaveform, Radio, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../api/client";
-import type {
-  PassagePayload,
-  SetDetailResponse,
-  SetsListResponse,
-} from "../types/apiTypes";
 import {
   EmptyState,
   ErrorState,
@@ -17,10 +13,14 @@ import {
 } from "../components/ui";
 import { formatKeyLabel } from "../lib/camelot";
 import { fmtBpm, fmtClock, fmtPercent, normalizePct } from "../lib/format";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useJobsStore } from "../stores/jobsStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import type { PassagePayload } from "../types/apiTypes";
 
 type DetailView = "tracklist" | "tracks" | "sets";
+
+const EMPTY_OPEN_SET = new Set<number>();
 
 function Timeline({ passages }: { passages: PassagePayload[] }) {
   const keyNotation = useSettingsStore((s) => s.keyNotation);
@@ -46,7 +46,7 @@ function Timeline({ passages }: { passages: PassagePayload[] }) {
           </div>
         }
       />
-      <div className="relative h-10 m-3" data-testid="mix-timeline">
+      <div className="relative m-3 h-10" data-testid="mix-timeline">
         {passages.map((p, i) => {
           const left = (p.start_seconds / total) * 100;
           const width = ((p.end_seconds - p.start_seconds) / total) * 100;
@@ -95,65 +95,116 @@ const VIEW_TABS: { id: DetailView; label: string }[] = [
 ];
 
 export function MixView() {
-  const [sets, setSets] = useState<SetsListResponse | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<SetDetailResponse | null>(null);
+  const qc = useQueryClient();
+  const [selectedIdChoice, setSelectedIdChoice] = useState<string | null | undefined>(
+    undefined,
+  );
   const [view, setView] = useState<DetailView>("tracklist");
-  const [bpmTolerance, setBpmTolerance] = useState(6);
+  const [bpmToleranceInput, setBpmToleranceInput] = useState("6");
   const [genre, setGenre] = useState("");
   const [excludeHeard, setExcludeHeard] = useState(
     () => useSettingsStore.getState().hideHeard,
   );
   const [limit, setLimit] = useState(20);
   const [q, setQ] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [showAnalyze, setShowAnalyze] = useState(false);
   const [source, setSource] = useState("");
   const [shazam, setShazam] = useState(true);
   const [comments, setComments] = useState(true);
   const [keepAudio, setKeepAudio] = useState(false);
-  const [cookiesFile, setCookiesFile] = useState("");
-  const [cookiesBrowser, setCookiesBrowser] = useState("");
-  const [openMatches, setOpenMatches] = useState<Set<number>>(new Set());
+
+  // Scoped by setId so switching sets automatically resets expanded passage matches.
+  const [openMatchesState, setOpenMatchesState] = useState<{
+    setId: string | null;
+    indices: Set<number>;
+  }>({ setId: null, indices: EMPTY_OPEN_SET });
 
   const job = useJobsStore((s) => s.job);
   const active = useJobsStore((s) => s.active);
   const startJob = useJobsStore((s) => s.start);
+  const lastFinishedAnalyzeKeyRef = useRef<string | null>(null);
 
-  const refresh = useCallback(() => {
-    api
-      .listSets(50)
-      .then((res) => {
-        setSets(res);
-        setSelectedId((current) => current ?? res.sets[0]?.id ?? null);
-      })
-      .catch((err: unknown) => err instanceof Error && setError(err.message));
-  }, []);
-
-  useEffect(refresh, [refresh]);
+  const setsQuery = useQuery({
+    queryKey: ["sets"],
+    queryFn: ({ signal }) => api.listSets(50, { signal }),
+  });
 
   useEffect(() => {
-    if (!selectedId) return;
-    let alive = true;
-    setBusy(true);
-    api
-      .setDetail(selectedId, {
-        view,
-        limit,
-        bpm_tolerance: bpmTolerance,
-        exclude_heard: excludeHeard || undefined,
-        genre: genre.trim() || undefined,
-      })
-      .then((res) => alive && setDetail(res))
-      .catch((err: unknown) => {
-        if (alive && err instanceof Error) setError(err.message);
-      })
-      .finally(() => alive && setBusy(false));
-    return () => {
-      alive = false;
-    };
-  }, [selectedId, view, limit, bpmTolerance, excludeHeard, genre]);
+    if (!job || job.kind !== "analyze-set" || job.status !== "done") return;
+    const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}`;
+    if (lastFinishedAnalyzeKeyRef.current === key) return;
+    lastFinishedAnalyzeKeyRef.current = key;
+    void qc.invalidateQueries({ queryKey: ["sets"] });
+    void qc.invalidateQueries({ queryKey: ["set-detail"] });
+  }, [job, qc]);
+
+  const sets = setsQuery.data ?? null;
+  const selectedId =
+    selectedIdChoice === undefined
+      ? (sets?.sets[0]?.id ?? null)
+      : selectedIdChoice;
+
+  const openMatches =
+    openMatchesState.setId === selectedId ? openMatchesState.indices : EMPTY_OPEN_SET;
+
+  const togglePassageMatches = (index: number) => {
+    setOpenMatchesState((prev) => {
+      const base = prev.setId === selectedId ? prev.indices : EMPTY_OPEN_SET;
+      const next = new Set(base);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return { setId: selectedId, indices: next };
+    });
+  };
+
+  const bpmTolerance = useMemo(() => {
+    const trimmed = bpmToleranceInput.trim();
+    if (trimmed === "") return 6;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return 6;
+    return Math.min(40, Math.max(0, Math.round(parsed)));
+  }, [bpmToleranceInput]);
+
+  const detailFilterState = useMemo(
+    () => ({
+      view,
+      limit,
+      bpmTolerance,
+      excludeHeard: excludeHeard || undefined,
+      genre: genre.trim() || undefined,
+    }),
+    [bpmTolerance, excludeHeard, genre, limit, view],
+  );
+
+  const { debounced: debouncedDetailFilters } = useDebouncedValue(
+    detailFilterState,
+    250,
+    (a, b) => JSON.stringify(a) === JSON.stringify(b),
+  );
+
+  const detailQuery = useQuery({
+    queryKey: ["set-detail", selectedId, debouncedDetailFilters],
+    queryFn: ({ signal }) =>
+      api.setDetail(
+        selectedId!,
+        {
+          view: debouncedDetailFilters.view,
+          limit: debouncedDetailFilters.limit,
+          bpm_tolerance: debouncedDetailFilters.bpmTolerance,
+          exclude_heard: debouncedDetailFilters.excludeHeard,
+          genre: debouncedDetailFilters.genre,
+        },
+        { signal },
+      ),
+    enabled: Boolean(selectedId),
+  });
+
+  const detail = selectedId ? (detailQuery.data ?? null) : null;
+  const detailMatchesQueue = useMemo(
+    () => (detail?.matches ?? []).map((m) => m.track),
+    [detail?.matches],
+  );
 
   const analyze = async () => {
     if (!source.trim()) return;
@@ -163,21 +214,31 @@ export function MixView() {
         shazam,
         comments,
         keep_audio: keepAudio,
-        cookies_file: cookiesFile.trim() || null,
-        cookies_from_browser: cookiesBrowser.trim() || null,
       });
-      setError(null);
+      setActionError(null);
       setShowAnalyze(false);
       setSource("");
     } catch (err) {
-      if (err instanceof Error) setError(err.message);
+      if (err instanceof Error) setActionError(err.message);
     }
   };
 
   const visibleSets = (sets?.sets ?? []).filter((s) =>
-    q.trim() ? `${s.artist} ${s.title}`.toLowerCase().includes(q.trim().toLowerCase()) : true,
+    q.trim()
+      ? `${s.artist ?? ""} ${s.title}`
+          .toLowerCase()
+          .includes(q.trim().toLowerCase())
+      : true,
   );
   const selected = sets?.sets.find((s) => s.id === selectedId) ?? null;
+
+  const error =
+    actionError ??
+    (setsQuery.isError && setsQuery.error instanceof Error
+      ? setsQuery.error.message
+      : detailQuery.isError && detailQuery.error instanceof Error
+        ? detailQuery.error.message
+        : null);
 
   return (
     <div className="flex flex-col gap-4">
@@ -238,28 +299,11 @@ export function MixView() {
               KEEP DOWNLOADED AUDIO
             </label>
           </div>
-          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label className="font-mono text-[10px] uppercase text-ink-dim">
-              COOKIES.TXT (OPTIONAL)
-              <input
-                className="input mt-1"
-                placeholder="C:\path\cookies.txt"
-                value={cookiesFile}
-                onChange={(e) => setCookiesFile(e.target.value)}
-                aria-label="Cookies file path"
-              />
-            </label>
-            <label className="font-mono text-[10px] uppercase text-ink-dim">
-              COOKIES FROM BROWSER (OPTIONAL)
-              <input
-                className="input mt-1"
-                placeholder="firefox, edge, chrome…"
-                value={cookiesBrowser}
-                onChange={(e) => setCookiesBrowser(e.target.value)}
-                aria-label="Cookies from browser"
-              />
-            </label>
-          </div>
+          <p className="mt-2.5 text-xs text-ink-faint">
+            Need browser cookies for restricted streams? Configure{" "}
+            <code>YTDLP_COOKIES_FILE</code> or <code>YTDLP_COOKIES_FROM_BROWSER</code> in{" "}
+            <code>.env</code>, or run <code>dig analyze-set --cookies</code> via the CLI.
+          </p>
           <div className="mt-3 flex flex-wrap items-center gap-3">
             <button type="submit" className="btn btn-primary" disabled={!source.trim()}>
               ANALYZE
@@ -284,8 +328,9 @@ export function MixView() {
         <ErrorState
           message={error}
           onRetry={() => {
-            setError(null);
-            refresh();
+            setActionError(null);
+            void setsQuery.refetch();
+            if (selectedId) void detailQuery.refetch();
           }}
         />
       ) : null}
@@ -299,7 +344,7 @@ export function MixView() {
               <button
                 type="button"
                 className="btn btn-ghost !min-h-7 px-2.5 py-1 font-mono text-[9px]"
-                onClick={refresh}
+                onClick={() => void setsQuery.refetch()}
               >
                 REFRESH
               </button>
@@ -307,10 +352,7 @@ export function MixView() {
           </div>
           <div className="px-3 py-2">
             <div className="input-icon-wrap">
-              <Search
-                size={14}
-                aria-hidden
-              />
+              <Search size={14} aria-hidden />
               <input
                 className="input"
                 placeholder="Filter sets…"
@@ -332,9 +374,9 @@ export function MixView() {
                 <li key={s.id}>
                   <button
                     type="button"
-                    onClick={() => setSelectedId(s.id)}
+                    onClick={() => setSelectedIdChoice(s.id)}
                     aria-current={s.id === selectedId}
-                    className={`flex w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-fill ${
+                    className={`density-row flex w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-fill ${
                       s.id === selectedId ? "bg-fill" : ""
                     }`}
                   >
@@ -368,10 +410,7 @@ export function MixView() {
                 <button
                   type="button"
                   className="btn btn-ghost !min-h-0 px-2 py-1.5 font-mono text-[9px]"
-                  onClick={() => {
-                    setSelectedId(null);
-                    setDetail(null);
-                  }}
+                  onClick={() => setSelectedIdChoice(null)}
                 >
                   ← BACK
                 </button>
@@ -422,8 +461,9 @@ export function MixView() {
                     min={0}
                     max={40}
                     className="input !min-h-0 !h-10 !w-16"
-                    value={bpmTolerance}
-                    onChange={(e) => setBpmTolerance(Number(e.target.value))}
+                    value={bpmToleranceInput}
+                    onChange={(e) => setBpmToleranceInput(e.target.value)}
+                    onBlur={() => setBpmToleranceInput(String(bpmTolerance))}
                     aria-label="BPM tolerance"
                   />
                 </label>
@@ -460,7 +500,7 @@ export function MixView() {
                 </label>
               </div>
 
-              {busy && !detail ? <Loading label="LOADING SET…" /> : null}
+              {detailQuery.isFetching && !detail ? <Loading label="LOADING SET…" /> : null}
 
               {view === "tracklist" && detail?.passages ? (
                 <>
@@ -498,14 +538,7 @@ export function MixView() {
                                 type="button"
                                 className="inline-flex min-h-7 items-center rounded-[4px] border border-line/70 px-2 py-0.5 font-mono text-[10px] text-ink-dim transition-colors hover:border-accent/60 hover:text-accent"
                                 aria-expanded={openMatches.has(i)}
-                                onClick={() =>
-                                  setOpenMatches((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(i)) next.delete(i);
-                                    else next.add(i);
-                                    return next;
-                                  })
-                                }
+                                onClick={() => togglePassageMatches(i)}
                               >
                                 {openMatches.has(i) ? "▾" : "▸"} {p.matches.length} closest
                                 matches
@@ -538,6 +571,7 @@ export function MixView() {
                       <TrackRow
                         key={m.track.id}
                         track={m.track}
+                        queue={detailMatchesQueue}
                         showMatch={normalizePct(m.similarity)}
                       />
                     ))}
@@ -554,8 +588,8 @@ export function MixView() {
                       <button
                         key={s.set.id}
                         type="button"
-                        onClick={() => setSelectedId(s.set.id)}
-                        className="flex w-full items-center gap-3 border-b border-line px-3 py-2 text-left last:border-b-0 hover:bg-fill"
+                        onClick={() => setSelectedIdChoice(s.set.id)}
+                        className="density-row flex w-full items-center gap-3 border-b border-line px-3 py-2 text-left last:border-b-0 hover:bg-fill"
                       >
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm text-heading">{s.set.title}</span>

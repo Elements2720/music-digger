@@ -285,11 +285,11 @@
 - Modify: `frontend/src/stores/likesStore.ts`, `frontend/src/stores/downloadActivityStore.ts`, `frontend/src/api/client.ts`, `frontend/src/components/ui.tsx`, `frontend/src/components/PlayerDock.tsx`, `frontend/src/components/MobileChrome.tsx`, `frontend/src/stores/playerStore.ts` (delete `collectHeardPayloads` & `registerHeardObserver` shim; switch all heard checks to `isTrackHeard(track) = overrides.get(track.id) ?? Boolean(track.is_heard)`; synchronize heard/download mutations with React Query cache + `playerStore.current` + `crateStore.tracks` so `↓ DL` flips to `LOCAL` across all mounted views; preserve `pendingIds: Set<string>` derived from in-flight mutations)
 - Test: `frontend/tests/` (add JSDOM component/hook tests for `Library` track blacklist & page selection, `Builder` score/bridge/dirty export, `Dig` Vibe BPM error reset, and cross-view download `LOCAL` invalidation)
 
-- [ ] **Step 1: Write failing RED Vitest + Testing Library tests for the view & query invalidation fixes**
-- [ ] **Step 2: Run `npm --prefix frontend test` and verify new tests FAIL**
-- [ ] **Step 3: Implement `@tanstack/react-query` migration & view bugfixes across all views/stores**
-- [ ] **Step 4: Run `npm --prefix frontend run typecheck` and `npm --prefix frontend test` and verify PASS**
-- [ ] **Step 5: Commit `refactor(wave-3b): migrate server state to @tanstack/react-query and fix Library/Builder/Dig/Mix/Pipeline bugs`**
+- [x] **Step 1: Write failing RED Vitest + Testing Library tests for the view & query invalidation fixes**
+- [x] **Step 2: Run `npm --prefix frontend test` and verify new tests FAIL**
+- [x] **Step 3: Implement `@tanstack/react-query` migration & view bugfixes across all views/stores**
+- [x] **Step 4: Run `npm --prefix frontend run typecheck` and `npm --prefix frontend test` and verify PASS**
+- [x] **Step 5: Commit `refactor(wave-3b): migrate server state to @tanstack/react-query and fix Library/Builder/Dig/Mix/Pipeline bugs`**
 
 ---
 

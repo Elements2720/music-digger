@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/client";
+import { getActiveQueryClient, patchTrackInQueryCache } from "../lib/queryClient";
 import type { Track } from "../types/apiTypes";
 import {
   createInitialQueueState,
@@ -39,7 +40,26 @@ export const useDownloadActivityStore = create<DownloadActivityStore>((set, get)
       },
       executeDownload: (track) => api.downloadTrack(track.id),
       onSuccess: (updated) => {
+        const qc = getActiveQueryClient();
+        patchTrackInQueryCache(qc, updated.id, () => updated);
+        void qc.invalidateQueries({ queryKey: ["tracks"], refetchType: "none" });
+        void qc.invalidateQueries({ queryKey: ["artists"] });
+        void qc.invalidateQueries({ queryKey: ["dashboard"] });
+
         useCrateStore.getState().mergeTracks([updated]);
+
+        const player = usePlayerStore.getState();
+        const currentMatches = player.current?.id === updated.id;
+        const queueMatches = player.queue.some((t) => t.id === updated.id);
+        if (currentMatches || queueMatches) {
+          usePlayerStore.setState({
+            current: currentMatches ? updated : player.current,
+            queue: queueMatches
+              ? player.queue.map((t) => (t.id === updated.id ? updated : t))
+              : player.queue,
+          });
+        }
+
         const post = useSettingsStore.getState().postDownloadAction;
         if (post === "play") usePlayerStore.getState().play(updated);
         else if (post === "crate") useCrateStore.getState().add(updated);

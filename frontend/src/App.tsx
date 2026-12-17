@@ -1,6 +1,9 @@
-import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { api } from "./api/client";
+import { setActiveQueryClient } from "./lib/queryClient";
 import { Sidebar, UtilityStrip, useShellStore } from "./components/Shell";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MobileChrome } from "./components/MobileChrome";
@@ -60,7 +63,7 @@ function SingleDownloadBanner() {
       ) : null}
       {failures.length > 0 ? (
         <div
-          className="flex flex-col gap-1 rounded-console border border-err/40 bg-err/10 px-3 py-2 text-xs text-err"
+          className="flex flex-col gap-1 rounded-console border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger"
           role="alert"
           data-testid="single-download-errors"
         >
@@ -71,7 +74,7 @@ function SingleDownloadBanner() {
               </span>
               <button
                 type="button"
-                className="btn btn-ghost !min-h-0 shrink-0 px-2 py-0.5 font-mono text-[10px] text-err"
+                className="btn btn-ghost !min-h-0 shrink-0 px-2 py-0.5 font-mono text-[10px] text-danger"
                 onClick={() => dismissFailure(f.trackId)}
                 aria-label={`Dismiss download error for ${f.label}`}
               >
@@ -141,12 +144,53 @@ function ScrollToTop() {
 }
 
 export function App() {
+  const qc = useQueryClient();
   const connect = useJobsStore((s) => s.connect);
   const refreshJobs = useJobsStore((s) => s.refresh);
+  const job = useJobsStore((s) => s.job);
   const collapsed = useShellStore((s) => s.collapsed);
   const accentTheme = useSettingsStore((s) => s.accentTheme);
   const ambientGlow = useSettingsStore((s) => s.ambientGlow);
   const rowDensity = useSettingsStore((s) => s.rowDensity);
+  const lastBatchDownloadKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setActiveQueryClient(qc);
+  }, [qc]);
+
+  useEffect(() => {
+    if (!job || job.kind !== "download-tracks") return;
+    if (job.status !== "done" && job.status !== "error" && job.status !== "cancelled") return;
+    const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
+    if (lastBatchDownloadKeyRef.current === key) return;
+    lastBatchDownloadKeyRef.current = key;
+
+    void qc.invalidateQueries({ queryKey: ["tracks"] });
+    void qc.invalidateQueries({ queryKey: ["artists"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard"] });
+    void qc.invalidateQueries({ queryKey: ["dig"] });
+    void qc.invalidateQueries({ queryKey: ["taste-ranking"] });
+    void qc.invalidateQueries({ queryKey: ["vibe-search"] });
+    void qc.invalidateQueries({ queryKey: ["filter-catalog"] });
+    void qc.invalidateQueries({ queryKey: ["set-detail"] });
+
+    const current = usePlayerStore.getState().current;
+    if (current && !current.has_local_file) {
+      void api
+        .lookupTracks([current.id])
+        .then((res) => {
+          const fresh = res.tracks[0];
+          if (fresh) {
+            const p = usePlayerStore.getState();
+            usePlayerStore.setState({
+              current: p.current?.id === fresh.id ? fresh : p.current,
+              queue: p.queue.map((t) => (t.id === fresh.id ? fresh : t)),
+            });
+          }
+        })
+        .catch(() => undefined);
+    }
+  }, [job, qc]);
 
   useEffect(() => {
     const root = document.documentElement;

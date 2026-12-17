@@ -183,12 +183,7 @@ export type DeleteArtistResponse = Schemas["DeleteArtistResponse"];
 
 // -------------------------------------------------------------------- sets
 
-export type SetSummaryPayload = Omit<
-  RequiredNullables<Schemas["SetSummaryDTO"]>,
-  "artist"
-> & {
-  artist: string;
-};
+export type SetSummaryPayload = RequiredNullables<Schemas["SetSummaryDTO"]>;
 export type SetsListResponse = {
   sets: SetSummaryPayload[];
 };
@@ -304,8 +299,3 @@ export type JobEvent =
 export type PilotStatusResponse = Schemas["PilotStatusResponse"];
 export type PilotImportStartResponse = JobStartResponse;
 export type PilotImportResponse = RequiredNullables<Schemas["PilotImportResponse"]>;
-
-export interface HeardTrackPayload {
-  id: string;
-  is_heard?: boolean;
-}

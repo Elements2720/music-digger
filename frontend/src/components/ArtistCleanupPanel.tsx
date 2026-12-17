@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, ShieldCheck, Trash2 } from "lucide-react";
+import { useMemo, useState } from "react";
 import { api } from "../api/client";
+import { fmtPercent } from "../lib/format";
 import type {
   BulkCleanupExecuteResponse,
   BulkCleanupPreviewPayload,
   BulkCleanupPreviewResponse,
-  CleanupRunSummary,
 } from "../types/apiTypes";
 import { ErrorState, PanelHead } from "./ui";
-import { fmtPercent } from "../lib/format";
 
 export interface ArtistCleanupInitialFilters {
   likedOnly?: boolean;
@@ -32,6 +32,7 @@ export function ArtistCleanupPanel({
   onExecuted,
   onCancelSelection,
 }: ArtistCleanupPanelProps) {
+  const qc = useQueryClient();
   const isSelection = Boolean(explicitArtists && explicitArtists.length > 0);
   const hasCarriedFilters = Boolean(
     initialFilters?.genre || initialFilters?.source || initialFilters?.minYear,
@@ -64,43 +65,60 @@ export function ArtistCleanupPanel({
   const [reason, setReason] = useState(
     isSelection ? "manual selection cleanup" : "bulk cleanup",
   );
-  const [excludedArtists, setExcludedArtists] = useState<string[]>([]);
-
-  const [preview, setPreview] = useState<BulkCleanupPreviewResponse | null>(null);
-  const [previewKey, setPreviewKey] = useState<string | null>(null);
-  const [latestRun, setLatestRun] = useState<CleanupRunSummary | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<string | null>(null);
-  const [selectionFilter, setSelectionFilter] = useState("");
-  const [selectionPage, setSelectionPage] = useState(0);
 
   const explicitSelectionKey = useMemo(
     () => (explicitArtists ? [...explicitArtists].sort().join("\x1f") : ""),
     [explicitArtists],
   );
-  const prevSelectionKeyRef = useRef<string>(explicitSelectionKey);
-  const previewSeqRef = useRef(0);
 
-  const loadLatestRun = useCallback(() => {
-    api
-      .bulkCleanupLatestRun()
-      .then((res) => setLatestRun(res.run))
-      .catch(() => undefined);
-  }, []);
+  // Scoped to explicitSelectionKey so changing selection resets excludedArtists & page immediately without stale effects.
+  const [scopedExclusions, setScopedExclusions] = useState<{
+    selectionKey: string;
+    artists: string[];
+    page: number;
+  }>({ selectionKey: explicitSelectionKey, artists: [], page: 0 });
 
-  useEffect(() => {
-    loadLatestRun();
-  }, [loadLatestRun]);
+  const excludedArtists = useMemo(
+    () =>
+      scopedExclusions.selectionKey === explicitSelectionKey
+        ? scopedExclusions.artists
+        : [],
+    [scopedExclusions, explicitSelectionKey],
+  );
+  const selectionPage =
+    scopedExclusions.selectionKey === explicitSelectionKey
+      ? scopedExclusions.page
+      : 0;
 
-  useEffect(() => {
-    if (prevSelectionKeyRef.current === explicitSelectionKey) return;
-    prevSelectionKeyRef.current = explicitSelectionKey;
-    setExcludedArtists([]);
-    setPreview(null);
-    setPreviewKey(null);
-    setSelectionPage(0);
-  }, [explicitSelectionKey]);
+  const setExcludedArtistsForSelection = (nextArtists: string[]) => {
+    setScopedExclusions({
+      selectionKey: explicitSelectionKey,
+      artists: nextArtists,
+      page: selectionPage,
+    });
+  };
+  const setSelectionPage = (updater: number | ((prev: number) => number)) => {
+    const nextPage = typeof updater === "function" ? updater(selectionPage) : updater;
+    setScopedExclusions({
+      selectionKey: explicitSelectionKey,
+      artists: excludedArtists,
+      page: nextPage,
+    });
+  };
+
+  const [manualPreview, setManualPreview] = useState<{
+    data: BulkCleanupPreviewResponse;
+    key: string;
+  } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [selectionFilter, setSelectionFilter] = useState("");
+
+  const latestRunQuery = useQuery({
+    queryKey: ["cleanup-latest-run"],
+    queryFn: () => api.bulkCleanupLatestRun(),
+  });
+  const latestRun = latestRunQuery.data?.run ?? null;
 
   const currentPayload = useMemo<BulkCleanupPreviewPayload>(() => {
     const parsedTaste = maxTaste.trim() === "" ? null : Number(maxTaste);
@@ -161,71 +179,79 @@ export function ArtistCleanupPanel({
   ]);
 
   const currentKey = useMemo(() => JSON.stringify(currentPayload), [currentPayload]);
+
+  const selectionPreviewQuery = useQuery({
+    queryKey: ["cleanup-selection-preview", currentKey],
+    queryFn: () => api.bulkCleanupPreview(currentPayload),
+    enabled: isSelection && Boolean(explicitArtists && explicitArtists.length > 0),
+  });
+
+  const previewMutation = useMutation({
+    mutationFn: async (payload: BulkCleanupPreviewPayload) => {
+      const res = await api.bulkCleanupPreview(payload);
+      return { data: res, key: JSON.stringify(payload) };
+    },
+    onMutate: () => {
+      setError(null);
+      setStatus(null);
+    },
+    onSuccess: (entry) => {
+      setManualPreview(entry);
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setError(err.message);
+    },
+  });
+
+  const activePreviewEntry = useMemo(() => {
+    if (manualPreview && manualPreview.key === currentKey) {
+      return manualPreview;
+    }
+    if (isSelection && selectionPreviewQuery.data) {
+      return { data: selectionPreviewQuery.data, key: currentKey };
+    }
+    return manualPreview;
+  }, [currentKey, isSelection, manualPreview, selectionPreviewQuery.data]);
+
+  const preview = activePreviewEntry?.data ?? null;
   const previewIsFresh =
     preview !== null &&
     preview.preview_id !== null &&
     preview.preview_digest !== null &&
-    previewKey === currentKey;
+    activePreviewEntry?.key === currentKey;
 
-  const runPreview = useCallback(
-    async (overrideExcluded?: string[]) => {
-      const reqSeq = ++previewSeqRef.current;
-      setBusy(true);
-      setError(null);
-      setStatus(null);
-      const payload: BulkCleanupPreviewPayload =
-        overrideExcluded !== undefined
-          ? { ...currentPayload, excluded_artists: overrideExcluded }
-          : currentPayload;
-      try {
-        const res = await api.bulkCleanupPreview(payload);
-        if (reqSeq !== previewSeqRef.current) return;
-        setPreview(res);
-        setPreviewKey(JSON.stringify(payload));
-      } catch (err) {
-        if (reqSeq !== previewSeqRef.current) return;
-        if (err instanceof Error) setError(err.message);
-      } finally {
-        if (reqSeq === previewSeqRef.current) {
-          setBusy(false);
-        }
-      }
-    },
-    [currentPayload],
-  );
-
-  useEffect(() => {
-    if (isSelection && explicitArtists && explicitArtists.length > 0) {
-      void runPreview(excludedArtists);
-    }
-    // Intentionally keyed by explicitSelectionKey + isSelection.
-  }, [explicitSelectionKey, isSelection]);
-
-  const keepArtist = (artistName: string) => {
-    if (excludedArtists.includes(artistName)) return;
-    const next = [...excludedArtists, artistName];
-    setExcludedArtists(next);
-    void runPreview(next);
+  const invalidateAfterCleanup = () => {
+    void qc.invalidateQueries({ queryKey: ["cleanup-latest-run"] });
+    void qc.invalidateQueries({ queryKey: ["artists"] });
+    void qc.invalidateQueries({ queryKey: ["tracks"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard"] });
+    void qc.invalidateQueries({ queryKey: ["seeds"] });
+    void qc.invalidateQueries({ queryKey: ["blacklist"] });
   };
 
-  const execute = async () => {
-    if (!previewIsFresh || !preview?.preview_id || !preview?.preview_digest) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = isSelection
-        ? await api.bulkDeleteArtists({
+  const executeMutation = useMutation({
+    mutationFn: async () => {
+      if (!previewIsFresh || !preview?.preview_id || !preview?.preview_digest) {
+        throw new Error("Refresh preview before confirming deletion.");
+      }
+      return isSelection
+        ? api.bulkDeleteArtists({
             preview_id: preview.preview_id,
             preview_digest: preview.preview_digest,
             blacklist,
             reason: reason.trim() || null,
           })
-        : await api.bulkCleanupExecute({
+        : api.bulkCleanupExecute({
             preview_id: preview.preview_id,
             preview_digest: preview.preview_digest,
             blacklist,
             reason: reason.trim() || null,
           });
+    },
+    onMutate: () => {
+      setError(null);
+    },
+    onSuccess: (res) => {
       const withheldNote =
         res.blocks_withheld && res.blocks_withheld > 0
           ? ` · ${res.blocks_withheld} block(s) withheld (safe collision guard)`
@@ -233,36 +259,62 @@ export function ArtistCleanupPanel({
       setStatus(
         `Deleted ${res.artists_deleted} artists / ${res.tracks_deleted} tracks · ${res.blacklisted_count} blacklisted${withheldNote}`,
       );
-      setPreview(null);
-      setPreviewKey(null);
-      loadLatestRun();
+      setManualPreview(null);
+      invalidateAfterCleanup();
       onExecuted?.(res);
-    } catch (err) {
+    },
+    onError: (err: unknown) => {
       if (err instanceof Error) setError(err.message);
-      loadLatestRun();
-    } finally {
-      setBusy(false);
-    }
-  };
+      void qc.invalidateQueries({ queryKey: ["cleanup-latest-run"] });
+    },
+  });
 
-  const retryLatest = async () => {
-    if (!latestRun) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.bulkCleanupRetryRun(latestRun.run_id);
+  const retryMutation = useMutation({
+    mutationFn: async (runId: string) => api.bulkCleanupRetryRun(runId),
+    onMutate: () => {
+      setError(null);
+    },
+    onSuccess: (res) => {
       setStatus(
         `Resumed cleanup: deleted ${res.artists_deleted} artists / ${res.tracks_deleted} tracks.`,
       );
-      loadLatestRun();
+      invalidateAfterCleanup();
       onExecuted?.(res);
-    } catch (err) {
+    },
+    onError: (err: unknown) => {
       if (err instanceof Error) setError(err.message);
-      loadLatestRun();
-    } finally {
-      setBusy(false);
+      void qc.invalidateQueries({ queryKey: ["cleanup-latest-run"] });
+    },
+  });
+
+  const busy =
+    previewMutation.isPending ||
+    selectionPreviewQuery.isFetching ||
+    executeMutation.isPending ||
+    retryMutation.isPending;
+
+  const runPreview = (overrideExcluded?: string[]) => {
+    const payload: BulkCleanupPreviewPayload =
+      overrideExcluded !== undefined
+        ? { ...currentPayload, excluded_artists: overrideExcluded }
+        : currentPayload;
+    previewMutation.mutate(payload);
+  };
+
+  const keepArtist = (artistName: string) => {
+    if (excludedArtists.includes(artistName)) return;
+    const next = [...excludedArtists, artistName];
+    setExcludedArtistsForSelection(next);
+    if (!isSelection) {
+      runPreview(next);
     }
   };
+
+  const displayError =
+    error ??
+    (selectionPreviewQuery.isError && selectionPreviewQuery.error instanceof Error
+      ? selectionPreviewQuery.error.message
+      : null);
 
   return (
     <div className="flex flex-col gap-4">
@@ -278,7 +330,7 @@ export function ArtistCleanupPanel({
           <button
             type="button"
             className="btn btn-accent !min-h-0 py-1.5"
-            onClick={() => void retryLatest()}
+            onClick={() => retryMutation.mutate(latestRun.run_id)}
             disabled={busy}
           >
             <RotateCcw size={13} /> RETRY CLEANUP
@@ -497,7 +549,7 @@ export function ArtistCleanupPanel({
           <button
             type="button"
             className="btn ml-auto"
-            onClick={() => void runPreview()}
+            onClick={() => runPreview()}
             disabled={busy}
           >
             {busy ? "WORKING…" : "PREVIEW"}
@@ -511,11 +563,13 @@ export function ArtistCleanupPanel({
               <button
                 key={name}
                 type="button"
-                className="badge hover:border-accent"
+                className="pill hover:border-accent"
                 onClick={() => {
                   const next = excludedArtists.filter((x) => x !== name);
-                  setExcludedArtists(next);
-                  void runPreview(next);
+                  setExcludedArtistsForSelection(next);
+                  if (!isSelection) {
+                    runPreview(next);
+                  }
                 }}
                 title="Remove exclusion"
               >
@@ -526,7 +580,7 @@ export function ArtistCleanupPanel({
         ) : null}
       </div>
 
-      {error ? <ErrorState message={error} /> : null}
+      {displayError ? <ErrorState message={displayError} /> : null}
       {status ? (
         <p className="font-mono text-xs text-accent" role="status">
           {status}
@@ -541,7 +595,7 @@ export function ArtistCleanupPanel({
               <button
                 type="button"
                 className="btn btn-danger !min-h-0 py-1.5"
-                onClick={() => void execute()}
+                onClick={() => executeMutation.mutate()}
                 disabled={busy || !previewIsFresh || preview.artist_count === 0}
               >
                 <Trash2 size={13} />{" "}
@@ -601,7 +655,7 @@ export function ArtistCleanupPanel({
           ) : (
             <ul className="divide-y divide-line">
               {preview.sample_artists.map((a) => (
-                <li key={a.artist} className="flex items-center gap-3 px-3 py-2">
+                <li key={a.artist} className="density-row flex items-center gap-3 px-3 py-2">
                   <span className="min-w-0 flex-1 truncate text-sm text-heading">
                     {a.artist}
                   </span>
@@ -626,7 +680,7 @@ export function ArtistCleanupPanel({
           {isSelection &&
           explicitArtists &&
           explicitArtists.length > (preview.sample_artists?.length ?? 0) ? (
-            <div className="border-t border-line px-3 py-2 space-y-2">
+            <div className="space-y-2 border-t border-line px-3 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[10px] uppercase text-ink-dim">
                   Browse full selection ({explicitArtists.length} selected)
@@ -639,6 +693,7 @@ export function ArtistCleanupPanel({
                     setSelectionPage(0);
                   }}
                   placeholder="Filter selected artists…"
+                  aria-label="Filter selected artists"
                   className="input !h-7 w-56 text-xs"
                 />
               </div>

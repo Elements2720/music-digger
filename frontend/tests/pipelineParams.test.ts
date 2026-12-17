@@ -66,3 +66,38 @@ test("Artists Hub fetchArtistJobParams defaults electronic_only to true and pres
   assert.equal(defaultValuesForSpec(fetchArtistSpec).electronic_only, true);
   assert.equal(defaultValuesForSpec(fetchMetadataSpec).electronic_only, true);
 });
+
+test("index splits comma-separated artists into string[] and emits liked_only & prioritize_liked", () => {
+  const values = {
+    ...defaultValuesForSpec(indexSpec),
+    artists: "Solomun, Tale Of Us , ",
+    liked_only: true,
+    prioritize_liked: true,
+  };
+  const params = buildJobParams(
+    indexSpec,
+    values,
+    new Set(["artists", "liked_only", "prioritize_liked"]),
+  );
+
+  assert.deepEqual(params.artists, ["Solomun", "Tale Of Us"]);
+  assert.equal(params.liked_only, true);
+  assert.equal(params.prioritize_liked, true);
+});
+
+test("fetch-metadata supports auto_index and analyze-set omits dead HTTP cookie fields", () => {
+  const fetchMetadataSpec = JOBS.find((j) => j.kind === "fetch-metadata")!;
+  const metaDefaults = defaultValuesForSpec(fetchMetadataSpec);
+  assert.equal(metaDefaults.auto_index, false);
+  const metaParams = buildJobParams(
+    fetchMetadataSpec,
+    { ...metaDefaults, auto_index: true },
+    new Set(["auto_index"]),
+  );
+  assert.equal(metaParams.auto_index, true);
+
+  const analyzeSetSpec = JOBS.find((j) => j.kind === "analyze-set")!;
+  const fieldKeys = analyzeSetSpec.fields.map((f) => f.key);
+  assert.equal(fieldKeys.includes("cookies_file"), false);
+  assert.equal(fieldKeys.includes("cookies_from_browser"), false);
+});

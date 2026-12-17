@@ -1,9 +1,9 @@
 import { Activity, ChevronDown, Headphones, ListMusic, Pause, Play, Repeat, Repeat1, Settings2, SkipBack, SkipForward, Volume2, VolumeX, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Link, NavLink } from "react-router-dom";
 import { useCrateStore } from "../stores/crateStore";
 import { usePlayerStore } from "../stores/playerStore";
-import { useLikesStore } from "../stores/likesStore";
+import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
 import { fmtBpm, fmtClock } from "../lib/format";
 import { Artwork, DownloadButton, KeyPill, useModalFocusTrap } from "./ui";
 import { NAV_ITEMS } from "./Shell";
@@ -236,31 +236,28 @@ function MobileDeckSheet({ open, onClose }: { open: boolean; onClose: () => void
   const toggleMute = usePlayerStore((s) => s.toggleMute);
   const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
   const repeat = usePlayerStore((s) => s.repeat);
-  const heardIds = useLikesStore((s) => s.heardIds);
   const toggleHeard = useLikesStore((s) => s.toggleHeard);
-  const [scrubRatio, setScrubRatio] = useState<number | null>(null);
+  const heard = useIsTrackHeard(current);
+  const [scrubState, setScrubState] = useState<{ trackId: string; ratio: number } | null>(
+    null,
+  );
   const scrubbingRef = useRef(false);
   const sheetRef = useRef<HTMLDivElement | null>(null);
 
   useModalFocusTrap(open && Boolean(current), sheetRef, onClose);
 
-  useEffect(() => {
-    scrubbingRef.current = false;
-    setScrubRatio(null);
-  }, [current?.id]);
-
   if (!open || !current) return null;
 
-  const heard = heardIds.has(current.id);
+  const scrubRatio = scrubState?.trackId === current.id ? scrubState.ratio : null;
 
   const scrub = (ratio: number) => {
-    if (scrubbingRef.current) setScrubRatio(ratio);
+    if (scrubbingRef.current) setScrubState({ trackId: current.id, ratio });
     usePlayerStore.getState().seek(ratio * duration);
   };
 
   const endScrub = () => {
     scrubbingRef.current = false;
-    setScrubRatio(null);
+    setScrubState(null);
   };
 
   return (

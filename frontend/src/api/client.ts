@@ -30,7 +30,6 @@ import type {
   GenresResponse,
   HardwareResponse,
   HeardToggleResponse,
-  HeardTrackPayload,
   IndexQueuePreviewPayload,
   IndexQueuePreviewResponse,
   JobCancelResponse,
@@ -64,8 +63,6 @@ import type {
   VibeSearchResponse,
 } from "../types/apiTypes";
 
-export type { HeardTrackPayload };
-
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -82,13 +79,6 @@ export class ApiError extends Error {
     this.code = options?.code;
     this.missingDigests = options?.missingDigests;
   }
-}
-
-/** Temporary no-op shim retained until Task 3B migrates heard readers to `isTrackHeard(track)`. */
-export function registerHeardObserver(
-  _fn: (items: HeardTrackPayload[]) => void,
-): void {
-  /* no-op in Wave 3 */
 }
 
 function resolveBaseUrl(): string {
@@ -186,12 +176,12 @@ type Schemas = components["schemas"];
 type Ops = operations;
 
 export const api = {
-  health(): Promise<Schemas["HealthResponse"]> {
-    return unwrap(openapiClient.GET("/api/health"));
+  health(options?: { signal?: AbortSignal }): Promise<Schemas["HealthResponse"]> {
+    return unwrap(openapiClient.GET("/api/health", options));
   },
 
-  hardware(): Promise<HardwareResponse> {
-    return unwrap(openapiClient.GET("/api/hardware"));
+  hardware(options?: { signal?: AbortSignal }): Promise<HardwareResponse> {
+    return unwrap(openapiClient.GET("/api/hardware", options));
   },
 
   dashboardSummary(options?: { signal?: AbortSignal }): Promise<DashboardSummaryResponse> {
@@ -202,33 +192,46 @@ export const api = {
     return unwrap(openapiClient.GET("/api/catalog/analytics", options));
   },
 
-  genres(limit = 50): Promise<GenresResponse> {
+  genres(limit = 50, options?: { signal?: AbortSignal }): Promise<GenresResponse> {
     return unwrap(
-      openapiClient.GET("/api/catalog/genres", { params: { query: { limit } } }),
+      openapiClient.GET("/api/catalog/genres", {
+        params: { query: { limit } },
+        ...options,
+      }),
     );
   },
 
-  searchTracks(q: string, limit = 30): Promise<SearchTracksResponse> {
+  searchTracks(
+    q: string,
+    limit = 30,
+    options?: { signal?: AbortSignal },
+  ): Promise<SearchTracksResponse> {
     return unwrap(
-      openapiClient.GET("/api/tracks/search", { params: { query: { q, limit } } }),
+      openapiClient.GET("/api/tracks/search", {
+        params: { query: { q, limit } },
+        ...options,
+      }),
     );
   },
 
   filterCatalog(
     query: NonNullable<Ops["filter_catalog_api_catalog_filter_get"]["parameters"]["query"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<FilterCatalogResponse> {
     return unwrap(
-      openapiClient.GET("/api/catalog/filter", { params: { query } }),
+      openapiClient.GET("/api/catalog/filter", { params: { query }, ...options }),
     );
   },
 
   dig(
     trackId: string,
     query: NonNullable<Ops["dig_api_dig__track_id__get"]["parameters"]["query"]> = {},
+    options?: { signal?: AbortSignal },
   ): Promise<DigResponse> {
     return unwrap(
       openapiClient.GET("/api/dig/{track_id}", {
         params: { path: { track_id: trackId }, query },
+        ...options,
       }),
     );
   },
@@ -236,10 +239,12 @@ export const api = {
   vibeSearch(
     payload: Pick<Schemas["VibeSearchRequest"], "query"> &
       Partial<Schemas["VibeSearchRequest"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<VibeSearchResponse> {
     return unwrap(
       openapiClient.POST("/api/vibe-search", {
         body: payload as Schemas["VibeSearchRequest"],
+        ...options,
       }),
     );
   },
@@ -316,10 +321,16 @@ export const api = {
     );
   },
 
-  artistTracks(artistName: string, limit = 100): Promise<ArtistTracksResponse> {
+  artistTracks(
+    artistName: string,
+    limit = 200,
+    offset = 0,
+    options?: { signal?: AbortSignal },
+  ): Promise<ArtistTracksResponse> {
     return unwrap(
       openapiClient.GET("/api/catalog/artists/{artist_name}/tracks", {
-        params: { path: { artist_name: artistName }, query: { limit } },
+        params: { path: { artist_name: artistName }, query: { limit, offset } },
+        ...options,
       }),
     );
   },
@@ -415,9 +426,10 @@ export const api = {
 
   stagingList(
     query?: Ops["list_staged_review_tracks_api_catalog_staging_get"]["parameters"]["query"],
+    options?: { signal?: AbortSignal },
   ): Promise<StagedReviewResponse> {
     return unwrap(
-      openapiClient.GET("/api/catalog/staging", { params: { query } }),
+      openapiClient.GET("/api/catalog/staging", { params: { query }, ...options }),
     );
   },
 
@@ -482,9 +494,10 @@ export const api = {
 
   blacklist(
     query: NonNullable<Ops["get_blacklist_api_catalog_blacklist_get"]["parameters"]["query"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<BlacklistResponse> {
     return unwrap(
-      openapiClient.GET("/api/catalog/blacklist", { params: { query } }),
+      openapiClient.GET("/api/catalog/blacklist", { params: { query }, ...options }),
     );
   },
 
@@ -509,9 +522,10 @@ export const api = {
 
   seeds(
     query: NonNullable<Ops["list_seeds_api_catalog_seeds_get"]["parameters"]["query"]>,
+    options?: { signal?: AbortSignal },
   ): Promise<SeedsResponse> {
     return unwrap(
-      openapiClient.GET("/api/catalog/seeds", { params: { query } }),
+      openapiClient.GET("/api/catalog/seeds", { params: { query }, ...options }),
     );
   },
 
@@ -557,10 +571,12 @@ export const api = {
     query: NonNullable<
       Ops["get_similar_liked_artists_api_catalog_liked_artists_similar_get"]["parameters"]["query"]
     >,
+    options?: { signal?: AbortSignal },
   ): Promise<SimilarArtistsResponse> {
     return unwrap(
       openapiClient.GET("/api/catalog/liked-artists/similar", {
         params: { query },
+        ...options,
       }),
     );
   },
@@ -579,19 +595,21 @@ export const api = {
 
   // ------------------------------------------------------ DJ sets (mixes)
 
-  listSets(limit = 20): Promise<SetsListResponse> {
+  listSets(limit = 20, options?: { signal?: AbortSignal }): Promise<SetsListResponse> {
     return unwrap(
-      openapiClient.GET("/api/sets", { params: { query: { limit } } }),
+      openapiClient.GET("/api/sets", { params: { query: { limit } }, ...options }),
     );
   },
 
   setDetail(
     setId: string,
     query: NonNullable<Ops["set_detail_api_sets__set_id__get"]["parameters"]["query"]> = {},
+    options?: { signal?: AbortSignal },
   ): Promise<SetDetailResponse> {
     return unwrap(
       openapiClient.GET("/api/sets/{set_id}", {
         params: { path: { set_id: setId }, query },
+        ...options,
       }),
     );
   },

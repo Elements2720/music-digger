@@ -1,11 +1,13 @@
+import { useQuery } from "@tanstack/react-query";
 import { Pause, Play, Search, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api/client";
-import type { Track } from "../types/apiTypes";
+import { fmtBpm } from "../lib/format";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import type { SeedSource } from "../stores/digTrailStore";
 import { usePlayerStore } from "../stores/playerStore";
-import { fmtBpm } from "../lib/format";
+import type { Track } from "../types/apiTypes";
 import { Artwork, KeyPill } from "./ui";
 
 const SOURCES: { id: SeedSource; label: string }[] = [
@@ -106,81 +108,54 @@ export function DigSeedPanel({
 }) {
   const seeds = useDigTrailStore((s) => s.seeds);
   const remove = useDigTrailStore((s) => s.remove);
-  const currentTrack = usePlayerStore((s) => s.current);
+  const currentTrackId = usePlayerStore((s) => s.current?.id ?? null);
   const playing = usePlayerStore((s) => s.playing);
   const play = usePlayerStore((s) => s.play);
   const toggle = usePlayerStore((s) => s.toggle);
 
   const [query, setQuery] = useState("");
-  const [options, setOptions] = useState<Track[]>([]);
-  const [searchState, setSearchState] = useState<
-    "idle" | "ok" | "empty" | "error"
-  >("idle");
-  const [searchMessage, setSearchMessage] = useState<string | null>(null);
+  const { debounced: debouncedQuery } = useDebouncedValue(query.trim(), 250);
 
-  const [loaded, setLoaded] = useState<Track[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
+  const searchQuery = useQuery({
+    queryKey: ["tracks", "seed-search", debouncedQuery],
+    queryFn: ({ signal }) => api.searchTracks(debouncedQuery, 8, { signal }),
+    enabled: debouncedQuery.length >= 2,
+  });
 
-  const search = useCallback(async (q: string) => {
-    if (q.trim().length < 2) {
-      setOptions([]);
-      setSearchState("idle");
-      setSearchMessage(null);
-      return;
-    }
-    setSearchMessage(null);
-    try {
-      const res = await api.searchTracks(q, 8);
-      setOptions(res.tracks);
-      setSearchState(res.tracks.length === 0 ? "empty" : "ok");
-    } catch (err) {
-      setOptions([]);
-      setSearchState("error");
-      setSearchMessage(err instanceof Error ? err.message : "Search failed");
-    }
-  }, []);
+  const sourceListQuery = useQuery({
+    queryKey: ["tracks", "dig-seeds", source],
+    queryFn: async ({ signal }): Promise<Track[]> => {
+      if (source === "local") {
+        const res = await api.filterCatalog({ source: "local", limit: 40 }, { signal });
+        return res.tracks;
+      }
+      const res = await api.tasteRanking({ mode: "both", limit: 20 }, { signal });
+      return res.matches;
+    },
+    enabled: source !== "recent",
+  });
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => void search(query), 250);
-    return () => window.clearTimeout(timer);
-  }, [query, search]);
+  const options = debouncedQuery.length >= 2 ? (searchQuery.data?.tracks ?? []) : [];
+  const searchState =
+    debouncedQuery.length < 2
+      ? "idle"
+      : searchQuery.isError
+        ? "error"
+        : searchQuery.data && searchQuery.data.tracks.length === 0
+          ? "empty"
+          : "ok";
+  const searchMessage =
+    searchQuery.error instanceof Error ? searchQuery.error.message : null;
 
-  useEffect(() => {
-    if (source === "recent") {
-      setLoaded([]);
-      setLoadError(null);
-      setLoading(false);
-      return;
-    }
-    let alive = true;
-    setLoading(true);
-    setLoadError(null);
-    const request =
-      source === "local"
-        ? api
-            .filterCatalog({ source: "local", limit: 40 })
-            .then((res) => res.tracks)
-        : api
-            .tasteRanking({ mode: "both", limit: 20 })
-            .then((res) => res.matches);
-    request
-      .then((tracks) => {
-        if (alive) setLoaded(tracks);
-      })
-      .catch((err: unknown) => {
-        if (alive && err instanceof Error) setLoadError(err.message);
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [source, attempt]);
+  const list = source === "recent" ? seeds : (sourceListQuery.data ?? []);
+  const loading = source !== "recent" && sourceListQuery.isLoading;
+  const loadError =
+    source !== "recent" && sourceListQuery.isError
+      ? sourceListQuery.error instanceof Error
+        ? sourceListQuery.error.message
+        : "Could not load seeds"
+      : null;
 
-  const list = source === "recent" ? seeds : loaded;
   const emptyHint =
     source === "recent"
       ? "Search a track, or hit DIG on any row."
@@ -190,8 +165,6 @@ export function DigSeedPanel({
 
   const pick = (track: Track) => {
     setQuery("");
-    setOptions([]);
-    setSearchState("idle");
     onSelect(track);
   };
 
@@ -238,7 +211,7 @@ export function DigSeedPanel({
       {options.length > 0 ? (
         <ul className="mt-2 overflow-hidden rounded-[3px] border border-line">
           {options.map((t) => {
-            const isCurrent = currentTrack?.id === t.id;
+            const isCurrent = currentTrackId === t.id;
             return (
               <li key={t.id} className="flex items-center gap-1 pr-1">
                 <button
@@ -314,7 +287,7 @@ export function DigSeedPanel({
           <button
             type="button"
             className="mt-1 font-mono text-[10px] uppercase tracking-[0.1em] text-accent"
-            onClick={() => setAttempt((n) => n + 1)}
+            onClick={() => void sourceListQuery.refetch()}
           >
             RETRY
           </button>
@@ -325,7 +298,6 @@ export function DigSeedPanel({
         </p>
       ) : (
         <>
-          {/* mobile: horizontal chip rail */}
           <div className="shelf no-scrollbar mt-2 lg:hidden">
             {list.map((t) => (
               <SeedThumb
@@ -339,7 +311,6 @@ export function DigSeedPanel({
               />
             ))}
           </div>
-          {/* desktop: vertical list */}
           <ul className="mt-2 hidden space-y-0.5 lg:block">
             {list.map((t) => (
               <li key={t.id}>
