@@ -285,6 +285,7 @@ async def test_integrated_browser_fetch_staging_approve_preview_keep_execute(
             if server.started:
                 break
             await asyncio.sleep(0.05)
+        assert server.started
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
@@ -441,6 +442,7 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
                 if server.started:
                     break
                 await asyncio.sleep(0.05)
+            assert server.started
 
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True)
@@ -599,6 +601,7 @@ async def test_mobile_390x844_artist_preview_bottom_sheet_and_collapsing_chrome(
             if server.started:
                 break
             await asyncio.sleep(0.05)
+        assert server.started
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
@@ -910,6 +913,7 @@ async def test_desktop_right_click_context_menu_copy_and_targeted_index_e2e() ->
             if server.started:
                 break
             await asyncio.sleep(0.05)
+        assert server.started
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
@@ -1020,6 +1024,11 @@ async def test_desktop_right_click_context_menu_copy_and_targeted_index_e2e() ->
 
             m_dialog = mobile_page.get_by_role("dialog")
             await m_dialog.wait_for(state="visible", timeout=15_000)
+            m_heading = m_dialog.get_by_role("heading")
+            m_heading_box = await m_heading.bounding_box()
+            assert m_heading_box is not None
+            assert m_heading_box["width"] >= 40
+            assert m_heading_box["height"] >= 12
             m_row = m_dialog.locator(".density-row", has_text="Afterhours")
             await m_row.wait_for(state="visible", timeout=15_000)
 

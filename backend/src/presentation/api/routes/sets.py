@@ -62,15 +62,21 @@ async def set_detail(
 
     if view == "tracklist":
         passages = dj_set.ordered_passages()
-        heard = await container.track_repository.get_heard_ids_for(
-            [
+        match_ids = list(
+            dict.fromkeys(
                 match.track.id
                 for passage in passages
                 for match in passage.closest_matches
-            ]
+            )
         )
+        heard = await container.track_repository.get_heard_ids_for(match_ids)
+        tracks_by_id: dict[str, Any] = {}
+        if match_ids:
+            live_tracks = await container.track_repository.get_many(match_ids)
+            tracks_by_id = {track.id: track for track in live_tracks}
         payload["passages"] = [
-            passage_payload(passage, heard=heard) for passage in passages
+            passage_payload(passage, heard=heard, tracks_by_id=tracks_by_id)
+            for passage in passages
         ]
         return payload
 

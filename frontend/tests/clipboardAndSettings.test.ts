@@ -11,6 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { createElement as h } from "react";
 import { MemoryRouter } from "react-router-dom";
+import { toast } from "sonner";
 import { afterEach, beforeEach, test } from "vitest";
 import { App } from "../src/App.tsx";
 import {
@@ -243,6 +244,33 @@ test("copyTextToClipboard uses navigator.clipboard.writeText and falls back to d
   assert.equal(copiedValue, "Dialog Copied Line");
   assert.equal(textareaHost, dialog);
   assert.equal(document.querySelector("textarea"), null);
+
+  // When a [role="menu"] is open inside a [role="dialog"], textarea mounts inside the menu so FocusScope does not steal focus
+  const nestedMenu = document.createElement("div");
+  nestedMenu.setAttribute("role", "menu");
+  const menuItem = document.createElement("div");
+  menuItem.setAttribute("role", "menuitem");
+  menuItem.setAttribute("tabindex", "0");
+  nestedMenu.appendChild(menuItem);
+  dialog.appendChild(nestedMenu);
+  menuItem.focus();
+
+  textareaHost = null;
+  copiedValue = null;
+  await copyTextToClipboard("Nested Menu Copied Line");
+  assert.equal(copiedValue, "Nested Menu Copied Line");
+  assert.equal(textareaHost, nestedMenu);
+  assert.equal(document.querySelector("textarea"), null);
+
+  // Even if focus falls back to document.body while a [role="menu"] is open inside [role="dialog"], [role="menu"] still takes priority
+  menuItem.blur();
+  textareaHost = null;
+  copiedValue = null;
+  await copyTextToClipboard("Open Menu Copied Line");
+  assert.equal(copiedValue, "Open Menu Copied Line");
+  assert.equal(textareaHost, nestedMenu);
+  assert.equal(document.querySelector("textarea"), null);
+
   dialog.remove();
 
   // Without navigator.clipboard or open dialog, falls back to document.body
@@ -451,6 +479,119 @@ test("App terminal-job effect invalidates queries, prevents initial hydrated toa
   await waitFor(() => {
     assert.ok(invalidatedKeys.includes("tracks"));
     assert.ok(invalidatedKeys.includes("set-detail"));
+  });
+
+  // Targeted index job finishing done with processed: 0, failed: 1 emits toast.error (NOT toast.success)
+  act(() => {
+    toast.dismiss();
+  });
+  await waitFor(() => {
+    assert.equal(document.querySelectorAll('[data-sonner-toast]').length, 0);
+  });
+  invalidatedKeys.length = 0;
+  lookupCalls.length = 0;
+  await act(async () => {
+    useJobsStore.setState({
+      job: makeJob({
+        kind: "index",
+        status: "running",
+        started_at: 400,
+        finished_at: null,
+        params: { track_ids: ["idx-1"] },
+      }),
+      active: true,
+    });
+  });
+  await act(async () => {
+    useJobsStore.setState({
+      job: makeJob({
+        kind: "index",
+        status: "done",
+        started_at: 400,
+        finished_at: 405,
+        processed: 0,
+        failed: 1,
+        params: { track_ids: ["idx-1"] },
+      }),
+      active: false,
+    });
+  });
+  await waitFor(() => {
+    const errorToast = document.querySelector('[data-sonner-toast][data-type="error"]');
+    assert.ok(errorToast, "expected an error toast when processed=0 and failed=1");
+    assert.match(errorToast.textContent ?? "", /failed to index 1 track/i);
+  });
+  assert.equal(document.querySelectorAll('[data-sonner-toast][data-type="success"]').length, 0);
+
+  // Terminal error/cancelled catalog jobs also invalidate caches and refresh targeted track_ids
+  invalidatedKeys.length = 0;
+  lookupCalls.length = 0;
+  await act(async () => {
+    useJobsStore.setState({
+      job: makeJob({
+        kind: "index",
+        status: "running",
+        started_at: 500,
+        finished_at: null,
+        params: { track_ids: ["idx-1"] },
+      }),
+      active: true,
+    });
+  });
+  await act(async () => {
+    useJobsStore.setState({
+      job: makeJob({
+        kind: "index",
+        status: "error",
+        started_at: 500,
+        finished_at: 505,
+        processed: 0,
+        failed: 1,
+        error: "Decoder crashed",
+        params: { track_ids: ["idx-1"] },
+      }),
+      active: false,
+    });
+  });
+  await waitFor(() => {
+    assert.ok(invalidatedKeys.includes("tracks"));
+    assert.ok(invalidatedKeys.includes("artists"));
+    assert.equal(lookupCalls.length, 1);
+    assert.deepEqual(lookupCalls[0], ["idx-1"]);
+  });
+
+  invalidatedKeys.length = 0;
+  lookupCalls.length = 0;
+  await act(async () => {
+    useJobsStore.setState({
+      job: makeJob({
+        kind: "index",
+        status: "running",
+        started_at: 600,
+        finished_at: null,
+        params: { track_ids: ["idx-1"] },
+      }),
+      active: true,
+    });
+  });
+  await act(async () => {
+    useJobsStore.setState({
+      job: makeJob({
+        kind: "index",
+        status: "cancelled",
+        started_at: 600,
+        finished_at: 605,
+        processed: 1,
+        failed: 0,
+        params: { track_ids: ["idx-1"] },
+      }),
+      active: false,
+    });
+  });
+  await waitFor(() => {
+    assert.ok(invalidatedKeys.includes("tracks"));
+    assert.equal(lookupCalls.length, 1);
+    assert.deepEqual(lookupCalls[0], ["idx-1"]);
   });
 
   // KeyboardShortcuts ignores m/M and c/C inside [role="menu"]

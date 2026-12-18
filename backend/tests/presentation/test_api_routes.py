@@ -1996,6 +1996,56 @@ async def test_set_detail_tracklist_marks_passage_matches_heard() -> None:
     assert passages[0]["matches"][0]["track"]["is_heard"] is True
 
 
+async def test_set_detail_tracklist_hydrates_closest_matches_from_catalog() -> None:
+    from api_fakes import make_container
+
+    from domain.entities.dj_set import DJSet, Passage, TrackMatch
+    from domain.value_objects.audio_features import TimeRange
+
+    stale_snapshot = make_track("itunes:1", embedding=None)
+    stale_snapshot = replace(
+        stale_snapshot,
+        bpm=None,
+        key=None,
+        local_path=None,
+    )
+    live_track = replace(
+        make_track("itunes:1", embedding=(0.8, 0.6)),
+        bpm=134.0,
+        key="10A",
+        local_path="D:/Music/hydrated.flac",
+    )
+    dj_set = DJSet(
+        id="set:hydrated",
+        title="Hydrated Set",
+        artist="Tester",
+        passages=(
+            Passage(
+                time_range=TimeRange(0.0, 60.0),
+                closest_matches=(
+                    TrackMatch(track=stale_snapshot, similarity_score=0.91),
+                ),
+            ),
+        ),
+    )
+    c = make_container(tracks=[live_track], sets=[dj_set])
+    app = create_app(container=c)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        res = await client.get("/api/sets/set:hydrated?view=tracklist")
+
+    assert res.status_code == 200
+    hydrated = res.json()["passages"][0]["matches"][0]["track"]
+    assert hydrated["id"] == "itunes:1"
+    assert hydrated["is_embedded"] is True
+    assert hydrated["local_path"] == "D:/Music/hydrated.flac"
+    assert hydrated["has_local_file"] is True
+    assert hydrated["bpm"] == 134.0
+    assert hydrated["key"] == "10A"
+
+
 async def test_interactive_write_route_waits_for_catalog_write_lock_until_deadline(
     tmp_path: Path,
 ) -> None:

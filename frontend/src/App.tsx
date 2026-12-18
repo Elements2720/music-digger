@@ -213,13 +213,74 @@ function extractTargetedTrackIds(job: JobSnapshot): string[] {
   return raw.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
 }
 
-function formatCatalogJobToast(job: JobSnapshot, targetedIds: readonly string[]): string {
-  if (job.kind === "index" && targetedIds.length > 0) {
-    const count = job.processed > 0 ? job.processed : targetedIds.length;
-    const base = `Indexed ${count} ${count === 1 ? "track" : "tracks"}`;
-    return job.failed > 0 ? `${base} (${job.failed} failed).` : `${base}.`;
+function formatCatalogJobToast(
+  job: JobSnapshot,
+  targetedIds: readonly string[],
+): { level: "error" | "success"; text: string } | null {
+  const isTargetedIndex = job.kind === "index" && targetedIds.length > 0;
+  if (job.status === "done") {
+    if (isTargetedIndex) {
+      if (job.processed === 0 && job.failed > 0) {
+        return {
+          level: "error",
+          text: `Failed to index ${job.failed} ${job.failed === 1 ? "track" : "tracks"}.`,
+        };
+      }
+      const count = job.processed > 0 ? job.processed : targetedIds.length;
+      const base = `Indexed ${count} ${count === 1 ? "track" : "tracks"}`;
+      return {
+        level: "success",
+        text: job.failed > 0 ? `${base} (${job.failed} failed).` : `${base}.`,
+      };
+    }
+    return {
+      level: "success",
+      text: JOB_DONE_TOASTS[job.kind] ?? "Catalog job complete.",
+    };
   }
-  return JOB_DONE_TOASTS[job.kind] ?? "Catalog job complete.";
+
+  if (job.status === "error" || job.failed > 0) {
+    if (isTargetedIndex) {
+      if (job.processed > 0) {
+        const base = `Indexed ${job.processed} ${job.processed === 1 ? "track" : "tracks"}`;
+        return {
+          level: "error",
+          text:
+            job.failed > 0
+              ? `${base} (${job.failed} failed).`
+              : `${base} (failed).`,
+        };
+      }
+      if (job.failed > 0) {
+        return {
+          level: "error",
+          text: `Failed to index ${job.failed} ${job.failed === 1 ? "track" : "tracks"}.`,
+        };
+      }
+      return {
+        level: "error",
+        text: job.error || "Indexing failed.",
+      };
+    }
+    if (job.status === "error") {
+      return {
+        level: "error",
+        text: job.error || "Catalog job failed.",
+      };
+    }
+    return {
+      level: "error",
+      text: `${JOB_DONE_TOASTS[job.kind] ?? "Catalog job"} interrupted (${job.failed} failed).`,
+    };
+  }
+
+  if (isTargetedIndex && job.processed > 0) {
+    return {
+      level: "success",
+      text: `Indexed ${job.processed} ${job.processed === 1 ? "track" : "tracks"} (cancelled).`,
+    };
+  }
+  return null;
 }
 
 export function App() {
@@ -245,13 +306,12 @@ export function App() {
       return;
     }
 
-    const isDownloadTerminal =
-      job.kind === "download-tracks" &&
-      (job.status === "done" || job.status === "error" || job.status === "cancelled");
-    const isCatalogDone =
-      CATALOG_DONE_JOB_KINDS.has(job.kind) && job.status === "done";
+    const isTerminalStatus =
+      job.status === "done" || job.status === "error" || job.status === "cancelled";
+    const isDownloadTerminal = job.kind === "download-tracks" && isTerminalStatus;
+    const isCatalogTerminal = CATALOG_DONE_JOB_KINDS.has(job.kind) && isTerminalStatus;
 
-    if (!isDownloadTerminal && !isCatalogDone) {
+    if (!isDownloadTerminal && !isCatalogTerminal) {
       if (sawRunningJobKindRef.current === job.kind) {
         sawRunningJobKindRef.current = null;
       }
@@ -272,8 +332,15 @@ export function App() {
     const targetedTrackIds =
       job.kind === "index" ? extractTargetedTrackIds(job) : [];
 
-    if (isCatalogDone && wasObservedRunning) {
-      toast.success(formatCatalogJobToast(job, targetedTrackIds));
+    if (isCatalogTerminal && wasObservedRunning) {
+      const toastPayload = formatCatalogJobToast(job, targetedTrackIds);
+      if (toastPayload !== null) {
+        if (toastPayload.level === "error") {
+          toast.error(toastPayload.text);
+        } else {
+          toast.success(toastPayload.text);
+        }
+      }
     }
 
     let lookupIds: string[] = [];

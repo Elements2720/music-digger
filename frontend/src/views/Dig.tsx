@@ -491,7 +491,25 @@ export function DigView() {
     if (filterResult) return filterResult;
     return vibeQueue;
   }, [mode, sortedQueue, tasteMatches, filterResult, vibeQueue]);
-  const selection = useTrackSelection(activeModeTracks, mode);
+  const selectionResetKey = useMemo(() => {
+    if (mode === "match") {
+      return `match:${effectiveSeedId ?? ""}`;
+    }
+    if (mode === "foryou") {
+      return `foryou:${profile?.id ?? ""}:${tasteMode}:${artistParam}:${newArtistsOnly ? "1" : "0"}:${diverseMix ? "1" : "0"}`;
+    }
+    return `vibe:${effectiveVibeOrFilterReq ? JSON.stringify(effectiveVibeOrFilterReq) : ""}`;
+  }, [
+    mode,
+    effectiveSeedId,
+    profile?.id,
+    tasteMode,
+    artistParam,
+    newArtistsOnly,
+    diverseMix,
+    effectiveVibeOrFilterReq,
+  ]);
+  const selection = useTrackSelection(activeModeTracks, selectionResetKey);
 
   return (
     <div className="flex flex-col gap-4">

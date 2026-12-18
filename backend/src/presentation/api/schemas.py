@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -978,17 +978,26 @@ def track_payload(track: Any, *, heard: frozenset[str] = frozenset()) -> dict[st
     }
 
 
-def match_payload(match: Any, *, heard: frozenset[str] = frozenset()) -> dict[str, Any]:
+def match_payload(
+    match: Any,
+    *,
+    heard: frozenset[str] = frozenset(),
+    track_override: Any | None = None,
+) -> dict[str, Any]:
     """Flatten a :class:`~domain.entities.dj_set.TrackMatch`."""
+    track = track_override if track_override is not None else match.track
     return {
-        "track": track_payload(match.track, heard=heard),
+        "track": track_payload(track, heard=heard),
         "similarity": match.similarity_percent,
         "is_exact_id": match.is_exact_id,
     }
 
 
 def passage_payload(
-    passage: Any, *, heard: frozenset[str] = frozenset()
+    passage: Any,
+    *,
+    heard: frozenset[str] = frozenset(),
+    tracks_by_id: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Flatten one analyzed DJ-set passage and its candidate matches."""
     time_range = passage.time_range
@@ -1004,7 +1013,14 @@ def passage_payload(
         "exact_id_source": passage.exact_id_source,
         "exact_id_display_name": passage.exact_id_display_name,
         "matches": [
-            match_payload(match, heard=heard) for match in passage.closest_matches
+            match_payload(
+                match,
+                heard=heard,
+                track_override=(
+                    tracks_by_id.get(match.track.id) if tracks_by_id else None
+                ),
+            )
+            for match in passage.closest_matches
         ],
     }
 

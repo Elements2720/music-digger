@@ -24,17 +24,21 @@ export function formatTrackCopyText(
 
 function resolveCopyHost(): Element | null {
   if (typeof document === "undefined") return null;
-  const activeDialog =
-    document.activeElement instanceof Element
-      ? document.activeElement.closest('[role="dialog"]')
-      : null;
-  return activeDialog ?? document.querySelector('[role="dialog"]') ?? document.body;
+  const activeEl =
+    document.activeElement instanceof Element ? document.activeElement : null;
+  return (
+    activeEl?.closest('[role="menu"]') ??
+    activeEl?.closest('[role="dialog"]') ??
+    document.querySelector('[role="menu"]') ??
+    document.querySelector('[role="dialog"]') ??
+    document.body
+  );
 }
 
 /**
  * Copy plain text using the Clipboard API when available, falling back to an
- * offscreen readonly `<textarea>` inside any active `[role="dialog"]` (or
- * `document.body`) for plain-HTTP LAN / Tailscale sessions.
+ * offscreen readonly `<textarea>` inside any active `[role="menu"]` or
+ * `[role="dialog"]` (or `document.body`) for plain-HTTP LAN / Tailscale sessions.
  */
 export async function copyTextToClipboard(text: string): Promise<void> {
   if (

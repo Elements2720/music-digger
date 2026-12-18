@@ -226,7 +226,7 @@ function ArtistModal({
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/70" />
         <Dialog.Content className="panel fixed left-1/2 top-1/2 z-50 flex max-h-[86dvh] w-[calc(100vw-24px)] max-w-3xl -translate-x-1/2 -translate-y-1/2 flex-col focus:outline-none lg:max-h-[88vh]">
           <div className="panel-head shrink-0 flex-wrap gap-2">
-            <span className="min-w-0 flex-1">
+            <span className="order-1 min-w-0 flex-1 sm:order-none">
               <span className="flex min-w-0 items-baseline gap-2">
                 <Dialog.Title
                   aria-label={`Artist ${summary.artist}`}
@@ -250,47 +250,49 @@ function ArtistModal({
                   : " · no taste score"}
               </Dialog.Description>
             </span>
-            <button
-              type="button"
-              className={`flex h-9 min-h-0 items-center gap-1.5 rounded-pill border px-3 text-[10px] transition-colors ${
-                allHeard
-                  ? "border-accent/60 bg-accent/15 text-accent"
-                  : "border-line text-ink-dim hover:border-white/25 hover:text-heading"
-              }`}
-              aria-pressed={allHeard}
-              aria-label={
-                allHeard
-                  ? `Unmark all ${summary.artist} tracks as heard`
-                  : `Mark all ${summary.artist} tracks as heard`
-              }
-              onClick={() => void handleBulkHeard()}
-              title={
-                allHeard ? "Unmark all tracks as heard" : "Mark all tracks as heard"
-              }
-            >
-              <Headphones size={13} />
-              {allHeard ? "All heard" : "Mark all heard"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-accent !min-h-0 gap-1 px-2.5 py-2 font-mono text-[10px]"
-              onClick={() => void fetchMore()}
-              disabled={fetchState === "busy"}
-            >
-              <Plus size={12} /> {fetchState === "busy" ? "FETCHING…" : "+ FETCH MORE"}
-            </button>
-            <Link
-              to={`/dig?mode=foryou&artist=${encodeURIComponent(summary.artist)}`}
-              className="btn btn-ghost !min-h-0 px-2 py-2 font-mono text-[10px]"
-              title="Dig this artist's taste"
-              onClick={onClose}
-            >
-              DIG
-            </Link>
+            <div className="order-3 flex w-full flex-wrap items-center gap-2 sm:order-none sm:w-auto sm:flex-nowrap">
+              <button
+                type="button"
+                className={`flex h-9 min-h-0 items-center gap-1.5 rounded-pill border px-3 text-[10px] transition-colors ${
+                  allHeard
+                    ? "border-accent/60 bg-accent/15 text-accent"
+                    : "border-line text-ink-dim hover:border-white/25 hover:text-heading"
+                }`}
+                aria-pressed={allHeard}
+                aria-label={
+                  allHeard
+                    ? `Unmark all ${summary.artist} tracks as heard`
+                    : `Mark all ${summary.artist} tracks as heard`
+                }
+                onClick={() => void handleBulkHeard()}
+                title={
+                  allHeard ? "Unmark all tracks as heard" : "Mark all tracks as heard"
+                }
+              >
+                <Headphones size={13} />
+                {allHeard ? "All heard" : "Mark all heard"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-accent !min-h-0 gap-1 px-2.5 py-2 font-mono text-[10px]"
+                onClick={() => void fetchMore()}
+                disabled={fetchState === "busy"}
+              >
+                <Plus size={12} /> {fetchState === "busy" ? "FETCHING…" : "+ FETCH MORE"}
+              </button>
+              <Link
+                to={`/dig?mode=foryou&artist=${encodeURIComponent(summary.artist)}`}
+                className="btn btn-ghost !min-h-0 px-2 py-2 font-mono text-[10px]"
+                title="Dig this artist's taste"
+                onClick={onClose}
+              >
+                DIG
+              </Link>
+            </div>
             <Dialog.Close asChild>
               <button
                 type="button"
-                className="btn btn-ghost !min-h-0 p-2"
+                className="btn btn-ghost order-2 !min-h-0 shrink-0 p-2 sm:order-none"
                 aria-label="Close artist details"
               >
                 <X size={16} />

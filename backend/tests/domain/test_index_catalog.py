@@ -652,6 +652,52 @@ async def test_targeted_track_ids_indexes_local_file_without_preview_url() -> No
     ]
 
 
+@pytest.mark.asyncio
+async def test_local_file_without_duration_decodes_initial_thirty_seconds() -> None:
+    class _SegmentFakeDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoded_segments: list[tuple[Path, TimeRange, int, int]] = []
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.decoded_segments.append((path, time_range, sample_rate, channels))
+            return AudioBuffer(pcm_bytes=bytes(24), sample_rate=sample_rate)
+
+    local_unknown_duration = Track(
+        id="local:unknown-dur",
+        title="Short Unprobed Cut",
+        artist="Local Artist",
+        duration_seconds=None,
+        preview_url=None,
+        local_path="tracks/short.flac",
+        source="local",
+    )
+    repository = FakeTrackRepository([local_unknown_duration])
+    decoder = _SegmentFakeDecoder()
+    use_case = IndexCatalog(
+        track_repository=repository,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    result = await use_case.execute(track_ids=["local:unknown-dur"])
+
+    assert result.processed == 1
+    assert result.failed == 0
+    assert decoder.decoded_segments == [
+        (Path("tracks/short.flac"), TimeRange(0.0, 30.0), 48_000, 1),
+    ]
+
+
 async def test_index_catalog_triggers_vector_maintenance_when_processed() -> None:
     class TrackingRepo(FakeTrackRepository):
         def __init__(self, tracks: Sequence[Track] = ()) -> None:

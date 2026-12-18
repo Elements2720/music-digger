@@ -101,6 +101,18 @@ function startTargetedIndex(
   });
 }
 
+function addMissingToCrate(
+  missingForCrate: readonly Track[],
+  addToCrate: (track: Track) => void,
+): void {
+  for (const item of missingForCrate) {
+    addToCrate(item);
+  }
+  if (missingForCrate.length > 0) {
+    toast.success(`Added ${missingForCrate.length} track(s) to Set Crate`);
+  }
+}
+
 function TrackMenuItems({
   track,
   queue,
@@ -274,7 +286,11 @@ function TrackMenuItems({
             onSelect={() => startTargetedIndex(startJob, indexableTargets, true)}
           >
             <RefreshCw size={14} />
-            <span>Re-index all {indexableTargets.length} selected</span>
+            <span>
+              {indexableTargets.length === 0
+                ? "Re-index selected"
+                : `Re-index all ${indexableTargets.length} selected`}
+            </span>
           </Item>
         </>
       ) : (
@@ -333,11 +349,7 @@ function TrackMenuItems({
       <Item
         className={MENU_ITEM_CLASS}
         disabled={allInCrate}
-        onSelect={() => {
-          for (const target of missingForCrate) {
-            addToCrate(target);
-          }
-        }}
+        onSelect={() => addMissingToCrate(missingForCrate, addToCrate)}
       >
         {allInCrate ? <Check size={14} className="text-accent" /> : <Plus size={14} />}
         <span>
@@ -556,12 +568,7 @@ export function TrackSelectionBar({
   };
 
   const handleAddToCrate = () => {
-    for (const track of missingForCrate) {
-      addToCrate(track);
-    }
-    if (missingForCrate.length > 0) {
-      toast.success(`Added ${missingForCrate.length} track(s) to Set Crate`);
-    }
+    addMissingToCrate(missingForCrate, addToCrate);
   };
 
   return (

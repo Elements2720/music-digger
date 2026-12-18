@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, test } from "vitest";
 import { useJobsStore } from "../src/stores/jobsStore.ts";
+import { AppTooltipProvider } from "../src/components/ui.tsx";
 import { DigView } from "../src/views/Dig.tsx";
 
 const originalFetch = globalThis.fetch;
@@ -25,9 +26,11 @@ function renderDig(initialEntry: string) {
   });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[initialEntry]}>
-        <DigView />
-      </MemoryRouter>
+      <AppTooltipProvider>
+        <MemoryRouter initialEntries={[initialEntry]}>
+          <DigView />
+        </MemoryRouter>
+      </AppTooltipProvider>
     </QueryClientProvider>,
   );
 }
@@ -205,4 +208,65 @@ test("DigView FOR YOU surfaces selectiveFetchMutation error when starting fetch-
   } finally {
     useJobsStore.setState({ start: origStart });
   }
+});
+
+test("DigView clears selected tracks when submitting a new Vibe/Filter search inside Vibe mode", async () => {
+  const sharedTrack = {
+    id: "v-1",
+    title: "Shared Groove",
+    artist: "Dax J",
+    album: null,
+    genre: "Techno",
+    duration_seconds: 300,
+    bpm: 135,
+    key: "8A",
+    release_year: 2024,
+    preview_url: "https://example.com/v1.m4a",
+    artwork_url: null,
+    store_url: null,
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+    is_heard: false,
+    is_embedded: true,
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/filter")) {
+      return new Response(JSON.stringify({ tracks: [sharedTrack] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=vibe");
+
+  const minInput = screen.getByLabelText("BPM minimum");
+  await user.type(minInput, "130");
+  await user.click(screen.getByRole("button", { name: "SEARCH" }));
+
+  const cb = (await screen.findByRole("checkbox", {
+    name: "Select Shared Groove",
+  })) as HTMLInputElement;
+  await user.click(cb);
+  assert.equal(cb.checked, true);
+  assert.ok(screen.getByText("1 SELECTED"));
+
+  // Submitting a new filter clears stale selection even when the same track appears
+  await user.clear(minInput);
+  await user.type(minInput, "132");
+  await user.click(screen.getByRole("button", { name: "SEARCH" }));
+
+  await waitFor(() => {
+    assert.equal(
+      (screen.getByRole("checkbox", { name: "Select Shared Groove" }) as HTMLInputElement)
+        .checked,
+      false,
+    );
+    assert.equal(screen.queryByText("1 SELECTED"), null);
+  });
 });

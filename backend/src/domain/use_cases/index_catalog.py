@@ -259,19 +259,22 @@ async def _decode_track_audio(
 ) -> AudioBuffer:
     """Decode a remote preview URL or fall back to a 40% local segment."""
     if track.preview_url is None and track.local_path:
-        duration = track.duration_seconds or 180.0
-        if duration <= 30.0:
-            start_sec = 0.0
-            win_dur = duration
+        if track.duration_seconds is None:
+            time_range = TimeRange(start_seconds=0.0, end_seconds=30.0)
         else:
-            start_sec = max(0.0, min(duration * 0.40, duration - 30.0))
-            win_dur = 30.0
-        start_rounded = round(start_sec, 3)
-        end_rounded = max(round(start_sec + win_dur, 3), start_rounded + 0.001)
-        time_range = TimeRange(
-            start_seconds=start_rounded,
-            end_seconds=end_rounded,
-        )
+            duration = track.duration_seconds
+            if duration <= 30.0:
+                start_sec = 0.0
+                win_dur = duration
+            else:
+                start_sec = max(0.0, min(duration * 0.40, duration - 30.0))
+                win_dur = 30.0
+            start_rounded = round(start_sec, 3)
+            end_rounded = max(round(start_sec + win_dur, 3), start_rounded + 0.001)
+            time_range = TimeRange(
+                start_seconds=start_rounded,
+                end_seconds=end_rounded,
+            )
         return await audio_decoder.decode_segment(
             Path(track.local_path),
             time_range,

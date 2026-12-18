@@ -465,7 +465,15 @@ test("mobile/keyboard ⋯ trigger exposes exact same actions as right-click menu
       <AppTooltipProvider>
         <MemoryRouter initialEntries={["/library"]}>
           <Routes>
-            <Route path="/library" element={<TrackRow track={t1} />} />
+            <Route
+              path="/library"
+              element={
+                <>
+                  <TrackRow track={t1} />
+                  <Toaster />
+                </>
+              }
+            />
             <Route path="/dig" element={<div data-testid="dig-route">Dig Route</div>} />
           </Routes>
         </MemoryRouter>
@@ -480,7 +488,14 @@ test("mobile/keyboard ⋯ trigger exposes exact same actions as right-click menu
   assert.ok(within(menu).getByRole("menuitem", { name: /^Index track$/i }));
   assert.ok(within(menu).getByRole("menuitem", { name: /Add to Set Crate/i }));
 
-  await user.click(within(menu).getByRole("menuitem", { name: /Dig similar tracks/i }));
+  // Adding to Set Crate from TrackMenuItems emits toast.success matching TrackSelectionBar
+  await user.click(within(menu).getByRole("menuitem", { name: /Add to Set Crate/i }));
+  await screen.findByText(/Added 1 track\(s\) to Set Crate/i);
+  assert.equal(useCrateStore.getState().tracks.length, 1);
+
+  await user.click(screen.getByRole("button", { name: "Actions for Mobile Cut" }));
+  const menu2 = await screen.findByRole("menu");
+  await user.click(within(menu2).getByRole("menuitem", { name: /Dig similar tracks/i }));
   await screen.findByTestId("dig-route");
   assert.equal(useDigTrailStore.getState().activeId, "m-1");
 
@@ -499,4 +514,50 @@ test("mobile/keyboard ⋯ trigger exposes exact same actions as right-click menu
     result.current.deselect("m-1");
   });
   assert.equal(result.current.selectedIds.size, 0);
+});
+
+test("multi-select context menu shows disabled 'Re-index selected' when no targets have audio", async () => {
+  const noAudio1 = makeTrack("na-1", {
+    title: "Silent One",
+    artist: "Ghost",
+    preview_url: null,
+    local_path: null,
+    has_local_file: false,
+    is_embedded: false,
+  });
+  const noAudio2 = makeTrack("na-2", {
+    title: "Silent Two",
+    artist: "Ghost",
+    preview_url: null,
+    local_path: null,
+    has_local_file: false,
+    is_embedded: false,
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  render(
+    <QueryClientProvider client={qc}>
+      <AppTooltipProvider>
+        <MemoryRouter>
+          <TrackRow
+            track={noAudio1}
+            selection={{
+              selected: true,
+              onToggle: () => {},
+              targets: [noAudio1, noAudio2],
+            }}
+          />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  const row1 = screen.getByText("Silent One").closest(".density-row") as HTMLElement;
+  fireEvent.contextMenu(row1, { clientX: 80, clientY: 80 });
+  const menu = await screen.findByRole("menu");
+  const reindexItem = within(menu).getByRole("menuitem", { name: /^Re-index selected$/i });
+  assert.equal(reindexItem.getAttribute("aria-disabled"), "true");
+  assert.equal(within(menu).queryByRole("menuitem", { name: /Re-index all 0 selected/i }), null);
 });
