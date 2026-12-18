@@ -3,7 +3,9 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { skipUnchangedWrites, swallowStorageErrors } from "./persistGuard";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
+  COPY_TRACK_FORMATS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DEFAULT_COPY_TRACK_FORMAT,
   DEFAULT_PROFILES,
   DEFAULT_SETTINGS,
   PROFILE_LIMITS,
@@ -18,6 +20,7 @@ import {
 import type {
   AccentTheme,
   ArtistsPerPage,
+  CopyTrackFormat,
   KeyMatchMode,
   M3u8PathMode,
   MaxKeyDistance,
@@ -31,7 +34,9 @@ import type {
 
 export {
   ARTISTS_PER_PAGE_OPTIONS,
+  COPY_TRACK_FORMATS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DEFAULT_COPY_TRACK_FORMAT,
   DEFAULT_PROFILES,
   PROFILE_LIMITS,
   SettingsSchema,
@@ -41,6 +46,7 @@ export {
 export type {
   AccentTheme,
   ArtistsPerPage,
+  CopyTrackFormat,
   KeyMatchMode,
   M3u8PathMode,
   MaxKeyDistance,

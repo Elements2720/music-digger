@@ -11,7 +11,7 @@ import { PlayerDock } from "./components/PlayerDock";
 import { SetCrateDrawer } from "./components/SetCrateDrawer";
 import { Sidebar, UtilityStrip, useShellStore } from "./components/Shell";
 import { AppTooltipProvider } from "./components/ui";
-import { setActiveQueryClient } from "./lib/queryClient";
+import { patchTrackInQueryCache, setActiveQueryClient } from "./lib/queryClient";
 import { useCrateStore } from "./stores/crateStore";
 import { useDigTrailStore } from "./stores/digTrailStore";
 import { useDownloadActivityStore } from "./stores/downloadActivityStore";
@@ -19,7 +19,7 @@ import { useJobsStore } from "./stores/jobsStore";
 import { useLikesStore } from "./stores/likesStore";
 import { usePlayerStore } from "./stores/playerStore";
 import { useSettingsStore } from "./stores/settingsStore";
-import type { Track } from "./types/apiTypes";
+import type { JobSnapshot, Track } from "./types/apiTypes";
 import { BuilderView } from "./views/Builder";
 import { DashboardView } from "./views/Dashboard";
 import { DigView } from "./views/Dig";
@@ -144,6 +144,7 @@ function KeyboardShortcuts() {
         e.preventDefault();
         if (hasCurrent) toggle();
       } else if (e.key === "m" || e.key === "M") {
+        if (isArrowInteractiveTarget(e.target)) return;
         if (hasCurrent) usePlayerStore.getState().toggleMute();
       } else if (e.key === "ArrowRight" && e.shiftKey) {
         navigate("/pipeline");
@@ -158,6 +159,7 @@ function KeyboardShortcuts() {
         e.preventDefault();
         nudge(-seekStepSec);
       } else if (e.key === "c" || e.key === "C") {
+        if (isArrowInteractiveTarget(e.target)) return;
         toggleCrate();
       }
     };
@@ -176,6 +178,50 @@ function ScrollToTop() {
   return null;
 }
 
+const CATALOG_DONE_JOB_KINDS = new Set([
+  "index",
+  "fetch-artist",
+  "fetch-metadata",
+  "import-local",
+  "import-colab",
+]);
+
+const CATALOG_INVALIDATION_KEYS = [
+  ["tracks"],
+  ["artists"],
+  ["dashboard"],
+  ["dig"],
+  ["taste-ranking"],
+  ["vibe-search"],
+  ["filter-catalog"],
+  ["set-bridges"],
+  ["set-suggest-next"],
+  ["set-detail"],
+] as const;
+
+const JOB_DONE_TOASTS: Record<string, string> = {
+  index: "Indexing complete.",
+  "fetch-artist": "Artist fetch complete.",
+  "fetch-metadata": "Metadata fetch complete.",
+  "import-local": "Local library import complete.",
+  "import-colab": "Colab import complete.",
+};
+
+function extractTargetedTrackIds(job: JobSnapshot): string[] {
+  const raw = job.params?.track_ids;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+}
+
+function formatCatalogJobToast(job: JobSnapshot, targetedIds: readonly string[]): string {
+  if (job.kind === "index" && targetedIds.length > 0) {
+    const count = job.processed > 0 ? job.processed : targetedIds.length;
+    const base = `Indexed ${count} ${count === 1 ? "track" : "tracks"}`;
+    return job.failed > 0 ? `${base} (${job.failed} failed).` : `${base}.`;
+  }
+  return JOB_DONE_TOASTS[job.kind] ?? "Catalog job complete.";
+}
+
 export function App() {
   const qc = useQueryClient();
   const connect = useJobsStore((s) => s.connect);
@@ -185,43 +231,70 @@ export function App() {
   const accentTheme = useSettingsStore((s) => s.accentTheme);
   const ambientGlow = useSettingsStore((s) => s.ambientGlow);
   const rowDensity = useSettingsStore((s) => s.rowDensity);
-  const lastBatchDownloadKeyRef = useRef<string | null>(null);
+  const lastTerminalJobKeyRef = useRef<string | null>(null);
+  const sawRunningJobKindRef = useRef<string | null>(null);
 
   useEffect(() => {
     setActiveQueryClient(qc);
   }, [qc]);
 
   useEffect(() => {
-    if (!job || job.kind !== "download-tracks") return;
-    if (job.status !== "done" && job.status !== "error" && job.status !== "cancelled") return;
-    const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
-    if (lastBatchDownloadKeyRef.current === key) return;
-    lastBatchDownloadKeyRef.current = key;
+    if (!job) return;
+    if (job.status === "running") {
+      sawRunningJobKindRef.current = job.kind;
+      return;
+    }
 
-    void qc.invalidateQueries({ queryKey: ["tracks"] });
-    void qc.invalidateQueries({ queryKey: ["artists"] });
-    void qc.invalidateQueries({ queryKey: ["dashboard"] });
-    void qc.invalidateQueries({ queryKey: ["dig"] });
-    void qc.invalidateQueries({ queryKey: ["taste-ranking"] });
-    void qc.invalidateQueries({ queryKey: ["vibe-search"] });
-    void qc.invalidateQueries({ queryKey: ["filter-catalog"] });
-    void qc.invalidateQueries({ queryKey: ["set-bridges"] });
-    void qc.invalidateQueries({ queryKey: ["set-suggest-next"] });
-    void qc.invalidateQueries({ queryKey: ["set-detail"] });
+    const isDownloadTerminal =
+      job.kind === "download-tracks" &&
+      (job.status === "done" || job.status === "error" || job.status === "cancelled");
+    const isCatalogDone =
+      CATALOG_DONE_JOB_KINDS.has(job.kind) && job.status === "done";
 
-    const playerState = usePlayerStore.getState();
-    const trailSeeds = useDigTrailStore.getState().seeds;
-    const crateTracks = useCrateStore.getState().tracks;
-    const lookupIds = Array.from(
-      new Set([
-        ...(playerState.current && !playerState.current.has_local_file
-          ? [playerState.current.id]
-          : []),
-        ...playerState.queue.filter((t) => !t.has_local_file).map((t) => t.id),
-        ...trailSeeds.filter((t) => !t.has_local_file).map((t) => t.id),
-        ...crateTracks.filter((t) => !t.has_local_file).map((t) => t.id),
-      ]),
-    );
+    if (!isDownloadTerminal && !isCatalogDone) {
+      if (sawRunningJobKindRef.current === job.kind) {
+        sawRunningJobKindRef.current = null;
+      }
+      return;
+    }
+
+    const key = `${job.kind}:${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
+    if (lastTerminalJobKeyRef.current === key) return;
+    lastTerminalJobKeyRef.current = key;
+
+    const wasObservedRunning = sawRunningJobKindRef.current === job.kind;
+    sawRunningJobKindRef.current = null;
+
+    for (const queryKey of CATALOG_INVALIDATION_KEYS) {
+      void qc.invalidateQueries({ queryKey: [...queryKey] });
+    }
+
+    const targetedTrackIds =
+      job.kind === "index" ? extractTargetedTrackIds(job) : [];
+
+    if (isCatalogDone && wasObservedRunning) {
+      toast.success(formatCatalogJobToast(job, targetedTrackIds));
+    }
+
+    let lookupIds: string[] = [];
+    if (job.kind === "download-tracks") {
+      const playerState = usePlayerStore.getState();
+      const trailSeeds = useDigTrailStore.getState().seeds;
+      const crateTracks = useCrateStore.getState().tracks;
+      lookupIds = Array.from(
+        new Set([
+          ...(playerState.current && !playerState.current.has_local_file
+            ? [playerState.current.id]
+            : []),
+          ...playerState.queue.filter((t) => !t.has_local_file).map((t) => t.id),
+          ...trailSeeds.filter((t) => !t.has_local_file).map((t) => t.id),
+          ...crateTracks.filter((t) => !t.has_local_file).map((t) => t.id),
+        ]),
+      );
+    } else if (targetedTrackIds.length > 0) {
+      lookupIds = targetedTrackIds;
+    }
+
     const chunks = chunkTrackIds(lookupIds, 500);
     if (chunks.length > 0) {
       void (async () => {
@@ -231,6 +304,9 @@ export function App() {
           fetched.push(...res.tracks);
         }
         if (fetched.length === 0) return;
+        for (const track of fetched) {
+          patchTrackInQueryCache(qc, track.id, track);
+        }
         useCrateStore.getState().mergeTracks(fetched);
         useDigTrailStore.getState().mergeTracks(fetched);
         const byId = new Map(fetched.map((t) => [t.id, t]));

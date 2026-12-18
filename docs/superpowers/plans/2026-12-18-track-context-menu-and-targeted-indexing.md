@@ -116,7 +116,7 @@ git commit -m "feat(index): expose Track.is_embedded and support targeted track_
   - `formatTrackCopyLine(track, format)`, `formatTrackCopyText(tracks, format)`, `copyTextToClipboard(text)` in `frontend/src/lib/clipboard.ts`.
   - `App.tsx` terminal-job effect invalidating `["tracks"]`, `["artists"]`, `["dashboard"]`, `["dig"]`, `["taste-ranking"]`, `["vibe-search"]`, `["filter-catalog"]`, `["set-bridges"]`, `["set-suggest-next"]`, `["set-detail"]` + syncing targeted `track_ids` on `"done"` for `index` / `fetch-artist` / `fetch-metadata` / `import-local` / `import-colab`.
 
-- [ ] **Step 1: Write the failing frontend tests (`frontend/tests/clipboardAndSettings.test.ts`)**
+- [x] **Step 1: Write the failing frontend tests (`frontend/tests/clipboardAndSettings.test.ts`)**
 
 Test:
 1. `SettingsSchema` defaults `copyTrackFormat` to `"artist-title"` on legacy `v2` payloads missing `copyTrackFormat`, and validates `"title"`, `"artist"`, `"artist-title"`.
@@ -125,19 +125,19 @@ Test:
 4. `SettingsView` updates `useSettingsStore.getState().copyTrackFormat` when clicking `Track title`, `Artist`, and `Artist - Title` chips.
 5. `App.tsx` terminal-job effect invalidates queries on `done` (and `download-tracks` `error`/`cancelled`), avoids duplicate toast on initial hydrated finished job (`sawRunningRef` / seen-key ref), and passes targeted `track_ids` through `api.lookupTracks`, while `KeyboardShortcuts` ignores `m`/`M` and `c`/`C` inside `[role="menu"]`.
 
-- [ ] **Step 2: Run Vitest to verify tests fail**
+- [x] **Step 2: Run Vitest to verify tests fail**
 
 Run: `npm --prefix frontend test -- tests/clipboardAndSettings.test.ts`
 Expected: FAIL (`clipboard.ts` / `copyTrackFormat` missing).
 
-- [ ] **Step 3: Implement `settingsHelpers.ts`, `settingsStore.ts`, `Settings.tsx`, `clipboard.ts`, and `App.tsx`**
+- [x] **Step 3: Implement `settingsHelpers.ts`, `settingsStore.ts`, `Settings.tsx`, `clipboard.ts`, and `App.tsx`**
 
 1. Extend `frontend/src/stores/settingsHelpers.ts` (`COPY_TRACK_FORMATS`, `CopyTrackFormat`, `DEFAULT_COPY_TRACK_FORMAT = "artist-title"`, `SettingsFieldSchemas.copyTrackFormat`, `DEFAULT_SETTINGS`, `RawSettingsObjectSchema`) and re-export from `settingsStore.ts`.
 2. Add `<Field label="Track copy format" ...>` + `<Chips<CopyTrackFormat>>` inside Section `05 / APPEARANCE` (`Settings.tsx`).
 3. Create `frontend/src/lib/clipboard.ts` implementing `formatTrackCopyLine`, `formatTrackCopyText`, and `copyTextToClipboard(text)` (`[role="dialog"] || document.body` host + `typeof document.execCommand === "function"` guard + cleanup in `finally`).
 4. Generalize `App.tsx`'s terminal-job effect (`lines 194-248`, dedup key `${job.kind}:${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`) to preserve `download-tracks` `done`/`error`/`cancelled` invalidation and handle `index`, `fetch-artist`, `fetch-metadata`, `import-local`, and `import-colab` `done` events (patching targeted `track_ids` + `crateStore` + `digTrailStore` + `playerStore`, and emitting `toast.success` only for jobs observed `running` during this session). Also include `m`/`M` and `c`/`C` in `isArrowInteractiveTarget(e.target)` guard in `KeyboardShortcuts`.
 
-- [ ] **Step 4: Run verification suite for Task 2**
+- [x] **Step 4: Run verification suite for Task 2**
 
 Run:
 - `npm --prefix frontend test -- tests/clipboardAndSettings.test.ts`
@@ -145,7 +145,7 @@ Run:
 - `npm --prefix frontend run lint`
 Expected: PASS, 0 errors.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add frontend/src/lib/clipboard.ts frontend/src/stores/settingsHelpers.ts frontend/src/stores/settingsStore.ts frontend/src/views/Settings.tsx frontend/src/App.tsx frontend/tests/clipboardAndSettings.test.ts

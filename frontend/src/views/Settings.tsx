@@ -21,6 +21,7 @@ import {
 import type {
   AccentTheme,
   ArtistsPerPage,
+  CopyTrackFormat,
   RowDensity,
   TasteMode,
 } from "../stores/settingsStore";
@@ -735,6 +736,21 @@ export function SettingsView() {
                 { value: "roomy", label: "Roomy" },
               ]}
               onChange={(v) => settings.update({ rowDensity: v })}
+            />
+          </Field>
+          <Field
+            label="Track copy format"
+            hint="What Copy puts on the clipboard from any track menu."
+          >
+            <Chips<CopyTrackFormat>
+              label="Track copy format"
+              value={settings.copyTrackFormat}
+              options={[
+                { value: "title", label: "Track title" },
+                { value: "artist", label: "Artist" },
+                { value: "artist-title", label: "Artist - Title" },
+              ]}
+              onChange={(v) => settings.update({ copyTrackFormat: v })}
             />
           </Field>
           <Field

@@ -30,6 +30,10 @@ export type AccentTheme = (typeof ACCENT_THEMES)[number];
 export const ROW_DENSITIES = ["compact", "cozy", "roomy"] as const;
 export type RowDensity = (typeof ROW_DENSITIES)[number];
 
+export const COPY_TRACK_FORMATS = ["title", "artist", "artist-title"] as const;
+export type CopyTrackFormat = (typeof COPY_TRACK_FORMATS)[number];
+export const DEFAULT_COPY_TRACK_FORMAT: CopyTrackFormat = "artist-title";
+
 export const M3U8_PATH_MODES = ["file-url", "relative"] as const;
 export type M3u8PathMode = (typeof M3U8_PATH_MODES)[number];
 
@@ -169,6 +173,7 @@ export const SettingsFieldSchemas = {
   accentTheme: z.enum(ACCENT_THEMES),
   ambientGlow: z.boolean(),
   rowDensity: z.enum(ROW_DENSITIES),
+  copyTrackFormat: z.enum(COPY_TRACK_FORMATS),
   artistsPerPage: ArtistsPerPageField,
   defaultCrateOpen: z.boolean(),
   m3u8PathMode: z.enum(M3U8_PATH_MODES),
@@ -201,6 +206,7 @@ export const DEFAULT_SETTINGS = {
   accentTheme: "crimson" as AccentTheme,
   ambientGlow: true,
   rowDensity: "cozy" as RowDensity,
+  copyTrackFormat: DEFAULT_COPY_TRACK_FORMAT,
   artistsPerPage: DEFAULT_ARTISTS_PER_PAGE,
   defaultCrateOpen: false,
   m3u8PathMode: "file-url" as M3u8PathMode,
@@ -259,6 +265,9 @@ const RawSettingsObjectSchema = z.object({
   accentTheme: SettingsFieldSchemas.accentTheme.catch(DEFAULT_SETTINGS.accentTheme),
   ambientGlow: SettingsFieldSchemas.ambientGlow.catch(DEFAULT_SETTINGS.ambientGlow),
   rowDensity: SettingsFieldSchemas.rowDensity.catch(DEFAULT_SETTINGS.rowDensity),
+  copyTrackFormat: SettingsFieldSchemas.copyTrackFormat.catch(
+    DEFAULT_SETTINGS.copyTrackFormat,
+  ),
   artistsPerPage: SettingsFieldSchemas.artistsPerPage.catch(
     DEFAULT_SETTINGS.artistsPerPage,
   ),
