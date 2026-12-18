@@ -515,21 +515,27 @@ test("SingleDownloadActivityStrip fires Sonner toast once while preserving Downl
     </QueryClientProvider>,
   );
 
-  const dlBtn = await screen.findByRole("button", { name: "Download Target Cut" });
-  await user.click(dlBtn);
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Target Cut" }),
+  );
+  const dlItem = await screen.findByRole("menuitem", { name: "Download Target Cut" });
+  await user.click(dlItem);
 
   // Sonner toast surfaces the error
   await screen.findByText(/Download failed: Target Artist — Target Cut — AMDL timeout/i);
 
-  // DownloadButton MUST retain RETRY state and error tooltip after SingleDownloadActivityStrip runs
-  const retryBtn = await screen.findByRole("button", {
+  // Track menu MUST retain RETRY state and error tooltip after SingleDownloadActivityStrip runs
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Target Cut" }),
+  );
+  const retryItem = await screen.findByRole("menuitem", {
     name: "Retry download Target Artist — Target Cut",
   });
-  assert.equal(retryBtn.textContent?.trim(), "RETRY");
-  assert.ok(retryBtn.getAttribute("title")?.includes("AMDL timeout"));
+  assert.match(retryItem.textContent ?? "", /Retry download/i);
+  assert.ok(retryItem.getAttribute("title")?.includes("AMDL timeout"));
 
-  // Clicking RETRY clears failure, re-runs download, and updates button to LOCAL badge
-  await user.click(retryBtn);
+  // Clicking RETRY clears failure, re-runs download, and updates row to LOCAL badge
+  await user.click(retryItem);
   await screen.findByText("LOCAL");
   assert.equal(downloadAttempts, 2);
 });

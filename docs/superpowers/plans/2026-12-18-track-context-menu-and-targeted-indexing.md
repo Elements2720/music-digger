@@ -173,7 +173,7 @@ git commit -m "feat(settings,clipboard): add copyTrackFormat preference, HTTP-sa
   - `<TrackContextMenu track={track} targets={targets} onDeleteTrack={onDeleteTrack} children={rowNode} mobileTrigger={triggerNode} />` wrapping `<TrackRow>` with Radix `ContextMenu` (right-click) + Radix `DropdownMenu` (`⋯`).
   - `TrackRow` updated props: `selection?: TrackRowSelection` and `onDeleteTrack?: (trackId: string) => void`; exterior renders **only** `<TasteBadge?>`, `<BpmPill>`, `<KeyPill>`, `<LocalBadge>`, `<UnindexedBadge?>`, `trailing` (when explicitly provided, i.e., `SortableCrateRow`), `<ItunesLink />`, and `<TrackMenuButton>` (`⋯` `lg:sr-only lg:focus-visible:not-sr-only`).
 
-- [ ] **Step 1: Write new failing tests (`trackContextMenuAndSelection.test.tsx`) & update existing action-trigger tests (`querySync.test.tsx`, `builderView.test.tsx`, `dialogsDndAndShortcuts.test.tsx`, `libraryView.test.tsx`)**
+- [x] **Step 1: Write new failing tests (`trackContextMenuAndSelection.test.tsx`) & update existing action-trigger tests (`querySync.test.tsx`, `builderView.test.tsx`, `dialogsDndAndShortcuts.test.tsx`, `libraryView.test.tsx`)**
 
 In `frontend/tests/trackContextMenuAndSelection.test.tsx`:
 1. Assert `<TrackRow>` renders `Open <title> on iTunes` (`↗ iTUNES`) externally and does **not** mount `Heard`, `+ SET`, `DIG`, `↓ DL`, or `Delete` buttons in closed row DOM; `LOCAL` badge still renders for `has_local_file`, `UNINDEXED` badge renders when `is_embedded === false`.
@@ -184,12 +184,12 @@ In `frontend/tests/trackContextMenuAndSelection.test.tsx`:
 6. Opening the mobile/keyboard `⋯` (`Actions for <title>`) `DropdownMenu.Trigger` exposes the exact same menu actions.
 7. Update `querySync.test.tsx`, `builderView.test.tsx`, `dialogsDndAndShortcuts.test.tsx`, and `libraryView.test.tsx` to invoke `Download ...` / `Retry download ...` (preserving `title={error}`) or two-step `Delete ...` -> `Confirm deleting ...` from the custom context menu / `⋯` menu (`role="menuitem"` in Radix `Portal`, via `screen`), while keeping all `LOCAL` badge, toast, `RETRY` state, `taste_percent`, and page-clamp assertions identical.
 
-- [ ] **Step 2: Run Vitest to confirm RED state**
+- [x] **Step 2: Run Vitest to confirm RED state**
 
 Run: `npm --prefix frontend test -- tests/trackContextMenuAndSelection.test.tsx tests/querySync.test.tsx tests/builderView.test.tsx tests/dialogsDndAndShortcuts.test.tsx tests/libraryView.test.tsx`
 Expected: FAIL because `TrackContextMenu` / `useTrackSelection` / streamlined `TrackRow` are not implemented yet.
 
-- [ ] **Step 3: Implement `useTrackSelection.ts`, `TrackContextMenu.tsx`, streamlined `TrackRow`, and view migrations**
+- [x] **Step 3: Implement `useTrackSelection.ts`, `TrackContextMenu.tsx`, streamlined `TrackRow`, and view migrations**
 
 1. Create `frontend/src/lib/useTrackSelection.ts`: store `Map<string, Track>` + `anchorIdRef` (track ID); in `useEffect` on `visibleTracks`, return `prev` unchanged when no selected ID's track reference changed (never pruning hidden filter/page items automatically, never triggering loops); resolve `anchorIndex` dynamically from `visibleTracks` for `Shift+Click`; expose `deselect(id)` / `pruneMissing(existingIds)` and `resetKey` reset.
 2. Create `frontend/src/components/TrackContextMenu.tsx` exporting:
@@ -201,7 +201,7 @@ Expected: FAIL because `TrackContextMenu` / `useTrackSelection` / streamlined `T
    - `Builder` `SortableCrateRow` keeps `leading` (`GripVertical`) and `trailing` (`Move Up`, `Move Down`, `Remove from Set`); `Builder` Search/Suggest/Bridge drop inline `+ ADD` / `+ ADD TO SET`.
 4. Wire `useMemo` on `visible` (`Library.tsx`) and `vibeQueue` (`Dig.tsx`), connect `useTrackSelection` + `TrackSelectionBar` + `onDeleteTrack` (`removeTrackMutation.onSuccess -> selection.deselect(trackId)`) in `Library.tsx` (`ArtistModal`), and wire `useTrackSelection` + `TrackSelectionBar` into `Dig.tsx` (`Match`, `For You`, `Vibe / Filter`).
 
-- [ ] **Step 4: Run complete frontend verification suite**
+- [x] **Step 4: Run complete frontend verification suite**
 
 Run:
 - `npm --prefix frontend test`
@@ -210,7 +210,7 @@ Run:
 - `npm --prefix frontend run build`
 Expected: All 20+ test files pass, 0 ESLint errors, 0 TypeScript errors, clean `vite build`.
 
-- [ ] **Step 5: Commit Task 3**
+- [x] **Step 5: Commit Task 3**
 
 ```bash
 git add frontend/src/ frontend/tests/

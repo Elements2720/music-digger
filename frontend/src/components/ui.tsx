@@ -1,20 +1,17 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Headphones, Pause, Play, Plus, Sparkles } from "lucide-react";
+import { ExternalLink, Pause, Play } from "lucide-react";
 import { Slider, Tooltip } from "radix-ui";
 import { createContext, useContext, useEffect, useState } from "react";
-import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { camelotColor, formatKeyLabel, keyTooltip } from "../lib/camelot";
 import { fmtBpm, hueOf, initials } from "../lib/format";
 import { setActiveQueryClient } from "../lib/queryClient";
-import { useCrateStore } from "../stores/crateStore";
-import { useDigTrailStore } from "../stores/digTrailStore";
 import { useDownloadActivityStore } from "../stores/downloadActivityStore";
-import { useIsTrackHeard, useLikesStore } from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import type { Track } from "../types/apiTypes";
 import { getTrackQueueStatus } from "../views/downloadResultState";
+import { TrackActionsMenuButton, TrackContextMenu } from "./TrackContextMenu";
 
 const TooltipProviderMountedContext = createContext(false);
 
@@ -345,22 +342,6 @@ function ItunesLink({ track }: { track: Track }) {
   );
 }
 
-function DigLink({ track }: { track: Track }) {
-  const pushSeed = useDigTrailStore((s) => s.push);
-  return (
-    <Link
-      to={`/dig?mode=match&seed=${encodeURIComponent(track.id)}`}
-      onClick={() => pushSeed(track)}
-      className="btn btn-ghost !min-h-0 gap-1 px-1.5 py-2 font-mono text-[9px] sm:px-2"
-      aria-label={`Dig tracks similar to ${track.title}`}
-      title="Dig similar tracks"
-    >
-      <Sparkles size={14} className="sm:hidden" />
-      <span className="hidden sm:inline">DIG</span>
-    </Link>
-  );
-}
-
 // ------------------------------------------------------------- feedback
 
 export function Loading({ label = "LOADING…" }: { label?: string }) {
@@ -434,16 +415,10 @@ export function PanelHead({
 
 // ------------------------------------------------------------ track rows
 
-function useTrackActions() {
-  const toggleHeardLocal = useLikesStore((s) => s.toggleHeard);
-  const addToCrate = useCrateStore((s) => s.add);
-  const play = usePlayerStore((s) => s.play);
-
-  const toggleHeard = (track: Track, currentlyHeard: boolean) => {
-    void toggleHeardLocal(track.id, !currentlyHeard);
-  };
-
-  return { toggleHeard, addToCrate, play };
+export interface TrackRowSelection {
+  selected: boolean;
+  onToggle: (shiftKey: boolean) => void;
+  targets?: Track[];
 }
 
 export function TrackRow({
@@ -454,6 +429,8 @@ export function TrackRow({
   trailing,
   showMatch,
   note,
+  selection,
+  onDeleteTrack,
 }: {
   track: Track;
   queue?: Track[];
@@ -462,99 +439,143 @@ export function TrackRow({
   trailing?: ReactNode;
   showMatch?: number | null;
   note?: ReactNode;
+  selection?: TrackRowSelection;
+  onDeleteTrack?: (trackId: string) => void;
 }) {
-  const { toggleHeard, addToCrate, play } = useTrackActions();
+  const play = usePlayerStore((s) => s.play);
   const isCurrent = usePlayerStore((s) => s.current?.id === track.id);
-  const isHeardNow = useIsTrackHeard(track);
-  const inCrateNow = useCrateStore((s) => s.tracks.some((t) => t.id === track.id));
+
+  const menuTargets =
+    selection?.selected && (selection.targets?.length ?? 0) > 1
+      ? selection.targets!
+      : [track];
+
+  const handlePlayOrSelect = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (selection && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      selection.onToggle(e.shiftKey);
+      return;
+    }
+    play(track, queue);
+  };
+
+  const handleRowClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (
+      !(e.target instanceof Element) ||
+      !e.currentTarget.contains(e.target) ||
+      e.target.closest('a, button, input, [role="menu"], [role="menuitem"]')
+    ) {
+      return;
+    }
+    if (selection && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+      e.preventDefault();
+      selection.onToggle(e.shiftKey);
+      return;
+    }
+    play(track, queue);
+  };
 
   return (
-    <div
-      className={`density-row group flex flex-wrap items-center gap-2 border-b border-line px-2 py-2 transition-colors sm:gap-3 sm:px-3 ${
-        isCurrent ? "bg-fill" : "hover:bg-fill"
-      }`}
+    <TrackContextMenu
+      track={track}
+      queue={queue}
+      targets={menuTargets}
+      onDeleteTrack={onDeleteTrack}
     >
-      {leading}
-      {index != null ? (
-        <span className="font-num w-5 shrink-0 text-right text-[11px] text-ink-faint">
-          {index + 1}
-        </span>
-      ) : null}
-      <button
-        type="button"
-        onClick={() => play(track, queue)}
-        className="density-hide btn btn-ghost !min-h-0 shrink-0 !border-0 !bg-transparent !p-0"
-        aria-label={`Play ${track.title} by ${track.artist}`}
+      <div
+        onClick={handleRowClick}
+        className={`density-row group flex flex-wrap items-center gap-2 border-b border-line px-2 py-2 transition-colors sm:gap-3 sm:px-3 ${
+          selection?.selected ? "bg-accent/[0.08]" : isCurrent ? "bg-fill" : "hover:bg-fill"
+        }`}
       >
-        <Artwork
-          track={track}
-          size={40}
-          className="!rounded-[3px] ring-1 ring-white/5 transition-transform duration-200 group-hover:scale-[1.03]"
-        />
-      </button>
-      <button
-        type="button"
-        onClick={() => play(track, queue)}
-        className="min-w-[160px] flex-1 overflow-hidden text-left"
-      >
-        <p
-          className={`line-clamp-3 break-words text-[13px] leading-snug sm:line-clamp-2 sm:text-sm ${isCurrent ? "text-accent" : "text-heading"}`}
-        >
-          {track.title}
-        </p>
-        <p className="line-clamp-3 break-words text-xs leading-snug text-ink-dim sm:line-clamp-2">
-          {track.artist}
-        </p>
-        {note ? (
-          <p className="font-num mt-0.5 text-[10px] leading-tight text-ink-faint">{note}</p>
+        {selection ? (
+          <input
+            type="checkbox"
+            checked={selection.selected}
+            onChange={(e) =>
+              selection.onToggle(Boolean((e.nativeEvent as MouseEvent).shiftKey))
+            }
+            aria-label={`Select ${track.title}`}
+            className="h-4 w-4 shrink-0 accent-accent"
+          />
         ) : null}
-        <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-num text-[10px] text-ink-faint md:hidden">
-          <span>{fmtBpm(track.bpm)} BPM</span>
-          {track.key ? (
-            <KeyPill k={track.key} className="!px-1.5 !py-0 !text-[9px]" />
-          ) : null}
-          {track.has_local_file ? (
-            <span style={{ color: "var(--color-ok)" }}>LOCAL</span>
-          ) : null}
-        </span>
-      </button>
-      <div className="hidden shrink-0 items-center gap-2 md:flex">
-        {showMatch != null ? <TasteBadge percent={showMatch} /> : null}
-        <BpmPill bpm={track.bpm} />
-        <KeyPill k={track.key} />
-      </div>
-      <div className="track-actions ml-auto flex shrink-0 basis-full items-center justify-end gap-0.5 sm:basis-auto sm:justify-start sm:gap-1">
+        {leading}
+        {index != null ? (
+          <span className="font-num w-5 shrink-0 text-right text-[11px] text-ink-faint">
+            {index + 1}
+          </span>
+        ) : null}
         <button
           type="button"
-          onClick={() => toggleHeard(track, isHeardNow)}
-          className={`btn btn-ghost !min-h-0 !border-0 !bg-transparent p-1.5 hover:!bg-fill ${
-            isHeardNow ? "text-accent" : "text-ink-faint"
-          }`}
-          aria-label={isHeardNow ? `Unmark ${track.title} as heard` : `Mark ${track.title} as heard`}
-          title={isHeardNow ? "Marked heard (click to unmark)" : "Mark heard"}
-          aria-pressed={isHeardNow}
+          onClick={handlePlayOrSelect}
+          className="density-hide btn btn-ghost !min-h-0 shrink-0 !border-0 !bg-transparent !p-0"
+          aria-label={`Play ${track.title} by ${track.artist}`}
         >
-          <Headphones size={16} />
+          <Artwork
+            track={track}
+            size={40}
+            className="!rounded-[3px] ring-1 ring-white/5 transition-transform duration-200 group-hover:scale-[1.03]"
+          />
         </button>
         <button
           type="button"
-          onClick={() => addToCrate(track)}
-          disabled={inCrateNow}
-          className="btn btn-ghost !min-h-0 gap-1 px-1.5 py-2 font-mono text-[9px] sm:px-2"
-          aria-label={`Add ${track.title} to Set Crate`}
-          title="Add to Set Crate"
+          onClick={handlePlayOrSelect}
+          className="min-w-[160px] flex-1 overflow-hidden text-left"
         >
-          <Plus size={14} className="sm:hidden" />
-          <span className="hidden sm:inline">
-            {inCrateNow ? "IN SET" : "+ SET"}
+          <p
+            className={`line-clamp-3 break-words text-[13px] leading-snug sm:line-clamp-2 sm:text-sm ${isCurrent ? "text-accent" : "text-heading"}`}
+          >
+            {track.title}
+          </p>
+          <p className="line-clamp-3 break-words text-xs leading-snug text-ink-dim sm:line-clamp-2">
+            {track.artist}
+          </p>
+          {note ? (
+            <p className="font-num mt-0.5 text-[10px] leading-tight text-ink-faint">{note}</p>
+          ) : null}
+          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-num text-[10px] text-ink-faint md:hidden">
+            <span>{fmtBpm(track.bpm)} BPM</span>
+            {track.key ? (
+              <KeyPill k={track.key} className="!px-1.5 !py-0 !text-[9px]" />
+            ) : null}
+            {track.has_local_file ? (
+              <span style={{ color: "var(--color-ok)" }}>LOCAL</span>
+            ) : null}
+            {!track.is_embedded ? (
+              <span className="text-ink-faint">UNINDEXED</span>
+            ) : null}
           </span>
         </button>
-        <DigLink track={track} />
-        <DownloadButton track={track} />
-        <ItunesLink track={track} />
-        {trailing ? <span className="flex items-center border-l border-line pl-1 sm:pl-1.5">{trailing}</span> : null}
+        <div className="hidden shrink-0 items-center gap-2 md:flex">
+          {showMatch != null ? <TasteBadge percent={showMatch} /> : null}
+          <BpmPill bpm={track.bpm} />
+          <KeyPill k={track.key} />
+          <LocalBadge has={track.has_local_file} />
+          {!track.is_embedded ? (
+            <span className="pill font-num text-ink-faint">UNINDEXED</span>
+          ) : null}
+        </div>
+        <div
+          className={`track-actions ml-auto flex shrink-0 items-center justify-end gap-0.5 sm:justify-start sm:gap-1 ${
+            trailing ? "basis-full sm:basis-auto" : ""
+          }`}
+        >
+          {trailing ? (
+            <span className="flex items-center border-r border-line pr-1 sm:pr-1.5">
+              {trailing}
+            </span>
+          ) : null}
+          <ItunesLink track={track} />
+          <TrackActionsMenuButton
+            track={track}
+            queue={queue}
+            targets={menuTargets}
+            onDeleteTrack={onDeleteTrack}
+          />
+        </div>
       </div>
-    </div>
+    </TrackContextMenu>
   );
 }
 

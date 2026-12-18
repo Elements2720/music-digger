@@ -7,6 +7,7 @@ import { api } from "../api/client";
 import { ArtistPreviewModal } from "../components/ArtistPreviewModal";
 import { DigSeedPanel } from "../components/DigSeedPanel";
 import { SeedCard } from "../components/SeedCard";
+import { TrackSelectionBar } from "../components/TrackContextMenu";
 import {
   EmptyState,
   ErrorState,
@@ -19,6 +20,7 @@ import { formatKeyLabel, isCamelotKey, keySortNote, sortMatches } from "../lib/c
 import type { DigSort } from "../lib/camelot";
 import { normalizePct } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { useTrackSelection } from "../lib/useTrackSelection";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useJobsStore } from "../stores/jobsStore";
 import { sanitizeDigSort } from "../stores/settingsHelpers";
@@ -478,6 +480,18 @@ export function DigView() {
   ]);
 
   const taste = tasteQuery.data ?? null;
+  const tasteMatches = useMemo(() => taste?.matches ?? [], [taste]);
+  const vibeQueue = useMemo(
+    () => (vibeResult?.matches ?? []).map((x) => x.track),
+    [vibeResult],
+  );
+  const activeModeTracks = useMemo<readonly Track[]>(() => {
+    if (mode === "match") return sortedQueue;
+    if (mode === "foryou") return tasteMatches;
+    if (filterResult) return filterResult;
+    return vibeQueue;
+  }, [mode, sortedQueue, tasteMatches, filterResult, vibeQueue]);
+  const selection = useTrackSelection(activeModeTracks, mode);
 
   return (
     <div className="flex flex-col gap-4">
@@ -688,22 +702,31 @@ export function DigView() {
                   hint="Widen the BPM tolerance or turn off harmonic filtering."
                 />
               ) : (
-                <div className="panel overflow-hidden">
-                  <VirtualList
-                    items={sortedMatches}
-                    estimateSize={60}
-                    getItemKey={(m) => m.track.id}
-                    className="scroll-thin max-h-[72vh] overflow-y-auto"
-                    renderItem={(m) => (
-                      <TrackRow
-                        track={m.track}
-                        queue={sortedQueue}
-                        showMatch={normalizePct(m.similarity)}
-                        note={keySortNote(referenceKey, m.track.key, digSort)}
-                      />
-                    )}
-                  />
-                </div>
+                <>
+                  <TrackSelectionBar selection={selection} />
+                  <div className="panel overflow-hidden">
+                    <VirtualList
+                      items={sortedMatches}
+                      estimateSize={60}
+                      getItemKey={(m) => m.track.id}
+                      className="scroll-thin max-h-[72vh] overflow-y-auto"
+                      renderItem={(m) => (
+                        <TrackRow
+                          track={m.track}
+                          queue={sortedQueue}
+                          showMatch={normalizePct(m.similarity)}
+                          note={keySortNote(referenceKey, m.track.key, digSort)}
+                          selection={{
+                            selected: selection.isSelected(m.track.id),
+                            onToggle: (shiftKey) =>
+                              selection.toggleTrack(m.track, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      )}
+                    />
+                  </div>
+                </>
               )
             ) : activeSeed && !digQuery.isFetching ? (
               <EmptyState
@@ -946,22 +969,30 @@ export function DigView() {
                 }
               />
             ) : (
-              <div className="panel overflow-hidden" data-testid="taste-results">
-                <VirtualList
-                  items={taste.matches}
-                  estimateSize={60}
-                  getItemKey={(m) => m.id}
-                  className="scroll-thin max-h-[72vh] overflow-y-auto"
-                  renderItem={(m, i) => (
-                    <TrackRow
-                      track={m}
-                      index={i}
-                      queue={taste.matches}
-                      showMatch={normalizePct(m.taste_percent)}
-                    />
-                  )}
-                />
-              </div>
+              <>
+                <TrackSelectionBar selection={selection} />
+                <div className="panel overflow-hidden" data-testid="taste-results">
+                  <VirtualList
+                    items={taste.matches}
+                    estimateSize={60}
+                    getItemKey={(m) => m.id}
+                    className="scroll-thin max-h-[72vh] overflow-y-auto"
+                    renderItem={(m, i) => (
+                      <TrackRow
+                        track={m}
+                        index={i}
+                        queue={taste.matches}
+                        showMatch={normalizePct(m.taste_percent)}
+                        selection={{
+                          selected: selection.isSelected(m.id),
+                          onToggle: (shiftKey) => selection.toggleTrack(m, { shiftKey }),
+                          targets: selection.selectedTracks,
+                        }}
+                      />
+                    )}
+                  />
+                </div>
+              </>
             )
           ) : null}
         </section>
@@ -1112,41 +1143,58 @@ export function DigView() {
                 hint="Loosen the key, BPM range or source filters."
               />
             ) : (
-              <div className="panel overflow-hidden" data-testid="filter-results">
-                <VirtualList
-                  items={filterResult}
-                  estimateSize={60}
-                  getItemKey={(t) => t.id}
-                  className="scroll-thin max-h-[72vh] overflow-y-auto"
-                  renderItem={(t, i) => (
-                    <TrackRow
-                      track={t}
-                      index={i}
-                      queue={filterResult}
-                    />
-                  )}
-                />
-              </div>
+              <>
+                <TrackSelectionBar selection={selection} />
+                <div className="panel overflow-hidden" data-testid="filter-results">
+                  <VirtualList
+                    items={filterResult}
+                    estimateSize={60}
+                    getItemKey={(t) => t.id}
+                    className="scroll-thin max-h-[72vh] overflow-y-auto"
+                    renderItem={(t, i) => (
+                      <TrackRow
+                        track={t}
+                        index={i}
+                        queue={filterResult}
+                        selection={{
+                          selected: selection.isSelected(t.id),
+                          onToggle: (shiftKey) => selection.toggleTrack(t, { shiftKey }),
+                          targets: selection.selectedTracks,
+                        }}
+                      />
+                    )}
+                  />
+                </div>
+              </>
             )
           ) : vibeResult ? (
             vibeResult.matches.length === 0 ? (
               <EmptyState title="NO RESULTS" hint="Try a different description." />
             ) : (
-              <div className="panel overflow-hidden">
-                <VirtualList
-                  items={vibeResult.matches}
-                  estimateSize={60}
-                  getItemKey={(m) => m.track.id}
-                  className="scroll-thin max-h-[72vh] overflow-y-auto"
-                  renderItem={(m) => (
-                    <TrackRow
-                      track={m.track}
-                      queue={vibeResult.matches.map((x) => x.track)}
-                      showMatch={normalizePct(m.similarity)}
-                    />
-                  )}
-                />
-              </div>
+              <>
+                <TrackSelectionBar selection={selection} />
+                <div className="panel overflow-hidden">
+                  <VirtualList
+                    items={vibeResult.matches}
+                    estimateSize={60}
+                    getItemKey={(m) => m.track.id}
+                    className="scroll-thin max-h-[72vh] overflow-y-auto"
+                    renderItem={(m) => (
+                      <TrackRow
+                        track={m.track}
+                        queue={vibeQueue}
+                        showMatch={normalizePct(m.similarity)}
+                        selection={{
+                          selected: selection.isSelected(m.track.id),
+                          onToggle: (shiftKey) =>
+                            selection.toggleTrack(m.track, { shiftKey }),
+                          targets: selection.selectedTracks,
+                        }}
+                      />
+                    )}
+                  />
+                </div>
+              </>
             )
           ) : (
             <EmptyState

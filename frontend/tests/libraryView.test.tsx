@@ -438,9 +438,12 @@ test("ArtistsHub and ArtistModal clamp out-of-range page back when deleting the 
   await user.click(within(dialog).getByRole("button", { name: "Next ›" }));
   await within(dialog).findByText("Track 101");
 
-  await user.click(within(dialog).getByRole("button", { name: "Delete Track 101" }));
   await user.click(
-    within(dialog).getByRole("button", { name: "Confirm deleting Track 101" }),
+    within(dialog).getByRole("button", { name: "Actions for Track 101" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Delete Track 101" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Confirm deleting Track 101" }),
   );
 
   // Modal should clamp back to Page 1 showing Track 001 instead of empty state

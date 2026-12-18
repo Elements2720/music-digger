@@ -136,19 +136,26 @@ test("single-track download completion flips mounted TrackRow from ↓ DL to LOC
     </QueryClientProvider>,
   );
 
-  const dlBtn = await screen.findByRole("button", {
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Midnight Driver" }),
+  );
+  const dlBtn = await screen.findByRole("menuitem", {
     name: /Download Midnight Driver/i,
   });
   await user.click(dlBtn);
 
   await waitFor(() => {
     assert.ok(screen.getAllByText("LOCAL").length >= 1);
-    assert.equal(
-      Boolean(screen.queryByRole("button", { name: /Download Midnight Driver/i })),
-      false,
-    );
     assert.equal(usePlayerStore.getState().current?.has_local_file, true);
   });
+
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Midnight Driver" }),
+  );
+  assert.equal(
+    Boolean(screen.queryByRole("menuitem", { name: /Download Midnight Driver/i })),
+    false,
+  );
 });
 
 test("download completion flips Vibe Search row ↓ DL -> LOCAL, preserves TasteRankedMatch.taste_percent, and syncs useDigTrailStore.seeds", async () => {
@@ -220,18 +227,20 @@ test("download completion flips Vibe Search row ↓ DL -> LOCAL, preserves Taste
   await user.type(screen.getByLabelText("Vibe query"), "rolling techno");
   await user.click(screen.getByRole("button", { name: "SEARCH" }));
 
-  // Both SeedCard and the Vibe Search TrackRow initially render ↓ DL for Obsidian Echo
+  // SeedCard still renders inline ↓ DL while the Vibe Search TrackRow exposes Download inside its menu
   await waitFor(() => {
     assert.equal(
       screen.getAllByRole("button", { name: /Download Obsidian Echo/i }).length,
-      2,
+      1,
     );
   });
 
-  const dlBtns = screen.getAllByRole("button", {
-    name: /Download Obsidian Echo/i,
-  });
-  await user.click(dlBtns[1]);
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Obsidian Echo" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: /Download Obsidian Echo/i }),
+  );
 
   await waitFor(() => {
     // 1. TasteRankedMatch in QueryCache preserves taste_percent alongside has_local_file: true

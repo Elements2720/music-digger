@@ -396,7 +396,6 @@ export function BuilderView() {
   const crate = useCrateStore((s) => s.tracks);
   const replaceAll = useCrateStore((s) => s.replaceAll);
   const clearCrate = useCrateStore((s) => s.clear);
-  const addToCrate = useCrateStore((s) => s.add);
   const mergeCrate = useCrateStore((s) => s.mergeTracks);
   const job = useJobsStore((s) => s.job);
   const startJob = useJobsStore((s) => s.start);
@@ -1079,15 +1078,6 @@ export function BuilderView() {
                     key={t.id}
                     track={t}
                     queue={searchResults}
-                    trailing={
-                      <button
-                        type="button"
-                        className="btn btn-ghost !min-h-0 gap-1 px-1.5 py-2 font-mono text-[9px]"
-                        onClick={() => addToCrate(t)}
-                      >
-                        <Plus size={13} /> ADD
-                      </button>
-                    }
                   />
                 ))
               )}
@@ -1142,15 +1132,6 @@ export function BuilderView() {
                     queue={suggestions.map((x) => x.track)}
                     showMatch={Math.round(s.evaluation.score)}
                     note={transitionText(s.evaluation)}
-                    trailing={
-                      <button
-                        type="button"
-                        className="btn btn-accent !min-h-0 gap-1 px-2 py-1.5 font-mono text-[9px]"
-                        onClick={() => addToCrate(s.track)}
-                      >
-                        <Plus size={12} /> ADD TO SET
-                      </button>
-                    }
                   />
                 ))
               )}
@@ -1223,15 +1204,6 @@ export function BuilderView() {
                     queue={bridges.map((x) => x.bridge_track)}
                     showMatch={Math.round(b.combined_score)}
                     note={bridgeTransitionText(b)}
-                    trailing={
-                      <button
-                        type="button"
-                        className="btn btn-accent !min-h-0 gap-1 px-2 py-1.5 font-mono text-[9px]"
-                        onClick={() => addToCrate(b.bridge_track)}
-                      >
-                        <Plus size={12} /> ADD TO SET
-                      </button>
-                    }
                   />
                 ))
               )}

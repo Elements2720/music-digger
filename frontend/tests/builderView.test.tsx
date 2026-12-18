@@ -361,41 +361,58 @@ test("BuilderView stores FIND BRIDGE and catalog SEARCH results in QueryCache so
   const user = userEvent.setup();
   renderBuilder();
 
-  // 1. Bridge result flips ↓ DL -> LOCAL on download
+  // 1. Bridge result flips to LOCAL on download via track menu
   await user.click(screen.getByRole("tab", { name: /FIND BRIDGE/i }));
   await user.click(screen.getByRole("button", { name: "FIND BRIDGE" }));
-  const bridgeDlBtn = await screen.findByRole("button", {
-    name: /Download Remote Bridge Connector/i,
-  });
-  await user.click(bridgeDlBtn);
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Remote Bridge Connector" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", {
+      name: /Download Remote Bridge Connector/i,
+    }),
+  );
   await waitFor(() => {
-    assert.equal(
-      Boolean(
-        screen.queryByRole("button", {
-          name: /Download Remote Bridge Connector/i,
-        }),
-      ),
-      false,
-      "Bridge result row should flip ↓ DL -> LOCAL when downloaded",
-    );
+    assert.ok(screen.getAllByText("LOCAL").length >= 1);
   });
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Remote Bridge Connector" }),
+  );
+  assert.equal(
+    Boolean(
+      screen.queryByRole("menuitem", {
+        name: /Download Remote Bridge Connector/i,
+      }),
+    ),
+    false,
+    "Bridge result row should flip to LOCAL when downloaded",
+  );
+  await user.keyboard("{Escape}");
 
-  // 2. Catalog Search result flips ↓ DL -> LOCAL on download
+  // 2. Catalog Search result flips to LOCAL on download via track menu
   await user.type(screen.getByLabelText("Search the catalog"), "Warehouse");
   await user.click(screen.getByRole("button", { name: "SEARCH" }));
-  const searchDlBtn = await screen.findByRole("button", {
-    name: /Download Remote Warehouse Gem/i,
-  });
-  await user.click(searchDlBtn);
+  await user.click(
+    await screen.findByRole("button", { name: "Actions for Remote Warehouse Gem" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", {
+      name: /Download Remote Warehouse Gem/i,
+    }),
+  );
   await waitFor(() => {
-    assert.equal(
-      Boolean(
-        screen.queryByRole("button", {
-          name: /Download Remote Warehouse Gem/i,
-        }),
-      ),
-      false,
-      "Builder catalog search row should flip ↓ DL -> LOCAL when downloaded",
-    );
+    assert.ok(screen.getAllByText("LOCAL").length >= 2);
   });
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Remote Warehouse Gem" }),
+  );
+  assert.equal(
+    Boolean(
+      screen.queryByRole("menuitem", {
+        name: /Download Remote Warehouse Gem/i,
+      }),
+    ),
+    false,
+    "Builder catalog search row should flip to LOCAL when downloaded",
+  );
 });

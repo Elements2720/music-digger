@@ -30,6 +30,7 @@ import {
   type ArtistCleanupInitialFilters,
 } from "../components/ArtistCleanupPanel";
 import { ArtistPreviewModal } from "../components/ArtistPreviewModal";
+import { TrackSelectionBar } from "../components/TrackContextMenu";
 import {
   Artwork,
   ConfirmActionButton,
@@ -44,6 +45,7 @@ import {
 import { VirtualList } from "../components/VirtualList";
 import { fmtCount, fmtPercent } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { useTrackSelection } from "../lib/useTrackSelection";
 import { useCrateStore } from "../stores/crateStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useJobsStore } from "../stores/jobsStore";
@@ -129,15 +131,23 @@ function ArtistModal({
   const overrides = useLikesStore((s) => s.overrides);
   const bulkHeard = useLikesStore((s) => s.bulkHeard);
 
-  const tracks = tracksQuery.data?.tracks ?? [];
+  const tracks = useMemo(
+    () => tracksQuery.data?.tracks ?? [],
+    [tracksQuery.data?.tracks],
+  );
   const needle = filter.trim().toLowerCase();
-  const visible = needle
-    ? tracks.filter(
-        (t) =>
-          t.title.toLowerCase().includes(needle) ||
-          t.artist.toLowerCase().includes(needle),
-      )
-    : tracks;
+  const visible = useMemo(
+    () =>
+      needle
+        ? tracks.filter(
+            (t) =>
+              t.title.toLowerCase().includes(needle) ||
+              t.artist.toLowerCase().includes(needle),
+          )
+        : tracks,
+    [tracks, needle],
+  );
+  const selection = useTrackSelection(visible, summary.artist);
   const allHeard =
     tracks.length > 0 && tracks.every((track) => isTrackHeard(track, overrides));
 
@@ -178,6 +188,7 @@ function ArtistModal({
     onSuccess: (trackId) => {
       setDeleteError(null);
       setDeletedCount((c) => c + 1);
+      selection.deselect(trackId);
       useCrateStore.getState().remove(trackId);
       usePlayerStore.getState().removeTrack(trackId);
       useDigTrailStore.getState().remove(trackId);
@@ -300,7 +311,16 @@ function ArtistModal({
             <span className="font-num text-[10px] text-ink-faint">
               {visible.length} / {tracks.length}
             </span>
+            <button
+              type="button"
+              className="btn btn-ghost !min-h-0 px-2 py-1.5 font-mono text-[10px]"
+              disabled={visible.length === 0}
+              onClick={() => selection.selectAllVisible()}
+            >
+              Select visible
+            </button>
           </div>
+          <TrackSelectionBar selection={selection} className="mx-3 mt-2 shrink-0" />
           {fetchMessage ? (
             <p
               className="shrink-0 border-b border-line px-3 py-2 text-[11px]"
@@ -351,17 +371,12 @@ function ArtistModal({
                 <TrackRow
                   track={t}
                   queue={visible}
-                  trailing={
-                    <ConfirmActionButton
-                      onConfirm={() => removeTrackMutation.mutate(t.id)}
-                      label={<X size={15} />}
-                      confirmLabel="DEL?"
-                      className="btn btn-ghost !min-h-0 !border-0 !bg-transparent p-1.5 text-danger hover:!bg-fill"
-                      ariaLabel={`Delete ${t.title}`}
-                      confirmAriaLabel={`Confirm deleting ${t.title}`}
-                      title="Delete this track"
-                    />
-                  }
+                  selection={{
+                    selected: selection.isSelected(t.id),
+                    onToggle: (shiftKey) => selection.toggleTrack(t, { shiftKey }),
+                    targets: selection.selectedTracks,
+                  }}
+                  onDeleteTrack={(id) => removeTrackMutation.mutate(id)}
                 />
               )}
             />
