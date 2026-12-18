@@ -228,7 +228,7 @@ git commit -m "feat(ui): replace inline TrackRow buttons with custom Radix conte
 **Interfaces:**
 - Verifies real browser desktop (`1440×900` right-click custom menu, clipboard copy, multi-select batch `Index`) and mobile (`390×844` `⋯` touch menu, `↗ iTUNES` visibility) against built `frontend/dist`.
 
-- [ ] **Step 1: Add Playwright E2E test in `backend/tests/presentation/test_library_pagination_races.py`**
+- [x] **Step 1: Add Playwright E2E test in `backend/tests/presentation/test_library_pagination_races.py`**
 
 Add `test_desktop_right_click_context_menu_copy_and_targeted_index_e2e` using a test-scoped `_MutatingIndexCatalog` fake (updating targeted `track_ids` in `container.track_repository` via `track.with_embedding(...)`), and two separate Playwright `BrowserContext`s:
 1. Desktop context (`1440×900`, `permissions=["clipboard-read", "clipboard-write"]`): open `/library` -> Artist modal containing 1 indexed track and 2 `UNINDEXED` tracks (`is_embedded=False`).
@@ -237,7 +237,7 @@ Add `test_desktop_right_click_context_menu_copy_and_targeted_index_e2e` using a 
 4. Select 2 tracks via checkboxes -> click `Index` from the selection bar (or right-click `Index 2 unindexed`) -> observe `POST /api/jobs` `kind="index"` with `track_ids` and SSE completion refreshing rows via `_MutatingIndexCatalog` so `UNINDEXED` disappears.
 5. Open a separate mobile `BrowserContext` (`390×844`, `is_mobile=True`, `has_touch=True`) on `/library` -> Artist modal, tap `⋯` (`Actions for ...`), and confirm all menu actions open accessibly.
 
-- [ ] **Step 2: Run Playwright E2E + full backend/frontend verification gates**
+- [x] **Step 2: Run Playwright E2E + full backend/frontend verification gates**
 
 Run:
 - `npm --prefix frontend run build`
@@ -250,7 +250,7 @@ Run:
 - `npm --prefix frontend test`
 Expected: All suites 100% PASS with 0 errors.
 
-- [ ] **Step 3: Sync documentation (`AGENTS.md` Gate 5)**
+- [x] **Step 3: Sync documentation (`AGENTS.md` Gate 5)**
 
 Update:
 - `docs/features/dj-workflow-and-frontend.md`: document streamlined `TrackRow`, `TrackContextMenu` (Radix `ContextMenu` + mobile/keyboard `⋯` `DropdownMenu`), `useTrackSelection` / `TrackSelectionBar`, and `Settings` `copyTrackFormat`.
@@ -259,7 +259,7 @@ Update:
 - `docs/README.md`: move initiative row in Feature & Spec Status Matrix to **Implemented** with observed verified counts.
 - `AGENTS.md`: keep concise summary pointer accurate if layout/module list expanded.
 
-- [ ] **Step 4: Commit Task 4**
+- [x] **Step 4: Commit Task 4**
 
 ```bash
 git add backend/tests/presentation/test_library_pagination_races.py AGENTS.md CODEBASE_CONTEXT.md docs/

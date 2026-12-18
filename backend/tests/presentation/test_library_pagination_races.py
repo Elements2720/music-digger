@@ -786,3 +786,282 @@ async def test_mobile_390x844_artist_preview_bottom_sheet_and_collapsing_chrome(
         server.should_exit = True
         await serve_task
 
+
+@pytest.mark.asyncio
+async def test_desktop_right_click_context_menu_copy_and_targeted_index_e2e() -> None:
+    """Verify desktop right-click context menu, clipboard copy, batch targeted index, and mobile 390x844 '...' menu."""
+    import os
+    from types import SimpleNamespace
+
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    async_playwright = pytest.importorskip("playwright.async_api").async_playwright
+
+    class _MutatingIndexCatalog:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+            self.repo: object | None = None
+
+        async def execute(self, **kwargs: object) -> object:
+            self.calls.append(dict(kwargs))
+            progress = kwargs.get("progress")
+            if callable(progress):
+                progress(
+                    SimpleNamespace(
+                        processed=0,
+                        failed=0,
+                        elapsed_seconds=0.01,
+                        tracks_per_minute=0.0,
+                        input_wait_seconds=0.0,
+                        embed_call_seconds=0.0,
+                        persist_seconds=0.0,
+                    )
+                )
+            await asyncio.sleep(0.08)
+
+            repo = self.repo
+            assert repo is not None
+            track_ids = tuple(kwargs.get("track_ids") or ())
+            fetched = await repo.get_many(track_ids)
+            updated = [
+                track.with_embedding(EmbeddingVector(values=(1.0, 0.0), dimension=2))
+                for track in fetched
+            ]
+            if updated:
+                await repo.upsert_many(updated)
+
+            if callable(progress):
+                progress(
+                    SimpleNamespace(
+                        processed=len(updated),
+                        failed=0,
+                        elapsed_seconds=0.08,
+                        tracks_per_minute=120.0,
+                        input_wait_seconds=0.01,
+                        embed_call_seconds=0.05,
+                        persist_seconds=0.02,
+                    )
+                )
+            return SimpleNamespace(
+                processed=len(updated),
+                failed=0,
+                embedded_total=await repo.count_embedded(),
+                elapsed_seconds=0.08,
+                tracks_per_minute=120.0,
+                cold_start_seconds=0.0,
+                input_wait_seconds=0.01,
+                embed_call_seconds=0.05,
+                persist_seconds=0.02,
+                oom_retries=0,
+                cpu_fallbacks=0,
+            )
+
+    tracks = [
+        make_track(
+            "itunes:anyma-1",
+            title="Genesys",
+            artist="Anyma",
+            embedding=(1.0, 0.0),
+        ),
+        make_track(
+            "itunes:anyma-2",
+            title="Eternity",
+            artist="Anyma",
+            embedding=None,
+        ),
+        make_track(
+            "itunes:anyma-3",
+            title="Syren",
+            artist="Anyma",
+            embedding=None,
+        ),
+        make_track(
+            "itunes:sol-1",
+            title="Afterhours",
+            artist="Solomun",
+            embedding=None,
+        ),
+    ]
+
+    mutating_index = _MutatingIndexCatalog()
+    container = make_container(tracks=tracks, index_catalog=mutating_index)
+    mutating_index.repo = container.track_repository
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    app = create_app(
+        container=container,
+        policy=resolve_local_api_policy(serve_port=port),
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    capture_dir_env = os.environ.get("DIGDEEPER_CAPTURE_SCREENSHOT_DIR")
+    capture_dir = Path(capture_dir_env) if capture_dir_env else None
+    if capture_dir is not None:
+        capture_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        for _ in range(60):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+
+            # --- 1. Desktop Context (1440x900) ---
+            desktop_ctx = await browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                permissions=["clipboard-read", "clipboard-write"],
+            )
+            page = await desktop_ctx.new_page()
+            await page.goto(f"{base_url}/library", wait_until="domcontentloaded")
+            await page.get_by_role("button", name="Open Anyma").click()
+
+            dialog = page.get_by_role("dialog")
+            await dialog.wait_for(state="visible", timeout=15_000)
+            rows = dialog.locator(".density-row")
+            await rows.first.wait_for(state="visible", timeout=15_000)
+            assert await rows.count() == 3
+
+            # Closed rows keep ↗ iTUNES externally while inline action buttons stay absent
+            assert await rows.locator('a[aria-label$=" on iTunes"]').count() == 3
+            for forbidden_label in ("Heard", "+ SET", "DIG", "↓ DL", "Delete"):
+                assert await rows.get_by_role("button", name=forbidden_label).count() == 0
+
+            # Right-click an unindexed row -> suppress native menu & open custom Radix ContextMenu
+            eternity_row = dialog.locator(".density-row", has_text="Eternity")
+            await page.evaluate(
+                """() => {
+                    window.__lastCtxDefaultPrevented = null;
+                    window.addEventListener(
+                        "contextmenu",
+                        (e) => { window.__lastCtxDefaultPrevented = e.defaultPrevented; },
+                        { once: true }
+                    );
+                }"""
+            )
+            await eternity_row.click(button="right")
+            menu = page.get_by_role("menu")
+            await menu.wait_for(state="visible", timeout=10_000)
+            assert await page.evaluate("() => window.__lastCtxDefaultPrevented") is True
+
+            for expected_item in (
+                "Play",
+                "Copy artist - title",
+                "Index track",
+                "Mark Eternity as heard",
+                "Add to Set Crate",
+                "Dig similar tracks",
+                "Download Eternity",
+                "Delete Eternity",
+            ):
+                assert await menu.get_by_role("menuitem", name=expected_item).count() == 1
+
+            if capture_dir is not None:
+                await page.screenshot(path=str(capture_dir / "track_menu_desktop_1440.png"))
+
+            await menu.get_by_role("menuitem", name="Copy artist - title").click()
+            await menu.wait_for(state="hidden", timeout=10_000)
+            copied_text = await page.evaluate("() => navigator.clipboard.readText()")
+            assert copied_text == "Anyma - Eternity"
+
+            # Multi-select 2 unindexed tracks -> trigger batch targeted index via TrackSelectionBar
+            await dialog.get_by_role("checkbox", name="Select Eternity").check()
+            await dialog.get_by_role("checkbox", name="Select Syren").check()
+            sel_bar = dialog.get_by_role("region", name="Selected tracks actions")
+            await sel_bar.wait_for(state="visible", timeout=10_000)
+            await sel_bar.get_by_text("2 SELECTED").wait_for(state="visible", timeout=10_000)
+
+            async with page.expect_request(
+                lambda req: req.url.endswith("/api/jobs") and req.method == "POST"
+            ) as job_req_info:
+                await sel_bar.get_by_role("button", name="Index pending (2)").click()
+
+            job_req = await job_req_info.value
+            job_payload = job_req.post_data_json
+            assert job_payload["kind"] == "index"
+            assert set(job_payload["params"]["track_ids"]) == {
+                "itunes:anyma-2",
+                "itunes:anyma-3",
+            }
+            assert job_payload["params"]["reindex"] is False
+
+            # SSE job completion refreshes ArtistModal rows so UNINDEXED disappears
+            await page.wait_for_function(
+                """() => {
+                    const rows = document.querySelectorAll('[role="dialog"] .density-row');
+                    return rows.length === 3 && !Array.from(rows).some(r => r.textContent?.includes('UNINDEXED'));
+                }""",
+                timeout=15_000,
+            )
+            assert len(mutating_index.calls) == 1
+            assert set(mutating_index.calls[0]["track_ids"]) == {
+                "itunes:anyma-2",
+                "itunes:anyma-3",
+            }
+            await desktop_ctx.close()
+
+            # --- 2. Mobile Context (390x844 touch) ---
+            mobile_ctx = await browser.new_context(
+                viewport={"width": 390, "height": 844},
+                is_mobile=True,
+                has_touch=True,
+                device_scale_factor=2,
+            )
+            mobile_page = await mobile_ctx.new_page()
+            await mobile_page.goto(f"{base_url}/library", wait_until="domcontentloaded")
+            await mobile_page.get_by_role("button", name="Open Solomun").click()
+
+            m_dialog = mobile_page.get_by_role("dialog")
+            await m_dialog.wait_for(state="visible", timeout=15_000)
+            m_row = m_dialog.locator(".density-row", has_text="Afterhours")
+            await m_row.wait_for(state="visible", timeout=15_000)
+
+            itunes_link = m_row.locator('a[aria-label="Open Afterhours on iTunes"]')
+            itunes_box = await itunes_link.bounding_box()
+            assert itunes_box is not None and itunes_box["width"] > 10
+
+            actions_btn = m_row.get_by_role("button", name="Actions for Afterhours")
+            btn_box = await actions_btn.bounding_box()
+            assert btn_box is not None and btn_box["width"] >= 20 and btn_box["height"] >= 20
+            await actions_btn.tap()
+
+            m_menu = mobile_page.get_by_role("menu")
+            await m_menu.wait_for(state="visible", timeout=10_000)
+            for expected_item in (
+                "Play",
+                "Copy artist - title",
+                "Index track",
+                "Mark Afterhours as heard",
+                "Add to Set Crate",
+                "Dig similar tracks",
+                "Download Afterhours",
+                "Delete Afterhours",
+            ):
+                assert await m_menu.get_by_role("menuitem", name=expected_item).count() == 1
+
+            m_menu_box = await m_menu.bounding_box()
+            assert m_menu_box is not None
+            assert m_menu_box["x"] >= 0
+            assert m_menu_box["y"] >= 0
+            assert m_menu_box["x"] + m_menu_box["width"] <= 390
+            assert m_menu_box["y"] + m_menu_box["height"] <= 844
+
+            if capture_dir is not None:
+                await mobile_page.screenshot(
+                    path=str(capture_dir / "track_menu_mobile_390.png")
+                )
+
+            await mobile_ctx.close()
+            await browser.close()
+    finally:
+        server.should_exit = True
+        await serve_task
+
+
