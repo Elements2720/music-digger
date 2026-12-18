@@ -3881,3 +3881,46 @@ async def test_sql_resolve_canonical_ids_index_candidates_preview_queue_and_simi
     assert sim_matches[0].artist == "Adriatique"
     assert sim_matches[0].is_liked is True
     assert sim_matches[0].genres == ("R&B, Soul",)
+
+
+async def test_row_to_track_reads_is_embedded_without_trusting_metadata_only_write(
+    repository: HybridTrackRepository,
+) -> None:
+    from data.mappers.track_mapper import row_to_track
+
+    untrusted_meta = _track(
+        "itunes:meta-only",
+        title="Meta Only",
+        artist="Artist",
+        is_embedded=True,
+        embedding=None,
+    )
+    await repository.upsert_many([untrusted_meta])
+
+    meta_row = await repository._sqlite.fetchone(
+        "SELECT * FROM tracks WHERE id = ?",
+        ("itunes:meta-only",),
+    )
+    assert meta_row is not None
+    assert meta_row["is_embedded"] == 0
+    assert row_to_track(meta_row).is_embedded is False
+    loaded_meta = await repository.get_many(["itunes:meta-only"])
+    assert loaded_meta[0].is_embedded is False
+
+    embedded_track = _track(
+        "itunes:committed",
+        title="Committed",
+        artist="Artist",
+        embedding=_embedding(0.25),
+    )
+    await repository.upsert_many([embedded_track])
+
+    emb_row = await repository._sqlite.fetchone(
+        "SELECT * FROM tracks WHERE id = ?",
+        ("itunes:committed",),
+    )
+    assert emb_row is not None
+    assert emb_row["is_embedded"] == 1
+    assert row_to_track(emb_row).is_embedded is True
+    loaded_many = await repository.get_many(["itunes:committed"])
+    assert loaded_many[0].is_embedded is True

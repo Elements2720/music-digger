@@ -8,6 +8,7 @@ from typing import Final, Literal
 from .._validation import (
     freeze_tuple,
     optional_str,
+    require_bool,
     require_float,
     require_int,
     require_str,
@@ -52,6 +53,7 @@ class Track:
     external_id: str | None = None
     embedding: EmbeddingVector | None = None
     local_path: str | None = None
+    is_embedded: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_str(self.id, "id"))
@@ -99,6 +101,10 @@ class Track:
             self.embedding, EmbeddingVector
         ):
             raise TypeError("embedding must be an EmbeddingVector or None")
+        is_embedded = require_bool(self.is_embedded, "is_embedded")
+        if self.embedding is not None:
+            is_embedded = True
+        object.__setattr__(self, "is_embedded", is_embedded)
 
     @property
     def track_id(self) -> str:
@@ -119,7 +125,7 @@ class Track:
         """Return a copy carrying ``embedding`` without mutating this entity."""
         if not isinstance(embedding, EmbeddingVector):
             raise TypeError("embedding must be an EmbeddingVector")
-        return replace(self, embedding=embedding)
+        return replace(self, embedding=embedding, is_embedded=True)
 
     def with_local_path(self, local_path: str) -> Track:
         """Return a copy carrying ``local_path`` without mutating this entity."""

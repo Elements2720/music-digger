@@ -49,7 +49,7 @@
   - `dig index --track-ids <comma-separated IDs>`.
   - Updated `frontend/src/api/schema.d.ts` with `is_embedded: boolean` on `TrackDTO`.
 
-- [ ] **Step 1: Write the failing backend tests**
+- [x] **Step 1: Write the failing backend tests**
 
 Inspect the exact tail/test conventions in `backend/tests/domain/test_track_entities.py` and `backend/tests/data/`, then add:
 - In `backend/tests/domain/test_track_entities.py`: `test_track_is_embedded_validation_and_with_embedding` asserting default `False`, `TypeError` for non-bool `is_embedded="yes"`, automatic `True` when `embedding` is provided or `with_embedding()` is called.
@@ -58,13 +58,13 @@ Inspect the exact tail/test conventions in `backend/tests/domain/test_track_enti
 - In `backend/tests/presentation/test_api_routes.py`: assert `/api/catalog/tracks/lookup` and `/api/artists/{artist}/tracks` return `"is_embedded"` accurately for embedded (`True`) and unembedded (`False`) tracks.
 - In `backend/tests/presentation/test_cli_commands.py`: assert `dig index --track-ids t1,t2 --reindex` forwards `track_ids=("t1", "t2"), reindex=True` to `IndexCatalog.execute`, and `dig index --track-ids "  "` exits non-zero (`BadParameter`).
 
-- [ ] **Step 2: Run targeted tests to verify they fail**
+- [x] **Step 2: Run targeted tests to verify they fail**
 
 Run (from `backend/`):
 `uv run pytest tests/domain/test_track_entities.py tests/domain/test_index_catalog.py tests/data/test_track_repository.py tests/presentation/test_api_routes.py tests/presentation/test_cli_commands.py -k "is_embedded or local_file_without_preview or track_ids" -v`
 Expected: FAIL (`AttributeError` / missing `is_embedded` / missing `--track-ids` / local track skipped).
 
-- [ ] **Step 3: Implement backend changes, regenerate TypeScript OpenAPI schema, and update existing `Track` literals**
+- [x] **Step 3: Implement backend changes, regenerate TypeScript OpenAPI schema, and update existing `Track` literals**
 
 1. Update `backend/src/domain/entities/track.py` (`Track` field `is_embedded: bool = False`, bool validation + `self.embedding is not None` coercion in `__post_init__`, `is_embedded=True` in `with_embedding()`).
 2. Update `backend/src/domain/use_cases/index_catalog.py`:
@@ -80,7 +80,7 @@ Expected: FAIL (`AttributeError` / missing `is_embedded` / missing `--track-ids`
    - Delete transient `openapi.json` at repo root.
    - Add `is_embedded: false` to `previewTrackToPlayable` (`frontend/src/components/ArtistPreviewModal.tsx:22-41`) and the `Track` fixture helpers in `frontend/tests/{builderView.test.tsx,dialogsDndAndShortcuts.test.tsx,downloadResultState.test.ts,libraryView.test.tsx,mobileUx.test.tsx,playerStoreAndDock.test.tsx,querySync.test.tsx}`.
 
-- [ ] **Step 4: Run verification suite for Task 1**
+- [x] **Step 4: Run verification suite for Task 1**
 
 Run (from `backend/`):
 - `uv run pytest tests/domain/test_domain_purity.py -q`
@@ -90,7 +90,7 @@ Run (from `backend/`):
 - From repo root: `npm --prefix frontend test`
 Expected: All pass with 0 errors.
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add backend/src/ backend/tests/ frontend/src/api/schema.d.ts frontend/src/components/ArtistPreviewModal.tsx frontend/tests/

@@ -19,6 +19,7 @@ from concurrent.futures import (
     ThreadPoolExecutor,
 )
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from ..entities.track import AudioBuffer, Track
@@ -32,6 +33,7 @@ from ..errors import (
 from ..genres import track_passes_backlog_gate
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
 from ..interfaces.repositories import ILikedArtistRepository, ITrackRepository
+from ..value_objects.audio_features import TimeRange
 
 LOGGER = logging.getLogger(__name__)
 
@@ -161,7 +163,7 @@ class _CandidateSource:
                 for track in fetched:
                     if stop_check():
                         return
-                    if track.preview_url is None:
+                    if track.preview_url is None and not track.local_path:
                         continue
                     if has_backlog_gate and not track_passes_backlog_gate(
                         track.genre,
@@ -249,6 +251,38 @@ def _error_signature(exc: BaseException) -> tuple[type[BaseException], str]:
     """Return a normalized (exception class, message) signature for outage detection."""
     normalized = " ".join(str(exc).strip().lower().split())
     return (type(exc), normalized)
+
+
+async def _decode_track_audio(
+    audio_decoder: IAudioDecoder,
+    track: Track,
+) -> AudioBuffer:
+    """Decode a remote preview URL or fall back to a 40% local segment."""
+    if track.preview_url is None and track.local_path:
+        duration = track.duration_seconds or 180.0
+        if duration <= 30.0:
+            start_sec = 0.0
+            win_dur = duration
+        else:
+            start_sec = max(0.0, min(duration * 0.40, duration - 30.0))
+            win_dur = 30.0
+        start_rounded = round(start_sec, 3)
+        end_rounded = max(round(start_sec + win_dur, 3), start_rounded + 0.001)
+        time_range = TimeRange(
+            start_seconds=start_rounded,
+            end_seconds=end_rounded,
+        )
+        return await audio_decoder.decode_segment(
+            Path(track.local_path),
+            time_range,
+            sample_rate=48_000,
+            channels=1,
+        )
+    if track.preview_url is None:
+        raise AudioDecodeError(
+            f"Track {track.id} has neither preview_url nor local_path"
+        )
+    return await audio_decoder.decode_url(track.preview_url)
 
 
 class IndexCatalog:
@@ -502,16 +536,14 @@ class IndexCatalog:
                 track = item  # type: ignore[assignment]
                 del item
                 assert isinstance(track, Track)
-                assert track.preview_url is not None
                 tid = track.id
-                preview_url = track.preview_url
                 buffer: AudioBuffer | None = None
                 for attempt in range(2):
                     if stop_event.is_set():
                         del track
                         return
                     try:
-                        buffer = await self._audio_decoder.decode_url(preview_url)
+                        buffer = await _decode_track_audio(self._audio_decoder, track)
                         break
                     except asyncio.CancelledError:
                         del track

@@ -74,6 +74,7 @@ def row_to_track(row: Mapping[str, Any]) -> Track:
         source=str(source) if source is not None else "itunes",
         external_id=external_id,
         local_path=_none_if_blank(_row_field(row, "local_path")),
+        is_embedded=bool(_row_field(row, "is_embedded")),
     )
 
 

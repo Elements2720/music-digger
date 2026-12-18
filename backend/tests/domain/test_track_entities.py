@@ -94,6 +94,22 @@ def test_track_with_embedding_rejects_non_embedding() -> None:
         Track(id="t", title="Title", artist="Artist").with_embedding((1.0, 2.0))  # type: ignore[arg-type]
 
 
+def test_track_is_embedded_validation_and_with_embedding() -> None:
+    bare = Track(id="t", title="Title", artist="Artist")
+    assert bare.is_embedded is False
+
+    with pytest.raises(TypeError, match="is_embedded"):
+        Track(id="t", title="Title", artist="Artist", is_embedded="yes")  # type: ignore[arg-type]
+
+    emb = EmbeddingVector((0.1, 0.2))
+    with_ctor_emb = Track(id="t", title="Title", artist="Artist", embedding=emb)
+    assert with_ctor_emb.is_embedded is True
+
+    via_helper = bare.with_embedding(emb)
+    assert via_helper.is_embedded is True
+    assert bare.is_embedded is False
+
+
 def test_track_is_immutable() -> None:
     track = Track(id="t", title="Title", artist="Artist")
     with pytest.raises(dataclasses.FrozenInstanceError):

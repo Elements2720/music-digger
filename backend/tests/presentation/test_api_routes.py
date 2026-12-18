@@ -318,6 +318,28 @@ async def test_catalog_artists_and_tracks_endpoints(client: httpx.AsyncClient) -
     assert len(artist_body["tracks"]) == 1
 
 
+async def test_catalog_lookup_and_artist_tracks_expose_is_embedded(
+    client: httpx.AsyncClient,
+) -> None:
+    lookup_res = await client.post(
+        "/api/catalog/tracks/lookup",
+        json={"track_ids": ["itunes:1", "itunes:3"]},
+    )
+    assert lookup_res.status_code == 200
+    lookup_tracks = lookup_res.json()["tracks"]
+    assert [t["id"] for t in lookup_tracks] == ["itunes:1", "itunes:3"]
+    assert lookup_tracks[0]["is_embedded"] is True
+    assert lookup_tracks[1]["is_embedded"] is False
+
+    emb_artist = await client.get("/api/catalog/artists/Solomun/tracks")
+    assert emb_artist.status_code == 200
+    assert emb_artist.json()["tracks"][0]["is_embedded"] is True
+
+    unemb_artist = await client.get("/api/catalog/artists/ARTBAT/tracks")
+    assert unemb_artist.status_code == 200
+    assert unemb_artist.json()["tracks"][0]["is_embedded"] is False
+
+
 async def test_delete_track_endpoint(client: httpx.AsyncClient) -> None:
     res = await client.delete(
         "/api/catalog/tracks/itunes:1",

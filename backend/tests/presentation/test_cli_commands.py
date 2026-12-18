@@ -238,3 +238,44 @@ def test_dig_analyze_set_acquires_catalog_write_lock(
     assert res.exit_code == 0, res.output
     assert "analyze_set" in lock_ops
 
+
+def test_dig_index_track_ids_option_forwards_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = make_container()
+    exec_calls: list[dict[str, Any]] = []
+
+    async def _fake_execute(**kwargs: Any) -> Any:
+        exec_calls.append(kwargs)
+        return SimpleNamespace(
+            processed=2,
+            failed=0,
+            embedded_total=2,
+            tracks_per_minute=60.0,
+            elapsed_seconds=1.0,
+            cold_start_seconds=0.1,
+            input_wait_seconds=0.1,
+            embed_call_seconds=0.5,
+            persist_seconds=0.1,
+            effective_cpu_workers=6,
+            effective_decode_workers=2,
+            oom_retries=0,
+            cpu_fallbacks=0,
+        )
+
+    fake.index_catalog.execute = _fake_execute
+    _patch_cli_container(monkeypatch, fake)
+    runner = CliRunner()
+
+    ok_res = runner.invoke(
+        cli_app,
+        ["index", "--track-ids", "t1,t2", "--reindex"],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert exec_calls[-1]["track_ids"] == ("t1", "t2")
+    assert exec_calls[-1]["reindex"] is True
+
+    bad_res = runner.invoke(cli_app, ["index", "--track-ids", "  "])
+    assert bad_res.exit_code != 0
+    assert "--track-ids" in bad_res.output
+

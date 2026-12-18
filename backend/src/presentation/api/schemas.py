@@ -272,6 +272,7 @@ class TrackDTO(BaseModel):
     local_path: str | None = None
     has_local_file: bool = False
     is_heard: bool = False
+    is_embedded: bool = False
 
     @classmethod
     def from_domain(
@@ -970,6 +971,10 @@ def track_payload(track: Any, *, heard: frozenset[str] = frozenset()) -> dict[st
         "local_path": getattr(track, "local_path", None),
         "has_local_file": has_local,
         "is_heard": track.id in heard,
+        "is_embedded": bool(
+            getattr(track, "is_embedded", False)
+            or getattr(track, "embedding", None) is not None
+        ),
     }
 
 

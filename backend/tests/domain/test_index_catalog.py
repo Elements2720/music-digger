@@ -26,6 +26,7 @@ from domain.value_objects.audio_features import (
     AudioFeatures,
     CamelotKey,
     EmbeddingVector,
+    TimeRange,
 )
 
 
@@ -592,6 +593,63 @@ async def test_index_specific_track_ids() -> None:
     assert result.failed == 0
     persisted = [t for batch in repository.upsert_batches for t in batch]
     assert {t.id for t in persisted} == {"track-2", "track-5"}
+
+
+@pytest.mark.asyncio
+async def test_targeted_track_ids_indexes_local_file_without_preview_url() -> None:
+    class _SegmentFakeDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoded_segments: list[tuple[Path, TimeRange, int, int]] = []
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.decoded_segments.append((path, time_range, sample_rate, channels))
+            return AudioBuffer(pcm_bytes=bytes(24), sample_rate=sample_rate)
+
+    local_long = Track(
+        id="local:long",
+        title="Cut",
+        artist="Local Artist",
+        duration_seconds=200.0,
+        preview_url=None,
+        local_path="tracks/cut.flac",
+        source="local",
+    )
+    local_tiny = Track(
+        id="local:tiny",
+        title="Tiny Cut",
+        artist="Local Artist",
+        duration_seconds=0.0002,
+        preview_url=None,
+        local_path="tracks/tiny.flac",
+        source="local",
+    )
+    repository = FakeTrackRepository([local_long, local_tiny])
+    decoder = _SegmentFakeDecoder()
+    use_case = IndexCatalog(
+        track_repository=repository,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    result = await use_case.execute(track_ids=["local:long", "local:tiny"])
+
+    assert result.processed == 2
+    assert result.failed == 0
+    assert decoder.decoded_urls == []
+    assert decoder.decoded_segments == [
+        (Path("tracks/cut.flac"), TimeRange(80.0, 110.0), 48_000, 1),
+        (Path("tracks/tiny.flac"), TimeRange(0.0, 0.001), 48_000, 1),
+    ]
 
 
 async def test_index_catalog_triggers_vector_maintenance_when_processed() -> None:

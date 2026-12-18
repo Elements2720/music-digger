@@ -2937,6 +2937,11 @@ export interface components {
             /** Id */
             id: string;
             /**
+             * Is Embedded
+             * @default false
+             */
+            is_embedded: boolean;
+            /**
              * Is Heard
              * @default false
              */
@@ -3001,6 +3006,11 @@ export interface components {
             has_local_file: boolean;
             /** Id */
             id: string;
+            /**
+             * Is Embedded
+             * @default false
+             */
+            is_embedded: boolean;
             /**
              * Is Heard
              * @default false

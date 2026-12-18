@@ -94,6 +94,11 @@ def index(
         "--prioritize-liked",
         help="Order liked artists' tracks ahead of the remaining backlog.",
     ),
+    track_ids: str | None = typer.Option(
+        None,
+        "--track-ids",
+        help="Comma-separated track IDs to scope indexing to.",
+    ),
 ) -> None:
     """Download previews, extract BPM/key, embed with CLAP, and persist."""
     overrides: dict[str, Any] = {}
@@ -136,6 +141,15 @@ def index(
         if artists
         else ()
     )
+    parsed_track_ids: tuple[str, ...] = ()
+    if track_ids is not None:
+        parsed_track_ids = tuple(
+            dict.fromkeys(p.strip() for p in track_ids.split(",") if p.strip())
+        )
+        if not parsed_track_ids:
+            raise typer.BadParameter(
+                "--track-ids must contain at least one track ID"
+            )
 
     async def run() -> None:
         async with Container(settings) as container:
@@ -143,7 +157,9 @@ def index(
             assert container.track_repository is not None
             assert container.hardware_probe is not None
             max_failures_val = 10**9 if retry_failed else 3
-            if parsed_artists or liked_only:
+            if parsed_track_ids:
+                total_estimate = len(parsed_track_ids)
+            elif parsed_artists or liked_only:
                 liked_keys = (
                     await container.liked_artist_repository.get_liked_keys()
                     if getattr(container, "liked_artist_repository", None) is not None
@@ -208,6 +224,8 @@ def index(
 
                 assert container.catalog_write_lock is not None
                 selective_kwargs: dict[str, Any] = {}
+                if parsed_track_ids:
+                    selective_kwargs["track_ids"] = parsed_track_ids
                 if parsed_artists:
                     selective_kwargs["artists"] = parsed_artists
                 if liked_only:
