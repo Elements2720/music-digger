@@ -39,7 +39,10 @@ export const useDownloadActivityStore = create<DownloadActivityStore>((set, get)
           }),
         );
       },
-      executeDownload: (track) => api.downloadTrack(track.id),
+      executeDownload: (track) =>
+        api.downloadTrack(track.id, {
+          autoReindex: useSettingsStore.getState().autoReindexOnDownload,
+        }),
       onSuccess: (updated) => {
         const qc = getActiveQueryClient();
         patchTrackInQueryCache(qc, updated.id, updated);

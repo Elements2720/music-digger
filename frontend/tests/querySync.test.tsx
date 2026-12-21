@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, test } from "vitest";
+import { App } from "../src/App.tsx";
 import * as clientModule from "../src/api/client.ts";
 import { SeedCard } from "../src/components/SeedCard.tsx";
 import { TrackRow } from "../src/components/ui.tsx";
@@ -11,9 +12,11 @@ import { setActiveQueryClient } from "../src/lib/queryClient.ts";
 import { useCrateStore } from "../src/stores/crateStore.ts";
 import { useDigTrailStore } from "../src/stores/digTrailStore.ts";
 import { useDownloadActivityStore } from "../src/stores/downloadActivityStore.ts";
+import { useJobsStore } from "../src/stores/jobsStore.ts";
 import { isTrackHeard, useLikesStore } from "../src/stores/likesStore.ts";
 import { usePlayerStore } from "../src/stores/playerStore.ts";
-import type { TasteRankingResponse, Track } from "../src/types/apiTypes.ts";
+import { useSettingsStore } from "../src/stores/settingsStore.ts";
+import type { JobSnapshot, TasteRankingResponse, Track } from "../src/types/apiTypes.ts";
 import { DigView } from "../src/views/Dig.tsx";
 
 const originalFetch = globalThis.fetch;
@@ -266,4 +269,121 @@ test("download completion flips Vibe Search row ↓ DL -> LOCAL, preserves Taste
     );
     assert.ok(screen.getAllByText("LOCAL").length >= 2);
   });
+});
+
+test("terminal catalog jobs (including seed-crawl and seed-itunes) invalidate funnel, stats, liked-tracks, and seeds keys", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  const invalidatedKeys: string[] = [];
+  const origInvalidate = qc.invalidateQueries.bind(qc);
+  qc.invalidateQueries = ((filters?: { queryKey?: unknown[] }) => {
+    if (Array.isArray(filters?.queryKey) && filters.queryKey[0]) {
+      invalidatedKeys.push(String(filters.queryKey[0]));
+    }
+    return origInvalidate(filters);
+  }) as typeof qc.invalidateQueries;
+
+  const origConnect = useJobsStore.getState().connect;
+  const origRefresh = useJobsStore.getState().refresh;
+  useJobsStore.setState({
+    connect: () => () => {},
+    refresh: async () => {},
+    job: null,
+    active: false,
+    logLines: [],
+    error: null,
+  });
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  const makeJob = (
+    kind: string,
+    status: JobSnapshot["status"],
+    finishedAt: number | null,
+  ): JobSnapshot => ({
+    kind,
+    status,
+    started_at: 100,
+    finished_at: finishedAt,
+    processed: 5,
+    total: 5,
+    failed: 0,
+    stage: "",
+    message: "",
+    params: {},
+    result: null,
+    error: null,
+  });
+
+  try {
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/settings"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const requiredKeys = [
+      "stats",
+      "catalog-analytics",
+      "pilot-status",
+      "pilot-exports",
+      "index-queue-preview",
+      "liked-tracks",
+      "seeds",
+    ];
+
+    for (const [idx, kind] of ["seed-crawl", "seed-llm", "seed-itunes"].entries()) {
+      invalidatedKeys.length = 0;
+      act(() => {
+        useJobsStore.setState({ job: makeJob(kind, "running", null), active: true });
+      });
+      act(() => {
+        useJobsStore.setState({
+          job: makeJob(kind, "done", 200 + idx),
+          active: false,
+        });
+      });
+      await waitFor(() => {
+        for (const k of requiredKeys) {
+          assert.ok(
+            invalidatedKeys.includes(k),
+            `expected ${kind} completion to invalidate [${k}], got: ${invalidatedKeys.join(", ")}`,
+          );
+        }
+      });
+    }
+  } finally {
+    cleanup();
+    useJobsStore.setState({ connect: origConnect, refresh: origRefresh, job: null, active: false });
+  }
+});
+
+test("downloadActivityStore forwards autoReindex setting to /download query param", async () => {
+  const seenUrls: string[] = [];
+  const t1 = makeTrack("ar-1", { title: "Auto Reindex Test" });
+  useSettingsStore.getState().update({ autoReindexOnDownload: false });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    seenUrls.push(url);
+    return new Response(
+      JSON.stringify({ ...t1, has_local_file: true, local_path: "D:/Music/ar-1.flac" }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  await useDownloadActivityStore.getState().enqueue(t1);
+  assert.ok(seenUrls[0]?.includes("auto_reindex=false"), `expected auto_reindex=false in ${seenUrls[0]}`);
+
+  useSettingsStore.getState().update({ autoReindexOnDownload: true });
+  const t2 = makeTrack("ar-2", { title: "Auto Reindex True" });
+  await useDownloadActivityStore.getState().enqueue(t2);
+  assert.ok(seenUrls[1]?.includes("auto_reindex=true"), `expected auto_reindex=true in ${seenUrls[1]}`);
 });

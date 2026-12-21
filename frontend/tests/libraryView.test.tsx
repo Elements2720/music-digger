@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, test } from "vitest";
 import { useJobsStore } from "../src/stores/jobsStore.ts";
 import { useSettingsStore } from "../src/stores/settingsStore.ts";
@@ -28,13 +28,13 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function renderLibrary() {
+function renderLibrary(initialEntry = "/library") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/library"]}>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <LibraryView />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -450,4 +450,146 @@ test("ArtistsHub and ArtistModal clamp out-of-range page back when deleting the 
 
   // Modal should clamp back to Page 1 showing Track 001 instead of empty state
   await within(dialog).findByText("Track 001");
+});
+
+test("LIKED TRACKS tab fetches api.likedTracks and shows empty state when empty", async () => {
+  let returnEmpty = false;
+  let likedFetchCount = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    if (req.url.includes("/api/catalog/liked-tracks")) {
+      likedFetchCount += 1;
+      if (returnEmpty) {
+        return new Response(JSON.stringify({ tracks: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          total: 1,
+          tracks: [
+            {
+              id: "fav-1",
+              title: "Favorite Roller",
+              artist: "Klangkuenstler",
+              album: null,
+              genre: "Techno",
+              duration_seconds: 310,
+              bpm: 138,
+              key: "9A",
+              release_year: 2024,
+              preview_url: "https://example.com/fav-1.m4a",
+              artwork_url: null,
+              store_url: null,
+              source: "local",
+              local_path: "D:/Music/fav-1.flac",
+              has_local_file: true,
+              is_heard: false,
+              is_liked: true,
+              is_embedded: true,
+              embed_source: "local_core",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (req.url.includes("/api/catalog/artists")) {
+      return new Response(JSON.stringify({ artists: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/genres")) {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  const { unmount } = renderLibrary("/library?tab=liked-tracks");
+  await screen.findByText("Favorite Roller");
+  assert.equal(likedFetchCount, 1);
+  assert.equal(
+    screen.getByRole("tab", { name: "LIKED TRACKS" }).getAttribute("aria-selected"),
+    "true",
+  );
+  assert.equal(screen.getAllByText("LOCAL HD").length, 2);
+  unmount();
+
+  returnEmpty = true;
+  renderLibrary("/library");
+  await user.click(screen.getByRole("tab", { name: "LIKED TRACKS" }));
+  await screen.findByText(/NO LIKED TRACKS/i);
+  assert.equal(likedFetchCount, 2);
+});
+
+test("LibraryView derives active tab from URL ?tab= param and writes tab clicks via setSearchParams", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    if (req.url.includes("/api/catalog/seeds")) {
+      return new Response(
+        JSON.stringify({
+          seeds: [],
+          total: 0,
+          breakdown: { total: 0, pending: 0, fetched: 0, failed: 0, by_source: [] },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (req.url.includes("/api/catalog/blacklist")) {
+      return new Response(JSON.stringify({ entries: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/artists")) {
+      return new Response(JSON.stringify({ artists: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (req.url.includes("/api/catalog/genres")) {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  function LocationProbe() {
+    const loc = useLocation();
+    return <div data-testid="loc-search">{loc.search}</div>;
+  }
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/library?tab=seeds"]}>
+        <LocationProbe />
+        <LibraryView />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  // Opens SEEDS & BLACKLIST directly from URL ?tab=seeds
+  assert.equal(
+    screen.getByRole("tab", { name: "SEEDS & BLACKLIST" }).getAttribute("aria-selected"),
+    "true",
+  );
+
+  // Clicking ARTISTS HUB writes ?tab=artists to URL
+  await user.click(screen.getByRole("tab", { name: "ARTISTS HUB" }));
+  assert.equal(
+    screen.getByRole("tab", { name: "ARTISTS HUB" }).getAttribute("aria-selected"),
+    "true",
+  );
+  assert.ok(screen.getByTestId("loc-search").textContent?.includes("tab=artists"));
 });

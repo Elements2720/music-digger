@@ -40,6 +40,8 @@ import type {
   LatestCleanupRunResponse,
   LikeArtistResponse,
   LikedArtistsResponse,
+  LikeTrackResponse,
+  LikedTracksResponse,
   PilotDiscardExportResponse,
   PilotExportsResponse,
   PilotImportStartResponse,
@@ -56,6 +58,7 @@ import type {
   StagedReviewResponse,
   StagingApproveResponse,
   StagingDismissResponse,
+  StatsResponse,
   SuggestNextResponse,
   TasteRankingResponse,
   TrackLookupResponse,
@@ -184,6 +187,10 @@ export const api = {
     return unwrap(openapiClient.GET("/api/hardware", options));
   },
 
+  stats(options?: { signal?: AbortSignal }): Promise<StatsResponse> {
+    return unwrap(openapiClient.GET("/api/stats", options));
+  },
+
   dashboardSummary(options?: { signal?: AbortSignal }): Promise<DashboardSummaryResponse> {
     return unwrap(openapiClient.GET("/api/catalog/dashboard/summary", options));
   },
@@ -258,16 +265,48 @@ export const api = {
     );
   },
 
+  setTrackLiked(trackId: string, liked: boolean): Promise<LikeTrackResponse> {
+    return unwrap(
+      openapiClient.PUT("/api/catalog/tracks/{track_id}/like", {
+        params: { path: { track_id: trackId } },
+        body: { liked },
+      }),
+    );
+  },
+
+  likedTracks(
+    query: { limit?: number; offset?: number } = {},
+    options?: { signal?: AbortSignal },
+  ): Promise<LikedTracksResponse> {
+    return unwrap(
+      openapiClient.GET("/api/catalog/liked-tracks", {
+        params: { query },
+        ...options,
+      }),
+    );
+  },
+
   resetEmbeddings(confirm: boolean): Promise<ResetEmbeddingsResponse> {
     return unwrap(
       openapiClient.POST("/api/reset-embeddings", { body: { confirm } }),
     );
   },
 
-  downloadTrack(trackId: string, force = false): Promise<DownloadTrackResponse> {
+  downloadTrack(
+    trackId: string,
+    opts?: { force?: boolean; autoReindex?: boolean },
+  ): Promise<DownloadTrackResponse> {
     return unwrap(
       openapiClient.POST("/api/catalog/tracks/{track_id}/download", {
-        params: { path: { track_id: trackId }, query: { force } },
+        params: {
+          path: { track_id: trackId },
+          query: {
+            force: opts?.force ?? false,
+            ...(opts?.autoReindex !== undefined
+              ? { auto_reindex: opts.autoReindex }
+              : {}),
+          },
+        },
       }),
     );
   },

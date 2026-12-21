@@ -7,6 +7,8 @@ import { afterEach, beforeEach, test } from "vitest";
 import { setActiveQueryClient } from "../src/lib/queryClient.ts";
 import { useCrateStore } from "../src/stores/crateStore.ts";
 import { useDownloadActivityStore } from "../src/stores/downloadActivityStore.ts";
+import { useJobsStore } from "../src/stores/jobsStore.ts";
+import { useSettingsStore } from "../src/stores/settingsStore.ts";
 import type { Track } from "../src/types/apiTypes.ts";
 import { BuilderView } from "../src/views/Builder.tsx";
 
@@ -417,4 +419,49 @@ test("BuilderView stores FIND BRIDGE and catalog SEARCH results in QueryCache so
     false,
     "Builder catalog search row should flip to LOCAL when downloaded",
   );
+});
+
+test("BuilderView passes auto_reindex from settingsStore to batch download-tracks job", async () => {
+  const missing = makeTrack("miss-1", {
+    title: "Needs Download",
+    has_local_file: false,
+    local_path: null,
+  });
+  useCrateStore.setState({ tracks: [missing], open: false });
+  useSettingsStore.getState().update({ autoReindexOnDownload: false });
+
+  const started: Array<{ kind: string; params: Record<string, unknown> }> = [];
+  const origStart = useJobsStore.getState().start;
+  useJobsStore.setState({
+    start: async (kind, params) => {
+      started.push({ kind, params });
+    },
+  });
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  try {
+    const user = userEvent.setup();
+    renderBuilder();
+
+    await user.click(await screen.findByRole("button", { name: /Download missing/i }));
+    await waitFor(() => {
+      assert.equal(started.length, 1);
+      assert.equal(started[0].kind, "download-tracks");
+      assert.equal(started[0].params.auto_reindex, false);
+    });
+
+    useSettingsStore.getState().update({ autoReindexOnDownload: true });
+    await user.click(screen.getByRole("button", { name: /Download missing/i }));
+    await waitFor(() => {
+      assert.equal(started.length, 2);
+      assert.equal(started[1].params.auto_reindex, true);
+    });
+  } finally {
+    useJobsStore.setState({ start: origStart });
+  }
 });

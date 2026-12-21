@@ -180,6 +180,7 @@ export const SettingsFieldSchemas = {
   m3u8PathPrefix: z.string().transform((s) => s.slice(0, 80)),
   m3u8IncludeMetadata: z.boolean(),
   postDownloadAction: z.enum(POST_DOWNLOAD_ACTIONS),
+  autoReindexOnDownload: z.boolean(),
 } as const;
 
 export const DEFAULT_SETTINGS = {
@@ -213,6 +214,7 @@ export const DEFAULT_SETTINGS = {
   m3u8PathPrefix: "/music",
   m3u8IncludeMetadata: true,
   postDownloadAction: "nothing" as PostDownload,
+  autoReindexOnDownload: true,
 };
 
 const RawSettingsObjectSchema = z.object({
@@ -283,6 +285,9 @@ const RawSettingsObjectSchema = z.object({
   ),
   postDownloadAction: SettingsFieldSchemas.postDownloadAction.catch(
     DEFAULT_SETTINGS.postDownloadAction,
+  ),
+  autoReindexOnDownload: SettingsFieldSchemas.autoReindexOnDownload.catch(
+    DEFAULT_SETTINGS.autoReindexOnDownload,
   ),
 });
 

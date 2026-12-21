@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Pause, Play } from "lucide-react";
+import { ExternalLink, Heart, Pause, Play } from "lucide-react";
 import { Slider, Tooltip } from "radix-ui";
 import { createContext, useContext, useEffect, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
@@ -7,6 +7,7 @@ import { camelotColor, formatKeyLabel, keyTooltip } from "../lib/camelot";
 import { fmtBpm, hueOf, initials } from "../lib/format";
 import { setActiveQueryClient } from "../lib/queryClient";
 import { useDownloadActivityStore } from "../stores/downloadActivityStore";
+import { useIsTrackLiked } from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import type { Track } from "../types/apiTypes";
@@ -249,15 +250,53 @@ export function TasteBadgeCompact({ percent, className }: { percent: number; cla
   );
 }
 
-export function LocalBadge({ has }: { has: boolean }) {
+function localBadgeLabel(embedSource?: Track["embed_source"]): string {
+  return embedSource === "local_core" ? "LOCAL HD" : "LOCAL";
+}
+
+function localBadgeTooltip(embedSource?: Track["embed_source"]): string {
+  if (embedSource === "local_core") {
+    return "Embedded from 3-zone 90s local core audio";
+  }
+  if (embedSource === "local_segment") {
+    return "Embedded from legacy 30s local segment — re-index for LOCAL HD";
+  }
+  return "Embedded from preview audio — re-index local file for LOCAL HD";
+}
+
+export function LocalBadge({
+  has,
+  embedSource,
+}: {
+  has: boolean;
+  embedSource?: Track["embed_source"];
+}) {
+  const providerMounted = useContext(TooltipProviderMountedContext);
   if (!has) return null;
-  return (
+  const label = localBadgeLabel(embedSource);
+  const tip = localBadgeTooltip(embedSource);
+  const badge = (
     <span
       className="pill font-num"
+      title={tip}
       style={{ color: "var(--color-ok)", borderColor: "var(--color-line)" }}
     >
-      LOCAL
+      {label}
     </span>
+  );
+  if (!providerMounted) return badge;
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>{badge}</Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content
+          sideOffset={6}
+          className="panel z-[90] max-w-[240px] border-line-strong bg-panel-2 px-2.5 py-1.5 font-mono text-[10px] leading-snug text-ink shadow-xl"
+        >
+          {tip}
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   );
 }
 
@@ -283,7 +322,9 @@ export function DownloadButton({
   );
   const enqueue = useDownloadActivityStore((s) => s.enqueue);
 
-  if (track.has_local_file) return <LocalBadge has />;
+  if (track.has_local_file) {
+    return <LocalBadge has embedSource={track.embed_source} />;
+  }
 
   const busy = status === "downloading" || status === "queued";
   const label =
@@ -444,6 +485,7 @@ export function TrackRow({
 }) {
   const play = usePlayerStore((s) => s.play);
   const isCurrent = usePlayerStore((s) => s.current?.id === track.id);
+  const isLiked = useIsTrackLiked(track);
 
   const menuTargets =
     selection?.selected && (selection.targets?.length ?? 0) > 1
@@ -526,6 +568,14 @@ export function TrackRow({
           <p
             className={`line-clamp-3 break-words text-[13px] leading-snug sm:line-clamp-2 sm:text-sm ${isCurrent ? "text-accent" : "text-heading"}`}
           >
+            {isLiked ? (
+              <Heart
+                size={11}
+                fill="currentColor"
+                aria-label="Liked track"
+                className="mr-1.5 inline-block shrink-0 align-[-1px] text-accent"
+              />
+            ) : null}
             {track.title}
           </p>
           <p className="line-clamp-3 break-words text-xs leading-snug text-ink-dim sm:line-clamp-2">
@@ -540,7 +590,12 @@ export function TrackRow({
               <KeyPill k={track.key} className="!px-1.5 !py-0 !text-[9px]" />
             ) : null}
             {track.has_local_file ? (
-              <span style={{ color: "var(--color-ok)" }}>LOCAL</span>
+              <span
+                title={localBadgeTooltip(track.embed_source)}
+                style={{ color: "var(--color-ok)" }}
+              >
+                {localBadgeLabel(track.embed_source)}
+              </span>
             ) : null}
             {!track.is_embedded ? (
               <span className="text-ink-faint">UNINDEXED</span>
@@ -551,7 +606,7 @@ export function TrackRow({
           {showMatch != null ? <TasteBadge percent={showMatch} /> : null}
           <BpmPill bpm={track.bpm} />
           <KeyPill k={track.key} />
-          <LocalBadge has={track.has_local_file} />
+          <LocalBadge has={track.has_local_file} embedSource={track.embed_source} />
           {!track.is_embedded ? (
             <span className="pill font-num text-ink-faint">UNINDEXED</span>
           ) : null}

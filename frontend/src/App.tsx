@@ -184,12 +184,22 @@ const CATALOG_DONE_JOB_KINDS = new Set([
   "fetch-metadata",
   "import-local",
   "import-colab",
+  "seed-crawl",
+  "seed-llm",
+  "seed-itunes",
 ]);
 
 const CATALOG_INVALIDATION_KEYS = [
   ["tracks"],
   ["artists"],
   ["dashboard"],
+  ["stats"],
+  ["catalog-analytics"],
+  ["pilot-status"],
+  ["pilot-exports"],
+  ["index-queue-preview"],
+  ["liked-tracks"],
+  ["seeds"],
   ["dig"],
   ["taste-ranking"],
   ["vibe-search"],
@@ -205,6 +215,9 @@ const JOB_DONE_TOASTS: Record<string, string> = {
   "fetch-metadata": "Metadata fetch complete.",
   "import-local": "Local library import complete.",
   "import-colab": "Colab import complete.",
+  "seed-crawl": "Seed crawl complete.",
+  "seed-llm": "LLM seed expansion complete.",
+  "seed-itunes": "iTunes seed expansion complete.",
 };
 
 function extractTargetedTrackIds(job: JobSnapshot): string[] {

@@ -189,3 +189,23 @@ test("useSettingsStore self-heals corrupt localStorage JSON and invalid hydrated
     useSettingsStore.getState().profiles[0].id,
   );
 });
+
+test("autoReindexOnDownload defaults to true and round-trips through JSON import/export", async () => {
+  localStorage.clear();
+  const { useSettingsStore } = await import("../src/stores/settingsStore.ts");
+  useSettingsStore.getState().resetToDefaults();
+  assert.equal(useSettingsStore.getState().autoReindexOnDownload, true);
+
+  useSettingsStore.getState().update({ autoReindexOnDownload: false });
+  assert.equal(useSettingsStore.getState().autoReindexOnDownload, false);
+
+  const exported = useSettingsStore.getState().exportJson();
+  const parsedExport = JSON.parse(exported) as { settings: Record<string, unknown> };
+  assert.equal(parsedExport.settings.autoReindexOnDownload, false);
+
+  useSettingsStore.getState().resetToDefaults();
+  assert.equal(useSettingsStore.getState().autoReindexOnDownload, true);
+
+  useSettingsStore.getState().importJson(exported);
+  assert.equal(useSettingsStore.getState().autoReindexOnDownload, false);
+});

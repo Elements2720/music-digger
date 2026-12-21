@@ -47,6 +47,7 @@ export type DashboardSummaryResponse = Omit<
   analytics: CatalogAnalytics | null;
   recent_tracks: Track[];
 };
+export type StatsResponse = Schemas["StatsResponse"];
 export type GenresResponse = Schemas["GenresResponse"];
 export type GenrePresetsResponse = Schemas["GenrePresetsResponse"];
 export type ArtistTasteBadgesResponse = Schemas["ArtistTasteBadgesResponse"];
@@ -119,6 +120,11 @@ export type LikeArtistResponse = {
   artist: LikedArtist;
 };
 export type UnlikeArtistResponse = Schemas["UnlikeArtistResponse"];
+export type LikeTrackResponse = Schemas["LikeTrackResponse"];
+export type LikedTracksResponse = {
+  tracks: Track[];
+  total: number;
+};
 export type SimilarArtist = RequiredNullables<Schemas["SimilarArtistDTO"]>;
 export type SimilarArtistsResponse = {
   seed_artists: string[];

@@ -777,9 +777,9 @@ export function SettingsView() {
         </Section>
 
         <Section
-          index="06 / EXPORT"
-          title="Playlist files"
-          blurb="Both Set Builder and the Set Crate drawer write .m3u8 files with these rules."
+          index="06 / EXPORT & DOWNLOADS"
+          title="Playlist files & downloads"
+          blurb="Both Set Builder and the Set Crate drawer write .m3u8 files and download tracks with these rules."
         >
           <Field label="Path style" hint="File URLs work in most players; relative paths travel with the folder.">
             <Chips<"file-url" | "relative">
@@ -817,6 +817,16 @@ export function SettingsView() {
                 { value: "crate", label: "Open crate" },
               ]}
               onChange={(v) => settings.update({ postDownloadAction: v })}
+            />
+          </Field>
+          <Field
+            label="Auto re-index after download"
+            hint="Automatically re-embed downloaded full audio using 3-zone 90s sampling (LOCAL HD)."
+          >
+            <Toggle
+              label="Auto re-index after download"
+              checked={settings.autoReindexOnDownload}
+              onChange={(v) => settings.update({ autoReindexOnDownload: v })}
             />
           </Field>
         </Section>

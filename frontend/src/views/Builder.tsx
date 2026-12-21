@@ -667,6 +667,7 @@ export function BuilderView() {
       await startJob("download-tracks", {
         track_ids: missingLocal.map((t) => t.id),
         skip_existing: true,
+        auto_reindex: useSettingsStore.getState().autoReindexOnDownload,
       });
       setStatus(`Downloading ${missingLocal.length} missing track(s) — see Pipeline`);
     } catch (err) {

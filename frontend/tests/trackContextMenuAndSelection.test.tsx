@@ -72,7 +72,13 @@ beforeEach(() => {
   useSettingsStore.getState().resetToDefaults();
   useCrateStore.setState({ tracks: [], open: false });
   useDigTrailStore.setState({ seeds: [], activeId: null, source: "recent" });
-  useLikesStore.setState({ overrides: new Map(), pendingIds: new Set(), error: null });
+  useLikesStore.setState({
+    overrides: new Map(),
+    pendingIds: new Set(),
+    likedOverrides: new Map(),
+    likedPendingIds: new Set(),
+    error: null,
+  });
   useJobsStore.setState({ job: null, active: false, logLines: [], error: null });
   useDownloadActivityStore.setState({ active: null, queued: [], failures: [] });
   usePlayerStore.setState({
@@ -562,4 +568,155 @@ test("multi-select context menu shows disabled 'Re-index selected' when no targe
   const reindexItem = within(menu).getByRole("menuitem", { name: /^Re-index selected$/i });
   assert.equal(reindexItem.getAttribute("aria-disabled"), "true");
   assert.equal(within(menu).queryByRole("menuitem", { name: /Re-index all 0 selected/i }), null);
+});
+
+test("TrackRow displays read-only crimson Heart icon when liked without adding exterior button, and mirrors LOCAL HD on desktop + mobile", () => {
+  const localHdLiked = makeTrack("hd-1", {
+    title: "Core Sample Cut",
+    has_local_file: true,
+    local_path: "D:/Music/core.flac",
+    is_embedded: true,
+    embed_source: "local_core",
+    is_liked: true,
+  });
+  const localLegacy = makeTrack("leg-1", {
+    title: "Legacy Cut",
+    has_local_file: true,
+    local_path: "D:/Music/legacy.flac",
+    is_embedded: true,
+    embed_source: "local_segment",
+    is_liked: false,
+  });
+  const localPreview = makeTrack("prv-1", {
+    title: "Preview Cut",
+    has_local_file: true,
+    local_path: "D:/Music/preview.flac",
+    is_embedded: true,
+    embed_source: "preview",
+    is_liked: false,
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  render(
+    <QueryClientProvider client={qc}>
+      <AppTooltipProvider>
+        <MemoryRouter>
+          <TrackRow track={localHdLiked} />
+          <TrackRow track={localLegacy} />
+          <TrackRow track={localPreview} />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  // Read-only Heart badge renders for liked track with NO clickable like button
+  const heart = screen.getByLabelText("Liked track");
+  assert.ok(heart);
+  assert.equal(heart.closest("button[aria-label*='Like']"), null);
+  assert.equal(screen.queryByRole("button", { name: /Like Core Sample Cut/i }), null);
+  assert.equal(screen.queryByRole("button", { name: /Unlike Core Sample Cut/i }), null);
+
+  // Both desktop LocalBadge and < md mobile inline badge render LOCAL HD for local_core
+  assert.equal(screen.getAllByText("LOCAL HD").length, 2);
+  // Both desktop and < md mobile render LOCAL for local_segment and preview (2 tracks * 2 badges = 4)
+  assert.equal(screen.getAllByText("LOCAL").length, 4);
+});
+
+test("TrackContextMenu and TrackSelectionBar expose Like track / Unlike track single & batch controls", async () => {
+  const likedCalls: Array<{ id: string; liked: boolean }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const match = url.match(/\/tracks\/([^/]+)\/like/);
+    if (match) {
+      const id = decodeURIComponent(match[1]);
+      const rawBody =
+        typeof init?.body === "string"
+          ? init.body
+          : input instanceof Request
+            ? await input.clone().text()
+            : "{}";
+      const parsed = JSON.parse(rawBody) as { liked: boolean };
+      likedCalls.push({ id, liked: parsed.liked });
+      return new Response(JSON.stringify({ track_id: id, is_liked: parsed.liked }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const t1 = makeTrack("l-1", { title: "First Cut", is_liked: false });
+  const t2 = makeTrack("l-2", { title: "Second Cut", is_liked: true });
+
+  function Harness() {
+    const selection = useTrackSelection([t1, t2], "k");
+    return (
+      <div>
+        <TrackSelectionBar selection={selection} />
+        <TrackRow
+          track={t1}
+          selection={{
+            selected: selection.isSelected(t1.id),
+            onToggle: (shift) => selection.toggleTrack(t1, { shiftKey: shift }),
+            targets: selection.selectedTracks,
+          }}
+        />
+        <TrackRow
+          track={t2}
+          selection={{
+            selected: selection.isSelected(t2.id),
+            onToggle: (shift) => selection.toggleTrack(t2, { shiftKey: shift }),
+            targets: selection.selectedTracks,
+          }}
+        />
+      </div>
+    );
+  }
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+  const user = userEvent.setup();
+
+  render(
+    <QueryClientProvider client={qc}>
+      <AppTooltipProvider>
+        <MemoryRouter>
+          <Harness />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  // Single unliked track -> context menu shows Like track
+  const row1 = screen.getByText("First Cut").closest(".density-row") as HTMLElement;
+  fireEvent.contextMenu(row1, { clientX: 60, clientY: 60 });
+  const likeItem = await screen.findByRole("menuitem", { name: /Like track/i });
+  await user.click(likeItem);
+  await waitFor(() => {
+    assert.deepEqual(likedCalls, [{ id: "l-1", liked: true }]);
+  });
+
+  // Now both t1 (optimistic override) and t2 (DTO) are liked -> single shows Unlike track
+  fireEvent.contextMenu(row1, { clientX: 60, clientY: 60 });
+  assert.ok(await screen.findByRole("menuitem", { name: /Unlike track/i }));
+  await user.keyboard("{Escape}");
+
+  // Select both -> batch context menu shows Unlike 2 tracks & TrackSelectionBar has button
+  await user.click(screen.getByRole("checkbox", { name: "Select First Cut" }));
+  await user.click(screen.getByRole("checkbox", { name: "Select Second Cut" }));
+  const bar = screen.getByRole("region", { name: "Selected tracks actions" });
+  const barUnlikeBtn = within(bar).getByRole("button", { name: /Unlike/i });
+  await user.click(barUnlikeBtn);
+  await waitFor(() => {
+    assert.equal(
+      likedCalls.filter((c) => c.liked === false).length,
+      2,
+    );
+  });
+
+  // Now both unliked -> context menu shows Like 2 tracks
+  fireEvent.contextMenu(row1, { clientX: 60, clientY: 60 });
+  assert.ok(await screen.findByRole("menuitem", { name: /Like 2 tracks/i }));
 });

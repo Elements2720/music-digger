@@ -4,6 +4,7 @@ import {
   Copy,
   Download,
   Headphones,
+  Heart,
   MoreHorizontal,
   Pause,
   Play,
@@ -27,7 +28,11 @@ import { useCrateStore } from "../stores/crateStore";
 import { useDigTrailStore } from "../stores/digTrailStore";
 import { useDownloadActivityStore } from "../stores/downloadActivityStore";
 import { useJobsStore } from "../stores/jobsStore";
-import { isTrackHeard, useLikesStore } from "../stores/likesStore";
+import {
+  isTrackHeard,
+  isTrackLiked,
+  useLikesStore,
+} from "../stores/likesStore";
 import { usePlayerStore } from "../stores/playerStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import type { CopyTrackFormat } from "../stores/settingsStore";
@@ -148,6 +153,9 @@ function TrackMenuItems({
   const overrides = useLikesStore((s) => s.overrides);
   const toggleHeard = useLikesStore((s) => s.toggleHeard);
   const bulkHeard = useLikesStore((s) => s.bulkHeard);
+  const likedOverrides = useLikesStore((s) => s.likedOverrides);
+  const toggleLiked = useLikesStore((s) => s.toggleLiked);
+  const bulkLiked = useLikesStore((s) => s.bulkLiked);
 
   const crateTracks = useCrateStore((s) => s.tracks);
   const addToCrate = useCrateStore((s) => s.add);
@@ -174,6 +182,7 @@ function TrackMenuItems({
   const singleIndexable = isTrackIndexable(track);
 
   const allTargetsHeard = effectiveTargets.every((t) => isTrackHeard(t, overrides));
+  const allTargetsLiked = effectiveTargets.every((t) => isTrackLiked(t, likedOverrides));
   const crateIds = new Set(crateTracks.map((t) => t.id));
   const missingForCrate = effectiveTargets.filter((t) => !crateIds.has(t.id));
   const allInCrate = missingForCrate.length === 0;
@@ -314,6 +323,41 @@ function TrackMenuItems({
       )}
 
       <Separator className={MENU_SEPARATOR_CLASS} />
+
+      <Item
+        className={MENU_ITEM_CLASS}
+        aria-label={
+          isMulti
+            ? allTargetsLiked
+              ? `Unlike ${effectiveTargets.length} tracks`
+              : `Like ${effectiveTargets.length} tracks`
+            : allTargetsLiked
+              ? "Unlike track"
+              : "Like track"
+        }
+        onSelect={() => {
+          if (isMulti) {
+            void bulkLiked(effectiveTargets, !allTargetsLiked);
+          } else {
+            void toggleLiked(track.id, !allTargetsLiked);
+          }
+        }}
+      >
+        <Heart
+          size={14}
+          fill={allTargetsLiked ? "currentColor" : "none"}
+          className={allTargetsLiked ? "text-accent" : undefined}
+        />
+        <span>
+          {isMulti
+            ? allTargetsLiked
+              ? `Unlike ${effectiveTargets.length} tracks`
+              : `Like ${effectiveTargets.length} tracks`
+            : allTargetsLiked
+              ? "Unlike track"
+              : "Like track"}
+        </span>
+      </Item>
 
       <Item
         className={MENU_ITEM_CLASS}
@@ -543,9 +587,13 @@ export function TrackSelectionBar({
   const copyTrackFormat = useSettingsStore((s) => s.copyTrackFormat);
   const crateTracks = useCrateStore((s) => s.tracks);
   const addToCrate = useCrateStore((s) => s.add);
+  const likedOverrides = useLikesStore((s) => s.likedOverrides);
+  const bulkLiked = useLikesStore((s) => s.bulkLiked);
 
   const selected = selection.selectedTracks;
   if (selected.length === 0) return null;
+
+  const allSelectedLiked = selected.every((t) => isTrackLiked(t, likedOverrides));
 
   const indexable = selected.filter(isTrackIndexable);
   const unembedded = indexable.filter((t) => !t.is_embedded);
@@ -606,6 +654,18 @@ export function TrackSelectionBar({
           onClick={() => startTargetedIndex(startJob, indexable, true)}
         >
           <RefreshCw size={12} /> Re-index selected
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost !min-h-0 gap-1 px-2.5 py-1.5 font-mono text-[10px]"
+          onClick={() => void bulkLiked(selected, !allSelectedLiked)}
+        >
+          <Heart
+            size={12}
+            fill={allSelectedLiked ? "currentColor" : "none"}
+            className={allSelectedLiked ? "text-accent" : undefined}
+          />{" "}
+          {allSelectedLiked ? "Unlike" : "Like"}
         </button>
         <button
           type="button"

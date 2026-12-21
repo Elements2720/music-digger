@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "../api/client";
 import {
@@ -60,7 +60,29 @@ import {
 } from "./artistPagination";
 import { buildArtistFetchJobParams } from "./pipelineParams";
 
-type SubTab = "artists" | "cleanup" | "staging" | "seeds" | "hardware";
+type SubTab =
+  | "artists"
+  | "liked-tracks"
+  | "cleanup"
+  | "staging"
+  | "seeds"
+  | "hardware";
+
+const VALID_SUB_TABS = new Set<SubTab>([
+  "artists",
+  "liked-tracks",
+  "cleanup",
+  "staging",
+  "seeds",
+  "hardware",
+]);
+
+function resolveSubTab(raw: string | null): SubTab {
+  if (raw && VALID_SUB_TABS.has(raw as SubTab)) {
+    return raw as SubTab;
+  }
+  return "artists";
+}
 
 const ARTIST_GRID =
   "lg:grid lg:grid-cols-[28px_minmax(160px,1.4fr)_56px_92px_84px_minmax(140px,1fr)_64px_80px_200px] lg:items-center lg:gap-x-3";
@@ -2120,11 +2142,115 @@ function StagingReview() {
   );
 }
 
+const LIKED_TRACKS_PAGE_SIZE = 100;
+
+function LikedTracksPanel() {
+  const [page, setPage] = useState(1);
+  const offset = (page - 1) * LIKED_TRACKS_PAGE_SIZE;
+
+  const query = useQuery({
+    queryKey: ["liked-tracks", page],
+    queryFn: ({ signal }) =>
+      api.likedTracks({ limit: LIKED_TRACKS_PAGE_SIZE, offset }, { signal }),
+    placeholderData: keepPreviousData,
+  });
+
+  const tracks = useMemo(() => query.data?.tracks ?? [], [query.data]);
+  const total = query.data?.total ?? tracks.length;
+  const totalPages = Math.max(1, Math.ceil(total / LIKED_TRACKS_PAGE_SIZE));
+  const selection = useTrackSelection(tracks, `liked-tracks-${page}`);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="panel flex flex-wrap items-center justify-between gap-2 p-3">
+        <div className="flex items-center gap-2">
+          <Heart size={14} fill="currentColor" className="text-accent" />
+          <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-heading">
+            {fmtCount(total)} LIKED {total === 1 ? "TRACK" : "TRACKS"}
+          </p>
+        </div>
+        <p className="text-xs text-ink-dim">
+          Weighted 3.0× in Taste Ranking and exempt from variant filtering.
+        </p>
+      </div>
+
+      {query.isLoading ? (
+        <Loading label="LOADING LIKED TRACKS…" />
+      ) : query.isError ? (
+        <ErrorState
+          message={
+            query.error instanceof Error
+              ? query.error.message
+              : "Could not load liked tracks"
+          }
+          onRetry={() => void query.refetch()}
+        />
+      ) : tracks.length === 0 ? (
+        <EmptyState
+          title="NO LIKED TRACKS"
+          hint="Right-click any track row (or open its ⋯ menu) and choose Like track to anchor your taste profile."
+        />
+      ) : (
+        <div className="flex flex-col gap-2">
+          <TrackSelectionBar selection={selection} />
+          <div className="panel overflow-hidden">
+            {tracks.map((track, idx) => (
+              <TrackRow
+                key={track.id}
+                track={track}
+                queue={tracks}
+                index={offset + idx}
+                selection={{
+                  selected: selection.isSelected(track.id),
+                  onToggle: (shift) => selection.toggleTrack(track, { shiftKey: shift }),
+                  targets: selection.selectedTracks,
+                }}
+              />
+            ))}
+          </div>
+          {totalPages > 1 ? (
+            <div className="flex items-center justify-between gap-2 pt-1 font-mono text-[11px] text-ink-dim">
+              <span>
+                Page {page} / {totalPages}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 px-2.5 py-1"
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  ‹ Prev
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 px-2.5 py-1"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function LibraryView() {
-  const [sub, setSub] = useState<SubTab>("artists");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const sub = resolveSubTab(searchParams.get("tab"));
+  const setSub = (next: SubTab) => {
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set("tab", next);
+    setSearchParams(nextParams);
+  };
   const [cleanupFilters, setCleanupFilters] = useState<ArtistCleanupInitialFilters>({});
   const TABS: { id: SubTab; label: string }[] = [
     { id: "artists", label: "ARTISTS HUB" },
+    { id: "liked-tracks", label: "LIKED TRACKS" },
     { id: "cleanup", label: "TRACKS CLEANUP" },
     { id: "staging", label: "STAGING REVIEW" },
     { id: "seeds", label: "SEEDS & BLACKLIST" },
@@ -2173,6 +2299,7 @@ export function LibraryView() {
           }}
         />
       ) : null}
+      {sub === "liked-tracks" ? <LikedTracksPanel /> : null}
       {sub === "cleanup" ? (
         <ArtistCleanupPanel
           key={JSON.stringify(cleanupFilters)}
