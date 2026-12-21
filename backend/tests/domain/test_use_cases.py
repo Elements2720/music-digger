@@ -410,9 +410,9 @@ async def test_fetch_catalog_metadata_retry_failed_takes_precedence() -> None:
 
 async def test_fetch_catalog_metadata_untrusted_crawl_stages_without_leaking() -> None:
     seeds = FakeSeedRepository()
-    await seeds.upsert_many([_seed("Crawl Artist", 0.9, source="itunes-crawl")])
+    await seeds.upsert_many([_seed("Snowball Artist", 0.9, source="itunes-snowball")])
     provider = FakeProvider(
-        [_track("d1", artist="Crawl Artist", genre="Dance")]
+        [_track("d1", artist="Snowball Artist", genre="Dance")]
     )
     tracks = FakeTrackRepository()
 
@@ -434,18 +434,18 @@ async def test_fetch_catalog_metadata_untrusted_crawl_stages_without_leaking() -
         staged_review_repository=staged,  # type: ignore[arg-type]
     )
 
-    # Default trusted_seeds_only=True skips itunes-crawl entirely
+    # Default trusted_seeds_only=True skips itunes-snowball entirely
     res_default = await use_case.execute(artists_limit=10)
     assert res_default.artists_processed == 0
     assert tracks.saved == []
 
-    # Even with trusted_seeds_only=False, broad Dance from itunes-crawl stages cleanly
+    # Even with trusted_seeds_only=False, broad Dance from itunes-snowball stages cleanly
     res_untrusted = await use_case.execute(artists_limit=10, trusted_seeds_only=False)
     assert res_untrusted.tracks_saved == 0
     assert res_untrusted.tracks_staged == 1
     assert tracks.saved == []
     assert [t.id for t, _, _ in staged.items] == ["d1"]
-    assert (await seeds.get_by_name("Crawl Artist")).status == "review_only"
+    assert (await seeds.get_by_name("Snowball Artist")).status == "review_only"
 
 
 async def test_fetch_catalog_metadata_validates_arguments() -> None:

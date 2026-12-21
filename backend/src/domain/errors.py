@@ -47,6 +47,10 @@ class AudioDecodeError(AudioPipelineError):
     """FFmpeg failed or produced no usable PCM for the given audio payload."""
 
 
+class AudioFileMissingError(AudioDecodeError):
+    """A local audio file referenced by a track no longer exists on disk."""
+
+
 class EmbeddingError(DataLayerError):
     """The local embedding model could not produce a usable vector."""
 
@@ -70,6 +74,7 @@ class IndexRunAbortedError(Exception):
 __all__ = [
     "ArtistBlacklistedError",
     "AudioDecodeError",
+    "AudioFileMissingError",
     "AudioPipelineError",
     "DataLayerError",
     "EmbeddingError",

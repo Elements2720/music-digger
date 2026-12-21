@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
 
 from domain.entities.search import SearchFilter
@@ -8,6 +10,7 @@ from domain.genres import (
     BROAD_ELECTRONIC_ONLY_TOKENS,
     ELECTRONIC_ALLOWED_GENRE_TOKENS,
     NON_ELECTRONIC_BLOCKED_GENRE_TOKENS,
+    SOURCE_TRUST_RANK,
     TECHNO_SUBGENRE_PRESETS,
     TRUSTED_SEED_SOURCES,
     UNTRUSTED_DISCOVERY_SOURCES,
@@ -17,6 +20,7 @@ from domain.genres import (
     genre_matches_token_or_family,
     is_corrupted_artist_name,
     is_trusted_seed_source,
+    seed_source_rank,
     track_matches_genre_guard,
     track_matches_year,
 )
@@ -112,16 +116,50 @@ def test_genre_matches_token_or_family() -> None:
 
 
 def test_trust_sources_classification() -> None:
-    for src in ("user", "liked-artist", "local-library", "llm", "deezer", "user-approved-review"):
+    for src in (
+        "user",
+        "liked-artist",
+        "local-library",
+        "llm",
+        "deezer",
+        "user-approved-review",
+        "itunes-crawl",
+    ):
         assert src in TRUSTED_SEED_SOURCES
         assert is_trusted_seed_source(src) is True
-    for src in ("itunes-snowball", "itunes-crawl", "unknown", None, "", "random-source"):
+    for src in ("itunes-snowball", "unknown", None, "", "random-source"):
         if src:
             assert src not in TRUSTED_SEED_SOURCES
         assert is_trusted_seed_source(src) is False
-    assert "itunes-crawl" in UNTRUSTED_DISCOVERY_SOURCES
+    assert "itunes-snowball" in UNTRUSTED_DISCOVERY_SOURCES
+    assert "itunes-crawl" not in UNTRUSTED_DISCOVERY_SOURCES
     assert "dance" in BROAD_ELECTRONIC_ONLY_TOKENS
     assert "electronic" in BROAD_ELECTRONIC_ONLY_TOKENS
+
+
+def test_source_trust_rank_ordering_and_immutability() -> None:
+    assert isinstance(SOURCE_TRUST_RANK, MappingProxyType)
+    with pytest.raises(TypeError):
+        SOURCE_TRUST_RANK["user"] = 0  # type: ignore[index]
+
+    assert (
+        seed_source_rank("user")
+        > seed_source_rank("liked-artist")
+        > seed_source_rank("local-library")
+        > seed_source_rank("dj-set")
+        > seed_source_rank("user-approved-review")
+        > seed_source_rank("liked-related")
+        > seed_source_rank("deezer-graph")
+        == seed_source_rank("deezer")
+        > seed_source_rank("llm")
+        > seed_source_rank("itunes-crawl")
+        > seed_source_rank("itunes-snowball")
+        > seed_source_rank("unknown")
+        == 0
+    )
+    assert seed_source_rank("  USER ") == 100
+    assert seed_source_rank(None) == 0
+    assert seed_source_rank("unrecognized-source") == 0
 
 
 def test_artist_matches_query_group_names_and_remixes() -> None:
@@ -132,6 +170,9 @@ def test_artist_matches_query_group_names_and_remixes() -> None:
     assert artist_matches_query(
         "Dua Lipa", "Houdini (Adam Beyer Remix)", "Adam Beyer"
     )
+    assert artist_matches_query("Guy J.", "Track", "Guy J") is True
+    assert artist_matches_query("Dok&Martin", "Track", "Dok & Martin") is True
+    assert artist_matches_query("Basil O'Glue", "Track", "Basil o Glue") is True
     assert not artist_matches_query("Colton Dixon", "Through All of It", "Time")
 
 

@@ -24,6 +24,7 @@ from ..entities.analytics import (
     IndexQueuePreviewResult,
     MalformedSeedsPurgeResult,
     SeedBreakdown,
+    SeedWriteSummary,
     SimilarArtistMatch,
 )
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
@@ -261,6 +262,13 @@ class ITrackReadStore(ABC):
         """Resolve persisted canonical track IDs for ``tracks`` after deduplication."""
         return tuple(dict.fromkeys(t.id for t in tracks if t.id))
 
+    async def resolve_local_only_index_ids(
+        self, max_failures: int = 3
+    ) -> Sequence[str]:
+        """Return local-only track IDs eligible for audio indexing."""
+        del max_failures
+        return ()
+
     async def resolve_index_candidate_ids(
         self,
         *,
@@ -369,6 +377,11 @@ class ITrackWriteStore(ABC):
         track = await self.get_by_id(track_id)  # type: ignore[attr-defined]
         if track is not None:
             await self.upsert_many([track.with_local_path(cleaned)])
+
+    async def clear_local_path(self, track_id: str) -> bool:
+        """Clear a stale ``local_path`` for ``track_id``, returning True if updated."""
+        del track_id
+        return False
 
     @abstractmethod
     async def mark_heard(self, track_id: str) -> None:
@@ -783,6 +796,36 @@ class ISeedRepository(ABC):
         of the fetch queue.
         """
 
+    async def record_discovery_detailed(
+        self,
+        seeds: Sequence[SeedArtist],
+        *,
+        priority_increment: float = 0.05,
+    ) -> SeedWriteSummary:
+        """Persist discoveries and return inserted/updated/skipped counts."""
+        written = await self.record_discovery(
+            seeds, priority_increment=priority_increment
+        )
+        return SeedWriteSummary(
+            inserted_pending=max(0, written),
+            updated_existing=0,
+            skipped_blacklisted=0,
+        )
+
+    async def list_known_artist_keys(self) -> frozenset[str]:
+        """Return normalized artist keys for all known seeds."""
+        return frozenset()
+
+    async def promote_seeds(
+        self,
+        names: Sequence[str],
+        *,
+        reset_status_to_pending: bool = False,
+    ) -> int:
+        """Promote matching seeds, optionally resetting status to ``pending``."""
+        del names, reset_status_to_pending
+        return 0
+
     @abstractmethod
     async def get_by_name(self, name: str) -> SeedArtist | None:
         """Return a seed by artist name, using normalized comparison."""
@@ -797,6 +840,7 @@ class ISeedRepository(ABC):
         exclude_malformed: bool = False,
         trusted_only: bool = False,
         excluded_sources: Sequence[str] = (),
+        exclude_blacklisted: bool = False,
     ) -> Sequence[SeedArtist]:
         """Return seeds with the given status, highest priority first."""
 

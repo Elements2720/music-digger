@@ -286,3 +286,170 @@ def test_wave_1b_algorithmic_abcs_and_non_abstract_repository_defaults() -> None
     ) == MalformedSeedsPurgeResult(0, 0, ())
     _ = Track
 
+
+def test_pipeline_fix_domain_contracts_and_defaults() -> None:
+    import asyncio
+
+    from domain.entities import (
+        ArtistLivePreviewResult,
+        SeedBreakdown,
+        SeedSourceStat,
+        SeedWriteSummary,
+    )
+    from domain.errors import AudioDecodeError, AudioFileMissingError
+    from domain.interfaces import ITrackReadStore, ITrackWriteStore
+
+    assert issubclass(AudioFileMissingError, AudioDecodeError)
+
+    summary = SeedWriteSummary(inserted_pending=3, updated_existing=2)
+    assert summary.inserted_pending == 3
+    assert summary.updated_existing == 2
+    assert summary.skipped_blacklisted == 0
+    with pytest.raises(ValueError, match="inserted_pending"):
+        SeedWriteSummary(inserted_pending=-1, updated_existing=0)
+    with pytest.raises(ValueError, match="updated_existing"):
+        SeedWriteSummary(inserted_pending=0, updated_existing=-1)
+    with pytest.raises(ValueError, match="skipped_blacklisted"):
+        SeedWriteSummary(inserted_pending=0, updated_existing=0, skipped_blacklisted=-1)
+    with pytest.raises(TypeError, match="inserted_pending"):
+        SeedWriteSummary(inserted_pending=True, updated_existing=0)  # type: ignore[arg-type]
+
+    stat = SeedSourceStat(source="itunes-crawl", total=10, pending=4, fetched=5, failed=1)
+    assert stat.trusted is False
+    trusted_stat = SeedSourceStat(
+        source="user", total=1, pending=1, fetched=0, failed=0, trusted=True
+    )
+    assert trusted_stat.trusted is True
+    with pytest.raises(TypeError, match="trusted"):
+        SeedSourceStat(
+            source="user", total=1, pending=1, fetched=0, failed=0, trusted="yes"  # type: ignore[arg-type]
+        )
+
+    breakdown = SeedBreakdown(total=5, pending=2, fetched=2, failed=1, by_source=(stat,))
+    assert breakdown.trusted_pending == 0
+    assert breakdown.untrusted_pending == 0
+    assert breakdown.review_only == 0
+    assert breakdown.filtered_empty == 0
+    for field_name in (
+        "trusted_pending",
+        "untrusted_pending",
+        "review_only",
+        "filtered_empty",
+    ):
+        with pytest.raises(ValueError, match=field_name):
+            SeedBreakdown(
+                total=0, pending=0, fetched=0, failed=0, by_source=(), **{field_name: -1}
+            )
+
+    preview = ArtistLivePreviewResult(artist="Solomun")
+    assert preview.seed_source is None
+    assert preview.is_trusted is True
+    preview_untrusted = ArtistLivePreviewResult(
+        artist="Unknown DJ", seed_source="itunes-snowball", is_trusted=False
+    )
+    assert preview_untrusted.seed_source == "itunes-snowball"
+    assert preview_untrusted.is_trusted is False
+    with pytest.raises(TypeError, match="is_trusted"):
+        ArtistLivePreviewResult(artist="Solomun", is_trusted=1)  # type: ignore[arg-type]
+
+    sig_discover = inspect.signature(ISeedDiscovery.discover)
+    assert "exclude_artists" in sig_discover.parameters
+    assert sig_discover.parameters["exclude_artists"].default == ()
+
+    sig_list = inspect.signature(ISeedRepository.list_by_status)
+    assert "exclude_blacklisted" in sig_list.parameters
+    assert sig_list.parameters["exclude_blacklisted"].default is False
+
+    for method in ("record_discovery_detailed", "list_known_artist_keys", "promote_seeds"):
+        assert hasattr(ISeedRepository, method)
+        assert method not in ISeedRepository.__abstractmethods__
+    assert "clear_local_path" not in ITrackWriteStore.__abstractmethods__
+    assert "resolve_local_only_index_ids" not in ITrackReadStore.__abstractmethods__
+
+    class DummySeedRepo(ISeedRepository):
+        async def upsert_many(self, seeds):
+            return 0
+
+        async def record_discovery(self, seeds, *, priority_increment=0.05):
+            return 4
+
+        async def get_by_name(self, name):
+            return None
+
+        async def list_by_status(self, status, limit=100, **kwargs):
+            return ()
+
+        async def update_status(self, name, status):
+            return None
+
+        async def count_by_category(self, category):
+            return 0
+
+        async def count_by_status(self, status):
+            return 0
+
+        async def count(self):
+            return 0
+
+    class DummyReadStore(ITrackReadStore):
+        async def get_by_id(self, track_id):
+            return None
+
+        async def get_by_external_id(self, source, external_id):
+            return None
+
+        async def get_many(self, track_ids):
+            return ()
+
+        async def find_similar(self, embedding, search_filter):
+            return ()
+
+        async def find_by_filter(self, search_filter):
+            return ()
+
+        async def search_tracks(self, query, limit=30):
+            return ()
+
+        async def get_heard_ids(self):
+            return frozenset()
+
+        async def count(self):
+            return 0
+
+        async def count_embedded(self):
+            return 0
+
+        async def list_unembedded(self, limit=100, *, max_failures=3):
+            return ()
+
+        async def list_embedded(self, limit=20, *, offset=0, features_first=False):
+            return ()
+
+        async def list_reindexable(self, limit=100, *, max_failures=3):
+            return ()
+
+    class DummyWriteStore(ITrackWriteStore):
+        async def upsert_many(self, tracks):
+            return 0
+
+        async def mark_heard(self, track_id):
+            return None
+
+        async def set_heard(self, track_id, heard):
+            return None
+
+        async def mark_index_failed(self, track_id):
+            return None
+
+        async def reset_embeddings(self):
+            return 0
+
+    seed_repo = DummySeedRepo()
+    assert asyncio.run(seed_repo.record_discovery_detailed(())) == SeedWriteSummary(
+        inserted_pending=4, updated_existing=0, skipped_blacklisted=0
+    )
+    assert asyncio.run(seed_repo.list_known_artist_keys()) == frozenset()
+    assert asyncio.run(seed_repo.promote_seeds(("Solomun",))) == 0
+    assert asyncio.run(DummyReadStore().resolve_local_only_index_ids()) == ()
+    assert asyncio.run(DummyWriteStore().clear_local_path("track:1")) is False
+

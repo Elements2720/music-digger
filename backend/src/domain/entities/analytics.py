@@ -285,6 +285,26 @@ class CatalogAnalytics:
 
 
 @dataclass(frozen=True, slots=True)
+class SeedWriteSummary:
+    """Detailed counts from recording discovered seeds."""
+
+    inserted_pending: int
+    updated_existing: int
+    skipped_blacklisted: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "inserted_pending",
+            "updated_existing",
+            "skipped_blacklisted",
+        ):
+            val = require_int(getattr(self, field_name), field_name)
+            if val < 0:
+                raise ValueError(f"{field_name} must be non-negative")
+            object.__setattr__(self, field_name, val)
+
+
+@dataclass(frozen=True, slots=True)
 class SeedSourceStat:
     """Breakdown of seed statuses for one seed source."""
 
@@ -293,6 +313,7 @@ class SeedSourceStat:
     pending: int
     fetched: int
     failed: int
+    trusted: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source", require_str(self.source, "source"))
@@ -301,6 +322,7 @@ class SeedSourceStat:
             if val < 0:
                 raise ValueError(f"{field_name} must be non-negative")
             object.__setattr__(self, field_name, val)
+        object.__setattr__(self, "trusted", require_bool(self.trusted, "trusted"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,9 +334,22 @@ class SeedBreakdown:
     fetched: int
     failed: int
     by_source: tuple[SeedSourceStat, ...]
+    trusted_pending: int = 0
+    untrusted_pending: int = 0
+    review_only: int = 0
+    filtered_empty: int = 0
 
     def __post_init__(self) -> None:
-        for field_name in ("total", "pending", "fetched", "failed"):
+        for field_name in (
+            "total",
+            "pending",
+            "fetched",
+            "failed",
+            "trusted_pending",
+            "untrusted_pending",
+            "review_only",
+            "filtered_empty",
+        ):
             val = require_int(getattr(self, field_name), field_name)
             if val < 0:
                 raise ValueError(f"{field_name} must be non-negative")
@@ -442,6 +477,8 @@ class ArtistLivePreviewResult:
     is_liked: bool = False
     seed_status: SeedStatus | None = None
     artwork_url: str | None = None
+    seed_source: str | None = None
+    is_trusted: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))
@@ -476,6 +513,12 @@ class ArtistLivePreviewResult:
             )
         object.__setattr__(
             self, "artwork_url", optional_str(self.artwork_url, "artwork_url")
+        )
+        object.__setattr__(
+            self, "seed_source", optional_str(self.seed_source, "seed_source")
+        )
+        object.__setattr__(
+            self, "is_trusted", require_bool(self.is_trusted, "is_trusted")
         )
 
 

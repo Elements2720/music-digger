@@ -80,6 +80,7 @@ class ISeedDiscovery(ABC):
         max_depth: int = 2,
         progress: Callable[[CrawlProgress], None] | None = None,
         seed_artists: Sequence[str] | None = None,
+        exclude_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         """Return deduplicated seeds across electronic and general categories.
 

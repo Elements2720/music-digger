@@ -6,9 +6,10 @@ import functools
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
+from types import MappingProxyType
 from typing import Literal
 
-from ._validation import fold_ligatures
+from ._validation import fold_ligatures, normalize_artist_key
 
 TECHNO_SUBGENRE_PRESETS: tuple[str, ...] = (
     "Techno",
@@ -162,6 +163,23 @@ _CORE_ELECTRONIC_TERMS: tuple[str, ...] = (
     "indie dance",
 )
 
+SOURCE_TRUST_RANK: MappingProxyType[str, int] = MappingProxyType(
+    {
+        "user": 100,
+        "liked-artist": 90,
+        "local-library": 85,
+        "dj-set": 80,
+        "user-approved-review": 70,
+        "liked-related": 60,
+        "deezer-graph": 55,
+        "deezer": 55,
+        "llm": 50,
+        "itunes-crawl": 45,
+        "itunes-snowball": 20,
+        "unknown": 0,
+    }
+)
+
 TRUSTED_SEED_SOURCES: frozenset[str] = frozenset(
     {
         "user",
@@ -173,13 +191,13 @@ TRUSTED_SEED_SOURCES: frozenset[str] = frozenset(
         "deezer-graph",
         "dj-set",
         "user-approved-review",
+        "itunes-crawl",
     }
 )
 
 UNTRUSTED_DISCOVERY_SOURCES: frozenset[str] = frozenset(
     {
         "itunes-snowball",
-        "itunes-crawl",
         "unknown",
     }
 )
@@ -253,6 +271,13 @@ _BLOCKED_GENRE_RE = _compile_token_alternation(NON_ELECTRONIC_BLOCKED_GENRE_TOKE
 _ELECTRONIC_GENRE_RE = _compile_token_alternation(ELECTRONIC_ALLOWED_GENRE_TOKENS)
 _CORE_ELECTRONIC_RE = _compile_token_alternation(_CORE_ELECTRONIC_TERMS)
 _NON_CLUB_ARTIST_RE = _compile_token_alternation(NON_CLUB_ARTIST_KEYWORDS)
+
+
+def seed_source_rank(source: str | None) -> int:
+    """Return numeric trust rank for a seed source; unknown/blank returns 0."""
+    if not source or not isinstance(source, str):
+        return 0
+    return SOURCE_TRUST_RANK.get(source.strip().casefold(), 0)
 
 
 def is_trusted_seed_source(source: str | None) -> bool:
@@ -380,37 +405,37 @@ def artist_matches_query(
     query_artist: str,
 ) -> bool:
     """Return True when ``query_artist`` matches the track artist, group intact, or remix/feat."""
-    norm_query = _normalize_text(query_artist)
+    norm_query = normalize_artist_key(query_artist)
     if not norm_query:
         return True
 
-    norm_artist = _normalize_text(track_artist)
+    norm_artist = normalize_artist_key(track_artist)
     if norm_artist == norm_query:
         return True
 
     # Check split artist tokens (collaborations / commas) AFTER exact whole-group check
     for part in _COLLAB_SPLIT_RE.split(track_artist):
-        if _normalize_text(part) == norm_query:
+        if normalize_artist_key(part) == norm_query:
             return True
 
     # Check remix / edit / feature credits in track title
     for match in _REMIX_CREDIT_RE.finditer(track_title):
         remixer = match.group("name")
-        if _normalize_text(remixer) == norm_query:
+        if normalize_artist_key(remixer) == norm_query:
             return True
         for part in _COLLAB_SPLIT_RE.split(remixer):
-            if _normalize_text(part) == norm_query:
+            if normalize_artist_key(part) == norm_query:
                 return True
 
     for match in _REMIX_DASH_RE.finditer(track_title):
         remixer = match.group("name")
-        if _normalize_text(remixer) == norm_query:
+        if normalize_artist_key(remixer) == norm_query:
             return True
 
     feat_match = _FEAT_TAIL_RE.search(track_title)
     if feat_match:
         for part in _COLLAB_SPLIT_RE.split(feat_match.group("rest")):
-            if _normalize_text(part) == norm_query:
+            if normalize_artist_key(part) == norm_query:
                 return True
 
     return False
