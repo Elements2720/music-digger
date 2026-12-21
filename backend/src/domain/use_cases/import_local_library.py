@@ -10,11 +10,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..audio_sampling import decode_local_core_audio
 from ..entities.track import AudioBuffer, SeedArtist, Track
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
 from ..interfaces.local_library import ILocalLibraryScanner
 from ..interfaces.repositories import ISeedRepository, ITrackRepository
-from ..value_objects.audio_features import TimeRange
 
 LOGGER = logging.getLogger(__name__)
 
@@ -191,30 +191,21 @@ class ImportLocalLibrary:
                         try:
                             if not item.local_path:
                                 raise ValueError(f"Track {item.id} has no local_path")
-                            duration = item.duration_seconds or 180.0
-                            if duration <= 30.0:
-                                start_sec = 0.0
-                                win_dur = duration
-                            else:
-                                start_sec = max(0.0, duration * 0.40)
-                                start_sec = min(start_sec, duration - 30.0)
-                                win_dur = 30.0
-                            time_range = TimeRange(
-                                start_seconds=round(start_sec, 3),
-                                end_seconds=round(start_sec + win_dur, 3),
-                            )
-                            buffer = await self._audio_decoder.decode_segment(
+                            embed_buffer, feature_buffer = await decode_local_core_audio(
+                                self._audio_decoder,
                                 Path(item.local_path),
-                                time_range,
+                                item.duration_seconds,
                                 sample_rate=48_000,
                                 channels=1,
                             )
                             features = await loop.run_in_executor(
                                 pool,
                                 self._feature_extractor.extract,
-                                buffer,
+                                feature_buffer,
                             )
-                            await decoded_queue.put(("ok", item, features, buffer))
+                            if feature_buffer is not embed_buffer:
+                                del feature_buffer
+                            await decoded_queue.put(("ok", item, features, embed_buffer))
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
@@ -369,8 +360,7 @@ class ImportLocalLibrary:
                     track,
                     bpm=features.bpm or track.bpm,
                     key=features.key or track.key,
-                    embedding=vector,
-                )
+                ).with_embedding(vector, embed_source="local_core")
             )
         await self._track_repository.upsert_many(hydrated)
         batch.clear()

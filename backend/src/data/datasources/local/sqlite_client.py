@@ -20,7 +20,7 @@ import aiosqlite
 from domain._validation import normalize_artist_key, normalize_track_key
 
 LOGGER = logging.getLogger(__name__)
-SCHEMA_USER_VERSION = 3
+SCHEMA_USER_VERSION = 4
 _LIGATURE_CHARS = frozenset("øØłŁæÆœŒđĐðÐþÞßẞ")
 
 SCHEMA = """
@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     external_id TEXT,
     isrc TEXT,
     local_path TEXT,
+    embed_source TEXT
+        CHECK (embed_source IS NULL OR embed_source IN ('preview', 'local_core', 'local_segment')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -114,6 +116,8 @@ CREATE INDEX IF NOT EXISTS idx_tracks_unembedded_queue
     ON tracks(is_embedded, created_at, id) WHERE preview_url IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tracks_reindex_queue
     ON tracks(created_at, id) WHERE preview_url IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tracks_local_upgrade
+    ON tracks(created_at, id) WHERE local_path IS NOT NULL AND TRIM(local_path) != '';
 
 CREATE TABLE IF NOT EXISTS dj_sets (
     id TEXT PRIMARY KEY,
@@ -175,6 +179,14 @@ CREATE TABLE IF NOT EXISTS liked_artists (
 
 CREATE INDEX IF NOT EXISTS idx_liked_artists_key
     ON liked_artists(normalized_key);
+
+CREATE TABLE IF NOT EXISTS liked_tracks (
+    track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_liked_tracks_created
+    ON liked_tracks(created_at DESC, track_id);
 
 CREATE TABLE IF NOT EXISTS planned_sets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -333,6 +345,22 @@ END;
 CREATE TRIGGER IF NOT EXISTS trg_liked_artists_rev_del AFTER DELETE ON liked_artists
 BEGIN
     INSERT INTO cache_revisions(scope, revision) VALUES ('liked_artists', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_liked_tracks_rev_ins AFTER INSERT ON liked_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_tracks', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_liked_tracks_rev_upd AFTER UPDATE ON liked_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_tracks', 1)
+    ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_liked_tracks_rev_del AFTER DELETE ON liked_tracks
+BEGIN
+    INSERT INTO cache_revisions(scope, revision) VALUES ('liked_tracks', 1)
     ON CONFLICT(scope) DO UPDATE SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP;
 END;
 
@@ -610,6 +638,13 @@ async def _renormalize_ligature_keys(connection: aiosqlite.Connection) -> None:
 
 async def _migrate(connection: aiosqlite.Connection) -> None:
     """Apply ordered PRAGMA user_version migrations and ensure full schema."""
+    async with connection.execute("PRAGMA table_info(tracks)") as cursor:
+        tracks_columns = {str(row[1]) for row in await cursor.fetchall()}
+    if tracks_columns and "embed_source" not in tracks_columns:
+        await connection.execute("ALTER TABLE tracks ADD COLUMN embed_source TEXT")
+        if connection.in_transaction:
+            await connection.commit()
+
     async with connection.execute("PRAGMA user_version") as ver_cursor:
         ver_row = await ver_cursor.fetchone()
     user_version = int(ver_row[0]) if ver_row is not None else 0
@@ -755,8 +790,25 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         await connection.commit()
         user_version = 2
 
-    if user_version < SCHEMA_USER_VERSION:
+    if user_version < 3:
         await connection.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+        if connection.in_transaction:
+            await connection.commit()
+        await connection.execute("PRAGMA user_version = 3")
+        await connection.commit()
+        user_version = 3
+
+    if user_version < 4:
+        await connection.execute(
+            """
+            UPDATE tracks
+            SET embed_source = CASE
+                WHEN source = 'local' THEN 'local_segment'
+                ELSE 'preview'
+            END
+            WHERE is_embedded = 1 AND embed_source IS NULL
+            """
+        )
         if connection.in_transaction:
             await connection.commit()
         await connection.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")

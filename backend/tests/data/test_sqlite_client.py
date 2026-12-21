@@ -518,3 +518,205 @@ async def test_migrate_tracks_user_version_renormalizes_ligatures_and_rebuilds_f
         assert rev_after_row is not None and int(rev_after_row["revision"]) > rev_before
     finally:
         await client.close()
+
+
+async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_skips_fts_rebuild(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    import aiosqlite
+
+    from data.datasources.local.sqlite_client import SCHEMA
+
+    db_path = tmp_path / "v3_upgrade.db"
+    # Build a v3-like schema without embed_source, liked_tracks, or idx_tracks_local_upgrade
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0 CHECK (is_embedded IN (0, 1)),
+                is_heard INTEGER NOT NULL DEFAULT 0 CHECK (is_heard IN (0, 1)),
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE cache_revisions (
+                scope TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        await raw.executemany(
+            "INSERT INTO tracks (id, title, artist, normalized_key, source, is_embedded, local_path) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("local:1", "Unindexed Drift", "Local Artist", "local artist|unindexed drift", "local", 1, "/m/1.flac"),
+                ("itunes:1", "Club Anthem", "Club Artist", "club artist|club anthem", "itunes", 1, None),
+                ("itunes:2", "Pending Cut", "Club Artist", "club artist|pending cut", "itunes", 0, None),
+            ],
+        )
+        # Create empty FTS5 virtual table AFTER inserts without rebuilding so v3->v4 proves rebuild is skipped
+        await raw.executescript(
+            """
+            CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                title,
+                artist,
+                content='tracks',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            PRAGMA user_version = 3;
+            """
+        )
+        await raw.commit()
+
+    client = SQLiteClient(db_path)
+    await client.connect()
+    try:
+        ver_row = await client.fetchone("PRAGMA user_version")
+        assert ver_row is not None and int(ver_row[0]) == 4
+
+        rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
+        sources = {str(r["id"]): r["embed_source"] for r in rows}
+        assert sources == {
+            "itunes:1": "preview",
+            "itunes:2": None,
+            "local:1": "local_segment",
+        }
+
+        idx_row = await client.fetchone(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_tracks_local_upgrade'"
+        )
+        assert idx_row is not None
+
+        # FTS5 rebuild was gated to user_version < 3, so pre-existing unindexed row stays absent
+        fts_hits = await client.fetchall(
+            "SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?",
+            ('"Anthem"',),
+        )
+        assert fts_hits == []
+
+        # liked_tracks revision trigger + ON DELETE CASCADE (use a newly inserted row so FTS5 triggers stay in sync)
+        await client.execute(
+            "INSERT INTO tracks (id, title, artist, normalized_key, source) "
+            "VALUES ('itunes:cascade', 'Cascade Cut', 'Club Artist', 'club artist|cascade cut', 'itunes')"
+        )
+        await client.execute("INSERT INTO liked_tracks (track_id) VALUES ('itunes:cascade')")
+        rev_ins_row = await client.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'liked_tracks'"
+        )
+        assert rev_ins_row is not None and int(rev_ins_row["revision"]) == 1
+
+        await client.execute("DELETE FROM tracks WHERE id = 'itunes:cascade'")
+        liked_after = await client.fetchone(
+            "SELECT track_id FROM liked_tracks WHERE track_id = 'itunes:cascade'"
+        )
+        assert liked_after is None
+        rev_del_row = await client.fetchone(
+            "SELECT revision FROM cache_revisions WHERE scope = 'liked_tracks'"
+        )
+        assert rev_del_row is not None and int(rev_del_row["revision"]) == 2
+    finally:
+        await client.close()
+
+    # Fresh DB enforces CHECK constraint on embed_source
+    assert "embed_source" in SCHEMA
+    fresh = SQLiteClient(tmp_path / "fresh_v4.db")
+    await fresh.connect()
+    try:
+        ver_fresh = await fresh.fetchone("PRAGMA user_version")
+        assert ver_fresh is not None and int(ver_fresh[0]) == 4
+        with pytest.raises(sqlite3.IntegrityError):
+            await fresh.execute(
+                "INSERT INTO tracks (id, title, artist, normalized_key, embed_source) "
+                "VALUES ('bad:1', 'T', 'A', 'a|t', 'bogus_source')"
+            )
+    finally:
+        await fresh.close()
+
+
+async def test_migrate_legacy_v0_db_with_tracks_adds_embed_source_and_backfills(
+    tmp_path: Path,
+) -> None:
+    import aiosqlite
+
+    db_path = tmp_path / "legacy_v0.db"
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0,
+                is_heard INTEGER NOT NULL DEFAULT 0,
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        await raw.executemany(
+            "INSERT INTO tracks (id, title, artist, normalized_key, source, is_embedded) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("local:old", "Old Local", "Artist L", "artist l|old local", "local", 1),
+                ("itunes:old", "Old Itunes", "Artist I", "artist i|old itunes", "itunes", 1),
+            ],
+        )
+        await raw.commit()
+
+    client = SQLiteClient(db_path)
+    await client.connect()
+    try:
+        ver_row = await client.fetchone("PRAGMA user_version")
+        assert ver_row is not None and int(ver_row[0]) == 4
+        rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
+        assert {str(r["id"]): r["embed_source"] for r in rows} == {
+            "itunes:old": "preview",
+            "local:old": "local_segment",
+        }
+        idx_row = await client.fetchone(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_tracks_local_upgrade'"
+        )
+        assert idx_row is not None
+        lt_row = await client.fetchone(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='liked_tracks'"
+        )
+        assert lt_row is not None
+    finally:
+        await client.close()

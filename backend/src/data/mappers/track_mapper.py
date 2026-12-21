@@ -32,6 +32,7 @@ def track_to_row(track: Track) -> dict[str, Any]:
         "external_id": track.external_id,
         "isrc": track.isrc,
         "local_path": track.local_path,
+        "embed_source": track.embed_source if track.embedding is not None else None,
     }
 
 
@@ -75,6 +76,7 @@ def row_to_track(row: Mapping[str, Any]) -> Track:
         external_id=external_id,
         local_path=_none_if_blank(_row_field(row, "local_path")),
         is_embedded=bool(_row_field(row, "is_embedded")),
+        embed_source=_none_if_blank(_row_field(row, "embed_source")),
     )
 
 

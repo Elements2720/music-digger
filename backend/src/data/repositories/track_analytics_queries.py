@@ -230,6 +230,7 @@ class TrackAnalyticsQueriesMixin:
         limit: int = 500,
         max_failures: int = 3,
         reindex: bool = False,
+        local_upgrade_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -247,6 +248,7 @@ class TrackAnalyticsQueriesMixin:
             limit=limit,
             max_failures=max_failures,
             reindex=reindex,
+            local_upgrade_only=local_upgrade_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -1019,7 +1021,18 @@ class TrackAnalyticsQueriesMixin:
                 COUNT(DISTINCT artist) AS total_artists,
                 SUM(CASE WHEN source = 'local' THEN 1 ELSE 0 END) AS total_local,
                 SUM(CASE WHEN source = 'itunes' THEN 1 ELSE 0 END) AS total_itunes,
-                SUM(CASE WHEN is_embedded = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL} THEN 1 ELSE 0 END) AS local_taste_count
+                SUM(CASE WHEN is_embedded = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL} THEN 1 ELSE 0 END) AS local_taste_count,
+                SUM(
+                    CASE
+                        WHEN local_path IS NOT NULL
+                         AND TRIM(local_path) != ''
+                         AND (is_embedded = 0 OR embed_source IS NULL OR embed_source != 'local_core')
+                         AND index_failures < 3
+                         AND {_NOT_BLACKLISTED_SQL}
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS local_upgrade_pending_count
             FROM tracks
             """
         )
@@ -1029,6 +1042,16 @@ class TrackAnalyticsQueriesMixin:
         total_local = int(row["total_local"] or 0) if row else 0
         total_itunes = int(row["total_itunes"] or 0) if row else 0
         local_taste_count = int(row["local_taste_count"] or 0) if row else 0
+        local_upgrade_pending_count = (
+            int(row["local_upgrade_pending_count"] or 0) if row else 0
+        )
+
+        liked_row = await self._sqlite.fetchone(
+            "SELECT COUNT(*) AS liked_tracks_count FROM liked_tracks"
+        )
+        liked_tracks_count = (
+            int(liked_row["liked_tracks_count"] or 0) if liked_row else 0
+        )
 
         genres = tuple(await self.get_top_genres(limit=20))
 
@@ -1107,6 +1130,8 @@ class TrackAnalyticsQueriesMixin:
             total_local=total_local,
             total_itunes=total_itunes,
             local_taste_count=local_taste_count,
+            local_upgrade_pending_count=local_upgrade_pending_count,
+            liked_tracks_count=liked_tracks_count,
             genres=genres,
             bpm_buckets=bpm_buckets,
             sources=sources,

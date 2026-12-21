@@ -240,14 +240,14 @@ async def test_import_local_library_decodes_middle_window_and_persists() -> None
     assert result.failed == 0
     assert result.artists_seeded >= 2
 
-    # Check representative middle window calculation
-    assert len(decoder.decoded_ranges) == 2
-    # For t1 (360s): duration * 0.40 = 144.0, duration 30.0
-    assert decoder.decoded_ranges[0].start_seconds == 144.0
-    assert decoder.decoded_ranges[0].duration_seconds == 30.0
-    # For t2 (20s <= 30s): starts at 0.0, duration 20.0
-    assert decoder.decoded_ranges[1].start_seconds == 0.0
-    assert decoder.decoded_ranges[1].duration_seconds == 20.0
+    # Check 3-zone core audio sampling calculation
+    # t1 (360s): 3 zones centered at 25% / 50% / 72% (75-105, 165-195, 244.2-274.2)
+    # t2 (20s <= 90s): single clamped range (0.0, 20.0)
+    assert len(decoder.decoded_ranges) == 4
+    assert decoder.decoded_ranges[0] == TimeRange(75.0, 105.0)
+    assert decoder.decoded_ranges[1] == TimeRange(165.0, 195.0)
+    assert decoder.decoded_ranges[2] == TimeRange(244.2, 274.2)
+    assert decoder.decoded_ranges[3] == TimeRange(0.0, 20.0)
 
     # Check persistence
     assert len(track_repo.saved) == 2
@@ -255,6 +255,7 @@ async def test_import_local_library_decodes_middle_window_and_persists() -> None
     assert saved_t1.bpm is not None and saved_t1.bpm.value == 128.0
     assert saved_t1.key is not None and saved_t1.key.notation == "8A"
     assert saved_t1.embedding is not None
+    assert saved_t1.embed_source == "local_core"
 
     # Check artist seeding (priority 1.0, electronic, local-library)
     assert len(seed_repo.recorded_discoveries) == 2
@@ -306,20 +307,20 @@ async def test_import_local_library_skips_already_embedded_unless_reindex() -> N
         seed_repository=seed_repo,
     )
 
-    # Without reindex: only local:new2 is decoded and persisted
+    # Without reindex: only local:new2 is decoded (3 zones for 300s) and persisted
     result = await use_case.execute("/music", reindex=False)
     assert result.scanned == 2
     assert result.imported == 1
-    assert len(decoder.decoded_ranges) == 1
+    assert len(decoder.decoded_ranges) == 3
     assert track_repo.saved[0].id == "local:new2"
 
-    # With reindex=True: both tracks are decoded and persisted
+    # With reindex=True: both tracks are decoded (6 zones total) and persisted
     decoder.decoded_ranges.clear()
     track_repo.saved.clear()
     result_reindex = await use_case.execute("/music", reindex=True)
     assert result_reindex.scanned == 2
     assert result_reindex.imported == 2
-    assert len(decoder.decoded_ranges) == 2
+    assert len(decoder.decoded_ranges) == 6
 
 
 @pytest.mark.asyncio
@@ -535,4 +536,83 @@ async def test_import_local_library_runs_concurrently_pins_initializer_and_prese
     for saved in repo.saved:
         assert saved.bpm == BPM(123.0)
         assert saved.key == CamelotKey("9A")
+
+
+@pytest.mark.asyncio
+async def test_import_local_library_three_zone_picks_loudest_for_features_and_concatenates_for_embed() -> None:
+    import struct
+
+    def _pcm_const(amplitude: float, count: int = 16) -> bytes:
+        return struct.pack(f"<{count}f", *([amplitude] * count))
+
+    zone_bufs = [
+        AudioBuffer(pcm_bytes=_pcm_const(0.1), sample_rate=48000),
+        AudioBuffer(pcm_bytes=_pcm_const(0.8), sample_rate=48000),
+        AudioBuffer(pcm_bytes=_pcm_const(0.4), sample_rate=48000),
+    ]
+
+    class ZoneDecoder(FakeDecoder):
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: TimeRange,
+            *,
+            sample_rate: int = 48000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            idx = len(self.decoded_ranges)
+            self.decoded_ranges.append(time_range)
+            return zone_bufs[idx]
+
+    class SpyExtractor(IFeatureExtractor):
+        def __init__(self) -> None:
+            self.seen: list[AudioBuffer] = []
+
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            self.seen.append(audio)
+            return AudioFeatures(bpm=BPM(130.0), key=CamelotKey("7A"))
+
+    class SpyEmbedder(FakeEmbedder):
+        def __init__(self) -> None:
+            self.seen_batches: list[list[AudioBuffer]] = []
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            self.seen_batches.append(list(audios))
+            return super().embed_batch(audios)
+
+    track = Track(
+        id="local:core360",
+        title="Peak Energy",
+        artist="DJ Core",
+        duration_seconds=360.0,
+        source="local",
+        local_path="/music/peak.flac",
+    )
+    decoder = ZoneDecoder()
+    extractor = SpyExtractor()
+    embedder = SpyEmbedder()
+    repo = FakeTrackRepo()
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        uc = ImportLocalLibrary(
+            scanner=FakeScanner([track]),
+            audio_decoder=decoder,
+            feature_extractor=extractor,
+            audio_embedder=embedder,
+            track_repository=repo,
+            seed_repository=FakeSeedRepo(),
+            cpu_executor=pool,
+            cpu_workers=1,
+        )
+        res = await uc.execute("/music", seed_artists=False)
+
+    assert res.embedded == 1
+    assert len(decoder.decoded_ranges) == 3
+    assert extractor.seen == [zone_bufs[1]]
+    expected_concat = b"".join(z.pcm_bytes for z in zone_bufs)
+    assert len(embedder.seen_batches) == 1
+    assert embedder.seen_batches[0][0].pcm_bytes == expected_concat
+    assert repo.saved[0].embed_source == "local_core"
 

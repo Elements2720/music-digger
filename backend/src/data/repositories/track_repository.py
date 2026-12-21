@@ -79,9 +79,10 @@ _UPSERT_SQL = """
 INSERT INTO tracks (
     id, itunes_track_id, title, artist, normalized_key, album, genre,
     duration_sec, release_year, preview_url, artwork_url, store_url, bpm,
-    camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path
+    camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path,
+    embed_source
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     itunes_track_id = excluded.itunes_track_id,
     title = excluded.title,
@@ -97,6 +98,7 @@ ON CONFLICT(id) DO UPDATE SET
     bpm = COALESCE(excluded.bpm, NULLIF(tracks.bpm, '')),
     camelot_key = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded = MAX(tracks.is_embedded, excluded.is_embedded),
+    embed_source = COALESCE(excluded.embed_source, tracks.embed_source),
     is_heard = MAX(tracks.is_heard, excluded.is_heard),
     source = excluded.source,
     external_id = excluded.external_id,
@@ -109,9 +111,10 @@ _LOCAL_UPSERT_SQL = """
 INSERT INTO tracks (
     id, itunes_track_id, title, artist, normalized_key, album, genre,
     duration_sec, release_year, preview_url, artwork_url, store_url, bpm,
-    camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path
+    camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path,
+    embed_source
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     local_path   = COALESCE(excluded.local_path, tracks.local_path),
     duration_sec = COALESCE(excluded.duration_sec, tracks.duration_sec),
@@ -121,6 +124,7 @@ ON CONFLICT(id) DO UPDATE SET
     bpm          = COALESCE(excluded.bpm, NULLIF(tracks.bpm, '')),
     camelot_key  = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded  = MAX(tracks.is_embedded, excluded.is_embedded),
+    embed_source = COALESCE(excluded.embed_source, tracks.embed_source),
     is_heard     = MAX(tracks.is_heard, excluded.is_heard),
     updated_at   = CURRENT_TIMESTAMP
 """
@@ -354,6 +358,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         """
                         UPDATE tracks
                         SET is_embedded = 1,
+                            embed_source = COALESCE(?, embed_source),
                             bpm = COALESCE(?, NULLIF(bpm, '')),
                             camelot_key = COALESCE(?, NULLIF(TRIM(camelot_key), '')),
                             genre = ?,
@@ -362,6 +367,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         WHERE id = ?
                         """,
                         (
+                            final_row.get("embed_source"),
                             final_row["bpm"],
                             final_row["camelot_key"],
                             final_row["genre"],
@@ -435,6 +441,11 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     prior_meta = prev_item.prior_meta
                     staged_row = dict(row)
                     staged_row["is_embedded"] = 1 if was_embedded else 0
+                    staged_row["embed_source"] = (
+                        prior_meta["embed_source"]
+                        if was_embedded and prior_meta is not None
+                        else None
+                    )
                     if prior_meta is not None:
                         staged_row["bpm"] = prior_meta["bpm"]
                         staged_row["camelot_key"] = prior_meta["camelot_key"]
@@ -460,7 +471,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         )
                 else:
                     async with connection.execute(
-                        "SELECT is_embedded, bpm, camelot_key, genre FROM tracks WHERE id = ?",
+                        "SELECT is_embedded, bpm, camelot_key, genre, embed_source FROM tracks WHERE id = ?",
                         (canon_id,),
                     ) as cursor:
                         existing_row = await cursor.fetchone()
@@ -472,11 +483,17 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     prior_meta = None
                     staged_row = dict(row)
                     staged_row["is_embedded"] = 1 if was_embedded else 0
+                    staged_row["embed_source"] = (
+                        existing_row["embed_source"]
+                        if was_embedded and existing_row is not None
+                        else None
+                    )
                     if was_embedded and existing_row is not None:
                         prior_meta = {
                             "bpm": existing_row["bpm"],
                             "camelot_key": existing_row["camelot_key"],
                             "genre": existing_row["genre"],
+                            "embed_source": existing_row["embed_source"],
                         }
                         staged_row["bpm"] = existing_row["bpm"]
                         staged_row["camelot_key"] = existing_row["camelot_key"]
@@ -546,7 +563,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                                 cid,
                             )
                             await connection.execute(
-                                "UPDATE tracks SET is_embedded = 0 WHERE id = ?",
+                                "UPDATE tracks SET is_embedded = 0, embed_source = NULL WHERE id = ?",
                                 (cid,),
                             )
                         vector_entries.append(
@@ -708,6 +725,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         limit: int = 500,
         max_failures: int = 3,
         reindex: bool = False,
+        local_upgrade_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -737,22 +755,44 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
         clauses: list[str] = []
         params: list[Any] = []
-        if not reindex:
+        if local_upgrade_only:
+            clauses.extend(
+                (
+                    "local_path IS NOT NULL",
+                    "TRIM(local_path) != ''",
+                )
+            )
+            if not reindex:
+                clauses.append(
+                    "(is_embedded = 0 OR embed_source IS NULL OR embed_source != 'local_core')"
+                )
+            clauses.extend(
+                (
+                    "index_failures < ?",
+                    _NOT_BLACKLISTED_SQL,
+                )
+            )
+        elif reindex:
+            clauses.extend(
+                (
+                    "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
+                    "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))",
+                    "index_failures < ?",
+                    _NOT_BLACKLISTED_SQL,
+                )
+            )
+        else:
             clauses.extend(
                 (
                     "is_embedded = 0",
                     "source != 'local'",
                     "(local_path IS NULL OR TRIM(local_path) = '')",
+                    "preview_url IS NOT NULL",
+                    "TRIM(preview_url) != ''",
+                    "index_failures < ?",
+                    _NOT_BLACKLISTED_SQL,
                 )
             )
-        clauses.extend(
-            (
-                "preview_url IS NOT NULL",
-                "TRIM(preview_url) != ''",
-                "index_failures < ?",
-                _NOT_BLACKLISTED_SQL,
-            )
-        )
         params.append(max_failures)
 
         artist_expr = "substr(tracks.normalized_key, 1, instr(tracks.normalized_key, '|') - 1)"
@@ -827,6 +867,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         limit: int = 500,
         max_failures: int = 3,
         reindex: bool = False,
+        local_upgrade_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -841,6 +882,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             limit=limit,
             max_failures=max_failures,
             reindex=reindex,
+            local_upgrade_only=local_upgrade_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -1438,9 +1480,9 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         await self._sqlite.execute(
             """
             UPDATE tracks
-            SET is_embedded = 0, bpm = NULL, camelot_key = NULL,
+            SET is_embedded = 0, embed_source = NULL, bpm = NULL, camelot_key = NULL,
                 index_failures = 0, updated_at = CURRENT_TIMESTAMP
-            WHERE is_embedded = 1
+            WHERE is_embedded = 1 OR embed_source IS NOT NULL
             """
         )
         self._invalidate_taste_cache()
@@ -2430,6 +2472,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             row["external_id"],
             row["isrc"],
             row.get("local_path"),
+            row.get("embed_source"),
         )
 
     @staticmethod

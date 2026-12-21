@@ -3924,3 +3924,228 @@ async def test_row_to_track_reads_is_embedded_without_trusting_metadata_only_wri
     assert row_to_track(emb_row).is_embedded is True
     loaded_many = await repository.get_many(["itunes:committed"])
     assert loaded_many[0].is_embedded is True
+
+
+async def test_embed_source_persistence_metadata_preservation_rollback_and_reset(
+    repository: HybridTrackRepository,
+) -> None:
+    # 1. Embedded upsert writes embed_source; metadata-only upsert preserves it (both SQL paths)
+    emb_track = _track(
+        "itunes:es1",
+        title="Core Track",
+        artist="Artist A",
+        local_path="/music/core.flac",
+        embedding=_embedding(0.2),
+        embed_source="local_core",
+    )
+    await repository.upsert_many([emb_track])
+    loaded = await repository.get_by_id("itunes:es1")
+    assert loaded is not None
+    assert loaded.embed_source == "local_core"
+
+    # Metadata-only upsert with different embed_source MUST NOT overwrite stored embed_source
+    meta_only = _track(
+        "itunes:es1",
+        title="Core Track",
+        artist="Artist A",
+        local_path="/music/core.flac",
+        embedding=None,
+        embed_source="preview",
+    )
+    await repository.upsert_many([meta_only])
+    after_meta = await repository.get_by_id("itunes:es1")
+    assert after_meta is not None
+    assert after_meta.embed_source == "local_core"
+
+    # Local metadata-only match against owned_by_itunes (_LOCAL_UPSERT_SQL) preserves embed_source
+    local_meta = Track(
+        id="local:dup_es1",
+        title="Core Track",
+        artist="Artist A",
+        source="local",
+        local_path="/music/core.flac",
+        duration_seconds=300.0,
+        embedding=None,
+        embed_source="preview",
+    )
+    await repository.upsert_many([local_meta])
+    after_local_meta = await repository.get_by_id("itunes:es1")
+    assert after_local_meta is not None
+    assert after_local_meta.embed_source == "local_core"
+
+    # 2. Failed LanceDB write on fresh track (incl. duplicate ID in same batch) leaves is_embedded=0 & embed_source=None
+    real_upsert = repository._vectors.upsert_many
+
+    async def broken_upsert(rows):  # type: ignore[no-untyped-def]
+        raise RuntimeError("lancedb boom")
+
+    repository._vectors.upsert_many = broken_upsert  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="lancedb boom"):
+            await repository.upsert_many(
+                [
+                    _track(
+                        "itunes:fresh_fail",
+                        title="Fresh Fail",
+                        artist="Artist B",
+                        embedding=_embedding(0.4),
+                        embed_source="preview",
+                    ),
+                    _track(
+                        "itunes:fresh_fail",
+                        title="Fresh Fail",
+                        artist="Artist B",
+                        embedding=_embedding(0.5),
+                        embed_source="local_core",
+                    ),
+                ]
+            )
+    finally:
+        repository._vectors.upsert_many = real_upsert  # type: ignore[method-assign]
+
+    fail_row = await repository._sqlite.fetchone(
+        "SELECT is_embedded, embed_source FROM tracks WHERE id = 'itunes:fresh_fail'"
+    )
+    assert fail_row is not None
+    assert fail_row["is_embedded"] == 0
+    assert fail_row["embed_source"] is None
+
+    # 3. reset_embeddings clears embed_source even on rows where is_embedded=0 with stale embed_source
+    await repository._sqlite.execute(
+        "UPDATE tracks SET embed_source = 'preview' WHERE id = 'itunes:fresh_fail'"
+    )
+    cleared = await repository.reset_embeddings()
+    assert cleared == 1
+    row_es1 = await repository._sqlite.fetchone(
+        "SELECT is_embedded, embed_source FROM tracks WHERE id = 'itunes:es1'"
+    )
+    row_stale = await repository._sqlite.fetchone(
+        "SELECT is_embedded, embed_source FROM tracks WHERE id = 'itunes:fresh_fail'"
+    )
+    assert row_es1 is not None and row_es1["is_embedded"] == 0 and row_es1["embed_source"] is None
+    assert row_stale is not None and row_stale["is_embedded"] == 0 and row_stale["embed_source"] is None
+
+
+async def test_local_upgrade_queue_analytics_parity_and_reindex_local_only(
+    repository: HybridTrackRepository,
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from domain.entities.track import BlacklistEntry
+
+    bl = SQLiteBlacklistRepository(repository._sqlite)
+    await bl.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="blocked local",
+            display_name="Blocked Local",
+        )
+    )
+    await repository.upsert_many(
+        [
+            # Eligible: embedded as preview with local_path
+            _track(
+                "itunes:upg_prev",
+                title="Upg Prev",
+                artist="DJ A",
+                local_path="/m/upg_prev.flac",
+                embedding=_embedding(0.1),
+                embed_source="preview",
+            ),
+            # Eligible: embedded as local_segment with local_path, no preview_url
+            _track(
+                "local:upg_seg",
+                title="Upg Seg",
+                artist="DJ B",
+                source="local",
+                preview_url=None,
+                local_path="/m/upg_seg.flac",
+                embedding=_embedding(0.2),
+                embed_source="local_segment",
+            ),
+            # Eligible: unembedded with local_path, no preview_url
+            _track(
+                "local:upg_unemb",
+                title="Upg Unemb",
+                artist="DJ C",
+                source="local",
+                preview_url=None,
+                local_path="/m/upg_unemb.flac",
+            ),
+            # Excluded: already local_core
+            _track(
+                "local:already_core",
+                title="Already Core",
+                artist="DJ D",
+                source="local",
+                preview_url=None,
+                local_path="/m/core.flac",
+                embedding=_embedding(0.3),
+                embed_source="local_core",
+            ),
+            # Excluded: source='local' without local_path
+            _track(
+                "local:no_path",
+                title="No Path",
+                artist="DJ E",
+                source="local",
+                preview_url=None,
+                local_path=None,
+                embedding=_embedding(0.4),
+                embed_source="local_segment",
+            ),
+            # Excluded: blank local_path (raw SQL bypasses Track normalization)
+            _track(
+                "itunes:blank_path",
+                title="Blank Path",
+                artist="DJ F",
+                local_path=None,
+                embedding=_embedding(0.5),
+                embed_source="preview",
+            ),
+            # Excluded: index_failures >= 3
+            _track(
+                "local:failed_out",
+                title="Failed Out",
+                artist="DJ G",
+                source="local",
+                preview_url=None,
+                local_path="/m/fail.flac",
+            ),
+            # Excluded: blacklisted (insert directly so repo.upsert_many doesn't drop it)
+        ]
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET local_path = '   ' WHERE id = 'itunes:blank_path'"
+    )
+    for _ in range(3):
+        await repository.mark_index_failed("local:failed_out")
+    await repository._sqlite.execute(
+        "INSERT INTO tracks (id, title, artist, normalized_key, source, local_path, is_embedded, embed_source) "
+        "VALUES ('local:blocked', 'Blocked Song', 'Blocked Local', 'blocked local|blocked song', 'local', '/m/bl.flac', 1, 'preview')"
+    )
+    await repository._sqlite.execute(
+        "INSERT INTO liked_tracks (track_id) VALUES ('itunes:upg_prev'), ('local:already_core')"
+    )
+
+    upgrade_ids = await repository.resolve_index_candidate_ids(
+        limit=50,
+        local_upgrade_only=True,
+    )
+    assert set(upgrade_ids) == {"itunes:upg_prev", "local:upg_seg", "local:upg_unemb"}
+
+    preview = await repository.preview_index_queue(limit=50, local_upgrade_only=True)
+    assert preview.total_tracks == 3
+
+    repository.invalidate_all_caches()
+    analytics = await repository.get_catalog_analytics()
+    assert analytics.local_upgrade_pending_count == len(upgrade_ids) == 3
+    assert analytics.liked_tracks_count == 2
+
+    # resolve_index_candidate_ids(reindex=True) includes local-only tracks (preview_url=None)
+    reindex_ids = await repository.resolve_index_candidate_ids(
+        limit=50,
+        reindex=True,
+        artists=["DJ B"],
+    )
+    assert reindex_ids == ("local:upg_seg",)

@@ -647,9 +647,13 @@ async def test_targeted_track_ids_indexes_local_file_without_preview_url() -> No
     assert result.failed == 0
     assert decoder.decoded_urls == []
     assert decoder.decoded_segments == [
-        (Path("tracks/cut.flac"), TimeRange(80.0, 110.0), 48_000, 1),
+        (Path("tracks/cut.flac"), TimeRange(35.0, 65.0), 48_000, 1),
+        (Path("tracks/cut.flac"), TimeRange(85.0, 115.0), 48_000, 1),
+        (Path("tracks/cut.flac"), TimeRange(129.0, 159.0), 48_000, 1),
         (Path("tracks/tiny.flac"), TimeRange(0.0, 0.001), 48_000, 1),
     ]
+    persisted = [t for batch in repository.upsert_batches for t in batch]
+    assert {t.embed_source for t in persisted} == {"local_core"}
 
 
 @pytest.mark.asyncio
@@ -694,8 +698,10 @@ async def test_local_file_without_duration_decodes_initial_thirty_seconds() -> N
     assert result.processed == 1
     assert result.failed == 0
     assert decoder.decoded_segments == [
-        (Path("tracks/short.flac"), TimeRange(0.0, 30.0), 48_000, 1),
+        (Path("tracks/short.flac"), TimeRange(0.0, 90.0), 48_000, 1),
     ]
+    persisted = [t for batch in repository.upsert_batches for t in batch]
+    assert persisted[0].embed_source == "local_core"
 
 
 async def test_index_catalog_triggers_vector_maintenance_when_processed() -> None:
@@ -1719,4 +1725,210 @@ async def test_index_catalog_reraises_cancelled_error_in_finally_and_cleans_exec
     allow_finish.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=2.0)
+
+
+async def test_local_first_decode_fallback_no_fallback_on_upgrade_and_queue_caps() -> None:
+    from domain.errors import AudioDecodeError
+
+    class DualDecoder(FakeDecoder):
+        def __init__(self, *, seg_errors: dict[str, Exception] | None = None) -> None:
+            super().__init__()
+            self.seg_errors = seg_errors or {}
+            self.decoded_segments: list[tuple[Path, TimeRange]] = []
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.decoded_segments.append((path, time_range))
+            err = self.seg_errors.get(str(path))
+            if err is not None:
+                raise err
+            return AudioBuffer(pcm_bytes=b"\x00" * 16, sample_rate=sample_rate)
+
+    vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+
+    # (a) Both local_path and preview_url -> decodes local_path first and sets embed_source='local_core'
+    both_track = Track(
+        id="itunes:both",
+        title="Both",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url="https://example.test/both.m4a",
+        local_path="/m/both.flac",
+        source="itunes",
+    )
+    repo_a = FakeTrackRepository([both_track])
+    dec_a = DualDecoder()
+    uc_a = IndexCatalog(
+        track_repository=repo_a,
+        audio_decoder=dec_a,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res_a = await uc_a.execute(track_ids=["itunes:both"])
+    assert res_a.processed == 1
+    assert dec_a.decoded_urls == []
+    assert len(dec_a.decoded_segments) == 3
+    assert repo_a.upsert_batches[0][0].embed_source == "local_core"
+
+    # (b) local_upgrade_only=False with corrupt/missing local_path falls back to preview_url (embed_source='preview')
+    for err in (OSError("missing"), AudioDecodeError("corrupt")):
+        repo_b = FakeTrackRepository([both_track])
+        dec_b = DualDecoder(seg_errors={str(Path("/m/both.flac")): err})
+        uc_b = IndexCatalog(
+            track_repository=repo_b,
+            audio_decoder=dec_b,
+            feature_extractor=FakeExtractor(),
+            audio_embedder=FakeEmbedder(),
+            cpu_executor=InlineExecutor(),
+        )
+        res_b = await uc_b.execute(track_ids=["itunes:both"], local_upgrade_only=False)
+        assert res_b.processed == 1
+        assert dec_b.decoded_urls == ["https://example.test/both.m4a"]
+        assert repo_b.upsert_batches[0][0].embed_source == "preview"
+
+    # (c) local_upgrade_only=True with missing/corrupt local_path fails tracks WITHOUT preview fallback or abort
+    bad1 = Track(
+        id="itunes:bad1",
+        title="Bad 1",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url="https://example.test/bad1.m4a",
+        local_path="/m/bad1.flac",
+        source="itunes",
+        embedding=vec,
+        embed_source="preview",
+    )
+    bad2 = Track(
+        id="itunes:bad2",
+        title="Bad 2",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url="https://example.test/bad2.m4a",
+        local_path="/m/bad2.flac",
+        source="itunes",
+        embedding=vec,
+        embed_source="preview",
+    )
+    bad3 = Track(
+        id="itunes:bad3",
+        title="Bad 3",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url="https://example.test/bad3.m4a",
+        local_path="/m/bad3.flac",
+        source="itunes",
+        embedding=vec,
+        embed_source="preview",
+    )
+    repo_c = FakeTrackRepository([bad1, bad2, bad3])
+    dec_c = DualDecoder(
+        seg_errors={
+            str(Path("/m/bad1.flac")): OSError("missing file"),
+            str(Path("/m/bad2.flac")): OSError("missing file"),
+            str(Path("/m/bad3.flac")): AudioDecodeError("corrupt"),
+        }
+    )
+    uc_c = IndexCatalog(
+        track_repository=repo_c,
+        audio_decoder=dec_c,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res_c = await uc_c.execute(
+        track_ids=["itunes:bad1", "itunes:bad2", "itunes:bad3"],
+        local_upgrade_only=True,
+    )
+    assert res_c.processed == 0
+    assert res_c.failed == 3
+    assert dec_c.decoded_urls == []
+    assert repo_c.failures == {"itunes:bad1": 1, "itunes:bad2": 1, "itunes:bad3": 1}
+
+    # (d) Already-embedded preview track WITH local_path IS emitted/upgraded when local_upgrade_only=True, reindex=False;
+    #     already-local_core track is skipped; queue/batch size capped to min(queue_maxsize, 16)
+    upg_prev = Track(
+        id="itunes:upg",
+        title="Upgrade Me",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url="https://example.test/upg.m4a",
+        local_path="/m/upg.flac",
+        source="itunes",
+        embedding=vec,
+        embed_source="preview",
+    )
+    already_core = Track(
+        id="local:done",
+        title="Already Core",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url="https://example.test/done.m4a",
+        local_path="/m/done.flac",
+        source="local",
+        embedding=vec,
+        embed_source="local_core",
+    )
+    many_upg = [
+        Track(
+            id=f"itunes:u{i}",
+            title=f"U{i}",
+            artist="Artist",
+            duration_seconds=120.0,
+            preview_url=f"https://example.test/u{i}.m4a",
+            local_path=f"/m/u{i}.flac",
+            source="itunes",
+            embedding=vec,
+            embed_source="preview",
+        )
+        for i in range(20)
+    ]
+
+    class SpyRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.resolve_calls: list[dict[str, Any]] = []
+
+        async def resolve_index_candidate_ids(self, **kwargs: Any) -> tuple[str, ...]:
+            self.resolve_calls.append(dict(kwargs))
+            return await super().resolve_index_candidate_ids(**kwargs)
+
+    repo_d = SpyRepo([upg_prev, already_core, *many_upg])
+    dec_d = DualDecoder()
+    emb_d = FakeEmbedder()
+    uc_d = IndexCatalog(
+        track_repository=repo_d,
+        audio_decoder=dec_d,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=emb_d,
+        cpu_executor=InlineExecutor(),
+        queue_maxsize=64,
+    )
+    res_d = await uc_d.execute(local_upgrade_only=True, reindex=False, batch_size=32)
+    assert repo_d.resolve_calls and repo_d.resolve_calls[0]["local_upgrade_only"] is True
+    assert res_d.processed == 21
+    assert dec_d.decoded_urls == []
+    assert all(bs <= 16 for bs in emb_d.batch_sizes)
+    persisted_d = {t.id: t for batch in repo_d.upsert_batches for t in batch}
+    assert "local:done" not in persisted_d
+    assert persisted_d["itunes:upg"].embed_source == "local_core"
+
+    # (e) Normal preview-only run carries embed_source='preview' end-to-end
+    repo_e = FakeTrackRepository([make_track(99)])
+    uc_e = IndexCatalog(
+        track_repository=repo_e,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    res_e = await uc_e.execute()
+    assert res_e.processed == 1
+    assert repo_e.upsert_batches[0][0].embed_source == "preview"
 
