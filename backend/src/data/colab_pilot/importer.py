@@ -142,7 +142,10 @@ async def import_results_to_catalog(
             already_embedded_count = 0
 
             for outcome in validated.outcomes:
-                if outcome.track_id in already_embedded_ids:
+                if (
+                    outcome.track_id in already_embedded_ids
+                    or by_id[outcome.track_id].embed_source == "local_core"
+                ):
                     already_embedded_count += 1
                     continue
                 if outcome.status == "ok":
@@ -260,7 +263,8 @@ def _hydrate_track(local_track: Track, outcome: ValidatedOutcome) -> Track:
     resolved_bpm = local_track.bpm if local_track.bpm is not None else outcome.bpm
     resolved_key = local_track.key if local_track.key is not None else outcome.key
     return replace(local_track, bpm=resolved_bpm, key=resolved_key).with_embedding(
-        outcome.embedding
+        outcome.embedding,
+        embed_source="preview",
     )
 
 

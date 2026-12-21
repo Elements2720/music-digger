@@ -978,6 +978,8 @@ class WorkerClapEmbedder:
     def _split_into_windows(
         waveforms: Sequence[Any],
     ) -> tuple[list[Any], list[int], list[float]]:
+        import numpy as np
+
         windows: list[Any] = []
         counts: list[int] = []
         weights: list[float] = []
@@ -996,7 +998,30 @@ class WorkerClapEmbedder:
                 slices.pop()
             windows.extend(slices)
             counts.append(len(slices))
-            weights.extend(float(max(1, len(s))) for s in slices)
+            if len(slices) == 1:
+                weights.append(float(max(1, len(slices[0]))))
+                continue
+            rms_list: list[float] = []
+            for s in slices:
+                if len(s) == 0:
+                    rms_list.append(0.0)
+                else:
+                    clean_s = np.nan_to_num(
+                        np.asarray(s, dtype=np.float64),
+                        nan=0.0,
+                        posinf=1.0,
+                        neginf=-1.0,
+                    )
+                    rms_list.append(float(np.sqrt(np.mean(clean_s * clean_s))))
+            max_rms = max(rms_list)
+            min_rms = min(rms_list)
+            if not math.isfinite(max_rms) or max_rms <= 1e-6 or (min_rms / max_rms) >= 0.75:
+                weights.extend(float(max(1, len(s))) for s in slices)
+            else:
+                for s, rms in zip(slices, rms_list, strict=True):
+                    ratio = rms / max_rms
+                    gate = 0.10 if ratio < 0.35 else ratio**2
+                    weights.append(float(max(1, len(s))) * gate)
         return windows, counts, weights
 
     @staticmethod

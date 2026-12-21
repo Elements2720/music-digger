@@ -4,7 +4,7 @@ The model is **lazy-loaded on first use** so fast CLI commands (``dig stats``,
 ``dig list-tracks``) never pay the load cost. Inference runs under
 ``torch.inference_mode()`` with ``torch.amp.autocast("cuda", dtype=float16)``
 whenever CUDA is available, window embeddings are pooled directly in PyTorch
-(with RMS energy-gated core-audio pooling for full tracks ``> 45.0 s``),
+(with Peak-RMS energy-weighted window pooling for all multi-window audio),
 L2-normalized, cast to ``float16``, and returned as :class:`EmbeddingVector`.
 """
 
@@ -36,9 +36,6 @@ _AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
 MAX_WINDOW_SAMPLES = 480_000
 #: Drop trailing AAC priming micro-tails shorter than 0.5 s (24,000 samples).
 MIN_TAIL_SAMPLES = 24_000
-#: Full-length tracks (> 45.0 s) apply RMS core-audio energy gating to down-weight
-#: sparse DJ intro/outro drum tails while leaving <= 45.0 s previews untouched.
-FULL_TRACK_ENERGY_GATE_SAMPLES = int(45.0 * CLAP_SAMPLE_RATE)
 
 
 def _validate_window_batch_size(value: Any) -> int | Literal["auto"]:
@@ -298,9 +295,9 @@ class ClapAudioEmbedder(IAudioEmbedder):
         """Slice each waveform into deterministic non-overlapping 10 s windows.
 
         Drops trailing ``< 0.5 s`` AAC priming micro-tails while keeping ``>= 0.5 s``
-        tails duration-weighted. For full-length tracks ``> 45.0 s``, modulates
-        window duration weights by an RMS energy gate to suppress sparse DJ
-        intro/outro drum tails without touching ``<= 45.0 s`` previews.
+        tails duration-weighted. For all multi-window audio (``len(slices) >= 2``),
+        modulates window duration weights by a Peak-RMS energy gate (bypassed to
+        pure duration weights on near-silence or flat energetic grooves).
         """
         import numpy as np
 
@@ -325,8 +322,8 @@ class ClapAudioEmbedder(IAudioEmbedder):
             windows.extend(slices)
             counts.append(len(slices))
 
-            if total <= FULL_TRACK_ENERGY_GATE_SAMPLES:
-                weights.extend(float(max(1, len(s))) for s in slices)
+            if len(slices) == 1:
+                weights.append(float(max(1, len(slices[0]))))
                 continue
 
             rms_list: list[float] = []
@@ -341,16 +338,14 @@ class ClapAudioEmbedder(IAudioEmbedder):
                         neginf=-1.0,
                     )
                     rms_list.append(float(np.sqrt(np.mean(clean_s * clean_s))))
-            median_rms = float(np.median(np.asarray(rms_list, dtype=np.float64)))
-            if not math.isfinite(median_rms) or median_rms <= 1e-6:
+            max_rms = max(rms_list)
+            min_rms = min(rms_list)
+            if not math.isfinite(max_rms) or max_rms <= 1e-6 or (min_rms / max_rms) >= 0.75:
                 weights.extend(float(max(1, len(s))) for s in slices)
             else:
                 for s, rms in zip(slices, rms_list, strict=True):
-                    gate = (
-                        0.1
-                        if rms < 0.35 * median_rms
-                        else min(2.0, rms / median_rms)
-                    )
+                    ratio = rms / max_rms
+                    gate = 0.10 if ratio < 0.35 else ratio**2
                     weights.append(float(max(1, len(s))) * gate)
 
         return windows, counts, weights
@@ -691,7 +686,6 @@ __all__ = [
     "CLAP_SAMPLE_RATE",
     "DEFAULT_AUTO_START_WINDOWS",
     "DEFAULT_CLAP_MODEL_ID",
-    "FULL_TRACK_ENERGY_GATE_SAMPLES",
     "MAX_WINDOW_SAMPLES",
     "MIN_TAIL_SAMPLES",
     "ClapAudioEmbedder",

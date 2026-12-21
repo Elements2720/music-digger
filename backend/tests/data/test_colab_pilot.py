@@ -2273,4 +2273,180 @@ async def test_colab_orjson_pydantic_spooled_temp_storage_guard_and_worker_ssrf(
         assert chunks_sent <= 4
 
 
+def test_split_into_windows_peak_rms_parity_between_local_and_worker() -> None:
+    """ClapAudioEmbedder and WorkerClapEmbedder compute identical Peak-RMS weights."""
+    import numpy as np
+
+    import data.colab_pilot.worker as worker_mod
+    from data.ml.clap_embedder import MAX_WINDOW_SAMPLES
+
+    # 30s breakdown + drop (quiet ratio 0.10 -> 0.10 gate, loud -> 1.0 gate)
+    breakdown_drop = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+        ]
+    )
+    # 30s flat club groove (min/max = 0.80 >= 0.75 -> pure duration weights)
+    flat_groove = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 0.40, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.48, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+        ]
+    )
+    # 90s multi-zone spanning quiet (<0.35), mid quadratic (0.35..1.0), and peak (1.0)
+    multi_zone_90s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, amp, dtype=np.float32)
+            for amp in (0.05, 0.25, 0.50, 0.30, 0.45, 0.50, 0.10, 0.40, 0.50)
+        ]
+    )
+    # 30s silent / near-silent waveform (max_rms <= 1e-6 -> pure duration weights)
+    silent_30s = np.concatenate(
+        [
+            np.zeros(MAX_WINDOW_SAMPLES, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 1e-7, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 5e-7, dtype=np.float32),
+        ]
+    )
+
+    waveforms = [breakdown_drop, flat_groove, multi_zone_90s, silent_30s]
+    _, local_counts, local_weights = ClapAudioEmbedder._split_into_windows(waveforms)
+    _, worker_counts, worker_weights = worker_mod.WorkerClapEmbedder._split_into_windows(
+        waveforms
+    )
+
+    assert local_counts == worker_counts == [3, 3, 9, 3]
+    assert local_weights == pytest.approx(worker_weights, rel=1e-6)
+
+    # Spot-check expected Peak-RMS values across each case.
+    w = float(MAX_WINDOW_SAMPLES)
+    # Breakdown + drop: [0.10, 1.0, 1.0]
+    assert local_weights[0:3] == pytest.approx([w * 0.10, w, w], rel=1e-6)
+    # Flat groove: [1.0, 1.0, 1.0]
+    assert local_weights[3:6] == pytest.approx([w, w, w], rel=1e-6)
+    # Multi-zone: 0.05/0.5=0.10 -> 0.10; 0.25/0.5=0.50 -> 0.25; 0.50 -> 1.0; etc.
+    expected_90s = [
+        w * 0.10,
+        w * (0.50**2),
+        w * 1.0,
+        w * (0.60**2),
+        w * (0.90**2),
+        w * 1.0,
+        w * 0.10,
+        w * (0.80**2),
+        w * 1.0,
+    ]
+    assert local_weights[6:15] == pytest.approx(expected_90s, rel=1e-6)
+    # Silent: [1.0, 1.0, 1.0] with no NaN/Inf
+    assert all(math.isfinite(x) for x in local_weights[15:18])
+    assert local_weights[15:18] == pytest.approx([w, w, w], rel=1e-6)
+
+
+async def test_import_results_skips_local_core_and_sets_preview_embed_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delayed Colab import never downgrades local_core tracks and marks new imports as preview."""
+    from dataclasses import replace
+
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+
+    manifest_path = tmp_path / "manifest.jsonl"
+    await export_manifest_from_snapshot(snapshot_dir, manifest_path, limit=2)
+    rows, _ = read_manifest(manifest_path)
+    assert [r.track_id for r in rows] == ["itunes:101", "itunes:102"]
+
+    pcm = _click_plus_chord_pcm(bpm=124.0, seconds=12.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"ok")
+
+    async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+        return pcm
+
+    results_path = tmp_path / "results.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        await run_worker(
+            manifest_path=manifest_path,
+            output_path=results_path,
+            require_gpu=False,
+            cuda_available=False,
+            device="cpu",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: _FakeBundle(model=_FakeModel(), processor=_FakeProcessor()),
+            cpu_executor=pool,
+            cpu_workers=2,
+        )
+
+    # Seed a distinct local_core vector for itunes:101 in LanceDB directly.
+    target_dir = tmp_path / "target_copy"
+    shutil.copytree(snapshot_dir, target_dir)
+    sentinel_vec = EmbeddingVector(
+        values=tuple(1.0 if i == 0 else 0.0 for i in range(512)),
+        dimension=512,
+    )
+    ldb = LanceDBClient(target_dir / "lancedb", vector_dimension=512)
+    await ldb.connect()
+    try:
+        await ldb.upsert_many(
+            [
+                {
+                    "id": "itunes:101",
+                    "bpm": 124.0,
+                    "camelot_key": "8B",
+                    "genre": "Melodic Techno",
+                    "vector": list(sentinel_vec.values),
+                }
+            ]
+        )
+    finally:
+        await ldb.close()
+
+    # Simulate SQLite returning embed_source='local_core' for itunes:101 (schema arrives in Task 3)
+    # while keeping get_embedded_ids empty for itunes:101 so the explicit embed_source guard is exercised.
+    orig_get_many = HybridTrackRepository.get_many
+    orig_upsert_many = HybridTrackRepository.upsert_many
+    upserted_tracks: list[Track] = []
+
+    async def patched_get_many(self: HybridTrackRepository, track_ids: Any) -> list[Track]:
+        loaded = await orig_get_many(self, track_ids)
+        return [
+            replace(t, embed_source="local_core") if t.id == "itunes:101" else t
+            for t in loaded
+        ]
+
+    async def spy_upsert_many(self: HybridTrackRepository, tracks: Any) -> int:
+        batch = list(tracks)
+        upserted_tracks.extend(batch)
+        return await orig_upsert_many(self, batch)
+
+    monkeypatch.setattr(HybridTrackRepository, "get_many", patched_get_many)
+    monkeypatch.setattr(HybridTrackRepository, "upsert_many", spy_upsert_many)
+
+    report = await import_results_to_catalog(
+        manifest_path, results_path, target_dir, apply=True
+    )
+
+    assert report.already_embedded == 1
+    assert report.newly_committed == 1
+    assert [t.id for t in upserted_tracks] == ["itunes:102"]
+    assert upserted_tracks[0].embed_source == "preview"
+
+    # Confirm itunes:101's local_core vector in LanceDB was NOT overwritten.
+    ldb_check = LanceDBClient(target_dir / "lancedb", vector_dimension=512, read_only=True)
+    await ldb_check.connect()
+    try:
+        stored = await ldb_check.fetch_seed_vectors(["itunes:101"])
+        assert "itunes:101" in stored
+        stored_vec = EmbeddingVector(values=stored["itunes:101"], dimension=512)
+        assert stored_vec.cosine_similarity(sentinel_vec) >= 0.99999
+    finally:
+        await ldb_check.close()
+
+
 

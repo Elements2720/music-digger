@@ -839,8 +839,8 @@ def test_embed_batch_weights_short_tail_window_by_duration() -> None:
     assert eq_vec.values[0] == pytest.approx(eq_vec.values[1], abs=1e-2)
 
 
-def test_full_tracks_over_45s_downweight_sparse_intro_outro_while_30s_previews_stay_untouched() -> None:
-    """Full tracks (>45.0s) apply RMS energy gate (<0.35 * median_rms -> 0.1x), leaving <=45s previews untouched."""
+def test_peak_rms_window_pooling_gates_breakdowns_and_bypasses_flat_or_silent_audio() -> None:
+    """All multi-window audio (>=2 windows) uses Peak-RMS weighting with flat/silence bypasses."""
     import numpy as np
 
     from data.ml.clap_embedder import MAX_WINDOW_SAMPLES
@@ -852,9 +852,9 @@ def test_full_tracks_over_45s_downweight_sparse_intro_outro_while_30s_previews_s
             for row in batch:
                 vec = np.zeros(DIMENSION, dtype=np.float32)
                 if float(row.mean().item()) < 0.0:
-                    vec[1] = 1.0  # sparse intro/outro marker (negative mean)
+                    vec[1] = 1.0  # sparse intro/breakdown marker (negative mean)
                 else:
-                    vec[0] = 1.0  # core melodic marker (positive mean)
+                    vec[0] = 1.0  # core drop/melodic marker (positive mean)
                 rows.append(vec)
             return torch.from_numpy(np.stack(rows))
 
@@ -870,8 +870,8 @@ def test_full_tracks_over_45s_downweight_sparse_intro_outro_while_30s_previews_s
         device="cpu",
     )
 
-    # 30s preview (<= 45s): 1 quiet negative window (-0.05) + 2 loud positive windows (+0.50)
-    # Must stay purely duration-weighted (1:2 -> vec[0]/vec[1] == 2.0)!
+    # 30s preview with breakdown + drop: 1 quiet (-0.05, ratio 0.10 < 0.35 -> gate 0.10)
+    # + 2 loud (+0.50, ratio 1.0 -> gate 1.0) => 2.0 / 0.10 = 20:1 (> 15.0).
     preview_30s = np.concatenate(
         [
             np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
@@ -880,10 +880,9 @@ def test_full_tracks_over_45s_downweight_sparse_intro_outro_while_30s_previews_s
         ]
     )
     prev_vec = embedder.embed(AudioBuffer(pcm_bytes=preview_30s.tobytes(), sample_rate=48_000))
-    assert prev_vec.values[0] / prev_vec.values[1] == pytest.approx(2.0, rel=0.03)
+    assert prev_vec.values[0] / prev_vec.values[1] > 15.0
 
-    # 60s full track (> 45s): 2 sparse intro/outro windows (-0.05, RMS 0.05 < 0.35 * 0.50)
-    # + 4 core windows (+0.50, RMS 0.50 == median_rms) -> 4.0 vs 2 * 0.1 = 0.2 (20:1 ratio!)
+    # 60s full track: 2 sparse intro/outro windows (-0.05) + 4 core windows (+0.50) => 20:1.
     full_60s = np.concatenate(
         [
             np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
@@ -896,6 +895,54 @@ def test_full_tracks_over_45s_downweight_sparse_intro_outro_while_30s_previews_s
     )
     full_vec = embedder.embed(AudioBuffer(pcm_bytes=full_60s.tobytes(), sample_rate=48_000))
     assert full_vec.values[0] / full_vec.values[1] > 15.0
+
+    class SlotModel(FakeModel):
+        def get_audio_features(self, **inputs: Any) -> torch.Tensor:
+            batch = inputs["input_features"]
+            rows = []
+            for row in batch:
+                vec = np.zeros(DIMENSION, dtype=np.float32)
+                vec[round(float(row[0].item()))] = 1.0
+                rows.append(vec)
+            return torch.from_numpy(np.stack(rows))
+
+    class SlotProc:
+        def __call__(self, audio: Any = None, audios: Any = None, **_kw: Any) -> dict[str, Any]:
+            waves = audio if audio is not None else audios
+            feats = np.stack([np.asarray([float(idx)], dtype=np.float32) for idx in range(len(waves))])
+            return {"input_features": torch.from_numpy(feats)}
+
+    slot_embedder = ClapAudioEmbedder(
+        model_factory=lambda: FakeBundle(model=SlotModel(), processor=SlotProc()),
+        batch_size=16,
+        device="cpu",
+    )
+
+    # Flat energetic 30s preview ([+0.40, +0.48, +0.50]): min/max = 0.80 >= 0.75
+    # => bypasses Peak-RMS gating to equal duration weights (ratio ~= 1.0).
+    flat_30s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 0.40, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.48, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.50, dtype=np.float32),
+        ]
+    )
+    flat_vec = slot_embedder.embed(AudioBuffer(pcm_bytes=flat_30s.tobytes(), sample_rate=48_000))
+    assert flat_vec.values[0] / flat_vec.values[1] == pytest.approx(1.0, rel=1e-2)
+    assert flat_vec.values[2] / flat_vec.values[1] == pytest.approx(1.0, rel=1e-2)
+
+    # Near-silence (max_rms <= 1e-6): bypasses to duration weights without NaN/Inf.
+    silent_30s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 1e-7, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 5e-7, dtype=np.float32),
+            np.zeros(MAX_WINDOW_SAMPLES, dtype=np.float32),
+        ]
+    )
+    silent_vec = slot_embedder.embed(AudioBuffer(pcm_bytes=silent_30s.tobytes(), sample_rate=48_000))
+    assert all(math.isfinite(v) for v in silent_vec.values)
+    assert silent_vec.values[0] / silent_vec.values[1] == pytest.approx(1.0, rel=1e-2)
+    assert silent_vec.values[2] / silent_vec.values[1] == pytest.approx(1.0, rel=1e-2)
 
 
 def test_mixed_sample_rates_raise_embedding_error_before_non_48khz_raises_value_error() -> None:
