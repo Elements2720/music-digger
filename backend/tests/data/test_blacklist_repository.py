@@ -330,3 +330,33 @@ async def test_blacklist_cache_invalidates_across_separate_clients(tmp_path) -> 
     finally:
         await c2.close()
         await c1.close()
+
+
+async def test_add_normalizes_artist_and_track_keys_safely(
+    repository: SQLiteBlacklistRepository,
+) -> None:
+    saved_artist = await repository.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="  SØNIN!  ",
+            display_name="SØNIN",
+            artist_name="SØNIN",
+        )
+    )
+    assert saved_artist.normalized_key == "sonin"
+    assert await repository.is_artist_blocked("sonin") is True
+
+    saved_track = await repository.add(
+        BlacklistEntry(
+            id=None,
+            kind="track",
+            normalized_key="SØNIN! | Ignite (Extended Mix)",
+            display_name="SØNIN - Ignite (Extended Mix)",
+            artist_name="SØNIN",
+            track_title="Ignite (Extended Mix)",
+        )
+    )
+    assert saved_track.normalized_key == "sonin|ignite extended mix"
+    assert await repository.is_track_blocked("sonin|ignite extended mix") is True
+    assert not await repository.is_artist_blocked("sonin ignite extended mix")

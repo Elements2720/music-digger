@@ -57,10 +57,10 @@ async def test_upsert_keeps_status_and_raises_priority(
     assert seed.priority_score == 0.9
 
 
-async def test_upsert_merges_when_deezer_id_collides_with_different_name(
+async def test_upsert_keeps_distinct_rows_when_deezer_id_collides_with_different_name(
     repository: SQLiteSeedRepository,
 ) -> None:
-    """A second unique index (deezer_id) must merge, not raise."""
+    """A deezer_id collision must keep both rows intact without hijacking or raising."""
     await repository.upsert_many(
         [SeedArtist("Solomun", 0.7, "electronic", external_id="42")]
     )
@@ -68,11 +68,42 @@ async def test_upsert_merges_when_deezer_id_collides_with_different_name(
         [SeedArtist("Solomun (Official)", 0.5, "electronic", external_id="42")]
     )
 
-    merged = await repository.get_by_name("Solomun")
-    assert merged is not None
-    assert merged.external_id == "42"
-    assert merged.priority_score == 0.7
-    assert await repository.count() == 1
+    original = await repository.get_by_name("Solomun")
+    second = await repository.get_by_name("Solomun (Official)")
+    assert original is not None
+    assert original.external_id == "42"
+    assert original.priority_score == 0.7
+    assert second is not None
+    assert second.external_id is None
+    assert second.priority_score == 0.5
+    assert await repository.count() == 2
+
+
+async def test_upsert_and_discovery_deduplicate_intra_batch_deezer_id(
+    repository: SQLiteSeedRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("First Artist", 0.8, "electronic", external_id="77"),
+            SeedArtist("Second Artist", 0.6, "electronic", external_id="77"),
+        ]
+    )
+    first = await repository.get_by_name("First Artist")
+    second = await repository.get_by_name("Second Artist")
+    assert first is not None and first.external_id == "77"
+    assert second is not None and second.external_id is None
+    assert await repository.count() == 2
+
+    await repository.record_discovery(
+        [
+            SeedArtist("Disc One", 0.7, "electronic", external_id="88"),
+            SeedArtist("Disc Two", 0.5, "electronic", external_id="88"),
+        ]
+    )
+    d1 = await repository.get_by_name("Disc One")
+    d2 = await repository.get_by_name("Disc Two")
+    assert d1 is not None and d1.external_id == "88"
+    assert d2 is not None and d2.external_id is None
 
 
 async def test_record_discovery_increments_priority(
@@ -191,11 +222,12 @@ async def test_trust_preservation_and_filtering_before_limit(
     pop = await repository.get_by_name("Pop Artist")
     assert pop is not None and pop.priority_score <= 0.55
 
-    # trusted_only + exclude_malformed applied before LIMIT on both pending and failed
+    # trusted_only + exclude_malformed applied before LIMIT on both pending and failed;
+    # itunes-crawl is now trusted so Crawl Hit (0.98) ranks ahead of Solomun (0.9).
     pending = await repository.list_by_status(
-        "pending", limit=1, trusted_only=True, exclude_malformed=True
+        "pending", limit=2, trusted_only=True, exclude_malformed=True
     )
-    assert [s.name for s in pending] == ["Solomun"]
+    assert [s.name for s in pending] == ["Crawl Hit", "Solomun"]
     failed = await repository.list_by_status(
         "failed", limit=1, trusted_only=True, exclude_malformed=True
     )
@@ -430,8 +462,12 @@ async def test_get_dashboard_counts_single_query(
     assert counts == {
         "total": 4,
         "pending": 2,
+        "trusted_pending": 1,
+        "untrusted_pending": 1,
         "fetched": 1,
         "failed": 1,
+        "review_only": 0,
+        "filtered_empty": 0,
         "electronic": 2,
         "general": 2,
     }
@@ -489,4 +525,211 @@ async def test_purge_seeds_empty_status_guard_malformed_report_and_like_escaping
     assert set(live_report.sample_names) == {"Bad) [Pending 1", "Bad [Pending 2]"}
     assert await repository.count() == 4
     assert await repository.get_by_name("Bad (Fetched)") is not None
+
+
+async def test_source_trust_rank_guard_prevents_lower_rank_clobber_and_allows_upgrade(
+    repository: SQLiteSeedRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("User Seed", 0.9, "electronic", source="user"),
+            SeedArtist("Liked Seed", 0.8, "electronic", source="liked-artist"),
+            SeedArtist("Local Seed", 0.7, "electronic", source="local-library"),
+            SeedArtist("Snow Seed", 0.6, "electronic", source="itunes-snowball"),
+        ]
+    )
+    # Lower-ranked sources (even trusted ones) must NOT overwrite higher-ranked origins
+    await repository.record_discovery(
+        [
+            SeedArtist("User Seed", 0.9, "electronic", source="liked-artist"),
+            SeedArtist("Liked Seed", 0.8, "electronic", source="liked-related"),
+            SeedArtist("Local Seed", 0.7, "electronic", source="deezer-graph"),
+            SeedArtist("Snow Seed", 0.6, "electronic", source="itunes-crawl"),
+        ],
+        priority_increment=0.05,
+    )
+    assert (await repository.get_by_name("User Seed")).source == "user"
+    assert (await repository.get_by_name("Liked Seed")).source == "liked-artist"
+    assert (await repository.get_by_name("Local Seed")).source == "local-library"
+    # Higher rank DOES upgrade
+    assert (await repository.get_by_name("Snow Seed")).source == "itunes-crawl"
+
+    # Upgrading via upsert_many also respects rank
+    await repository.upsert_many(
+        [
+            SeedArtist("Snow Seed", 0.6, "electronic", source="itunes-snowball"),
+            SeedArtist("Snow Seed", 0.6, "electronic", source="liked-artist"),
+        ]
+    )
+    assert (await repository.get_by_name("Snow Seed")).source == "liked-artist"
+
+
+async def test_case_insensitive_source_queries_breakdown_and_honest_counts(
+    repository: SQLiteSeedRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("A", 0.9, "electronic", status="pending", source="Deezer"),
+            SeedArtist("B", 0.8, "electronic", status="pending", source="itunes-crawl"),
+            SeedArtist("C", 0.7, "electronic", status="pending", source="itunes-snowball"),
+            SeedArtist("D", 0.6, "electronic", status="review_only", source="itunes-crawl"),
+            SeedArtist("E", 0.5, "electronic", status="filtered_empty", source="user"),
+            SeedArtist("F", 0.4, "general", status="fetched", source="liked-artist"),
+            SeedArtist("G", 0.3, "general", status="failed", source="unknown"),
+        ]
+    )
+    # Case-insensitive list_by_source, list_seeds, excluded_sources, purge_seeds
+    assert [s.name for s in await repository.list_by_source("deezer")] == ["A"]
+    assert [s.name for s in await repository.list_by_source("DEEZER")] == ["A"]
+
+    listed, total = await repository.list_seeds(source="ITUNES-CRAWL")
+    assert total == 2
+    assert {s.name for s in listed} == {"B", "D"}
+
+    remaining = await repository.list_by_status(
+        "pending", excluded_sources=("DEEZER", "ITUNES-SNOWBALL")
+    )
+    assert [s.name for s in remaining] == ["B"]
+
+    breakdown = await repository.get_breakdown()
+    assert breakdown.total == 7
+    assert breakdown.pending == 3
+    assert breakdown.trusted_pending == 2  # deezer + itunes-crawl
+    assert breakdown.untrusted_pending == 1  # itunes-snowball
+    assert breakdown.review_only == 1
+    assert breakdown.filtered_empty == 1
+    by_src = {s.source: s for s in breakdown.by_source}
+    assert by_src["deezer"].trusted is True
+    assert by_src["itunes-crawl"].trusted is True
+    assert by_src["itunes-snowball"].trusted is False
+    assert by_src["unknown"].trusted is False
+
+    counts = await repository.get_dashboard_counts()
+    assert counts["trusted_pending"] == 2
+    assert counts["untrusted_pending"] == 1
+    assert counts["review_only"] == 1
+    assert counts["filtered_empty"] == 1
+
+    purged = await repository.purge_seeds(status="pending", source="DEEZER")
+    assert purged == 1
+    assert await repository.get_by_name("A") is None
+
+
+async def test_exclude_blacklisted_known_keys_promote_seeds_and_detailed_discovery(
+    sqlite_client: SQLiteClient,
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from domain.entities.track import BlacklistEntry
+
+    bl_repo = SQLiteBlacklistRepository(sqlite_client)
+    await bl_repo.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="Blocked One!",
+            display_name="Blocked One",
+        )
+    )
+    await sqlite_client.execute(
+        "INSERT INTO seed_artists (name, name_normalized, priority_score, category, status, source) "
+        "VALUES ('Blocked One', 'blocked one', 0.99, 'electronic', 'pending', 'user')"
+    )
+    repo = SQLiteSeedRepository(sqlite_client, blacklist=bl_repo)
+    await repo.upsert_many(
+        [
+            SeedArtist("Allowed Seed", 0.5, "electronic", status="pending", source="itunes-snowball"),
+            SeedArtist("Fetched Seed", 0.6, "electronic", status="fetched", source="itunes-snowball"),
+        ]
+    )
+
+    visible = await repo.list_by_status("pending", limit=10, exclude_blacklisted=True)
+    assert [s.name for s in visible] == ["Allowed Seed"]
+
+    known = await repo.list_known_artist_keys()
+    assert known == frozenset({"blocked one", "allowed seed", "fetched seed"})
+
+    # record_discovery_detailed distinguishes inserted_pending / updated_existing / skipped_blacklisted
+    summary = await repo.record_discovery_detailed(
+        [
+            SeedArtist("Blocked One", 0.9, "electronic", source="deezer-graph"),
+            SeedArtist("Allowed Seed", 0.5, "electronic", source="deezer-graph"),
+            SeedArtist("Brand New", 0.7, "electronic", source="deezer-graph"),
+            SeedArtist("Brand New", 0.7, "electronic", source="deezer-graph"),
+        ],
+        priority_increment=0.05,
+    )
+    assert summary.inserted_pending == 1
+    assert summary.updated_existing == 2
+    assert summary.skipped_blacklisted == 1
+
+    # promote_seeds chunks > 900 names cleanly and optionally resets status
+    bulk_names = [f"Missing Artist {i}" for i in range(950)] + ["Allowed Seed"]
+    promoted_no_reset = await repo.promote_seeds(bulk_names, reset_status_to_pending=False)
+    assert promoted_no_reset == 1
+    allowed = await repo.get_by_name("Allowed Seed")
+    assert allowed is not None and allowed.source == "user" and allowed.status == "pending"
+
+    promoted_reset = await repo.promote_seeds(["Fetched Seed"], reset_status_to_pending=True)
+    assert promoted_reset == 1
+    fetched = await repo.get_by_name("Fetched Seed")
+    assert fetched is not None and fetched.source == "user" and fetched.status == "pending"
+
+
+async def test_explain_query_plan_seed_artists_source_indexes(
+    sqlite_client: SQLiteClient,
+) -> None:
+    single_plan = await sqlite_client.fetchall(
+        "EXPLAIN QUERY PLAN "
+        "SELECT * FROM seed_artists "
+        "WHERE LOWER(source) = ? "
+        "ORDER BY priority_score DESC, name COLLATE NOCASE ASC LIMIT 50",
+        ("liked-artist",),
+    )
+    single_details = " ".join(str(r["detail"]) for r in single_plan)
+    assert "idx_seed_artists_source_priority" in single_details
+    assert "USE TEMP B-TREE FOR ORDER BY" not in single_details
+
+    # Populate skewed source distribution and ANALYZE (matching production stats)
+    # so SQLite's planner selects the composite expression index for status + LOWER(source) IN (...).
+    rows = [
+        (
+            f"Artist {i}",
+            f"artist {i}",
+            i / 1000.0,
+            "electronic",
+            "pending",
+            "itunes-snowball" if i < 950 else "user",
+        )
+        for i in range(1000)
+    ]
+    await sqlite_client.executemany(
+        "INSERT INTO seed_artists (name, name_normalized, priority_score, category, status, source) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    await sqlite_client.execute("ANALYZE")
+
+    # Multi-source IN may legitimately use TEMP B-TREE for ORDER BY; verify it uses the composite index.
+    # Run on the write connection because pooled WAL readers retain pre-ANALYZE stat1 cache until reopened.
+    async with sqlite_client.connection.execute(
+        "EXPLAIN QUERY PLAN "
+        "SELECT * FROM seed_artists "
+        "WHERE status = ? AND LOWER(source) IN (?, ?) "
+        "ORDER BY priority_score DESC, name COLLATE NOCASE ASC LIMIT 50",
+        ("pending", "user", "liked-artist"),
+    ) as cursor:
+        multi_plan = await cursor.fetchall()
+    multi_details = " ".join(str(r["detail"]) for r in multi_plan)
+    assert "idx_seed_artists_status_source_priority" in multi_details
+
+    status_single_plan = await sqlite_client.fetchall(
+        "EXPLAIN QUERY PLAN "
+        "SELECT * FROM seed_artists "
+        "WHERE status = ? AND LOWER(source) = ? "
+        "ORDER BY priority_score DESC, name COLLATE NOCASE ASC LIMIT 50",
+        ("pending", "liked-artist"),
+    )
+    status_single_details = " ".join(str(r["detail"]) for r in status_single_plan)
+    assert "idx_seed_artists_status_source_priority" in status_single_details
+    assert "USE TEMP B-TREE FOR ORDER BY" not in status_single_details
 

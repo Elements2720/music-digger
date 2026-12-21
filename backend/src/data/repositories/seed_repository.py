@@ -9,6 +9,7 @@ from domain.entities.analytics import (
     MalformedSeedsPurgeResult,
     SeedBreakdown,
     SeedSourceStat,
+    SeedWriteSummary,
 )
 from domain.entities.track import (
     SEED_CATEGORIES,
@@ -16,7 +17,11 @@ from domain.entities.track import (
     SeedArtist,
     SeedStatus,
 )
-from domain.genres import TRUSTED_SEED_SOURCES
+from domain.genres import (
+    SOURCE_TRUST_RANK,
+    TRUSTED_SEED_SOURCES,
+    is_trusted_seed_source,
+)
 from domain.interfaces.repositories import IBlacklistRepository, ISeedRepository
 
 from ..datasources.local.sqlite_client import SQLiteClient
@@ -24,14 +29,29 @@ from ..mappers.seed_mapper import row_to_seed, seed_to_row
 from ..normalization import normalize_artist_key, normalize_seed_name
 
 _TRUSTED_SQL_LIST = ", ".join(f"'{s}'" for s in sorted(TRUSTED_SEED_SOURCES))
+_SQL_BIND_CHUNK_SIZE = 900
 
-# Preserve curated electronic category and trusted sources against snowball/general overwrites.
+
+def _source_rank_case(expr: str) -> str:
+    whens = " ".join(
+        f"WHEN '{src}' THEN {rank}"
+        for src, rank in sorted(
+            SOURCE_TRUST_RANK.items(), key=lambda item: (-item[1], item[0])
+        )
+    )
+    return f"CASE LOWER({expr}) {whens} ELSE 0 END"
+
+
+_EXCLUDED_RANK_SQL = _source_rank_case("excluded.source")
+_EXISTING_RANK_SQL = _source_rank_case("seed_artists.source")
+
+# Preserve curated electronic category and higher-ranked sources against lower-rank overwrites.
 _UPSERT_SQL = f"""
 INSERT INTO seed_artists (
     name, name_normalized, deezer_id, priority_score, category, status, source
 )
 VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT DO UPDATE SET
+ON CONFLICT(name_normalized) DO UPDATE SET
     deezer_id = COALESCE(excluded.deezer_id, seed_artists.deezer_id),
     priority_score = MAX(seed_artists.priority_score, excluded.priority_score),
     category = CASE
@@ -39,13 +59,9 @@ ON CONFLICT DO UPDATE SET
         ELSE excluded.category
     END,
     source = CASE
-        WHEN LOWER(seed_artists.source) IN ({_TRUSTED_SQL_LIST})
-             AND LOWER(excluded.source) NOT IN ({_TRUSTED_SQL_LIST})
-            THEN seed_artists.source
-        WHEN LOWER(seed_artists.source) = 'itunes-crawl'
-             AND LOWER(excluded.source) = 'itunes-snowball'
-            THEN seed_artists.source
-        ELSE excluded.source
+        WHEN {_EXCLUDED_RANK_SQL} > {_EXISTING_RANK_SQL}
+            THEN excluded.source
+        ELSE seed_artists.source
     END,
     updated_at = CURRENT_TIMESTAMP
 """
@@ -55,7 +71,7 @@ INSERT INTO seed_artists (
     name, name_normalized, deezer_id, priority_score, category, status, source
 )
 VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT DO UPDATE SET
+ON CONFLICT(name_normalized) DO UPDATE SET
     deezer_id = COALESCE(excluded.deezer_id, seed_artists.deezer_id),
     priority_score = MIN(
         CASE
@@ -70,13 +86,9 @@ ON CONFLICT DO UPDATE SET
         ELSE excluded.category
     END,
     source = CASE
-        WHEN LOWER(seed_artists.source) IN ({_TRUSTED_SQL_LIST})
-             AND LOWER(excluded.source) NOT IN ({_TRUSTED_SQL_LIST})
-            THEN seed_artists.source
-        WHEN LOWER(seed_artists.source) = 'itunes-crawl'
-             AND LOWER(excluded.source) = 'itunes-snowball'
-            THEN seed_artists.source
-        ELSE excluded.source
+        WHEN {_EXCLUDED_RANK_SQL} > {_EXISTING_RANK_SQL}
+            THEN excluded.source
+        ELSE seed_artists.source
     END,
     updated_at = CURRENT_TIMESTAMP
 """
@@ -100,28 +112,130 @@ class SQLiteSeedRepository(ISeedRepository):
         self._sqlite = sqlite
         self._blacklist = blacklist
 
-    async def upsert_many(self, seeds: Sequence[SeedArtist]) -> int:
+    async def _write_seeds(
+        self,
+        seeds: Sequence[SeedArtist],
+        *,
+        is_discovery: bool,
+        priority_increment: float = 0.0,
+    ) -> tuple[int, SeedWriteSummary]:
         if not seeds:
-            return 0
+            return (
+                0,
+                SeedWriteSummary(
+                    inserted_pending=0,
+                    updated_existing=0,
+                    skipped_blacklisted=0,
+                ),
+            )
+        skipped_blacklisted = 0
         if self._blacklist is not None:
             blocked = await self._blacklist.get_blocked_artist_keys()
-            seeds = [s for s in seeds if normalize_artist_key(s.name) not in blocked]
+            filtered: list[SeedArtist] = []
+            for seed in seeds:
+                if normalize_artist_key(seed.name) in blocked:
+                    skipped_blacklisted += 1
+                else:
+                    filtered.append(seed)
+            seeds = filtered
             if not seeds:
-                return 0
-        parameters = [
-            (
-                row["name"],
-                row["name_normalized"],
-                row["deezer_id"],
-                _cap_general_priority(row),
-                row["category"],
-                row["status"],
-                row["source"],
-            )
-            for row in (seed_to_row(seed) for seed in seeds)
-        ]
-        await self._sqlite.executemany(_UPSERT_SQL, parameters)
-        return len(parameters)
+                return (
+                    0,
+                    SeedWriteSummary(
+                        inserted_pending=0,
+                        updated_existing=0,
+                        skipped_blacklisted=skipped_blacklisted,
+                    ),
+                )
+
+        rows = [seed_to_row(seed) for seed in seeds]
+        incoming_deezer_ids = list(
+            {str(r["deezer_id"]) for r in rows if r["deezer_id"] is not None}
+        )
+        incoming_names = list({str(r["name_normalized"]) for r in rows})
+
+        inserted_pending = 0
+        updated_existing = 0
+        parameters: list[tuple[Any, ...]] = []
+
+        async with self._sqlite.transaction() as connection:
+            db_deezer_owners: dict[str, str] = {}
+            for start in range(0, len(incoming_deezer_ids), _SQL_BIND_CHUNK_SIZE):
+                chunk = incoming_deezer_ids[start : start + _SQL_BIND_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                async with connection.execute(
+                    f"SELECT name_normalized, deezer_id FROM seed_artists WHERE deezer_id IN ({placeholders})",
+                    tuple(chunk),
+                ) as cursor:
+                    for db_row in await cursor.fetchall():
+                        if db_row["deezer_id"] is not None:
+                            db_deezer_owners[str(db_row["deezer_id"])] = str(
+                                db_row["name_normalized"]
+                            )
+
+            existing_names: set[str] = set()
+            for start in range(0, len(incoming_names), _SQL_BIND_CHUNK_SIZE):
+                chunk = incoming_names[start : start + _SQL_BIND_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                async with connection.execute(
+                    f"SELECT name_normalized FROM seed_artists WHERE name_normalized IN ({placeholders})",
+                    tuple(chunk),
+                ) as cursor:
+                    for db_row in await cursor.fetchall():
+                        existing_names.add(str(db_row["name_normalized"]))
+
+            batch_deezer_owners: dict[str, str] = {}
+            for row in rows:
+                norm_name = str(row["name_normalized"])
+                effective_deezer_id = row["deezer_id"]
+                if effective_deezer_id is not None:
+                    did_key = str(effective_deezer_id)
+                    db_owner = db_deezer_owners.get(did_key)
+                    if db_owner is not None and db_owner != norm_name:
+                        effective_deezer_id = None
+                    else:
+                        batch_owner = batch_deezer_owners.get(did_key)
+                        if batch_owner is not None and batch_owner != norm_name:
+                            effective_deezer_id = None
+                        else:
+                            batch_deezer_owners[did_key] = norm_name
+
+                if norm_name not in existing_names:
+                    existing_names.add(norm_name)
+                    if row["status"] == "pending":
+                        inserted_pending += 1
+                else:
+                    updated_existing += 1
+
+                base_params = (
+                    row["name"],
+                    norm_name,
+                    effective_deezer_id,
+                    _cap_general_priority(row),
+                    row["category"],
+                    row["status"],
+                    row["source"],
+                )
+                if is_discovery:
+                    parameters.append((*base_params, priority_increment))
+                else:
+                    parameters.append(base_params)
+
+            sql = _DISCOVERY_SQL if is_discovery else _UPSERT_SQL
+            await connection.executemany(sql, parameters)
+
+        return (
+            len(parameters),
+            SeedWriteSummary(
+                inserted_pending=inserted_pending,
+                updated_existing=updated_existing,
+                skipped_blacklisted=skipped_blacklisted,
+            ),
+        )
+
+    async def upsert_many(self, seeds: Sequence[SeedArtist]) -> int:
+        written, _ = await self._write_seeds(seeds, is_discovery=False)
+        return written
 
     async def record_discovery(
         self,
@@ -131,28 +245,67 @@ class SQLiteSeedRepository(ISeedRepository):
     ) -> int:
         if not 0.0 <= priority_increment <= 1.0:
             raise ValueError("priority_increment must be between 0.0 and 1.0")
-        if not seeds:
+        written, _ = await self._write_seeds(
+            seeds,
+            is_discovery=True,
+            priority_increment=priority_increment,
+        )
+        return written
+
+    async def record_discovery_detailed(
+        self,
+        seeds: Sequence[SeedArtist],
+        *,
+        priority_increment: float = 0.05,
+    ) -> SeedWriteSummary:
+        if not 0.0 <= priority_increment <= 1.0:
+            raise ValueError("priority_increment must be between 0.0 and 1.0")
+        _, summary = await self._write_seeds(
+            seeds,
+            is_discovery=True,
+            priority_increment=priority_increment,
+        )
+        return summary
+
+    async def list_known_artist_keys(self) -> frozenset[str]:
+        rows = await self._sqlite.fetchall("SELECT name_normalized FROM seed_artists")
+        return frozenset(
+            str(r["name_normalized"]) for r in rows if r["name_normalized"]
+        )
+
+    async def promote_seeds(
+        self,
+        names: Sequence[str],
+        *,
+        reset_status_to_pending: bool = False,
+    ) -> int:
+        if not names:
             return 0
-        if self._blacklist is not None:
-            blocked = await self._blacklist.get_blocked_artist_keys()
-            seeds = [s for s in seeds if normalize_artist_key(s.name) not in blocked]
-            if not seeds:
-                return 0
-        parameters = [
-            (
-                row["name"],
-                row["name_normalized"],
-                row["deezer_id"],
-                _cap_general_priority(row),
-                row["category"],
-                row["status"],
-                row["source"],
-                priority_increment,
+        norms = list(
+            dict.fromkeys(
+                normalize_seed_name(n)
+                for n in names
+                if isinstance(n, str) and n.strip()
             )
-            for row in (seed_to_row(seed) for seed in seeds)
-        ]
-        await self._sqlite.executemany(_DISCOVERY_SQL, parameters)
-        return len(parameters)
+        )
+        if not norms:
+            return 0
+        status_sql = ", status = 'pending'" if reset_status_to_pending else ""
+        promoted = 0
+        async with self._sqlite.transaction() as connection:
+            for start in range(0, len(norms), _SQL_BIND_CHUNK_SIZE):
+                chunk = norms[start : start + _SQL_BIND_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = await connection.execute(
+                    f"""
+                    UPDATE seed_artists
+                    SET source = 'user'{status_sql}, updated_at = CURRENT_TIMESTAMP
+                    WHERE name_normalized IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                )
+                promoted += int(cursor.rowcount or 0)
+        return promoted
 
     async def get_by_name(self, name: str) -> SeedArtist | None:
         row = await self._sqlite.fetchone(
@@ -170,6 +323,7 @@ class SQLiteSeedRepository(ISeedRepository):
         exclude_malformed: bool = False,
         trusted_only: bool = False,
         excluded_sources: Sequence[str] = (),
+        exclude_blacklisted: bool = False,
     ) -> Sequence[SeedArtist]:
         self._validate_status(status)
         if limit <= 0:
@@ -188,9 +342,18 @@ class SQLiteSeedRepository(ISeedRepository):
         if trusted_only:
             clauses.append(f"LOWER(source) IN ({_TRUSTED_SQL_LIST})")
         if excluded_sources:
-            placeholders = ", ".join("?" for _ in excluded_sources)
-            clauses.append(f"source NOT IN ({placeholders})")
-            params.extend(excluded_sources)
+            norm_excluded = [
+                s.strip().casefold() for s in excluded_sources if s and s.strip()
+            ]
+            if norm_excluded:
+                placeholders = ", ".join("?" for _ in norm_excluded)
+                clauses.append(f"LOWER(source) NOT IN ({placeholders})")
+                params.extend(norm_excluded)
+        if exclude_blacklisted:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM blacklist b "
+                "WHERE b.kind = 'artist' AND b.normalized_key = seed_artists.name_normalized)"
+            )
 
         where = " AND ".join(clauses)
         params.append(limit)
@@ -215,11 +378,11 @@ class SQLiteSeedRepository(ISeedRepository):
         rows = await self._sqlite.fetchall(
             """
             SELECT * FROM seed_artists
-            WHERE source = ?
+            WHERE LOWER(source) = ?
             ORDER BY priority_score DESC, name COLLATE NOCASE ASC
             LIMIT ?
             """,
-            (source, limit),
+            (source.strip().casefold(), limit),
         )
         return tuple(row_to_seed(row) for row in rows)
 
@@ -259,12 +422,16 @@ class SQLiteSeedRepository(ISeedRepository):
 
     async def get_dashboard_counts(self) -> dict[str, int]:
         row = await self._sqlite.fetchone(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total,
                 SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN status = 'pending' AND LOWER(source) IN ({_TRUSTED_SQL_LIST}) THEN 1 ELSE 0 END) AS trusted_pending,
+                SUM(CASE WHEN status = 'pending' AND LOWER(source) NOT IN ({_TRUSTED_SQL_LIST}) THEN 1 ELSE 0 END) AS untrusted_pending,
                 SUM(CASE WHEN status = 'fetched' THEN 1 ELSE 0 END) AS fetched,
                 SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status = 'review_only' THEN 1 ELSE 0 END) AS review_only,
+                SUM(CASE WHEN status = 'filtered_empty' THEN 1 ELSE 0 END) AS filtered_empty,
                 SUM(CASE WHEN category = 'electronic' THEN 1 ELSE 0 END) AS electronic,
                 SUM(CASE WHEN category = 'general' THEN 1 ELSE 0 END) AS general
             FROM seed_artists
@@ -274,16 +441,24 @@ class SQLiteSeedRepository(ISeedRepository):
             return {
                 "total": 0,
                 "pending": 0,
+                "trusted_pending": 0,
+                "untrusted_pending": 0,
                 "fetched": 0,
                 "failed": 0,
+                "review_only": 0,
+                "filtered_empty": 0,
                 "electronic": 0,
                 "general": 0,
             }
         return {
             "total": int(row["total"] or 0),
             "pending": int(row["pending"] or 0),
+            "trusted_pending": int(row["trusted_pending"] or 0),
+            "untrusted_pending": int(row["untrusted_pending"] or 0),
             "fetched": int(row["fetched"] or 0),
             "failed": int(row["failed"] or 0),
+            "review_only": int(row["review_only"] or 0),
+            "filtered_empty": int(row["filtered_empty"] or 0),
             "electronic": int(row["electronic"] or 0),
             "general": int(row["general"] or 0),
         }
@@ -330,8 +505,8 @@ class SQLiteSeedRepository(ISeedRepository):
             clauses.append("status = ?")
             params.append(status)
         if source:
-            clauses.append("source = ?")
-            params.append(source)
+            clauses.append("LOWER(source) = ?")
+            params.append(source.strip().casefold())
         if category:
             if category not in SEED_CATEGORIES:
                 raise ValueError(f"category must be one of {sorted(SEED_CATEGORIES)}")
@@ -369,40 +544,51 @@ class SQLiteSeedRepository(ISeedRepository):
 
     async def get_breakdown(self) -> SeedBreakdown:
         status_row = await self._sqlite.fetchone(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total,
                 SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN status = 'pending' AND LOWER(source) IN ({_TRUSTED_SQL_LIST}) THEN 1 ELSE 0 END) AS trusted_pending,
+                SUM(CASE WHEN status = 'pending' AND LOWER(source) NOT IN ({_TRUSTED_SQL_LIST}) THEN 1 ELSE 0 END) AS untrusted_pending,
                 SUM(CASE WHEN status = 'fetched' THEN 1 ELSE 0 END) AS fetched,
-                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN status = 'review_only' THEN 1 ELSE 0 END) AS review_only,
+                SUM(CASE WHEN status = 'filtered_empty' THEN 1 ELSE 0 END) AS filtered_empty
             FROM seed_artists
             """
         )
         total = int(status_row["total"] or 0) if status_row else 0
         pending = int(status_row["pending"] or 0) if status_row else 0
+        trusted_pending = int(status_row["trusted_pending"] or 0) if status_row else 0
+        untrusted_pending = (
+            int(status_row["untrusted_pending"] or 0) if status_row else 0
+        )
         fetched = int(status_row["fetched"] or 0) if status_row else 0
         failed = int(status_row["failed"] or 0) if status_row else 0
+        review_only = int(status_row["review_only"] or 0) if status_row else 0
+        filtered_empty = int(status_row["filtered_empty"] or 0) if status_row else 0
 
         source_rows = await self._sqlite.fetchall(
             """
             SELECT
-                source,
+                COALESCE(LOWER(NULLIF(TRIM(source), '')), 'unknown') AS source_key,
                 COUNT(*) AS total,
                 SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
                 SUM(CASE WHEN status = 'fetched' THEN 1 ELSE 0 END) AS fetched,
                 SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
             FROM seed_artists
-            GROUP BY source
+            GROUP BY source_key
             ORDER BY total DESC
             """
         )
         by_source = tuple(
             SeedSourceStat(
-                source=str(r["source"] or "unknown"),
+                source=str(r["source_key"] or "unknown"),
                 total=int(r["total"] or 0),
                 pending=int(r["pending"] or 0),
                 fetched=int(r["fetched"] or 0),
                 failed=int(r["failed"] or 0),
+                trusted=is_trusted_seed_source(str(r["source_key"] or "unknown")),
             )
             for r in source_rows
         )
@@ -412,6 +598,10 @@ class SQLiteSeedRepository(ISeedRepository):
             fetched=fetched,
             failed=failed,
             by_source=by_source,
+            trusted_pending=trusted_pending,
+            untrusted_pending=untrusted_pending,
+            review_only=review_only,
+            filtered_empty=filtered_empty,
         )
 
     async def purge_seeds(
@@ -426,17 +616,21 @@ class SQLiteSeedRepository(ISeedRepository):
         clauses: list[str] = ["status = ?"]
         params: list[Any] = [status]
         if source:
-            clauses.append("source = ?")
-            params.append(source)
+            clauses.append("LOWER(source) = ?")
+            params.append(source.strip().casefold())
         if category:
             if category not in SEED_CATEGORIES:
                 raise ValueError(f"category must be one of {sorted(SEED_CATEGORIES)}")
             clauses.append("category = ?")
             params.append(category)
         if exclude_sources:
-            placeholders = ", ".join("?" for _ in exclude_sources)
-            clauses.append(f"source NOT IN ({placeholders})")
-            params.extend(exclude_sources)
+            norm_excluded = [
+                s.strip().casefold() for s in exclude_sources if s and s.strip()
+            ]
+            if norm_excluded:
+                placeholders = ", ".join("?" for _ in norm_excluded)
+                clauses.append(f"LOWER(source) NOT IN ({placeholders})")
+                params.extend(norm_excluded)
 
         where = f"WHERE {' AND '.join(clauses)}"
         sql = f"DELETE FROM seed_artists {where}"

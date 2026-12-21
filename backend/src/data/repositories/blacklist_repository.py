@@ -12,8 +12,18 @@ from domain.interfaces.repositories import IBlacklistRepository
 
 from ..datasources.local.sqlite_client import SQLiteClient
 from ..mappers.blacklist_mapper import row_to_blacklist
+from ..normalization import normalize_artist_key, normalize_track_key
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _normalize_blacklist_key(kind: str, raw_key: str) -> str:
+    if kind == "artist":
+        return normalize_artist_key(raw_key)
+    if kind == "track" and "|" in raw_key:
+        artist_part, title_part = raw_key.split("|", 1)
+        return normalize_track_key(artist_part, title_part)
+    return raw_key
 
 _UPSERT_SQL = """
 INSERT INTO blacklist (
@@ -94,9 +104,10 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
 
     async def add(self, entry: BlacklistEntry) -> BlacklistEntry:
         """Insert or update a blacklist entry and return the persisted entry."""
+        norm_key = _normalize_blacklist_key(entry.kind, entry.normalized_key)
         parameters = (
             entry.kind,
-            entry.normalized_key,
+            norm_key,
             entry.display_name,
             entry.artist_name,
             entry.track_title,
@@ -105,11 +116,11 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
         await self._sqlite.execute(_UPSERT_SQL, parameters)
         self._invalidate_cache()
         row = await self._sqlite.fetchone(
-            _SELECT_BY_KEY_SQL, (entry.kind, entry.normalized_key)
+            _SELECT_BY_KEY_SQL, (entry.kind, norm_key)
         )
         if row is None:
             raise RuntimeError(
-                f"Failed to fetch blacklisted entry {entry.normalized_key!r}"
+                f"Failed to fetch blacklisted entry {norm_key!r}"
             )
         return row_to_blacklist(row)
 
@@ -202,5 +213,6 @@ class SQLiteBlacklistRepository(IBlacklistRepository):
 
     async def get_by_key(self, kind: str, normalized_key: str) -> BlacklistEntry | None:
         """Fetch an entry by kind and normalized key."""
-        row = await self._sqlite.fetchone(_SELECT_BY_KEY_SQL, (kind, normalized_key))
+        norm_key = _normalize_blacklist_key(kind, normalized_key)
+        row = await self._sqlite.fetchone(_SELECT_BY_KEY_SQL, (kind, norm_key))
         return row_to_blacklist(row) if row else None

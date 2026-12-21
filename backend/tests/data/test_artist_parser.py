@@ -26,6 +26,51 @@ from data.datasources.remote.artist_parser import parse_collaborators
             ("John Summit", "Nina Kraviz"),
         ),
         ("Rüfüs Du Sol", "Sundream", ("Rüfüs Du Sol",)),
+        (
+            "Base Artist",
+            "Track (Anyma x Layton Giordani Extended Mix)",
+            ("Anyma", "Layton Giordani", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track (Konstantin Sibold, ZAC, CARMEE Remix)",
+            ("Konstantin Sibold", "ZAC", "CARMEE", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track (Artist A + Artist B Dub Mix)",
+            ("Artist A", "Artist B", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track (Artist A; Artist B Club Edit)",
+            ("Artist A", "Artist B", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track (Artist A | Artist B Acoustic Mix)",
+            ("Artist A", "Artist B", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track - Solomun Radio Edit",
+            ("Solomun", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track (Artist A Original Extended Mix)",
+            ("Artist A", "Base Artist"),
+        ),
+        (
+            "Base Artist",
+            "Track (Artist A Instrumental VIP Remix)",
+            ("Artist A", "Base Artist"),
+        ),
+        (
+            "Buena Vista Social Club",
+            "Chan Chan",
+            ("Buena Vista Social Club",),
+        ),
     ],
 )
 def test_parse_collaborators_extracts_expected_names(

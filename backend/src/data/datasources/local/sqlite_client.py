@@ -20,7 +20,7 @@ import aiosqlite
 from domain._validation import normalize_artist_key, normalize_track_key
 
 LOGGER = logging.getLogger(__name__)
-SCHEMA_USER_VERSION = 4
+SCHEMA_USER_VERSION = 5
 _LIGATURE_CHARS = frozenset("øØłŁæÆœŒđĐðÐþÞßẞ")
 
 SCHEMA = """
@@ -44,6 +44,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_seed_artists_deezer_id
     ON seed_artists(deezer_id) WHERE deezer_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_seed_artists_status_priority
     ON seed_artists(status, priority_score DESC);
+CREATE INDEX IF NOT EXISTS idx_seed_artists_source_priority
+    ON seed_artists(LOWER(source), priority_score DESC, name COLLATE NOCASE ASC);
+CREATE INDEX IF NOT EXISTS idx_seed_artists_status_source_priority
+    ON seed_artists(status, LOWER(source), priority_score DESC, name COLLATE NOCASE ASC);
 
 CREATE TABLE IF NOT EXISTS tracks (
     id TEXT PRIMARY KEY,
@@ -811,8 +815,56 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         )
         if connection.in_transaction:
             await connection.commit()
-        await connection.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
+        await connection.execute("PRAGMA user_version = 4")
         await connection.commit()
+        user_version = 4
+
+    if user_version < 5:
+        await connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_seed_artists_source_priority
+                ON seed_artists(LOWER(source), priority_score DESC, name COLLATE NOCASE ASC)
+            """
+        )
+        await connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_seed_artists_status_source_priority
+                ON seed_artists(status, LOWER(source), priority_score DESC, name COLLATE NOCASE ASC)
+            """
+        )
+        await connection.execute(
+            """
+            UPDATE seed_artists
+            SET source = 'liked-artist', updated_at = CURRENT_TIMESTAMP
+            WHERE LOWER(source) IN ('liked-related', 'deezer-graph', 'itunes-snowball')
+              AND EXISTS (
+                  SELECT 1 FROM liked_artists la
+                  WHERE la.normalized_key = seed_artists.name_normalized
+              )
+            """
+        )
+        await connection.execute(
+            """
+            UPDATE seed_artists
+            SET source = 'local-library', updated_at = CURRENT_TIMESTAMP
+            WHERE LOWER(source) = 'liked-related'
+              AND NOT EXISTS (
+                  SELECT 1 FROM liked_artists la
+                  WHERE la.normalized_key = seed_artists.name_normalized
+              )
+              AND EXISTS (
+                  SELECT 1 FROM tracks t
+                  WHERE t.source = 'local'
+                    AND instr(t.normalized_key, '|') > 1
+                    AND substr(t.normalized_key, 1, instr(t.normalized_key, '|') - 1) = seed_artists.name_normalized
+              )
+            """
+        )
+        if connection.in_transaction:
+            await connection.commit()
+        await connection.execute("PRAGMA user_version = 5")
+        await connection.commit()
+        user_version = 5
 
     await connection.execute("PRAGMA foreign_keys = ON")
 

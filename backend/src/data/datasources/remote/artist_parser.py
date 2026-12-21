@@ -26,6 +26,10 @@ _TRAILING_ROLE = re.compile(
     r"\s+(?:remix|edit|bootleg|rework|vip|mix|version|remaster|remastered)$",
     flags=re.IGNORECASE,
 )
+_REMIX_TRAILING_ROLE = re.compile(
+    r"(?:\s+(?:extended|original|radio|club|dub|vip|instrumental|acoustic))+\s*$",
+    flags=re.IGNORECASE,
+)
 _GENERIC_NAMES = frozenset(
     {
         "acoustic",
@@ -55,6 +59,14 @@ _GENERIC_NAMES = frozenset(
 )
 
 
+def _extract_remix_credits(raw: str) -> list[str]:
+    """Strip trailing remix qualifiers before splitting multi-remixer credits."""
+    cleaned = _REMIX_TRAILING_ROLE.sub("", raw).strip()
+    if not cleaned:
+        return []
+    return [part for part in _SEPARATOR.split(cleaned) if part.strip()]
+
+
 def _extract_bracketed_credits(title: str) -> tuple[list[str], str]:
     """Extract remix/featuring credits strictly inside balanced () or [] segments."""
     found: list[str] = []
@@ -67,7 +79,7 @@ def _extract_bracketed_credits(title: str) -> tuple[list[str], str]:
                 continue
             rm = _REMIX_INNER.match(inner)
             if rm:
-                found.append(rm.group("name"))
+                found.extend(_extract_remix_credits(rm.group("name")))
             elif _FEAT_IN_ARTIST.search(inner):
                 tail = _FEAT_IN_ARTIST.split(inner, maxsplit=1)[-1]
                 for part in _SEPARATOR.split(tail):
@@ -103,7 +115,7 @@ def parse_collaborators(artist_name: str, track_title: str = "") -> tuple[str, .
     candidates.extend(bracket_credits)
 
     for match in _REMIX_DASH.finditer(title_without_brackets):
-        candidates.append(match.group("name"))
+        candidates.extend(_extract_remix_credits(match.group("name")))
 
     # Only feat/ft/featuring outside brackets in title (never split "Dancing with Her")
     if _FEAT_IN_TITLE.search(title_without_brackets):

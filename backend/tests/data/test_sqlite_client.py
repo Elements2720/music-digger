@@ -594,7 +594,7 @@ async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_ski
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 4
+        assert ver_row is not None and int(ver_row[0]) == 5
 
         rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
         sources = {str(r["id"]): r["embed_source"] for r in rows}
@@ -645,7 +645,7 @@ async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_ski
     await fresh.connect()
     try:
         ver_fresh = await fresh.fetchone("PRAGMA user_version")
-        assert ver_fresh is not None and int(ver_fresh[0]) == 4
+        assert ver_fresh is not None and int(ver_fresh[0]) == 5
         with pytest.raises(sqlite3.IntegrityError):
             await fresh.execute(
                 "INSERT INTO tracks (id, title, artist, normalized_key, embed_source) "
@@ -704,7 +704,7 @@ async def test_migrate_legacy_v0_db_with_tracks_adds_embed_source_and_backfills(
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 4
+        assert ver_row is not None and int(ver_row[0]) == 5
         rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
         assert {str(r["id"]): r["embed_source"] for r in rows} == {
             "itunes:old": "preview",
@@ -720,3 +720,224 @@ async def test_migrate_legacy_v0_db_with_tracks_adds_embed_source_and_backfills(
         assert lt_row is not None
     finally:
         await client.close()
+
+
+async def test_migrate_v3_to_v5_runs_seed_indexes_and_repair_without_skipping(
+    tmp_path: Path,
+) -> None:
+    import aiosqlite
+
+    db_path = tmp_path / "v3_to_v5.db"
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0 CHECK (is_embedded IN (0, 1)),
+                is_heard INTEGER NOT NULL DEFAULT 0 CHECK (is_heard IN (0, 1)),
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE seed_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_normalized TEXT NOT NULL UNIQUE,
+                deezer_id TEXT,
+                priority_score REAL NOT NULL DEFAULT 0.0,
+                category TEXT NOT NULL CHECK (category IN ('electronic', 'general')),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
+                source TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE liked_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                artist_name TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                title,
+                artist,
+                content='tracks',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            INSERT INTO liked_artists (artist_name, normalized_key)
+                VALUES ('Agents Of Time', 'agents of time');
+            INSERT INTO tracks (id, title, artist, normalized_key, source, is_embedded)
+                VALUES ('local:1', 'Night', 'Local Hero', 'local hero|night', 'local', 1);
+            INSERT INTO seed_artists (name, name_normalized, priority_score, category, status, source)
+                VALUES
+                    ('Agents Of Time', 'agents of time', 0.9, 'electronic', 'fetched', 'liked-related'),
+                    ('Local Hero', 'local hero', 0.8, 'electronic', 'fetched', 'liked-related'),
+                    ('Pure Related', 'pure related', 0.7, 'electronic', 'pending', 'liked-related');
+            PRAGMA user_version = 3;
+            """
+        )
+        await raw.commit()
+
+    client = SQLiteClient(db_path)
+    await client.connect()
+    try:
+        ver_row = await client.fetchone("PRAGMA user_version")
+        assert ver_row is not None and int(ver_row[0]) == 5
+
+        idx_rows = await client.fetchall(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='seed_artists'"
+        )
+        idx_names = {str(r["name"]) for r in idx_rows}
+        assert "idx_seed_artists_source_priority" in idx_names
+        assert "idx_seed_artists_status_source_priority" in idx_names
+
+        seed_sources = {
+            str(r["name_normalized"]): str(r["source"])
+            for r in await client.fetchall(
+                "SELECT name_normalized, source FROM seed_artists"
+            )
+        }
+        assert seed_sources == {
+            "agents of time": "liked-artist",
+            "local hero": "local-library",
+            "pure related": "liked-related",
+        }
+    finally:
+        await client.close()
+
+
+async def test_migrate_v4_to_v5_repairs_clobbered_sources_idempotently(
+    tmp_path: Path,
+) -> None:
+    import aiosqlite
+
+    db_path = tmp_path / "v4_to_v5.db"
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0 CHECK (is_embedded IN (0, 1)),
+                is_heard INTEGER NOT NULL DEFAULT 0 CHECK (is_heard IN (0, 1)),
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                embed_source TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE seed_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_normalized TEXT NOT NULL UNIQUE,
+                deezer_id TEXT,
+                priority_score REAL NOT NULL DEFAULT 0.0,
+                category TEXT NOT NULL CHECK (category IN ('electronic', 'general')),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'fetched', 'failed', 'filtered_empty', 'review_only')),
+                source TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE liked_artists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                artist_name TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                title,
+                artist,
+                content='tracks',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            INSERT INTO liked_artists (artist_name, normalized_key)
+                VALUES
+                    ('Liked Rel', 'liked rel'),
+                    ('Liked Dz', 'liked dz'),
+                    ('Liked Snow', 'liked snow'),
+                    ('Liked User', 'liked user');
+            INSERT INTO tracks (id, title, artist, normalized_key, source, is_embedded, embed_source)
+                VALUES
+                    ('local:1', 'Cut', 'Disk Artist', 'disk artist|cut', 'local', 1, 'local_core'),
+                    ('itunes:1', 'Cut', 'Stream Only', 'stream only|cut', 'itunes', 1, 'preview'),
+                    ('local:2', 'Cut', 'Liked Dz', 'liked dz|cut', 'local', 1, 'local_core');
+            INSERT INTO seed_artists (name, name_normalized, priority_score, category, status, source)
+                VALUES
+                    ('Liked Rel', 'liked rel', 0.9, 'electronic', 'fetched', 'liked-related'),
+                    ('Liked Dz', 'liked dz', 0.9, 'electronic', 'fetched', 'deezer-graph'),
+                    ('Liked Snow', 'liked snow', 0.9, 'electronic', 'pending', 'itunes-snowball'),
+                    ('Liked User', 'liked user', 0.9, 'electronic', 'fetched', 'user'),
+                    ('Disk Artist', 'disk artist', 0.8, 'electronic', 'fetched', 'liked-related'),
+                    ('Stream Only', 'stream only', 0.7, 'electronic', 'pending', 'liked-related'),
+                    ('Other Local', 'other local', 0.6, 'electronic', 'pending', 'deezer-graph');
+            PRAGMA user_version = 4;
+            """
+        )
+        await raw.commit()
+
+    for _ in range(2):
+        client = SQLiteClient(db_path)
+        await client.connect()
+        try:
+            ver_row = await client.fetchone("PRAGMA user_version")
+            assert ver_row is not None and int(ver_row[0]) == 5
+
+            idx_rows = await client.fetchall(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='seed_artists'"
+            )
+            idx_names = {str(r["name"]) for r in idx_rows}
+            assert "idx_seed_artists_source_priority" in idx_names
+            assert "idx_seed_artists_status_source_priority" in idx_names
+
+            seed_sources = {
+                str(r["name_normalized"]): str(r["source"])
+                for r in await client.fetchall(
+                    "SELECT name_normalized, source FROM seed_artists"
+                )
+            }
+            assert seed_sources == {
+                "liked rel": "liked-artist",
+                "liked dz": "liked-artist",
+                "liked snow": "liked-artist",
+                "liked user": "user",
+                "disk artist": "local-library",
+                "stream only": "liked-related",
+                "other local": "deezer-graph",
+            }
+        finally:
+            await client.close()
