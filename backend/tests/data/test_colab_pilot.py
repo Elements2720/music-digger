@@ -2311,14 +2311,50 @@ def test_split_into_windows_peak_rms_parity_between_local_and_worker() -> None:
             np.full(MAX_WINDOW_SAMPLES, 5e-7, dtype=np.float32),
         ]
     )
+    # NaN / +-Inf sample sanitization parity (NaN -> 0.0, +Inf -> 1.0, -Inf -> -1.0)
+    nonfinite_30s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, np.nan, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, np.inf, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, -np.inf, dtype=np.float32),
+        ]
+    )
+    # Exact threshold boundaries:
+    # - min/max == 0.75 bypasses to pure duration weights
+    # - ratio == 0.35 enters quadratic branch (0.35**2 = 0.1225), < 0.35 uses 0.10
+    # - partial valid tail (1.0 s = 48_000 samples >= MIN_TAIL_SAMPLES) multiplies len * gate
+    flat_boundary_30s = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 0.75, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 1.00, dtype=np.float32),
+            np.full(MAX_WINDOW_SAMPLES, 0.80, dtype=np.float32),
+        ]
+    )
+    # Note: float64 avoids float32 rounding 0.35 down to 0.3499999940395355 (< 0.35).
+    ratio_and_tail = np.concatenate(
+        [
+            np.full(MAX_WINDOW_SAMPLES, 0.34, dtype=np.float64),
+            np.full(MAX_WINDOW_SAMPLES, 0.35, dtype=np.float64),
+            np.full(MAX_WINDOW_SAMPLES, 1.00, dtype=np.float64),
+            np.full(48_000, 0.50, dtype=np.float64),
+        ]
+    )
 
-    waveforms = [breakdown_drop, flat_groove, multi_zone_90s, silent_30s]
+    waveforms = [
+        breakdown_drop,
+        flat_groove,
+        multi_zone_90s,
+        silent_30s,
+        nonfinite_30s,
+        flat_boundary_30s,
+        ratio_and_tail,
+    ]
     _, local_counts, local_weights = ClapAudioEmbedder._split_into_windows(waveforms)
     _, worker_counts, worker_weights = worker_mod.WorkerClapEmbedder._split_into_windows(
         waveforms
     )
 
-    assert local_counts == worker_counts == [3, 3, 9, 3]
+    assert local_counts == worker_counts == [3, 3, 9, 3, 3, 3, 4]
     assert local_weights == pytest.approx(worker_weights, rel=1e-6)
 
     # Spot-check expected Peak-RMS values across each case.
@@ -2343,6 +2379,15 @@ def test_split_into_windows_peak_rms_parity_between_local_and_worker() -> None:
     # Silent: [1.0, 1.0, 1.0] with no NaN/Inf
     assert all(math.isfinite(x) for x in local_weights[15:18])
     assert local_weights[15:18] == pytest.approx([w, w, w], rel=1e-6)
+    # Non-finite: RMS [0.0, 1.0, 1.0] -> gates [0.10, 1.0, 1.0]
+    assert local_weights[18:21] == pytest.approx([w * 0.10, w, w], rel=1e-6)
+    # Exact flat boundary (min/max == 0.75): pure duration weights
+    assert local_weights[21:24] == pytest.approx([w, w, w], rel=1e-6)
+    # Ratio threshold (0.34 -> 0.10, 0.35 -> 0.1225, 1.0 -> 1.0) + partial 1s tail (0.50 -> 0.25)
+    assert local_weights[24:28] == pytest.approx(
+        [w * 0.10, w * (0.35**2), w * 1.0, 48_000.0 * (0.50**2)],
+        rel=1e-6,
+    )
 
 
 async def test_import_results_skips_local_core_and_sets_preview_embed_source(
@@ -2447,6 +2492,197 @@ async def test_import_results_skips_local_core_and_sets_preview_embed_source(
         assert stored_vec.cosine_similarity(sentinel_vec) >= 0.99999
     finally:
         await ldb_check.close()
+
+
+async def test_import_results_bundle_protects_local_core_and_sets_preview_embed_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live bundle import skips local_core tracks, tags new imports preview, and excludes local_core from unresolved errors/skips."""
+    import io
+    import zipfile
+    from dataclasses import replace
+
+    from data.colab_pilot.bundle import ColabExportLedgerStore
+    from data.colab_pilot.results_format import (
+        EXPECTED_DTYPE,
+        EXPECTED_EMBEDDING_DIMENSION,
+        EXPECTED_MODEL_ID,
+        EXPECTED_PREPROCESSING,
+    )
+
+    db_path = tmp_path / "bundle_app.db"
+    lance_path = tmp_path / "bundle_lancedb"
+    sqlite = SQLiteClient(db_path)
+    vectors = LanceDBClient(lance_path, vector_dimension=512, auto_index_on_upsert=False)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        tracker = ColabExportLedgerStore(sqlite, tmp_path / "bundle_ledger.json")
+        await repo.upsert_many(
+            [
+                Track(
+                    id="lc_ok",
+                    title="Local Core OK",
+                    artist="Artist A",
+                    genre="Techno",
+                    release_year=2024,
+                    preview_url="https://example.com/lc_ok.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="lc_err",
+                    title="Local Core Err",
+                    artist="Artist B",
+                    genre="Techno",
+                    release_year=2024,
+                    preview_url="https://example.com/lc_err.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="lc_skip",
+                    title="Local Core Skip",
+                    artist="Artist C",
+                    genre="Techno",
+                    release_year=2024,
+                    preview_url="https://example.com/lc_skip.m4a",
+                    source="itunes",
+                ),
+                Track(
+                    id="new_ok",
+                    title="Pending New",
+                    artist="Artist D",
+                    genre="Techno",
+                    release_year=2024,
+                    preview_url="https://example.com/new_ok.m4a",
+                    source="itunes",
+                ),
+            ]
+        )
+
+        exported = await export_upload_bundle_from_repo(
+            repo, total_limit=4, batch_size=4, colab_tracker=tracker
+        )
+        assert exported.total_selected == 4
+        b_sha = exported.batch_shas[0]
+
+        # Seed a distinct local_core sentinel vector for lc_ok in LanceDB directly
+        # (while SQLite is_embedded stays 0 so get_embedded_ids excludes all local_core IDs).
+        sentinel_vec = EmbeddingVector(
+            values=tuple(1.0 if i == 0 else 0.0 for i in range(512)),
+            dimension=512,
+        )
+        await vectors.upsert_many(
+            [
+                {
+                    "id": "lc_ok",
+                    "bpm": 124.0,
+                    "camelot_key": "8B",
+                    "genre": "Techno",
+                    "vector": list(sentinel_vec.values),
+                }
+            ]
+        )
+
+        unit_val = 1.0 / math.sqrt(512.0)
+        res_payload = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "manifest_sha256": b_sha,
+            "manifest_track_count": 4,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"counts": {"succeeded": 2, "failed": 1, "skipped": 1}},
+            "outcomes": [
+                {
+                    "track_id": "lc_ok",
+                    "status": "ok",
+                    "bpm": 128.0,
+                    "camelot_key": "9A",
+                    "embedding": [unit_val] * 512,
+                },
+                {
+                    "track_id": "new_ok",
+                    "status": "ok",
+                    "bpm": 126.0,
+                    "camelot_key": "8A",
+                    "embedding": [unit_val] * 512,
+                },
+                {
+                    "track_id": "lc_err",
+                    "status": "error",
+                    "error": "http 404",
+                },
+                {
+                    "track_id": "lc_skip",
+                    "status": "skipped",
+                    "error": "time budget",
+                },
+            ],
+        }
+        res_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(res_zip_buf, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(res_payload))
+
+        local_core_ids = {"lc_ok", "lc_err", "lc_skip"}
+        orig_get_many = HybridTrackRepository.get_many
+        orig_upsert_many = HybridTrackRepository.upsert_many
+        upserted_tracks: list[Track] = []
+        recorded_outcomes: list[tuple[str, str]] = []
+
+        async def patched_get_many(
+            self: HybridTrackRepository, track_ids: Any
+        ) -> list[Track]:
+            loaded = await orig_get_many(self, track_ids)
+            return [
+                replace(t, embed_source="local_core") if t.id in local_core_ids else t
+                for t in loaded
+            ]
+
+        async def spy_upsert_many(self: HybridTrackRepository, tracks: Any) -> int:
+            batch = list(tracks)
+            upserted_tracks.extend(batch)
+            return await orig_upsert_many(self, batch)
+
+        orig_record = tracker.record_import_outcomes
+
+        async def spy_record(*args: Any, **kwargs: Any) -> Any:
+            recorded_outcomes.extend(kwargs["outcomes_by_track"])
+            return await orig_record(*args, **kwargs)
+
+        monkeypatch.setattr(HybridTrackRepository, "get_many", patched_get_many)
+        monkeypatch.setattr(HybridTrackRepository, "upsert_many", spy_upsert_many)
+        monkeypatch.setattr(tracker, "record_import_outcomes", spy_record)
+
+        report = await import_results_bundle_to_repo(
+            repo,
+            res_zip_buf.getvalue(),
+            upload_bytes=exported.zip_bytes,
+            colab_tracker=tracker,
+        )
+
+        assert report.duplicates_skipped == 1
+        assert report.imported == 1
+        assert report.failed == 0
+        assert report.skipped_time_limit == 0
+        assert [t.id for t in upserted_tracks] == ["new_ok"]
+        assert upserted_tracks[0].embed_source == "preview"
+        assert ("lc_ok", "duplicate_ok") in recorded_outcomes
+        assert ("new_ok", "ok") in recorded_outcomes
+
+        # Sentinel local_core vector must remain untouched.
+        stored = await vectors.fetch_seed_vectors(["lc_ok"])
+        assert "lc_ok" in stored
+        stored_vec = EmbeddingVector(values=stored["lc_ok"], dimension=512)
+        assert stored_vec.cosine_similarity(sentinel_vec) >= 0.99999
+    finally:
+        await vectors.close()
+        await sqlite.close()
 
 
 

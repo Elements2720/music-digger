@@ -871,7 +871,7 @@ def test_peak_rms_window_pooling_gates_breakdowns_and_bypasses_flat_or_silent_au
     )
 
     # 30s preview with breakdown + drop: 1 quiet (-0.05, ratio 0.10 < 0.35 -> gate 0.10)
-    # + 2 loud (+0.50, ratio 1.0 -> gate 1.0) => 2.0 / 0.10 = 20:1 (> 15.0).
+    # + 2 loud (+0.50, ratio 1.0 -> gate 1.0) => 2.0 / 0.10 = 20:1.
     preview_30s = np.concatenate(
         [
             np.full(MAX_WINDOW_SAMPLES, -0.05, dtype=np.float32),
@@ -880,7 +880,7 @@ def test_peak_rms_window_pooling_gates_breakdowns_and_bypasses_flat_or_silent_au
         ]
     )
     prev_vec = embedder.embed(AudioBuffer(pcm_bytes=preview_30s.tobytes(), sample_rate=48_000))
-    assert prev_vec.values[0] / prev_vec.values[1] > 15.0
+    assert prev_vec.values[0] / prev_vec.values[1] == pytest.approx(20.0, rel=0.03)
 
     # 60s full track: 2 sparse intro/outro windows (-0.05) + 4 core windows (+0.50) => 20:1.
     full_60s = np.concatenate(
@@ -894,7 +894,7 @@ def test_peak_rms_window_pooling_gates_breakdowns_and_bypasses_flat_or_silent_au
         ]
     )
     full_vec = embedder.embed(AudioBuffer(pcm_bytes=full_60s.tobytes(), sample_rate=48_000))
-    assert full_vec.values[0] / full_vec.values[1] > 15.0
+    assert full_vec.values[0] / full_vec.values[1] == pytest.approx(20.0, rel=0.03)
 
     class SlotModel(FakeModel):
         def get_audio_features(self, **inputs: Any) -> torch.Tensor:

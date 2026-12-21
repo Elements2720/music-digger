@@ -1673,6 +1673,10 @@ async def import_results_bundle_to_repo(
     already_embedded_ids = await _get_embedded_ids_chunked(
         track_repository, all_ids_ordered
     )
+    local_core_ids = {
+        tid for tid, track in by_id.items() if track.embed_source == "local_core"
+    }
+    protected_ids = already_embedded_ids | local_core_ids
 
     blocked_artists, blocked_tracks = await _load_blacklist_keys(
         track_repository, blacklist_repository
@@ -1682,7 +1686,7 @@ async def import_results_bundle_to_repo(
     duplicates_skipped = 0
     skipped_locally = 0
     for tid, outcome in ok_by_id.items():
-        if tid in already_embedded_ids:
+        if tid in protected_ids:
             duplicates_skipped += 1
             continue
         local_track = by_id[tid]
@@ -1694,7 +1698,8 @@ async def import_results_bundle_to_repo(
         resolved_key = local_track.key if local_track.key is not None else outcome.key
         to_upsert.append(
             replace(local_track, bpm=resolved_bpm, key=resolved_key).with_embedding(
-                outcome.embedding
+                outcome.embedding,
+                embed_source="preview",
             )
         )
 
@@ -1705,9 +1710,9 @@ async def import_results_bundle_to_repo(
     )
     time_skipped_ids = set(skipped_ids) | (unstarted_ids if stopped_early else set())
 
-    unresolved_errors = len(error_ids - set(ok_by_id) - already_embedded_ids)
+    unresolved_errors = len(error_ids - set(ok_by_id) - protected_ids)
     unresolved_skipped = len(
-        time_skipped_ids - set(ok_by_id) - error_ids - already_embedded_ids
+        time_skipped_ids - set(ok_by_id) - error_ids - protected_ids
     )
 
     new_to_save = len(to_upsert)
@@ -1916,7 +1921,7 @@ async def import_results_bundle_to_repo(
             outcomes_to_record: list[tuple[str, str]] = []
             for tid in all_ids_ordered:
                 if tid in ok_by_id:
-                    if tid in already_embedded_ids:
+                    if tid in protected_ids:
                         outcomes_to_record.append((tid, "duplicate_ok"))
                     elif _is_track_blocked(by_id[tid], blocked_artists, blocked_tracks):
                         outcomes_to_record.append((tid, "blocked_locally"))
