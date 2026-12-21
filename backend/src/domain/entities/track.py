@@ -13,6 +13,7 @@ from .._validation import (
     require_int,
     require_str,
 )
+from ..audio_sampling import VALID_EMBED_SOURCES, EmbedSource
 from ..value_objects.audio_features import BPM, CamelotKey, EmbeddingVector, TimeRange
 
 SeedCategory = Literal["electronic", "general"]
@@ -54,6 +55,7 @@ class Track:
     embedding: EmbeddingVector | None = None
     local_path: str | None = None
     is_embedded: bool = False
+    embed_source: EmbedSource | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_str(self.id, "id"))
@@ -106,6 +108,15 @@ class Track:
             is_embedded = True
         object.__setattr__(self, "is_embedded", is_embedded)
 
+        if self.embed_source is not None and (
+            not isinstance(self.embed_source, str)
+            or self.embed_source not in VALID_EMBED_SOURCES
+        ):
+            raise ValueError(
+                f"embed_source must be one of {sorted(VALID_EMBED_SOURCES)} or None, "
+                f"got {self.embed_source!r}"
+            )
+
     @property
     def track_id(self) -> str:
         """Alias for ``id`` for call sites that prefer an explicit name."""
@@ -121,11 +132,30 @@ class Track:
         """Human-readable ``Artist - Title`` label."""
         return f"{self.artist} - {self.title}"
 
-    def with_embedding(self, embedding: EmbeddingVector) -> Track:
+    def with_embedding(
+        self,
+        embedding: EmbeddingVector,
+        *,
+        embed_source: EmbedSource | None = None,
+    ) -> Track:
         """Return a copy carrying ``embedding`` without mutating this entity."""
         if not isinstance(embedding, EmbeddingVector):
             raise TypeError("embedding must be an EmbeddingVector")
-        return replace(self, embedding=embedding, is_embedded=True)
+        resolved_source = self.embed_source if embed_source is None else embed_source
+        if resolved_source is not None and (
+            not isinstance(resolved_source, str)
+            or resolved_source not in VALID_EMBED_SOURCES
+        ):
+            raise ValueError(
+                f"embed_source must be one of {sorted(VALID_EMBED_SOURCES)} or None, "
+                f"got {resolved_source!r}"
+            )
+        return replace(
+            self,
+            embedding=embedding,
+            is_embedded=True,
+            embed_source=resolved_source,
+        )
 
     def with_local_path(self, local_path: str) -> Track:
         """Return a copy carrying ``local_path`` without mutating this entity."""
@@ -329,6 +359,20 @@ class LikedArtist:
         object.__setattr__(
             self, "normalized_key", require_str(self.normalized_key, "normalized_key")
         )
+        object.__setattr__(
+            self, "created_at", optional_str(self.created_at, "created_at")
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LikedTrack:
+    """A track liked by the user to steer recommendations and taste matching."""
+
+    track_id: str
+    created_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "track_id", require_str(self.track_id, "track_id"))
         object.__setattr__(
             self, "created_at", optional_str(self.created_at, "created_at")
         )

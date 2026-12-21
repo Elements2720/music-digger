@@ -249,6 +249,8 @@ class CatalogAnalytics:
     sources: tuple[SourceStat, ...]
     top_keys: tuple[KeyStat, ...]
     local_taste_count: int = 0
+    local_upgrade_pending_count: int = 0
+    liked_tracks_count: int = 0
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -258,6 +260,8 @@ class CatalogAnalytics:
             "total_local",
             "total_itunes",
             "local_taste_count",
+            "local_upgrade_pending_count",
+            "liked_tracks_count",
         ):
             val = require_int(getattr(self, field_name), field_name)
             if val < 0:

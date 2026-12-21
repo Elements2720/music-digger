@@ -17,6 +17,7 @@ from .ml_algorithms import ISequenceOptimizer, ITracklistAligner
 from .repositories import (
     IBlacklistRepository,
     ILikedArtistRepository,
+    ILikedTrackRepository,
     IPlannedSetRepository,
     ISeedRepository,
     ISetRepository,
@@ -39,6 +40,7 @@ __all__ = [
     "IHardwareProbe",
     "ILLMService",
     "ILikedArtistRepository",
+    "ILikedTrackRepository",
     "ILocalLibraryScanner",
     "IPlannedSetRepository",
     "ISeedCrawler",

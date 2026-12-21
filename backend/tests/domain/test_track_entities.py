@@ -6,6 +6,7 @@ import pytest
 
 from domain.entities.track import (
     AudioBuffer,
+    LikedTrack,
     SeedArtist,
     Track,
     TrackReference,
@@ -488,4 +489,105 @@ def test_similar_artist_match_and_new_analytics_entities_and_errors() -> None:
     assert issubclass(domain_errors.ArtistBlacklistedError, ValueError)
     assert issubclass(domain_errors.ProviderNotFoundError, domain_errors.ProviderError)
     assert data_errors.ProviderNotFoundError is domain_errors.ProviderNotFoundError
+
+
+def test_track_embed_source_validation_and_with_embedding() -> None:
+    bare = Track(id="t", title="Title", artist="Artist")
+    assert bare.embed_source is None
+
+    for source in ("preview", "local_core", "local_segment"):
+        t = Track(id="t", title="Title", artist="Artist", embed_source=source)
+        assert t.embed_source == source
+
+    with pytest.raises(ValueError, match="embed_source"):
+        Track(id="t", title="Title", artist="Artist", embed_source="bad")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="embed_source"):
+        Track(id="t", title="Title", artist="Artist", embed_source=123)  # type: ignore[arg-type]
+
+    emb = EmbeddingVector((0.1, 0.2))
+    upgraded = bare.with_embedding(emb, embed_source="local_core")
+    assert upgraded.embedding == emb
+    assert upgraded.is_embedded is True
+    assert upgraded.embed_source == "local_core"
+
+    preserved = upgraded.with_embedding(EmbeddingVector((0.3, 0.4)))
+    assert preserved.embed_source == "local_core"
+
+    with pytest.raises(ValueError, match="embed_source"):
+        bare.with_embedding(emb, embed_source="invalid")  # type: ignore[arg-type]
+
+
+def test_liked_track_entity_validation() -> None:
+    liked = LikedTrack(track_id="  itunes:123  ", created_at="2026-12-19T12:00:00Z")
+    assert liked.track_id == "itunes:123"
+    assert liked.created_at == "2026-12-19T12:00:00Z"
+    assert LikedTrack(track_id="local:abc").created_at is None
+
+    with pytest.raises(ValueError, match="track_id"):
+        LikedTrack(track_id="   ")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        liked.track_id = "other"  # type: ignore[misc]
+
+
+def test_catalog_analytics_validates_upgrade_and_liked_counts() -> None:
+    from domain.entities.analytics import CatalogAnalytics
+
+    stats = CatalogAnalytics(
+        total_tracks=10,
+        total_embedded=8,
+        total_artists=3,
+        total_local=2,
+        total_itunes=8,
+        genres=(),
+        bpm_buckets=(),
+        sources=(),
+        top_keys=(),
+    )
+    assert stats.local_upgrade_pending_count == 0
+    assert stats.liked_tracks_count == 0
+
+    populated = CatalogAnalytics(
+        total_tracks=10,
+        total_embedded=8,
+        total_artists=3,
+        total_local=2,
+        total_itunes=8,
+        genres=(),
+        bpm_buckets=(),
+        sources=(),
+        top_keys=(),
+        local_upgrade_pending_count=2,
+        liked_tracks_count=5,
+    )
+    assert populated.local_upgrade_pending_count == 2
+    assert populated.liked_tracks_count == 5
+
+    with pytest.raises(ValueError, match="local_upgrade_pending_count"):
+        CatalogAnalytics(
+            total_tracks=1,
+            total_embedded=1,
+            total_artists=1,
+            total_local=0,
+            total_itunes=1,
+            genres=(),
+            bpm_buckets=(),
+            sources=(),
+            top_keys=(),
+            local_upgrade_pending_count=-1,
+        )
+    with pytest.raises(ValueError, match="liked_tracks_count"):
+        CatalogAnalytics(
+            total_tracks=1,
+            total_embedded=1,
+            total_artists=1,
+            total_local=0,
+            total_itunes=1,
+            genres=(),
+            bpm_buckets=(),
+            sources=(),
+            top_keys=(),
+            liked_tracks_count=-1,
+        )
+
 

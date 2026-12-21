@@ -29,7 +29,14 @@ from ..entities.analytics import (
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.set_plan import PlannedSet
-from ..entities.track import BlacklistEntry, LikedArtist, SeedArtist, SeedStatus, Track
+from ..entities.track import (
+    BlacklistEntry,
+    LikedArtist,
+    LikedTrack,
+    SeedArtist,
+    SeedStatus,
+    Track,
+)
 from ..genres import track_passes_backlog_gate
 from ..value_objects.audio_features import EmbeddingVector
 
@@ -260,6 +267,7 @@ class ITrackReadStore(ABC):
         limit: int = 500,
         max_failures: int = 3,
         reindex: bool = False,
+        local_upgrade_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -285,7 +293,11 @@ class ITrackReadStore(ABC):
 
         total_count = await self.count()
         fetch_cap = max(total_count, limit, 1000)
-        fetcher = self.list_reindexable if reindex else self.list_unembedded
+        fetcher = (
+            self.list_reindexable
+            if (reindex or local_upgrade_only)
+            else self.list_unembedded
+        )
         rows = await fetcher(limit=fetch_cap, max_failures=max_failures)
 
         has_gate = (
@@ -299,7 +311,18 @@ class ITrackReadStore(ABC):
         liked_ids: list[str] = []
         other_ids: list[str] = []
         for track in rows:
-            if not track.id or track.preview_url is None:
+            if not track.id:
+                continue
+            has_local_path = bool(track.local_path and track.local_path.strip())
+            if local_upgrade_only:
+                if not has_local_path:
+                    continue
+                if not reindex and track.is_embedded and track.embed_source == "local_core":
+                    continue
+            elif reindex:
+                if track.preview_url is None and not has_local_path:
+                    continue
+            elif track.preview_url is None:
                 continue
             artist_key = normalize_artist_key(track.artist)
             if wanted_artist_keys and artist_key not in wanted_artist_keys:
@@ -414,6 +437,8 @@ class ITrackAnalyticsStore(ABC):
         offset: int = 0,
         taste_mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
         liked_only: bool = False,
         include_taste: bool = True,
         include_artwork: bool = True,
@@ -446,6 +471,8 @@ class ITrackAnalyticsStore(ABC):
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, float], int]:
         """Return (artist_taste_scores, seed_count).
 
@@ -459,10 +486,15 @@ class ITrackAnalyticsStore(ABC):
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, tuple[float, int]], int]:
         """Return ({artist_name: (taste_match_percent, scored_track_count)}, seed_count)."""
         scores, total = await self.get_artist_taste_scores(
-            mode=mode, liked_artist_keys=liked_artist_keys
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            liked_track_ids=liked_track_ids,
+            liked_track_weight=liked_track_weight,
         )
         return ({k: (v, 1) for k, v in scores.items()}, total)
 
@@ -472,6 +504,8 @@ class ITrackAnalyticsStore(ABC):
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> dict[str, float]:
         """Return taste scores (0.0-100.0) only for the specified artists."""
         return {}
@@ -481,10 +515,12 @@ class ITrackAnalyticsStore(ABC):
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
+        liked_track_weight: float = 3.0,
         max_per_artist: int = 0,
         hide_heard: bool = False,
         exclude_local: bool = False,
@@ -502,10 +538,12 @@ class ITrackAnalyticsStore(ABC):
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
+        liked_track_weight: float = 3.0,
         max_per_artist: int = 0,
         hide_heard: bool = False,
         exclude_local: bool = False,
@@ -523,10 +561,12 @@ class ITrackAnalyticsStore(ABC):
         scores = await self.get_track_taste_ranking(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
+            liked_track_ids=liked_track_ids,
             genre=genre,
             source=source,
             liked_weight=liked_weight,
             local_weight=local_weight,
+            liked_track_weight=liked_track_weight,
             max_per_artist=max_per_artist,
             hide_heard=hide_heard,
             exclude_local=exclude_local,
@@ -559,6 +599,7 @@ class ITrackAnalyticsStore(ABC):
         limit: int = 500,
         max_failures: int = 3,
         reindex: bool = False,
+        local_upgrade_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -574,6 +615,7 @@ class ITrackAnalyticsStore(ABC):
             limit,
             max_failures,
             reindex,
+            local_upgrade_only,
             artists,
             liked_only,
             prioritize_liked,
@@ -926,6 +968,36 @@ class ILikedArtistRepository(ABC):
     @abstractmethod
     async def count(self) -> int:
         """Return count of liked artists."""
+
+
+class ILikedTrackRepository(ABC):
+    """Persistence for user-liked tracks."""
+
+    @abstractmethod
+    async def like(self, track_id: str) -> LikedTrack:
+        """Like a track, returning the persisted LikedTrack."""
+
+    @abstractmethod
+    async def unlike(self, track_id: str) -> bool:
+        """Unlike a track by id, returning True if removed."""
+
+    @abstractmethod
+    async def is_liked(self, track_id: str) -> bool:
+        """Return True if the track is liked."""
+
+    @abstractmethod
+    async def get_liked_ids(self) -> frozenset[str]:
+        """Return frozenset of all liked track ids."""
+
+    @abstractmethod
+    async def list_all(
+        self, *, limit: int = 200, offset: int = 0
+    ) -> Sequence[LikedTrack]:
+        """Return liked tracks, newest first."""
+
+    @abstractmethod
+    async def count(self) -> int:
+        """Return count of liked tracks."""
 
 
 class IPlannedSetRepository(ABC):
