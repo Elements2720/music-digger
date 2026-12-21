@@ -595,3 +595,127 @@ test("Collapsed Utilities & Manual Jobs footer links to /mix and dispatches down
   assert.deepEqual(startJobCalls[0]!.params.track_ids, ["t1", "t2"]);
   assert.equal(startJobCalls[0]!.params.auto_reindex, true);
 });
+
+test("IndexAudioStage header wraps cleanly and clips overflow for mobile viewports", async () => {
+  installMockFetch();
+  renderPipeline();
+
+  await screen.findByTestId("index-queue-preview");
+  const section = screen.getByRole("region", { name: "Index audio embeddings" });
+  assert.equal(section.classList.contains("overflow-hidden"), true);
+
+  const header = section.querySelector(".panel-head");
+  assert.ok(header);
+  assert.equal(header.classList.contains("flex-wrap"), true);
+
+  const modeGroup = within(section).getByRole("group", {
+    name: "Compute backend mode",
+  });
+  assert.equal(modeGroup.classList.contains("max-w-full"), true);
+  assert.equal(modeGroup.classList.contains("overflow-x-auto"), true);
+});
+
+test("LiveRunBar resets manual details expand state across runs and import-colab stays on Colab when done", async () => {
+  const user = userEvent.setup();
+  installMockFetch({
+    currentJob: {
+      active: true,
+      job: {
+        kind: "index",
+        status: "running",
+        stage: "Embedding",
+        processed: 2,
+        total: 10,
+        failed: 0,
+        message: "",
+        params: {},
+        started_at: 100,
+        finished_at: null,
+        result: null,
+        error: null,
+      },
+    },
+  });
+  renderPipeline();
+
+  const details1 = (await screen.findByTestId(
+    "live-run-details",
+  )) as HTMLDetailsElement;
+  assert.equal(details1.open, false);
+
+  await user.click(within(details1).getByText(/Console Logs & Hardware Telemetry/i));
+  assert.equal(details1.open, true);
+
+  // Start Run 2 -> manual expand state from Run 1 must not leak
+  useJobsStore.setState({
+    job: {
+      kind: "index",
+      status: "running",
+      stage: "Starting",
+      processed: 0,
+      total: 5,
+      failed: 0,
+      message: "",
+      params: {},
+      started_at: 200,
+      finished_at: null,
+      result: null,
+      error: null,
+    },
+    active: true,
+  });
+
+  await waitFor(() => {
+    assert.equal(
+      (screen.getByTestId("live-run-details") as HTMLDetailsElement).open,
+      false,
+    );
+  });
+
+  // Transition import-colab running -> done -> stays pinned on Colab report
+  useJobsStore.setState({
+    job: {
+      kind: "import-colab",
+      status: "running",
+      stage: "Saving tracks",
+      processed: 5,
+      total: 10,
+      failed: 0,
+      message: "",
+      params: {},
+      started_at: 300,
+      finished_at: null,
+      result: null,
+      error: null,
+    },
+    active: true,
+  });
+  await screen.findByTestId("pilot-import-progress");
+
+  useJobsStore.setState({
+    job: {
+      kind: "import-colab",
+      status: "done",
+      stage: "Done",
+      processed: 10,
+      total: 10,
+      failed: 0,
+      message: "",
+      params: {},
+      started_at: 300,
+      finished_at: 400,
+      result: {
+        imported: 10,
+        failed: 0,
+        skipped_time_limit: 0,
+        skipped_locally: 0,
+        duplicates_skipped: 0,
+        remaining: 0,
+        total_transfer_bytes: 1024,
+      },
+      error: null,
+    },
+    active: false,
+  });
+  await screen.findByTestId("pilot-import-report");
+});

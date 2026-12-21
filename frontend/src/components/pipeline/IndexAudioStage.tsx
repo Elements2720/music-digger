@@ -6,7 +6,7 @@ import {
   Play,
   Upload,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { fmtCount } from "../../lib/format";
 import type {
@@ -24,7 +24,7 @@ import {
   deriveIndexPreset,
   formatHardwareSummary,
 } from "../../views/pipelineParams";
-import { ConfirmActionButton, PanelHead } from "../ui";
+import { ConfirmActionButton } from "../ui";
 
 function formatEta(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
@@ -133,6 +133,15 @@ export function IndexAudioStage({
   onDiscardExport: (exportId: string) => void;
 }) {
   const [copiedPath, setCopiedPath] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const activePreset = deriveIndexPreset(values);
   const turboEnabled = Boolean(values.turbo);
@@ -161,44 +170,49 @@ export function IndexAudioStage({
   );
 
   const handleCopyNotebookPath = async () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     try {
       await copyTextToClipboard(COLAB_NOTEBOOK_PATH);
       setCopiedPath(true);
-      window.setTimeout(() => setCopiedPath(false), 1800);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedPath(false);
+      }, 1800);
     } catch {
       setCopiedPath(false);
     }
   };
 
   return (
-    <section className="panel" aria-label="Index audio embeddings">
-      <PanelHead
-        title="INDEX AUDIO"
-        right={
-          <div
-            className="seg"
-            role="group"
-            aria-label="Compute backend mode"
+    <section className="panel overflow-hidden" aria-label="Index audio embeddings">
+      <div className="panel-head flex-wrap gap-2">
+        <span className="eyebrow">INDEX AUDIO</span>
+        <div
+          className="seg no-scrollbar max-w-full overflow-x-auto"
+          role="group"
+          aria-label="Compute backend mode"
+        >
+          <button
+            type="button"
+            className="min-h-11 sm:min-h-8"
+            aria-pressed={mode === "local"}
+            onClick={() => onModeChange("local")}
           >
-            <button
-              type="button"
-              className="min-h-11 sm:min-h-8"
-              aria-pressed={mode === "local"}
-              onClick={() => onModeChange("local")}
-            >
-              Local PC (GPU)
-            </button>
-            <button
-              type="button"
-              className="min-h-11 sm:min-h-8"
-              aria-pressed={mode === "colab"}
-              onClick={() => onModeChange("colab")}
-            >
-              Google Colab (T4)
-            </button>
-          </div>
-        }
-      />
+            Local PC (GPU)
+          </button>
+          <button
+            type="button"
+            className="min-h-11 sm:min-h-8"
+            aria-pressed={mode === "colab"}
+            onClick={() => onModeChange("colab")}
+          >
+            Google Colab (T4)
+          </button>
+        </div>
+      </div>
 
       {mode === "local" ? (
         <div className="flex flex-col gap-4 p-4">
@@ -318,6 +332,14 @@ export function IndexAudioStage({
               ) : null}
             </div>
 
+            {isPreviewError ? (
+              <p className="mt-1 text-xs text-danger" data-testid="index-preview-error">
+                {indexPreviewError instanceof Error
+                  ? indexPreviewError.message
+                  : "Could not preview index queue"}
+              </p>
+            ) : null}
+
             {indexPreview ? (
               <>
                 <p className="font-num mt-1 text-xs text-heading">
@@ -363,17 +385,11 @@ export function IndexAudioStage({
                   </div>
                 ) : null}
               </>
-            ) : isPreviewError ? (
-              <p className="mt-1 text-xs text-danger">
-                {indexPreviewError instanceof Error
-                  ? indexPreviewError.message
-                  : "Could not preview index queue"}
-              </p>
-            ) : (
+            ) : !isPreviewError ? (
               <p className="mt-1 text-xs text-ink-faint">
                 Calculating pending track scope…
               </p>
-            )}
+            ) : null}
           </div>
 
           <details className="group rounded-console border border-line bg-panel-2/40">

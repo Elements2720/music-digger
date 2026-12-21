@@ -147,10 +147,15 @@ export function PipelineView() {
     dismissedRecoveryKey,
   });
 
+  const currentRunKey = job
+    ? `${job.kind}:${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`
+    : null;
   const autoColabKey = showRecoveryPrompt
     ? `recovery:${pilotRecoveryKey ?? ""}`
-    : job?.kind === "import-colab" && job.status === "running"
-      ? `running:${job.started_at ?? ""}`
+    : job?.kind === "import-colab" &&
+        (job.status === "running" ||
+          (job.status === "done" && dismissedRunKey !== currentRunKey))
+      ? `colab:${job.started_at ?? ""}`
       : null;
   const stage: PipelineStage =
     autoColabKey !== null && stageOverride.autoKey !== autoColabKey
@@ -191,9 +196,6 @@ export function PipelineView() {
     void qc.invalidateQueries({ queryKey: ["index-queue-preview"] });
   }, [job, qc]);
 
-  const currentRunKey = job
-    ? `${job.kind}:${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`
-    : null;
   const visibleJob =
     job && (active || dismissedRunKey !== currentRunKey) ? job : null;
 

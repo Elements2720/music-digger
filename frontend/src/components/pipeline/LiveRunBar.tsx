@@ -57,18 +57,14 @@ export function LiveRunBar({
   onCancel: () => void | Promise<void>;
   onDismiss?: () => void;
 }) {
-  const runErrorKey =
-    job?.status === "error"
-      ? `${job.kind}:${job.started_at ?? ""}:${job.finished_at ?? ""}`
-      : null;
+  const detailsKey = `${job?.kind ?? ""}:${job?.started_at ?? ""}:${job?.status === "error" ? (job.finished_at ?? "") : ""}`;
+  const isError = job?.status === "error";
   const [detailsOverride, setDetailsOverride] = useState<{
-    key: string | null;
+    key: string;
     open: boolean;
-  }>({ key: null, open: false });
+  } | null>(null);
   const detailsOpen =
-    detailsOverride.key === runErrorKey
-      ? detailsOverride.open
-      : runErrorKey !== null;
+    detailsOverride?.key === detailsKey ? detailsOverride.open : isError;
 
   const downloadOutcome = useMemo(() => deriveDownloadOutcome(job), [job]);
   if (!job) return null;
@@ -173,7 +169,7 @@ export function LiveRunBar({
         <details
           open={detailsOpen}
           onToggle={(e) =>
-            setDetailsOverride({ key: runErrorKey, open: e.currentTarget.open })
+            setDetailsOverride({ key: detailsKey, open: e.currentTarget.open })
           }
           data-testid="live-run-details"
           className="group rounded-console border border-line bg-panel-2/40"
