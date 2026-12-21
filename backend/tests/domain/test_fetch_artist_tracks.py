@@ -206,6 +206,7 @@ class FakeSeedDiscovery(ISeedDiscovery):
     def __init__(self, related: Sequence[SeedArtist] = ()) -> None:
         self.related = tuple(related)
         self.calls: list[dict[str, Any]] = []
+        self.related_calls: list[tuple[str, int]] = []
 
     async def discover(
         self,
@@ -215,14 +216,25 @@ class FakeSeedDiscovery(ISeedDiscovery):
         max_depth: int = 2,
         progress: Any = None,
         seed_artists: Sequence[str] | None = None,
+        exclude_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         self.calls.append(
             {
                 "electronic_limit": electronic_limit,
                 "seed_artists": seed_artists,
+                "exclude_artists": exclude_artists,
             }
         )
         return self.related[:electronic_limit]
+
+    async def list_related_artists(
+        self,
+        artist_name: str,
+        *,
+        limit: int = 10,
+    ) -> Sequence[SeedArtist]:
+        self.related_calls.append((artist_name, limit))
+        return self.related[:limit]
 
 
 class FakeIndexCatalog:
@@ -336,6 +348,8 @@ async def test_fetch_artist_auto_index_and_related() -> None:
 
     assert len(indexer.calls) == 1
     assert indexer.calls[0]["track_ids"] == ["t1"]
+    assert discovery.related_calls == [("Charlotte", 3)]
+    assert discovery.calls == []
     assert "Amelie Lens" in seed_repo.seeds
 
 
@@ -414,4 +428,53 @@ async def test_fetch_artist_tracks_resolves_canonical_ids_on_auto_index() -> Non
     res = await use_case.execute("Solomun", auto_index=True)
     assert res.tracks_indexed == 1
     assert indexer.calls[0]["track_ids"] == ["existing:itunes:new99"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_artist_reports_raw_tracks_found_tracks_staged_and_preserves_fetched() -> None:
+    from domain.interfaces.repositories import IStagedReviewRepository
+
+    class StubStaged(IStagedReviewRepository):
+        def __init__(self) -> None:
+            self.items: list[Any] = []
+
+        async def stage_tracks(self, items):
+            self.items.extend(items)
+            return len(items)
+
+        async def list_staged(self, **kwargs): return ((), 0)
+        async def count(self) -> int: return len(self.items)
+        async def approve_tracks(self, *args, **kwargs): return {}
+        async def dismiss_tracks(self, *args, **kwargs): return {}
+
+    tracks = [
+        Track(id="t1", title="Peak", artist="Solomun", genre="Techno", release_year=2024, source="itunes"),
+        Track(id="t2", title="Broad", artist="Solomun", genre="Dance", release_year=2024, source="itunes"),
+        Track(id="t3", title="Pop", artist="Solomun", genre="Pop", release_year=2024, source="itunes"),
+    ]
+    provider = FakeCatalogProvider({"Solomun": tracks, "AlreadyFetched": [tracks[1].with_artist("AlreadyFetched")] if hasattr(tracks[1], "with_artist") else [Track(id="t4", title="Broad", artist="AlreadyFetched", genre="Dance", release_year=2024, source="itunes")]})
+    seed_repo = FakeSeedRepository()
+    await seed_repo.upsert_many(
+        [SeedArtist("AlreadyFetched", 1.0, "electronic", status="fetched", source="user")]
+    )
+    staged_repo = StubStaged()
+    use_case = FetchArtistTracks(
+        catalog_provider=provider,
+        track_repository=FakeTrackRepository(),
+        seed_repository=seed_repo,
+        staged_review_repository=staged_repo,
+    )
+
+    res = await use_case.execute("Solomun", auto_index=False, trusted_artist=False)
+    assert res.tracks_found == 3
+    assert res.tracks_saved == 1
+    assert res.tracks_staged == 1
+
+    res_keep = await use_case.execute(
+        "AlreadyFetched", auto_index=False, trusted_artist=False
+    )
+    assert res_keep.tracks_found == 1
+    assert res_keep.tracks_saved == 0
+    assert res_keep.tracks_staged == 1
+    assert seed_repo.seeds["AlreadyFetched"].status == "fetched"
 

@@ -616,3 +616,78 @@ async def test_import_local_library_three_zone_picks_loudest_for_features_and_co
     assert embedder.seen_batches[0][0].pcm_bytes == expected_concat
     assert repo.saved[0].embed_source == "local_core"
 
+
+@pytest.mark.asyncio
+async def test_import_local_library_filters_blacklisted_and_skips_seeding_on_noop_reimport() -> None:
+    from domain.entities.track import BlacklistEntry
+    from domain.interfaces.repositories import IBlacklistRepository
+
+    class FakeBlacklist(IBlacklistRepository):
+        async def add(self, entry: BlacklistEntry) -> BlacklistEntry: return entry
+        async def remove(self, entry_id: int) -> bool: return False
+        async def list_all(self, **kwargs): return ()
+        async def count(self, **kwargs) -> int: return 2
+        async def get_blocked_artist_keys(self) -> frozenset[str]: return frozenset({"spam dj"})
+        async def get_blocked_track_keys(self) -> frozenset[str]: return frozenset({"good dj|bad cut"})
+        async def is_artist_blocked(self, normalized_artist: str) -> bool: return False
+        async def is_track_blocked(self, normalized_track_key: str) -> bool: return False
+
+    t_blocked_artist = Track(
+        id="local:ba",
+        title="Noise",
+        artist="Spam DJ",
+        duration_seconds=180.0,
+        source="local",
+        local_path="/music/ba.mp3",
+    )
+    t_blocked_track = Track(
+        id="local:bt",
+        title="Bad Cut",
+        artist="Good DJ",
+        duration_seconds=180.0,
+        source="local",
+        local_path="/music/bt.mp3",
+    )
+    t_ok = Track(
+        id="local:ok",
+        title="Good Cut",
+        artist="Good DJ",
+        duration_seconds=180.0,
+        source="local",
+        local_path="/music/ok.mp3",
+    )
+    decoder = FakeDecoder()
+    repo = FakeTrackRepo()
+    seed_repo = FakeSeedRepo()
+    uc = ImportLocalLibrary(
+        scanner=FakeScanner([t_blocked_artist, t_blocked_track, t_ok]),
+        audio_decoder=decoder,
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=FakeEmbedder(),
+        track_repository=repo,
+        seed_repository=seed_repo,
+        blacklist_repository=FakeBlacklist(),
+    )
+    res = await uc.execute("/music", seed_artists=True)
+    assert res.scanned == 3
+    assert res.imported == 1
+    assert [t.id for t in repo.saved] == ["local:ok"]
+    assert [s.name for s in seed_repo.recorded_discoveries] == ["Good DJ"]
+    assert len(decoder.decoded_ranges) == 3
+
+    # No-op re-import of already-embedded tracks must NOT seed artists again
+    repo_noop = FakeTrackRepo(embedded_ids=["local:ok"])
+    seed_noop = FakeSeedRepo()
+    uc_noop = ImportLocalLibrary(
+        scanner=FakeScanner([t_ok]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=FakeEmbedder(),
+        track_repository=repo_noop,
+        seed_repository=seed_noop,
+    )
+    res_noop = await uc_noop.execute("/music", reindex=False, seed_artists=True)
+    assert res_noop.imported == 0
+    assert res_noop.artists_seeded == 0
+    assert seed_noop.recorded_discoveries == []
+

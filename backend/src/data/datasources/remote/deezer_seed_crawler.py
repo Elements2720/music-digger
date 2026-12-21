@@ -23,6 +23,7 @@ from domain.interfaces.catalog import ISeedCrawler, ISeedDiscovery
 from domain.use_cases.build_seed_list import CrawlProgress
 
 from ...errors import ProviderError, ProviderNotFoundError, ProviderRateLimitError
+from ...normalization import normalize_artist_key
 from .rate_limiter import AsyncTokenBucket, Clock, Sleep
 from .retry import RetryableRemoteError, build_async_retrying
 
@@ -167,6 +168,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         )
         self._owns_client = http_client is None
         self._base_url = base_url.rstrip("/")
+        self._timeout_seconds = timeout_seconds
         self._max_retries = max_retries
         self._sleep = sleep
         self._core_artists = tuple(core_artists)
@@ -191,6 +193,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         max_depth: int = 2,
         progress: Callable[[CrawlProgress], None] | None = None,
         seed_artists: Sequence[str] | None = None,
+        exclude_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         if electronic_limit < 0:
             raise ValueError("electronic_limit must not be negative")
@@ -198,6 +201,16 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             raise ValueError("general_limit must not be negative")
         if max_depth < 0:
             raise ValueError("max_depth must not be negative")
+
+        excluded_keys = frozenset(
+            k
+            for k in (
+                normalize_artist_key(ftfy.fix_text(name).strip())
+                for name in exclude_artists
+                if isinstance(name, str) and name.strip()
+            )
+            if k
+        )
 
         seeds: dict[str, SeedArtist] = {}
         discovery_counts: dict[str, int] = {}
@@ -210,6 +223,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
                 max_depth=max_depth,
                 progress=progress,
                 seed_artists=seed_artists,
+                excluded_keys=excluded_keys,
             )
         if general_limit > 0:
             await self._discover_general(
@@ -217,6 +231,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
                 discovery_counts,
                 general_limit=general_limit,
                 progress=progress,
+                excluded_keys=excluded_keys,
             )
 
         ordered = sorted(
@@ -245,11 +260,11 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             return ()
 
         related_pairs = await self._get_related_artists(artist_id)
-        root_key = clean_name.casefold()
-        seen_keys: set[str] = {root_key}
+        root_key = normalize_artist_key(clean_name)
+        seen_keys: set[str] = {root_key} if root_key else set()
         seeds: list[SeedArtist] = []
         for idx, (rel_name, rel_id) in enumerate(related_pairs):
-            key = rel_name.casefold().strip()
+            key = normalize_artist_key(ftfy.fix_text(rel_name).strip())
             if not key or key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -280,8 +295,10 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         max_depth: int,
         progress: Callable[[CrawlProgress], None] | None = None,
         seed_artists: Sequence[str] | None = None,
+        excluded_keys: frozenset[str] = frozenset(),
     ) -> None:
-        roots = tuple(seed_artists) if seed_artists else self._core_artists
+        using_expansion_roots = bool(seed_artists)
+        roots = tuple(seed_artists) if using_expansion_roots else self._core_artists
         queue: deque[tuple[str, int, str | None]] = deque(
             (ftfy.fix_text(name).strip(), 0, None)
             for name in roots
@@ -300,30 +317,41 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
 
         while queue and len(seeds) < electronic_limit:
             name, depth, artist_id = queue.popleft()
-            key = name.casefold().strip()
+            clean_name = ftfy.fix_text(name).strip()
+            key = normalize_artist_key(clean_name)
             if not key or key in visited:
                 continue
             visited.add(key)
 
+            # Explicit seed_artists act strictly as expansion roots (never returned
+            # or counted against electronic_limit), and excluded keys never consume
+            # limit slots while remaining traversable toward deeper neighbors.
+            skip_as_seed = (using_expansion_roots and depth == 0) or (
+                key in excluded_keys
+            )
+            if skip_as_seed and depth >= max_depth:
+                continue
+
             if artist_id is None:
-                resolved = await self._resolve_artist_id(name)
+                resolved = await self._resolve_artist_id(clean_name)
                 if resolved is not None:
                     artist_id = resolved
-            base_priority = max(0.35, 0.95 - 0.15 * depth)
-            self._add_seed(
-                seeds,
-                discovery_counts,
-                name=name,
-                priority=base_priority,
-                category="electronic",
-                external_id=artist_id,
-                source="deezer-graph",
-            )
+            if not skip_as_seed:
+                base_priority = max(0.35, 0.95 - 0.15 * depth)
+                self._add_seed(
+                    seeds,
+                    discovery_counts,
+                    name=clean_name,
+                    priority=base_priority,
+                    category="electronic",
+                    external_id=artist_id,
+                    source="deezer-graph",
+                )
             if progress is not None:
                 progress(
                     CrawlProgress(
                         stage="electronic",
-                        name=name,
+                        name=clean_name,
                         depth=depth,
                         found=len(seeds),
                     )
@@ -335,7 +363,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
 
             related = await self._get_related_artists(artist_id)
             for related_name, related_id in related:
-                related_key = related_name.casefold().strip()
+                related_key = normalize_artist_key(ftfy.fix_text(related_name).strip())
                 if not related_key or related_key in visited:
                     continue
                 queue.append((related_name, depth + 1, related_id))
@@ -347,6 +375,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         *,
         general_limit: int,
         progress: Callable[[CrawlProgress], None] | None = None,
+        excluded_keys: frozenset[str] = frozenset(),
     ) -> None:
         general_count = 0
         for genre_id, genre_name in self._general_genres:
@@ -356,8 +385,8 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             for index, (name, artist_id) in enumerate(artists):
                 if general_count >= general_limit:
                     break
-                key = name.casefold().strip()
-                if not key:
+                key = normalize_artist_key(ftfy.fix_text(name).strip())
+                if not key or key in excluded_keys:
                     continue
                 existing = seeds.get(key)
                 if existing is not None and existing.category == "electronic":
@@ -395,7 +424,7 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         source: str,
     ) -> None:
         clean_name = ftfy.fix_text(name).strip()
-        key = clean_name.casefold()
+        key = normalize_artist_key(clean_name)
         if not key:
             return
         valid_id = _normalize_deezer_id(external_id)
@@ -425,10 +454,13 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         )
 
     async def _resolve_artist_id(self, name: str) -> str | None:
+        target_key = normalize_artist_key(ftfy.fix_text(name).strip())
+        if not target_key:
+            return None
         try:
             payload = await self._get_json(
                 "/search/artist",
-                {"q": name, "limit": 1},
+                {"q": name, "limit": 10},
             )
         except ProviderNotFoundError as exc:
             LOGGER.warning("Deezer artist search not found for %r: %s", name, exc)
@@ -436,10 +468,19 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
         data = payload.get("data")
         if not isinstance(data, list) or not data:
             return None
-        first = data[0]
-        if not isinstance(first, Mapping):
-            return None
-        return _normalize_deezer_id(first.get("id"))
+        for item in data[:10]:
+            if not isinstance(item, Mapping):
+                continue
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            candidate_key = normalize_artist_key(ftfy.fix_text(raw_name).strip())
+            if candidate_key != target_key:
+                continue
+            valid_id = _normalize_deezer_id(item.get("id"))
+            if valid_id is not None:
+                return valid_id
+        return None
 
     async def _get_related_artists(
         self,
@@ -539,7 +580,9 @@ class DeezerSeedCrawler(ISeedDiscovery, ISeedCrawler):
             async for attempt in retrying:
                 with attempt:
                     await self._rate_limiter.acquire()
-                    response = await self._client.get(url, params=params)
+                    response = await self._client.get(
+                        url, params=params, timeout=self._timeout_seconds
+                    )
                     if response.status_code == 404:
                         raise ProviderNotFoundError(
                             f"Deezer resource not found (HTTP 404): {url}"

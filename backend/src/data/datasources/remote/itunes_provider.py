@@ -26,7 +26,7 @@ from domain.entities.track import Track
 from domain.interfaces.catalog import ICatalogProvider
 
 from ...errors import ProviderError, ProviderRateLimitError
-from ...normalization import normalize_artist_title
+from ...normalization import normalize_artist_key, normalize_artist_title
 from .rate_limiter import AsyncTokenBucket, Clock, Sleep
 from .retry import RetryableRemoteError, build_async_retrying
 
@@ -100,6 +100,7 @@ class ITunesProvider(ICatalogProvider):
         self._owns_client = http_client is None
         self._country = country.upper()
         self._base_url = base_url.rstrip("/")
+        self._timeout_seconds = timeout_seconds
         self._max_retries = max_retries
         self._clock = clock
         self._sleep = sleep
@@ -192,7 +193,12 @@ class ITunesProvider(ICatalogProvider):
         if limit <= 0:
             return ()
         tracks = await self._search_all(artist_name, attribute="artistTerm")
-        return tracks[:limit]
+        fetch_limit = (
+            min(ITUNES_SEARCH_LIMIT, limit * 2)
+            if limit < ITUNES_SEARCH_LIMIT
+            else limit
+        )
+        return tracks[:fetch_limit]
 
     async def crawl_keyword(
         self,
@@ -241,7 +247,6 @@ class ITunesProvider(ICatalogProvider):
                     collections_names[cid] = cname.strip()
 
             candidate_cids: list[int | str] = []
-            keyword_lower = keyword.casefold()
             for cid, artists in collections_artists.items():
                 cname = collections_names.get(cid, "")
                 cname_lower = cname.casefold()
@@ -249,7 +254,6 @@ class ITunesProvider(ICatalogProvider):
                     "various" in cname_lower
                     or re.search(r"\bva\b", cname_lower) is not None
                     or "v.a." in cname_lower
-                    or keyword_lower in cname_lower
                 )
                 if len(artists) >= 2 or is_va_name:
                     candidate_cids.append(cid)
@@ -285,6 +289,7 @@ class ITunesProvider(ICatalogProvider):
                 "GET",
                 track.preview_url,
                 follow_redirects=True,
+                timeout=self._timeout_seconds,
             ) as response:
                 if response.status_code == 404:
                     return None
@@ -324,7 +329,7 @@ class ITunesProvider(ICatalogProvider):
         *,
         attribute: str | None,
     ) -> tuple[Track, ...]:
-        cache_key = (query.casefold(), self._country, attribute or "")
+        cache_key = (normalize_artist_key(query), self._country, attribute or "")
         cached = self._search_cache.get(cache_key, _MISSING)
         if cached is not _MISSING:
             return cached  # type: ignore[return-value]
@@ -471,16 +476,18 @@ class ITunesProvider(ICatalogProvider):
             async for attempt in retrying:
                 with attempt:
                     await self._rate_limiter.acquire()
-                    response = await self._client.get(url, params=params)
+                    response = await self._client.get(
+                        url, params=params, timeout=self._timeout_seconds
+                    )
                     if (
-                        response.status_code in (403, 429)
+                        response.status_code == 429
                         or 500 <= response.status_code < 600
                     ):
                         raise RetryableRemoteError(
                             f"iTunes HTTP {response.status_code}",
                             status_code=response.status_code,
                             response=response,
-                            is_rate_limit=response.status_code in (403, 429),
+                            is_rate_limit=response.status_code == 429,
                         )
                     try:
                         response.raise_for_status()

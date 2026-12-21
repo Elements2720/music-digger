@@ -314,6 +314,30 @@ class SQLiteSeedRepository(ISeedRepository):
         )
         return row_to_seed(row) if row is not None else None
 
+    async def get_by_names(self, names: Sequence[str]) -> dict[str, SeedArtist]:
+        if not names:
+            return {}
+        norms = list(
+            dict.fromkeys(
+                normalize_seed_name(n)
+                for n in names
+                if isinstance(n, str) and n.strip()
+            )
+        )
+        if not norms:
+            return {}
+        found: dict[str, SeedArtist] = {}
+        for start in range(0, len(norms), _SQL_BIND_CHUNK_SIZE):
+            chunk = norms[start : start + _SQL_BIND_CHUNK_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT * FROM seed_artists WHERE name_normalized IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows:
+                found[str(row["name_normalized"])] = row_to_seed(row)
+        return found
+
     async def list_by_status(
         self,
         status: SeedStatus,

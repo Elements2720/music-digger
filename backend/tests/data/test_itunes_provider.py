@@ -626,3 +626,114 @@ async def test_fetch_preview_follows_redirects_and_enforces_size_cap(
     finally:
         await provider.aclose()
 
+
+async def test_itunes_passes_per_request_timeout_to_shared_client(
+    fake_clock: FakeClock,
+) -> None:
+    seen_timeouts: list[tuple[str, dict[str, float | None]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(
+            (request.url.path, dict(request.extensions.get("timeout", {})))
+        )
+        if request.url.path.endswith("/search"):
+            return httpx.Response(200, json={"resultCount": 1, "results": [_track_item(1)]})
+        return httpx.Response(200, content=b"AUDIO")
+
+    shared = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=30.0)
+    provider = ITunesProvider(
+        http_client=shared,
+        timeout_seconds=6.5,
+        rate_limiter=_fast_limiter(fake_clock),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        tracks = await provider.search_tracks("Artist")
+        await provider.fetch_preview(tracks[0])
+    finally:
+        await shared.aclose()
+
+    assert len(seen_timeouts) == 2
+    for _, ext_timeout in seen_timeouts:
+        assert ext_timeout["read"] == pytest.approx(6.5)
+        assert ext_timeout["connect"] == pytest.approx(6.5)
+
+
+async def test_provider_separates_403_from_429(fake_clock: FakeClock) -> None:
+    from data.errors import ProviderError
+
+    requests: list[httpx.Request] = []
+
+    def handler_403(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(403, json={})
+
+    provider = _make_provider(httpx.MockTransport(handler_403), fake_clock=fake_clock)
+    try:
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.search_tracks("Artist")
+        assert not isinstance(exc_info.value, ProviderRateLimitError)
+    finally:
+        await provider.aclose()
+
+    assert len(requests) == 1
+    assert fake_clock.sleeps == []
+
+
+async def test_crawl_keyword_is_va_name_does_not_expand_single_artist_album(
+    fake_clock: FakeClock,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "resultCount": 1,
+                "results": [
+                    _track_item(
+                        1,
+                        title="Solo Cut",
+                        artist="Solo DJ",
+                        collectionId=999,
+                        collectionName="Afterlife",
+                    )
+                ],
+            },
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), fake_clock=fake_clock)
+    try:
+        tracks = await provider.crawl_keyword(
+            "Afterlife", limit=50, expand_compilations=True
+        )
+    finally:
+        await provider.aclose()
+
+    assert [t.external_id for t in tracks] == ["1"]
+    assert all(not r.url.path.endswith("/lookup") for r in requests)
+
+
+async def test_list_artist_tracks_over_fetches_double_limit_and_normalizes_cache_key(
+    fake_clock: FakeClock,
+) -> None:
+    requests: list[httpx.Request] = []
+    many_tracks = [
+        _track_item(i, title=f"Track {i}", artist="Ben Böhmer") for i in range(1, 26)
+    ]
+    provider = _make_provider(_ok_handler(many_tracks, requests), fake_clock=fake_clock)
+    try:
+        tracks = await provider.list_artist_tracks("Ben Böhmer", limit=10)
+        cached_tracks = await provider.list_artist_tracks("Ben Bohmer", limit=10)
+        full_tracks = await provider.list_artist_tracks("Ben Böhmer", limit=150)
+    finally:
+        await provider.aclose()
+
+    assert len(tracks) == 20
+    assert len(cached_tracks) == 20
+    assert len(full_tracks) == 25
+    assert len(requests) == 1
+
+

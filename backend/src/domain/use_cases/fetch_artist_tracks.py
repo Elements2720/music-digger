@@ -42,6 +42,7 @@ class FetchArtistResult:
     tracks_saved: int
     tracks_indexed: int
     related_seeds_found: int
+    tracks_staged: int = 0
 
 
 class FetchArtistTracks:
@@ -144,8 +145,11 @@ class FetchArtistTracks:
             elif disposition == "review":
                 review_items.append((t, reason, artist_clean))
 
+        tracks_staged = 0
         if review_items and self._staged_review_repository is not None:
-            await self._staged_review_repository.stage_tracks(review_items)
+            tracks_staged = await self._staged_review_repository.stage_tracks(
+                review_items
+            )
 
         # 3. Save tracks to repository
         tracks_saved = 0
@@ -173,7 +177,7 @@ class FetchArtistTracks:
                     await self._seed_repository.upsert_many([new_seed])
                 else:
                     await self._seed_repository.update_status(artist_clean, "fetched")
-            elif existing is not None:
+            elif existing is not None and existing.status != "fetched":
                 target_status = "review_only" if review_items else "filtered_empty"
                 await self._seed_repository.update_status(artist_clean, target_status)
 
@@ -219,11 +223,9 @@ class FetchArtistTracks:
                 f"Discovering related artists for '{artist_clean}'...",
             )
             try:
-                related = await self._seed_discovery.discover(
-                    electronic_limit=related_limit,
-                    general_limit=0,
-                    max_depth=1,
-                    seed_artists=[artist_clean],
+                related = await self._seed_discovery.list_related_artists(
+                    artist_clean,
+                    limit=related_limit,
                 )
                 if self._blacklist_repository is not None:
                     blocked = await self._blacklist_repository.get_blocked_artist_keys()
@@ -247,13 +249,14 @@ class FetchArtistTracks:
             "done",
             tracks_saved,
             tracks_saved,
-            f"Fetched {len(filtered_tracks)} tracks, saved {tracks_saved}, indexed {tracks_indexed}.",
+            f"Fetched {len(tracks)} tracks, saved {tracks_saved}, staged {tracks_staged}, indexed {tracks_indexed}.",
         )
 
         return FetchArtistResult(
             artist=artist_clean,
-            tracks_found=len(filtered_tracks),
+            tracks_found=len(tracks),
             tracks_saved=tracks_saved,
             tracks_indexed=tracks_indexed,
             related_seeds_found=related_seeds_count,
+            tracks_staged=tracks_staged,
         )

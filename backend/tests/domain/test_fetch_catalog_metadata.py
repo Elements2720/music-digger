@@ -17,6 +17,7 @@ class _FakeSeedRepo(ISeedRepository):
     def __init__(self, seeds: Sequence[SeedArtist]) -> None:
         self._seeds = list(seeds)
         self.status_updates: list[tuple[str, SeedStatus]] = []
+        self.list_by_status_kwargs: list[dict[str, object]] = []
 
     async def upsert_many(self, seeds: Sequence[SeedArtist]) -> int:
         return len(seeds)
@@ -41,7 +42,19 @@ class _FakeSeedRepo(ISeedRepository):
         exclude_malformed: bool = True,
         trusted_only: bool = True,
         excluded_sources: Sequence[str] = (),
+        exclude_blacklisted: bool = False,
     ) -> Sequence[SeedArtist]:
+        self.list_by_status_kwargs.append(
+            {
+                "status": status,
+                "limit": limit,
+                "category": category,
+                "exclude_malformed": exclude_malformed,
+                "trusted_only": trusted_only,
+                "excluded_sources": excluded_sources,
+                "exclude_blacklisted": exclude_blacklisted,
+            }
+        )
         if status == "pending":
             return self._seeds[:limit]
         return ()
@@ -329,4 +342,50 @@ async def test_fetch_catalog_metadata_accurate_skipped_staging_blacklist_seed_na
     assert staged_repo.staged == []
     assert res.tracks_indexed == 1
     assert indexer.track_ids_seen == [("canonical:itunes:ok",)]
+
+
+@pytest.mark.asyncio
+async def test_fetch_catalog_metadata_passes_exclude_blacklisted_and_forwards_progress_to_auto_index() -> None:
+    from domain.use_cases import IndexProgress, IndexResult
+
+    class ProgressIndexer:
+        async def execute(self, *, track_ids=None, limit=500, progress=None):
+            assert progress is not None
+            progress(IndexProgress(processed=1, failed=0))
+            return IndexResult(processed=len(track_ids or ()), failed=0, embedded_total=1)
+
+    seeds = [
+        SeedArtist(name="Alpha", priority_score=0.9, category="electronic", status="pending", source="user"),
+    ]
+    seed_repo = _FakeSeedRepo(seeds)
+    provider = _StubProvider(
+        {
+            "Alpha": [
+                Track(
+                    id="itunes:1",
+                    title="Cut",
+                    artist="Alpha",
+                    genre="Techno",
+                    release_year=2024,
+                    preview_url="https://example.test/1.m4a",
+                    source="itunes",
+                )
+            ]
+        }
+    )
+    events: list[tuple[str, int, int]] = []
+    uc = FetchCatalogMetadata(
+        seed_repository=seed_repo,
+        catalog_provider=provider,
+        track_repository=_StubTrackRepo(),
+        index_catalog=ProgressIndexer(),  # type: ignore[arg-type]
+    )
+    res = await uc.execute(
+        artists_limit=5,
+        auto_index=True,
+        progress=lambda seed, idx, total: events.append((seed.name, idx, total)),
+    )
+    assert res.tracks_indexed == 1
+    assert seed_repo.list_by_status_kwargs[0]["exclude_blacklisted"] is True
+    assert any("Indexing audio" in name for name, _, _ in events)
 

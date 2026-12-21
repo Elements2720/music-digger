@@ -733,3 +733,21 @@ async def test_explain_query_plan_seed_artists_source_indexes(
     assert "idx_seed_artists_status_source_priority" in status_single_details
     assert "USE TEMP B-TREE FOR ORDER BY" not in status_single_details
 
+
+async def test_get_by_names_batches_normalized_keys(
+    repository: SQLiteSeedRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            SeedArtist("Ben Böhmer", 0.9, "electronic", status="fetched", source="user"),
+            SeedArtist("Guy J.", 0.7, "electronic", status="pending", source="deezer-graph"),
+        ]
+    )
+    assert await repository.get_by_names([]) == {}
+    assert await repository.get_by_names(["   "]) == {}
+    found = await repository.get_by_names(["Ben Bohmer", "Guy J", "Missing DJ"])
+    assert set(found.keys()) == {"ben bohmer", "guy j"}
+    assert found["ben bohmer"].status == "fetched"
+    assert found["guy j"].status == "pending"
+
+

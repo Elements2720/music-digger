@@ -24,7 +24,7 @@ from ..interfaces.repositories import (
 )
 
 if TYPE_CHECKING:
-    from .index_catalog import IndexCatalog
+    from .index_catalog import IndexCatalog, IndexProgress
 
 LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +81,7 @@ class FetchCatalogMetadata:
         seed_names: Sequence[str] | None = None,
         auto_index: bool = False,
         progress: Callable[[SeedArtist, int, int], None] | None = None,
+        index_progress: Callable[[IndexProgress], None] | None = None,
     ) -> FetchMetadataResult:
         """Fetch metadata for up to ``artists_limit`` seeds."""
         if artists_limit <= 0:
@@ -224,10 +225,30 @@ class FetchCatalogMetadata:
                 else tuple(dict.fromkeys(t.id for t in all_accepted_tracks if t.id))
             )
             if canonical_ids:
-                idx_res = await self._index_catalog.execute(
-                    track_ids=canonical_ids,
-                    limit=len(canonical_ids),
-                )
+                idx_kwargs: dict[str, object] = {
+                    "track_ids": canonical_ids,
+                    "limit": len(canonical_ids),
+                }
+                if index_progress is not None:
+                    idx_kwargs["progress"] = index_progress
+                elif progress is not None:
+                    total_ids = len(canonical_ids)
+
+                    def _bridge_index_progress(p: IndexProgress) -> None:
+                        progress(
+                            SeedArtist(
+                                name=f"Indexing audio {p.processed}/{total_ids}",
+                                priority_score=1.0,
+                                category="electronic",
+                                status="pending",
+                                source="user",
+                            ),
+                            max(1, p.processed),
+                            total_ids,
+                        )
+
+                    idx_kwargs["progress"] = _bridge_index_progress
+                idx_res = await self._index_catalog.execute(**idx_kwargs)  # type: ignore[arg-type]
                 tracks_indexed = idx_res.processed
 
         return FetchMetadataResult(
@@ -344,6 +365,7 @@ class FetchCatalogMetadata:
                 limit=fetch_limit,
                 exclude_malformed=True,
                 trusted_only=trusted_seeds_only,
+                exclude_blacklisted=True,
             )
             for seed in batch:
                 if len(selected) >= artists_limit:

@@ -830,6 +830,21 @@ class ISeedRepository(ABC):
     async def get_by_name(self, name: str) -> SeedArtist | None:
         """Return a seed by artist name, using normalized comparison."""
 
+    async def get_by_names(self, names: Sequence[str]) -> dict[str, SeedArtist]:
+        """Return matching seeds keyed by ``normalize_artist_key(name)``."""
+        found: dict[str, SeedArtist] = {}
+        for name in names:
+            clean = name.strip() if isinstance(name, str) else ""
+            if not clean:
+                continue
+            key = normalize_artist_key(clean)
+            if not key or key in found:
+                continue
+            seed = await self.get_by_name(clean)
+            if seed is not None:
+                found[key] = seed
+        return found
+
     @abstractmethod
     async def list_by_status(
         self,

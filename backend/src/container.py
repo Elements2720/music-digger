@@ -570,6 +570,8 @@ class Container:
             seed_repository=seed_repository,
             llm_service=llm_service,
             liked_artist_repository=liked_artist_repository,
+            blacklist_repository=blacklist_repository,
+            track_repository=track_repository,
         )
         self.crawl_itunes_seeds = CrawlITunesSeeds(
             catalog_provider=itunes_provider,
@@ -644,6 +646,7 @@ class Container:
             audio_embedder=clap_embedder,
             track_repository=track_repository,
             seed_repository=seed_repository,
+            blacklist_repository=blacklist_repository,
             artist_parser=parse_collaborators,
             cpu_workers=settings.cpu_workers,
             worker_initializer=configure_analysis_worker_process,

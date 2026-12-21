@@ -10,11 +10,12 @@ import pytest
 from domain.entities.track import SeedArtist, Track, TrackReference, TrackVibe
 from domain.interfaces.catalog import ICatalogProvider, ISeedDiscovery
 from domain.interfaces.llm import ILLMService
+from domain.interfaces.repositories import ISeedRepository
 from domain.use_cases import BuildSeedList, FetchCatalogMetadata
 
 
 @dataclass
-class FakeSeedRepository:
+class FakeSeedRepository(ISeedRepository):
     seeds: dict[str, SeedArtist] = field(default_factory=dict)
 
     async def upsert_many(self, seeds: Sequence[SeedArtist]) -> int:
@@ -66,7 +67,9 @@ class FakeSeedRepository:
         exclude_malformed: bool = False,
         trusted_only: bool = False,
         excluded_sources: Sequence[str] = (),
+        exclude_blacklisted: bool = False,
     ) -> list[SeedArtist]:
+        del exclude_blacklisted
         matching = [seed for seed in self.seeds.values() if seed.status == status]
         if category is not None:
             matching = [s for s in matching if s.category == category]
@@ -108,7 +111,10 @@ class FakeDiscovery(ISeedDiscovery):
         general_limit: int = 300,
         max_depth: int = 2,
         progress: object = None,
+        seed_artists: Sequence[str] | None = None,
+        exclude_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
+        del seed_artists, exclude_artists
         self.calls.append(
             {
                 "electronic_limit": electronic_limit,

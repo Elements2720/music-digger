@@ -603,6 +603,8 @@ class ManageCatalog:
             is_liked=is_liked,
             seed_status=existing_seed.status if existing_seed is not None else None,
             artwork_url=artwork_url,
+            seed_source=existing_seed.source if existing_seed is not None else None,
+            is_trusted=trusted,
         )
 
     async def discover_related_from_taste(
@@ -678,14 +680,33 @@ class ManageCatalog:
                 include_taste=False,
                 include_artwork=False,
             )
+            disk_tracks = await self._track_repository.find_by_filter(
+                SearchFilter(has_local=True, limit=500)
+            )
+            local_counts: dict[str, tuple[str, int]] = {}
             for summary in local_summaries:
-                _push_root(summary.artist)
-            if len(ordered_roots) < max_roots_val:
-                disk_tracks = await self._track_repository.find_by_filter(
-                    SearchFilter(has_local=True, limit=500)
-                )
-                for trk in disk_tracks:
-                    _push_root(trk.artist)
+                rk = normalize_artist_key(summary.artist)
+                if not rk or is_corrupted_artist_name(summary.artist):
+                    continue
+                local_counts[rk] = (summary.artist.strip(), int(summary.track_count))
+            for trk in disk_tracks:
+                if trk.source == "local" or not (
+                    trk.local_path and trk.local_path.strip()
+                ):
+                    continue
+                rk = normalize_artist_key(trk.artist)
+                if not rk or is_corrupted_artist_name(trk.artist):
+                    continue
+                prev = local_counts.get(rk)
+                if prev is None:
+                    local_counts[rk] = (trk.artist.strip(), 1)
+                else:
+                    local_counts[rk] = (prev[0], prev[1] + 1)
+            for disp_name, _ in sorted(
+                local_counts.values(),
+                key=lambda pair: (-pair[1], pair[0].casefold()),
+            ):
+                _push_root(disp_name)
 
         roots = ordered_roots[:max_roots_val]
         if not roots:
@@ -733,9 +754,9 @@ class ManageCatalog:
         catalog_counts = await self._track_repository.count_tracks_by_normalized_keys(
             list(aggregated.keys())
         )
-        existing_seeds: dict[str, SeedArtist | None] = {}
-        for cand_key, bucket in aggregated.items():
-            existing_seeds[cand_key] = await self._seed_repository.get_by_name(bucket[0])
+        existing_seeds = await self._seed_repository.get_by_names(
+            [bucket[0] for bucket in aggregated.values()]
+        )
 
         seeds_to_save: list[SeedArtist] = []
         results: list[RelatedArtistCandidate] = []

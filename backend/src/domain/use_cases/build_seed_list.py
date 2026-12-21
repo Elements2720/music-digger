@@ -8,11 +8,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
+from .._validation import normalize_artist_key
 from ..entities.track import SeedArtist
+from ..genres import is_corrupted_artist_name
 from ..interfaces.catalog import ISeedDiscovery
 from ..interfaces.llm import ILLMService
-from ..interfaces.repositories import ILikedArtistRepository, ISeedRepository
+from ..interfaces.repositories import (
+    IBlacklistRepository,
+    ILikedArtistRepository,
+    ISeedRepository,
+    ITrackRepository,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,11 +42,30 @@ class BuildSeedListResult:
     written: int
     electronic_total: int
     general_total: int
+    new_pending: int = 0
+    already_known: int = 0
 
     @property
     def total(self) -> int:
         """Total number of seeds currently stored."""
         return self.electronic_total + self.general_total
+
+
+def _clean_roots(names: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        if not name or is_corrupted_artist_name(name):
+            continue
+        key = normalize_artist_key(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(name)
+    return cleaned
 
 
 class BuildSeedList:
@@ -51,11 +78,15 @@ class BuildSeedList:
         seed_repository: ISeedRepository,
         llm_service: ILLMService | None = None,
         liked_artist_repository: ILikedArtistRepository | None = None,
+        blacklist_repository: IBlacklistRepository | None = None,
+        track_repository: ITrackRepository | None = None,
     ) -> None:
         self._discovery = discovery
         self._seed_repository = seed_repository
         self._llm_service = llm_service
         self._liked_artist_repository = liked_artist_repository
+        self._blacklist_repository = blacklist_repository
+        self._track_repository = track_repository
 
     async def execute(
         self,
@@ -74,9 +105,9 @@ class BuildSeedList:
     ) -> BuildSeedListResult:
         """Discover seeds, persist them, and return the resulting counts.
 
-        Deezer discoveries go through :meth:`ISeedRepository.record_discovery`
-        so rediscovered artists receive a priority bump. LLM suggestions use a
-        plain upsert and therefore never reset an already-fetched artist.
+        Deezer discoveries go through :meth:`ISeedRepository.record_discovery_detailed`
+        so rediscovered artists receive a priority bump and new/known counts are exact.
+        LLM suggestions use a plain upsert and therefore never reset an already-fetched artist.
         """
         if electronic_limit < 0:
             raise ValueError("electronic_limit must not be negative")
@@ -87,50 +118,77 @@ class BuildSeedList:
         if llm_count < 0:
             raise ValueError("llm_count must not be negative")
 
-        effective_seed_artists: tuple[str, ...] | None = (
-            tuple(seed_artists) if seed_artists is not None else None
-        )
+        if llm_count > 0 and llm_genres and self._llm_service is None:
+            raise RuntimeError(
+                "No LLM service is configured (check LLM_BASE_URL / LLM_API_KEY / LLM_MODEL)."
+            )
+
+        explicit_roots = _clean_roots(seed_artists) if seed_artists is not None else []
+        liked_roots: list[str] = []
+        if use_liked_seeds and self._liked_artist_repository is not None:
+            liked = await self._liked_artist_repository.list_all()
+            liked_roots = _clean_roots([a.artist_name for a in liked])
+
+        local_roots: list[str] = []
         if use_local_seeds:
+            local_candidates: list[str] = []
             local_seeds = await self._seed_repository.list_by_source(
                 "local-library", limit=100
             )
-            if local_seeds:
-                local_names = tuple(seed.name for seed in local_seeds)
-                if effective_seed_artists:
-                    effective_seed_artists = tuple(
-                        dict.fromkeys([*effective_seed_artists, *local_names])
-                    )
-                else:
-                    effective_seed_artists = local_names
+            local_candidates.extend(seed.name for seed in local_seeds)
+            if self._track_repository is not None:
+                local_summaries, _ = await self._track_repository.list_artists_summary(
+                    source="local",
+                    sort="tracks_desc",
+                    limit=100,
+                    include_taste=False,
+                    include_artwork=False,
+                )
+                local_candidates.extend(summary.artist for summary in local_summaries)
+            local_roots = _clean_roots(local_candidates)
 
-        if use_liked_seeds and self._liked_artist_repository is not None:
-            liked = await self._liked_artist_repository.list_all()
-            if liked:
-                liked_names = tuple(a.artist_name for a in liked)
-                if effective_seed_artists:
-                    effective_seed_artists = tuple(
-                        dict.fromkeys(list(effective_seed_artists) + list(liked_names))
-                    )
-                else:
-                    effective_seed_artists = liked_names
+        merged_roots: list[str] = list(explicit_roots)
+        max_len = max(len(liked_roots), len(local_roots))
+        for idx in range(max_len):
+            if idx < len(liked_roots):
+                merged_roots.append(liked_roots[idx])
+            if idx < len(local_roots):
+                merged_roots.append(local_roots[idx])
+
+        deduped_roots = _clean_roots(merged_roots)
+        effective_seed_artists: tuple[str, ...] | None = (
+            tuple(deduped_roots) if deduped_roots else None
+        )
+
+        excluded_by_key: dict[str, str] = {}
+        for raw in exclude_artists:
+            clean = raw.strip() if isinstance(raw, str) else ""
+            key = normalize_artist_key(clean) if clean else ""
+            if key and key not in excluded_by_key:
+                excluded_by_key[key] = clean
+        if use_deezer:
+            for key in await self._seed_repository.list_known_artist_keys():
+                if key and key not in excluded_by_key:
+                    excluded_by_key[key] = key
+        if self._blacklist_repository is not None:
+            for key in await self._blacklist_repository.get_blocked_artist_keys():
+                if key and key not in excluded_by_key:
+                    excluded_by_key[key] = key
+        excluded_tuple = tuple(excluded_by_key.values())
 
         discovered: Sequence[SeedArtist] = ()
         if use_deezer and self._discovery is not None:
+            discover_kwargs: dict[str, Any] = {
+                "electronic_limit": electronic_limit,
+                "general_limit": general_limit,
+                "max_depth": max_depth,
+                "progress": progress,
+            }
             if effective_seed_artists is not None:
-                discovered = await self._discovery.discover(
-                    electronic_limit=electronic_limit,
-                    general_limit=general_limit,
-                    max_depth=max_depth,
-                    progress=progress,
-                    seed_artists=effective_seed_artists,
-                )
-            else:
-                discovered = await self._discovery.discover(
-                    electronic_limit=electronic_limit,
-                    general_limit=general_limit,
-                    max_depth=max_depth,
-                    progress=progress,
-                )
+                discover_kwargs["seed_artists"] = effective_seed_artists
+            if excluded_tuple:
+                discover_kwargs["exclude_artists"] = excluded_tuple
+            discovered = await self._discovery.discover(**discover_kwargs)
 
         if use_liked_seeds and discovered:
             boosted = [
@@ -142,6 +200,8 @@ class BuildSeedList:
                     source="liked-related",
                     external_id=s.external_id,
                 )
+                if s.category == "electronic"
+                else s
                 for s in discovered
             ]
             discovered = tuple(boosted)
@@ -151,12 +211,17 @@ class BuildSeedList:
             llm_generated = await self._llm_service.generate_seed_artists(
                 genres=tuple(llm_genres),
                 count=llm_count,
-                exclude_artists=tuple(exclude_artists),
+                exclude_artists=excluded_tuple,
             )
 
         written = 0
+        new_pending = 0
+        already_known = 0
         if discovered:
-            written += await self._seed_repository.record_discovery(discovered)
+            summary = await self._seed_repository.record_discovery_detailed(discovered)
+            written += summary.inserted_pending + summary.updated_existing
+            new_pending += summary.inserted_pending
+            already_known += summary.updated_existing
         if llm_generated:
             written += await self._seed_repository.upsert_many(llm_generated)
 
@@ -171,4 +236,6 @@ class BuildSeedList:
                 "electronic"
             ),
             general_total=await self._seed_repository.count_by_category("general"),
+            new_pending=new_pending,
+            already_known=already_known,
         )

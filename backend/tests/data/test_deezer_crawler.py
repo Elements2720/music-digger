@@ -384,3 +384,216 @@ async def test_crawl_validates_ascii_numeric_deezer_and_liked_related_external_i
     assert requested_paths.count("/search/artist") == 3
     assert requested_paths.count("/artist/1/top") == 4
 
+
+async def test_deezer_passes_per_request_timeout_to_shared_client(
+    fake_clock: FakeClock,
+) -> None:
+    seen_timeouts: list[dict[str, float | None]] = []
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(dict(request.extensions.get("timeout", {})))
+        return httpx.Response(200, json={"data": [{"id": "1", "name": "Seed DJ"}]})
+
+    shared_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(timeout_handler),
+        timeout=30.0,
+    )
+    crawler = DeezerSeedCrawler(
+        http_client=shared_client,
+        timeout_seconds=7.5,
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        resolved = await crawler._resolve_artist_id("Seed DJ")
+    finally:
+        await shared_client.aclose()
+
+    assert resolved == "1"
+    assert seen_timeouts
+    assert seen_timeouts[0]["read"] == pytest.approx(7.5)
+    assert seen_timeouts[0]["connect"] == pytest.approx(7.5)
+
+
+async def test_resolve_artist_id_matches_normalized_exact_name_across_top_10(
+    fake_clock: FakeClock,
+) -> None:
+    seen_limits: list[str | None] = []
+
+    def search_handler(request: httpx.Request) -> httpx.Response:
+        seen_limits.append(request.url.params.get("limit"))
+        q = request.url.params.get("q")
+        if q == "Ben Böhmer":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "999", "name": "Ben Bohmer Tribute"},
+                        {"id": "42", "name": "Ben Bohmer"},
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "777", "name": "Completely Different Artist"},
+                    {"id": "778", "name": "Another Artist"},
+                ]
+            },
+        )
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(search_handler)),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        assert await crawler._resolve_artist_id("Ben Böhmer") == "42"
+        assert await crawler._resolve_artist_id("Ghost DJ") is None
+    finally:
+        await crawler.aclose()
+
+    assert seen_limits == ["10", "10"]
+
+
+async def test_discover_non_starving_bfs_with_100_local_and_97_liked_roots(
+    fake_clock: FakeClock,
+) -> None:
+    roots = [f"Local {i}" for i in range(100)] + [f"Liked {i}" for i in range(97)]
+    id_by_name = {name: str(idx + 1) for idx, name in enumerate(roots)}
+
+    def bfs_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search/artist":
+            q = request.url.params.get("q", "")
+            aid = id_by_name.get(q)
+            if aid is not None:
+                return httpx.Response(200, json={"data": [{"id": aid, "name": q}]})
+            return httpx.Response(200, json={"data": []})
+        if path.startswith("/artist/") and path.endswith("/related"):
+            aid = int(path.split("/")[2])
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": str(10_000 + aid), "name": f"New Related {aid}"}
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(bfs_handler)),
+        rate_limit_per_second=1000.0,
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        seeds = await crawler.discover(
+            electronic_limit=100,
+            general_limit=0,
+            max_depth=1,
+            seed_artists=roots,
+        )
+    finally:
+        await crawler.aclose()
+
+    assert len(seeds) == 100
+    root_set = set(roots)
+    assert all(s.name not in root_set for s in seeds)
+    assert all(s.name.startswith("New Related ") for s in seeds)
+
+
+async def test_discover_exclude_artists_not_counted_and_still_traversed(
+    fake_clock: FakeClock,
+) -> None:
+    def graph_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search/artist":
+            q = request.url.params.get("q")
+            if q == "Seed DJ":
+                return httpx.Response(200, json={"data": [{"id": "1", "name": "Seed DJ"}]})
+            return httpx.Response(200, json={"data": []})
+        if path == "/artist/1/related":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "2", "name": "Related A"}]},
+            )
+        if path == "/artist/2/related":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "3", "name": "Depth 2 New"}]},
+            )
+        if path == "/chart/999/artists":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "10", "name": "Chart Skip"},
+                        {"id": "11", "name": "Chart Keep"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(graph_handler)),
+        core_artists=("Seed DJ",),
+        general_genres=((999, "Pop"),),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        seeds = await crawler.discover(
+            electronic_limit=1,
+            general_limit=1,
+            max_depth=2,
+            exclude_artists=("seed dj", "Related A.", "Chart Skip"),
+        )
+    finally:
+        await crawler.aclose()
+
+    by_cat = {s.category: s.name for s in seeds}
+    assert by_cat == {"electronic": "Depth 2 New", "general": "Chart Keep"}
+
+
+async def test_discover_deduplicates_normalized_artist_keys(
+    fake_clock: FakeClock,
+) -> None:
+    def dup_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search/artist":
+            q = request.url.params.get("q", "")
+            return httpx.Response(200, json={"data": [{"id": "1", "name": q}]})
+        if path == "/artist/1/related":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "2", "name": "Guy J."},
+                        {"id": "2", "name": "Guy J"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    crawler = DeezerSeedCrawler(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(dup_handler)),
+        core_artists=("Ben Böhmer", "Ben Bohmer"),
+        general_genres=(),
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
+    try:
+        seeds = await crawler.discover(
+            electronic_limit=10,
+            general_limit=0,
+            max_depth=1,
+        )
+    finally:
+        await crawler.aclose()
+
+    assert [s.name for s in seeds] == ["Ben Böhmer", "Guy J."]
+
+

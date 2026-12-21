@@ -5,9 +5,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from domain.entities.track import SeedArtist
+import pytest
+
+from domain.entities.analytics import ArtistSummary, SeedWriteSummary
+from domain.entities.track import BlacklistEntry, SeedArtist
 from domain.interfaces.catalog import ISeedDiscovery
-from domain.interfaces.repositories import ISeedRepository
+from domain.interfaces.repositories import (
+    IBlacklistRepository,
+    ISeedRepository,
+    ITrackRepository,
+)
 from domain.use_cases.build_seed_list import BuildSeedList, CrawlProgress
 
 
@@ -33,8 +40,46 @@ class FakeSeedRepository(ISeedRepository):
     async def get_by_name(self, name: str) -> SeedArtist | None:
         return self.seeds.get(name.casefold())
 
-    async def list_by_status(self, status: str, limit: int = 100) -> list[SeedArtist]:
+    async def list_by_status(
+        self,
+        status: str,
+        limit: int = 100,
+        *,
+        category: str | None = None,
+        exclude_malformed: bool = False,
+        trusted_only: bool = False,
+        excluded_sources: Sequence[str] = (),
+        exclude_blacklisted: bool = False,
+    ) -> list[SeedArtist]:
+        del category, exclude_malformed, trusted_only, excluded_sources, exclude_blacklisted
         return [s for s in self.seeds.values() if s.status == status][:limit]
+
+    async def list_known_artist_keys(self) -> frozenset[str]:
+        from domain._validation import normalize_artist_key
+
+        return frozenset(normalize_artist_key(s.name) for s in self.seeds.values())
+
+    async def record_discovery_detailed(
+        self,
+        seeds: Sequence[SeedArtist],
+        *,
+        priority_increment: float = 0.05,
+    ) -> SeedWriteSummary:
+        del priority_increment
+        inserted = 0
+        updated = 0
+        for seed in seeds:
+            key = seed.name.casefold()
+            if key in self.seeds:
+                updated += 1
+            else:
+                inserted += 1
+            self.seeds[key] = seed
+        return SeedWriteSummary(
+            inserted_pending=inserted,
+            updated_existing=updated,
+            skipped_blacklisted=0,
+        )
 
     async def update_status(self, name: str, status: str) -> None:
         pass
@@ -56,6 +101,8 @@ class FakeDiscovery(ISeedDiscovery):
     def __init__(self, seeds: Sequence[SeedArtist]) -> None:
         self._seeds = tuple(seeds)
         self.received_seed_artists: Sequence[str] | None = None
+        self.received_exclude_artists: Sequence[str] = ()
+        self.call_kwargs: list[dict[str, object]] = []
 
     async def discover(
         self,
@@ -65,8 +112,16 @@ class FakeDiscovery(ISeedDiscovery):
         max_depth: int = 2,
         progress: object = None,
         seed_artists: Sequence[str] | None = None,
+        exclude_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         self.received_seed_artists = seed_artists
+        self.received_exclude_artists = exclude_artists
+        self.call_kwargs.append(
+            {
+                "seed_artists": seed_artists,
+                "exclude_artists": exclude_artists,
+            }
+        )
         if callable(progress):
             progress(CrawlProgress(stage="electronic", name="Seed 1", depth=0, found=1))
             progress(CrawlProgress(stage="electronic", name="Seed 2", depth=1, found=2))
@@ -180,4 +235,169 @@ async def test_build_seed_list_merges_explicit_seed_artists_with_local_seeds() -
     )
 
     assert discovery.received_seed_artists == ("Solomun", "Explicit 2", "Local 1")
+
+
+async def test_build_seed_list_filters_malformed_interleaves_liked_before_local_and_supplements_local_tracks() -> None:
+    from domain.entities.track import LikedArtist
+    from domain.interfaces.repositories import ILikedArtistRepository
+
+    class FakeLikedRepo(ILikedArtistRepository):
+        async def like(self, artist_name: str) -> LikedArtist:
+            raise NotImplementedError
+
+        async def unlike(self, artist_name: str) -> bool:
+            return False
+
+        async def is_liked(self, artist_name: str) -> bool:
+            return False
+
+        async def list_all(self) -> Sequence[LikedArtist]:
+            return (
+                LikedArtist("Liked 1", "liked 1", "2026-01-01"),
+                LikedArtist("Bad (Live", "bad live", "2026-01-01"),
+                LikedArtist("Liked 2", "liked 2", "2026-01-01"),
+            )
+
+        async def get_liked_keys(self) -> frozenset[str]:
+            return frozenset({"liked 1", "liked 2"})
+
+        async def count(self) -> int:
+            return 2
+
+    class StubTrackRepo(ITrackRepository):
+        async def get_by_id(self, track_id: str): return None
+        async def get_by_external_id(self, source: str, external_id: str): return None
+        async def get_many(self, track_ids): return ()
+        async def find_similar(self, embedding, search_filter): return ()
+        async def find_by_filter(self, search_filter): return ()
+        async def search_tracks(self, query: str, limit: int = 30): return ()
+        async def get_heard_ids(self): return frozenset()
+        async def count(self) -> int: return 0
+        async def count_embedded(self) -> int: return 0
+        async def list_unembedded(self, limit: int = 100, *, max_failures: int = 3): return ()
+        async def list_embedded(self, limit: int = 20, *, offset: int = 0, features_first: bool = False): return ()
+        async def list_reindexable(self, limit: int = 100, *, max_failures: int = 3): return ()
+        async def upsert_many(self, tracks): return 0
+        async def mark_heard(self, track_id: str): pass
+        async def set_heard(self, track_id: str, heard: bool): pass
+        async def mark_index_failed(self, track_id: str): pass
+        async def reset_embeddings(self) -> int: return 0
+
+        async def list_artists_summary(self, **kwargs):
+            return (
+                (
+                    ArtistSummary("Disk Only Artist", 3, 3, ("Techno",), ("local",)),
+                    ArtistSummary("Junk [Mix", 1, 1, ("Techno",), ("local",)),
+                ),
+                2,
+            )
+
+    repo = FakeSeedRepository()
+    await repo.upsert_many(
+        [
+            SeedArtist("Local Seed", 1.0, "electronic", source="local-library"),
+            SeedArtist("Bad Seed)", 1.0, "electronic", source="local-library"),
+        ]
+    )
+    discovery = FakeDiscovery([])
+    uc = BuildSeedList(
+        discovery=discovery,
+        seed_repository=repo,
+        liked_artist_repository=FakeLikedRepo(),
+        track_repository=StubTrackRepo(),
+    )
+    await uc.execute(use_local_seeds=True, use_liked_seeds=True)
+    assert discovery.received_seed_artists == (
+        "Liked 1",
+        "Local Seed",
+        "Liked 2",
+        "Disk Only Artist",
+    )
+
+
+async def test_build_seed_list_tags_liked_related_only_on_electronic_seeds() -> None:
+    from domain.entities.track import LikedArtist
+    from domain.interfaces.repositories import ILikedArtistRepository
+
+    class FakeLikedRepo(ILikedArtistRepository):
+        async def like(self, artist_name: str) -> LikedArtist:
+            raise NotImplementedError
+
+        async def unlike(self, artist_name: str) -> bool:
+            return False
+
+        async def is_liked(self, artist_name: str) -> bool:
+            return False
+
+        async def list_all(self) -> Sequence[LikedArtist]:
+            return (LikedArtist("Solomun", "solomun", "2026-01-01"),)
+
+        async def get_liked_keys(self) -> frozenset[str]:
+            return frozenset({"solomun"})
+
+        async def count(self) -> int:
+            return 1
+
+    repo = FakeSeedRepository()
+    discovery = FakeDiscovery(
+        [
+            SeedArtist("Club New", 0.7, "electronic", source="deezer-graph"),
+            SeedArtist("Pop Chart", 0.5, "general", source="deezer-chart:Pop"),
+        ]
+    )
+    uc = BuildSeedList(
+        discovery=discovery,
+        seed_repository=repo,
+        liked_artist_repository=FakeLikedRepo(),
+    )
+    result = await uc.execute(use_liked_seeds=True)
+    assert result.new_pending == 2
+    assert result.already_known == 0
+    assert (await repo.get_by_name("Club New")).source == "liked-related"  # type: ignore[union-attr]
+    assert (await repo.get_by_name("Club New")).priority_score == pytest.approx(0.90)  # type: ignore[union-attr]
+    assert (await repo.get_by_name("Pop Chart")).source == "deezer-chart:Pop"  # type: ignore[union-attr]
+    assert (await repo.get_by_name("Pop Chart")).priority_score == pytest.approx(0.5)  # type: ignore[union-attr]
+
+
+async def test_build_seed_list_excludes_known_and_blacklisted_and_reports_detailed_counts() -> None:
+    class FakeBlacklist(IBlacklistRepository):
+        async def add(self, entry: BlacklistEntry) -> BlacklistEntry: return entry
+        async def remove(self, entry_id: int) -> bool: return False
+        async def list_all(self, **kwargs): return ()
+        async def count(self, **kwargs) -> int: return 1
+        async def get_blocked_artist_keys(self) -> frozenset[str]: return frozenset({"spam dj"})
+        async def get_blocked_track_keys(self) -> frozenset[str]: return frozenset()
+        async def is_artist_blocked(self, normalized_artist: str) -> bool: return False
+        async def is_track_blocked(self, normalized_track_key: str) -> bool: return False
+
+    repo = FakeSeedRepository()
+    await repo.upsert_many([SeedArtist("Already Known", 0.8, "electronic")])
+    discovery = FakeDiscovery(
+        [
+            SeedArtist("Already Known", 0.8, "electronic"),
+            SeedArtist("Brand New", 0.7, "electronic"),
+        ]
+    )
+    uc = BuildSeedList(
+        discovery=discovery,
+        seed_repository=repo,
+        blacklist_repository=FakeBlacklist(),
+    )
+    res = await uc.execute(exclude_artists=("Explicit Skip",))
+    assert "Explicit Skip" in discovery.received_exclude_artists
+    assert "already known" in discovery.received_exclude_artists
+    assert "spam dj" in discovery.received_exclude_artists
+    assert res.new_pending == 1
+    assert res.already_known == 1
+
+
+async def test_build_seed_list_raises_when_llm_requested_without_service() -> None:
+    repo = FakeSeedRepository()
+    uc = BuildSeedList(discovery=None, seed_repository=repo, llm_service=None)
+    with pytest.raises(RuntimeError, match="No LLM service is configured"):
+        await uc.execute(
+            use_deezer=False,
+            llm_genres=("Techno",),
+            llm_count=5,
+        )
 

@@ -10,11 +10,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .._validation import normalize_artist_key, normalize_track_key
 from ..audio_sampling import decode_local_core_audio
 from ..entities.track import AudioBuffer, SeedArtist, Track
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
 from ..interfaces.local_library import ILocalLibraryScanner
-from ..interfaces.repositories import ISeedRepository, ITrackRepository
+from ..interfaces.repositories import (
+    IBlacklistRepository,
+    ISeedRepository,
+    ITrackRepository,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -66,6 +71,7 @@ class ImportLocalLibrary:
         audio_embedder: IAudioEmbedder,
         track_repository: ITrackRepository,
         seed_repository: ISeedRepository,
+        blacklist_repository: IBlacklistRepository | None = None,
         artist_parser: Callable[[str, str], Sequence[str]] | None = None,
         cpu_executor: Executor | None = None,
         cpu_workers: int = 4,
@@ -79,6 +85,7 @@ class ImportLocalLibrary:
         self._audio_embedder = audio_embedder
         self._track_repository = track_repository
         self._seed_repository = seed_repository
+        self._blacklist_repository = blacklist_repository
         self._artist_parser = artist_parser or _default_artist_parser
         self._cpu_executor = cpu_executor
         self._cpu_workers = cpu_workers
@@ -136,21 +143,38 @@ class ImportLocalLibrary:
                     artists_seeded=0,
                 )
 
+            if self._blacklist_repository is not None:
+                blocked_artists = (
+                    await self._blacklist_repository.get_blocked_artist_keys()
+                )
+                blocked_tracks = (
+                    await self._blacklist_repository.get_blocked_track_keys()
+                )
+                candidate_tracks = [
+                    track
+                    for track in scanned_tracks
+                    if normalize_artist_key(track.artist) not in blocked_artists
+                    and normalize_track_key(track.artist, track.title)
+                    not in blocked_tracks
+                ]
+            else:
+                candidate_tracks = list(scanned_tracks)
+
             if not reindex:
                 embedded_ids = await self._track_repository.get_embedded_ids(
-                    [track.id for track in scanned_tracks]
+                    [track.id for track in candidate_tracks]
                 )
                 embedded_paths = await self._track_repository.get_embedded_local_paths(
-                    [track.local_path for track in scanned_tracks if track.local_path]
+                    [track.local_path for track in candidate_tracks if track.local_path]
                 )
                 tracks_to_process = [
                     track
-                    for track in scanned_tracks
+                    for track in candidate_tracks
                     if track.id not in embedded_ids
                     and (track.local_path is None or track.local_path not in embedded_paths)
                 ]
             else:
-                tracks_to_process = list(scanned_tracks)
+                tracks_to_process = candidate_tracks
 
             total_to_process = len(tracks_to_process)
             if progress is not None:
@@ -290,12 +314,11 @@ class ImportLocalLibrary:
                         )
                     )
 
-            # Taste-based artist seeding
+            # Taste-based artist seeding (only for newly imported/hydrated tracks)
             artists_seeded_count = 0
-            if seed_artists:
-                source_tracks = all_hydrated_tracks or scanned_tracks
+            if seed_artists and all_hydrated_tracks:
                 unique_artists: set[str] = set()
-                for tr in source_tracks:
+                for tr in all_hydrated_tracks:
                     names = self._artist_parser(tr.artist, tr.title)
                     for name in names:
                         cleaned = name.strip()

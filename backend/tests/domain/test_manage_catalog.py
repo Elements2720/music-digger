@@ -1720,9 +1720,21 @@ async def test_manage_catalog_similar_liked_preview_remote_and_discover_related_
     assert preview.tracks[0].preview_url == "https://cdn.test/home.m4a"
     assert preview.tracks[1].disposition == "reject"
     assert preview.related_artists == ("Adriatique",)
+    assert preview.seed_source is None
+    assert preview.is_trusted is True
     assert await repo.count() == 1  # zero tracks written
     assert await seed_repo.count() == 0  # zero seeds written
     assert await staged_repo.count() == 0  # zero staged tracks written
+
+    await seed_repo.upsert_many(
+        [SeedArtist("Untrusted DJ", 0.5, "electronic", source="itunes-snowball")]
+    )
+    untrusted_preview = await manage.preview_remote_artist(
+        "Untrusted DJ", limit=5, include_related=False
+    )
+    assert untrusted_preview.seed_source == "itunes-snowball"
+    assert untrusted_preview.is_trusted is False
+    await seed_repo.delete_by_name("Untrusted DJ")
 
     # 3. discover_related_from_taste uses Deezer + local SQLite ONLY (zero iTunes calls!)
     provider.list_calls.clear()
@@ -1899,4 +1911,103 @@ async def test_discover_related_from_taste_preserves_liked_track_recency_order()
     by_artist = {c.artist: c for c in cands_both}
     assert by_artist["Related to Newest Track Artist"].source == "liked-related"
     assert by_artist["Related to Newest Track Artist"].is_liked is False
+
+
+@pytest.mark.asyncio
+async def test_discover_related_from_taste_includes_downloaded_local_and_batches_seed_lookups() -> None:
+    from domain.interfaces.catalog import ISeedDiscovery
+
+    class BatchSpySeedRepo(FakeSeedRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_by_name_calls = 0
+            self.get_by_names_calls = 0
+
+        async def get_by_name(self, name: str) -> SeedArtist | None:
+            self.get_by_name_calls += 1
+            return await super().get_by_name(name)
+
+        async def get_by_names(self, names: Sequence[str]) -> dict[str, SeedArtist]:
+            from domain._validation import normalize_artist_key
+
+            self.get_by_names_calls += 1
+            out: dict[str, SeedArtist] = {}
+            for name in names:
+                s = self.seeds.get(name.casefold())
+                if s is not None:
+                    out[normalize_artist_key(name)] = s
+            return out
+
+    class SpyDiscovery(ISeedDiscovery):
+        def __init__(self) -> None:
+            self.called_roots: list[str] = []
+
+        async def discover(self, **kwargs):
+            raise AssertionError("discover must not be called")
+
+        async def list_related_artists(self, artist_name: str, *, limit: int = 10):
+            self.called_roots.append(artist_name)
+            return (
+                SeedArtist(f"RelA {artist_name}", 0.9, "electronic", source="deezer-graph"),
+                SeedArtist(f"RelB {artist_name}", 0.8, "electronic", source="deezer-graph"),
+            )
+
+    repo = FakeTrackRepository(
+        [
+            Track(
+                id="loc:1",
+                title="Local 1",
+                artist="Local Only",
+                genre="Techno",
+                source="local",
+                local_path="D:/Music/local1.flac",
+            ),
+            Track(
+                id="itunes:dl1",
+                title="DL 1",
+                artist="Downloaded Hero",
+                genre="Techno",
+                source="itunes",
+                local_path="D:/Downloads/dl1.m4a",
+            ),
+            Track(
+                id="itunes:dl2",
+                title="DL 2",
+                artist="Downloaded Hero",
+                genre="Techno",
+                source="itunes",
+                local_path="D:/Downloads/dl2.m4a",
+            ),
+            Track(
+                id="itunes:remote",
+                title="Remote Only",
+                artist="Not On Disk",
+                genre="Techno",
+                source="itunes",
+                local_path=None,
+            ),
+        ]
+    )
+    seed_repo = BatchSpySeedRepo()
+    await seed_repo.upsert_many(
+        [SeedArtist("RelA Downloaded Hero", 0.9, "electronic", status="fetched", source="user")]
+    )
+    discovery = SpyDiscovery()
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=seed_repo,
+        blacklist_repository=FakeBlacklistRepository(),
+        seed_discovery=discovery,
+    )
+
+    # Even with max_roots=1, Downloaded Hero (2 local files) beats Local Only (1 local file)
+    cands = await manage.discover_related_from_taste(
+        source_mode="local", max_roots=1, related_per_root=5
+    )
+    assert discovery.called_roots == ["Downloaded Hero"]
+    assert seed_repo.get_by_names_calls == 1
+    assert seed_repo.get_by_name_calls == 0
+    by_name = {c.artist: c for c in cands}
+    assert by_name["RelA Downloaded Hero"].seed_status == "fetched"
+    assert by_name["RelB Downloaded Hero"].seed_status is None
 
