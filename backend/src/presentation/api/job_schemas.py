@@ -219,6 +219,7 @@ class IndexJobParams(BaseModel):
     download_concurrency: int | None = None
     turbo: StrictBool = False
     reindex: StrictBool = False
+    local_upgrade_only: StrictBool = False
     retry_failed: StrictBool = False
     min_year: int | None = None
     allowed_genres: tuple[str, ...] | None = None
@@ -528,6 +529,7 @@ class DownloadTracksJobParams(BaseModel):
     kind: Literal["download-tracks"] = "download-tracks"
     track_ids: list[str]
     skip_existing: StrictBool = True
+    auto_reindex: StrictBool = True
 
     @field_validator("track_ids", mode="before")
     @classmethod

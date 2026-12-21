@@ -30,6 +30,7 @@ from domain.entities.track import (
     AudioBuffer,
     BlacklistEntry,
     LikedArtist,
+    LikedTrack,
     SeedArtist,
     Track,
 )
@@ -44,6 +45,7 @@ from domain.interfaces.repositories import (
     ICleanupRunRepository,
     IColabWorkTracker,
     ILikedArtistRepository,
+    ILikedTrackRepository,
     IPlannedSetRepository,
     ISetRepository,
     IStagedReviewRepository,
@@ -69,6 +71,9 @@ def make_track(
     artist: str | None = None,
     embedding: tuple[float, float] | None = (1.0, 0.0),
     preview_url: str | None = "https://cdn.test/preview.m4a",
+    source: str = "itunes",
+    local_path: str | None = None,
+    embed_source: str | None = None,
 ) -> Track:
     return Track(
         id=track_id,
@@ -80,6 +85,9 @@ def make_track(
         preview_url=preview_url,
         artwork_url="https://cdn.test/art.jpg",
         store_url="https://music.test/track",
+        source=source,
+        local_path=local_path,
+        embed_source=embed_source,  # type: ignore[arg-type]
         embedding=(
             EmbeddingVector(values=embedding, dimension=2)
             if embedding is not None
@@ -269,10 +277,12 @@ class FakeTrackRepository(ITrackRepository):
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
+        liked_track_weight: float = 3.0,
         max_per_artist: int = 0,
         hide_heard: bool = False,
         exclude_local: bool = False,
@@ -288,6 +298,8 @@ class FakeTrackRepository(ITrackRepository):
             "source": source,
             "liked_weight": liked_weight,
             "local_weight": local_weight,
+            "liked_track_ids": liked_track_ids,
+            "liked_track_weight": liked_track_weight,
             "max_per_artist": max_per_artist,
             "hide_heard": hide_heard,
             "exclude_local": exclude_local,
@@ -319,10 +331,12 @@ class FakeTrackRepository(ITrackRepository):
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
+        liked_track_weight: float = 3.0,
         max_per_artist: int = 0,
         hide_heard: bool = False,
         exclude_local: bool = False,
@@ -339,6 +353,8 @@ class FakeTrackRepository(ITrackRepository):
             "mode": mode,
             "genre": genre,
             "source": source,
+            "liked_track_ids": liked_track_ids,
+            "liked_track_weight": liked_track_weight,
             "max_per_artist": max_per_artist,
             "hide_heard": hide_heard,
             "exclude_local": exclude_local,
@@ -440,7 +456,12 @@ class FakeTrackRepository(ITrackRepository):
     async def list_reindexable(
         self, limit: int = 100, *, max_failures: int = 3
     ) -> Sequence[Track]:
-        return ()
+        del max_failures
+        return tuple(
+            t
+            for t in self.tracks.values()
+            if t.preview_url or (t.local_path is not None and t.local_path.strip())
+        )[:limit]
 
     async def reset_embeddings(self) -> int:
         cleared = 0
@@ -791,6 +812,7 @@ class FakeTrackRepository(ITrackRepository):
         limit: int = 500,
         max_failures: int = 3,
         reindex: bool = False,
+        local_upgrade_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -807,6 +829,7 @@ class FakeTrackRepository(ITrackRepository):
             limit=limit,
             max_failures=max_failures,
             reindex=reindex,
+            local_upgrade_only=local_upgrade_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -1319,6 +1342,36 @@ class FakeLikedArtistRepository(ILikedArtistRepository):
         return len(self.liked)
 
 
+class FakeLikedTrackRepository(ILikedTrackRepository):
+    def __init__(self) -> None:
+        self.liked: dict[str, LikedTrack] = {}
+
+    async def like(self, track_id: str) -> LikedTrack:
+        clean = track_id.strip()
+        self.liked.pop(clean, None)
+        entry = LikedTrack(track_id=clean, created_at="2026-12-21")
+        self.liked[clean] = entry
+        return entry
+
+    async def unlike(self, track_id: str) -> bool:
+        return self.liked.pop(track_id.strip(), None) is not None
+
+    async def is_liked(self, track_id: str) -> bool:
+        return track_id.strip() in self.liked
+
+    async def get_liked_ids(self) -> frozenset[str]:
+        return frozenset(self.liked.keys())
+
+    async def list_all(
+        self, *, limit: int = 200, offset: int = 0
+    ) -> Sequence[LikedTrack]:
+        newest_first = list(reversed(list(self.liked.values())))
+        return tuple(newest_first[offset : offset + limit])
+
+    async def count(self) -> int:
+        return len(self.liked)
+
+
 class FakePlannedSetRepository(IPlannedSetRepository):
     def __init__(self) -> None:
         self.sets: dict[int, PlannedSet] = {}
@@ -1779,6 +1832,7 @@ def make_container(
     set_repository = FakeSetRepository(set_list, similar_sets)
     blacklist_repository = FakeBlacklistRepository()
     liked_artist_repository = FakeLikedArtistRepository()
+    liked_track_repository = FakeLikedTrackRepository()
     planned_set_repository = FakePlannedSetRepository()
     seed_repository = FakeSeedRepository()
 
@@ -2066,6 +2120,7 @@ def make_container(
         seed_repository=seed_repository,
         blacklist_repository=blacklist_repository,
         liked_artist_repository=liked_artist_repository,
+        liked_track_repository=liked_track_repository,
         cleanup_run_repository=cleanup_run_repository,
         colab_work_tracker=colab_work_tracker,
         staged_review_repository=staged_review_repository,
@@ -2124,6 +2179,7 @@ def make_container(
         seed_repository=seed_repository,
         blacklist_repository=blacklist_repository,
         liked_artist_repository=liked_artist_repository,
+        liked_track_repository=liked_track_repository,
         planned_set_repository=planned_set_repository,
         cleanup_run_repository=cleanup_run_repository,
         staged_review_repository=staged_review_repository,

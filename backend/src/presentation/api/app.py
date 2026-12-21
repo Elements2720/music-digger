@@ -32,6 +32,7 @@ from .host_origin_policy import (
     resolve_local_api_policy,
 )
 from .job_manager import JobManager
+from .local_reindex import LocalReindexWorker
 from .routes import catalog, hardware, jobs, pilot, set_helper, sets
 from .schemas import HealthResponse
 
@@ -98,12 +99,15 @@ async def await_within_deadline(
 async def shutdown_runtime(app: FastAPI, *, timeout: float = 2.0) -> None:
     """Wake SSE streams and concurrently abort active downloads and jobs."""
     manager = getattr(app.state, "job_manager", None)
+    worker = getattr(app.state, "local_reindex_worker", None)
     container = getattr(app.state, "container", None)
 
     if manager is not None:
         manager.close_streams()
 
     tasks: list[Awaitable[Any]] = []
+    if worker is not None:
+        tasks.append(worker.shutdown(timeout=timeout))
     downloader = (
         getattr(container, "track_downloader", None) if container is not None else None
     )
@@ -178,6 +182,14 @@ def create_app(
                         timeout=budget,
                         label="lifespan.job_manager",
                     )
+            worker = getattr(app.state, "local_reindex_worker", None)
+            if worker is not None:
+                budget = _remaining()
+                await await_within_deadline(
+                    worker.shutdown(timeout=budget),
+                    timeout=budget,
+                    label="lifespan.local_reindex_worker",
+                )
             if (
                 owns_container
                 and app.state.container is not None
@@ -213,6 +225,7 @@ def create_app(
     app.state._owns_container = container is None
     app.state._container_closed = False
     app.state.job_manager = JobManager(lambda: app.state.container)
+    app.state.local_reindex_worker = LocalReindexWorker(lambda: app.state.container)
 
     @app.get("/api/health", response_model=HealthResponse)
     async def health() -> dict[str, str]:

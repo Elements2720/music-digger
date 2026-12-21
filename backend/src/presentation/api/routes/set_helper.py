@@ -33,7 +33,7 @@ from ..schemas import (
     planned_set_payload,
     transition_evaluation_payload,
 )
-from . import acquire_catalog_write_lock, get_container
+from . import acquire_catalog_write_lock, get_container, load_liked_track_ids
 
 router = APIRouter(prefix="/api/set-helper", tags=["set-helper"])
 
@@ -75,10 +75,12 @@ async def suggest_next_track(
     heard = await container.track_repository.get_heard_ids_for(
         [s.track.id for s in suggestions]
     )
+    liked = await load_liked_track_ids(container)
     return {
         "from_track_id": payload.from_track_id,
         "suggestions": [
-            next_track_suggestion_payload(s, heard=heard) for s in suggestions
+            next_track_suggestion_payload(s, heard=heard, liked=liked)
+            for s in suggestions
         ],
     }
 
@@ -108,10 +110,13 @@ async def find_bridge_tracks(
     heard = await container.track_repository.get_heard_ids_for(
         [b.bridge_track.id for b in bridges]
     )
+    liked = await load_liked_track_ids(container)
     return {
         "track_a_id": payload.track_a_id,
         "track_b_id": payload.track_b_id,
-        "bridges": [bridge_suggestion_payload(b, heard=heard) for b in bridges],
+        "bridges": [
+            bridge_suggestion_payload(b, heard=heard, liked=liked) for b in bridges
+        ],
     }
 
 
@@ -213,7 +218,8 @@ async def get_planned_set(
     tracks = list(await container.track_repository.get_many(pset.track_ids))
 
     heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
-    return planned_set_payload(pset, tracks=tracks, heard=heard)
+    liked = await load_liked_track_ids(container)
+    return planned_set_payload(pset, tracks=tracks, heard=heard, liked=liked)
 
 
 @router.put(

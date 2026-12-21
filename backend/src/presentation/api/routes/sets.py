@@ -17,7 +17,7 @@ from ..schemas import (
     set_match_payload,
     set_summary_payload,
 )
-from . import get_container
+from . import get_container, load_liked_track_ids
 
 router = APIRouter(prefix="/api/sets", tags=["sets"])
 
@@ -70,12 +70,13 @@ async def set_detail(
             )
         )
         heard = await container.track_repository.get_heard_ids_for(match_ids)
+        liked = await load_liked_track_ids(container)
         tracks_by_id: dict[str, Any] = {}
         if match_ids:
             live_tracks = await container.track_repository.get_many(match_ids)
             tracks_by_id = {track.id: track for track in live_tracks}
         payload["passages"] = [
-            passage_payload(passage, heard=heard, tracks_by_id=tracks_by_id)
+            passage_payload(passage, heard=heard, liked=liked, tracks_by_id=tracks_by_id)
             for passage in passages
         ]
         return payload
@@ -96,8 +97,9 @@ async def set_detail(
             heard = await container.track_repository.get_heard_ids_for(
                 [match.track.id for match in result.matches]
             )
+            liked = await load_liked_track_ids(container)
             payload["matches"] = [
-                match_payload(match, heard=heard) for match in result.matches
+                match_payload(match, heard=heard, liked=liked) for match in result.matches
             ]
         else:
             matches = await container.find_similar_for_set.similar_sets(

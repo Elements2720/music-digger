@@ -1005,6 +1005,8 @@ async def test_taste_ranking_forwards_tuning_params() -> None:
         "source": None,
         "liked_weight": 3.5,
         "local_weight": 0.5,
+        "liked_track_ids": frozenset(),
+        "liked_track_weight": 3.0,
         "max_per_artist": 2,
         "hide_heard": True,
         "exclude_local": True,

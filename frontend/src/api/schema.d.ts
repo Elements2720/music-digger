@@ -481,6 +481,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/liked-tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Liked Tracks
+         * @description List user-liked tracks ordered by most recently liked first.
+         */
+        get: operations["list_liked_tracks_api_catalog_liked_tracks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/preview-artist": {
         parameters: {
             query?: never;
@@ -741,6 +761,26 @@ export interface paths {
          * @description Download single track audio and persist local_path.
          */
         post: operations["download_track_api_catalog_tracks__track_id__download_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/tracks/{track_id}/like": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Track Liked
+         * @description Lock-free SQLite WAL like/unlike toggle so likes never 409 during jobs.
+         */
+        put: operations["set_track_liked_api_catalog_tracks__track_id__like_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1818,10 +1858,20 @@ export interface components {
             /** Genres */
             genres: components["schemas"]["GenreStatDTO"][];
             /**
+             * Liked Tracks Count
+             * @default 0
+             */
+            liked_tracks_count: number;
+            /**
              * Local Taste Count
              * @default 0
              */
             local_taste_count: number;
+            /**
+             * Local Upgrade Pending Count
+             * @default 0
+             */
+            local_upgrade_pending_count: number;
             /** Sources */
             sources: components["schemas"]["SourceStatDTO"][];
             /** Top Keys */
@@ -2160,6 +2210,11 @@ export interface components {
              * @default 500
              */
             limit: number;
+            /**
+             * Local Upgrade Only
+             * @default false
+             */
+            local_upgrade_only: boolean;
             /** Min Year */
             min_year?: number | null;
             /**
@@ -2366,6 +2421,18 @@ export interface components {
             /** Liked */
             liked: boolean;
         };
+        /** LikeTrackRequest */
+        LikeTrackRequest: {
+            /** Liked */
+            liked: boolean;
+        };
+        /** LikeTrackResponse */
+        LikeTrackResponse: {
+            /** Is Liked */
+            is_liked: boolean;
+            /** Track Id */
+            track_id: string;
+        };
         /** LikedArtistDTO */
         LikedArtistDTO: {
             /** Artist Name */
@@ -2381,6 +2448,13 @@ export interface components {
             liked_artists: components["schemas"]["LikedArtistDTO"][];
             /** Total */
             total: number;
+        };
+        /** LikedTracksResponse */
+        LikedTracksResponse: {
+            /** Total */
+            total: number;
+            /** Tracks */
+            tracks: components["schemas"]["TrackDTO"][];
         };
         /** MatchDTO */
         MatchDTO: {
@@ -2927,6 +3001,8 @@ export interface components {
             bpm?: number | null;
             /** Duration Seconds */
             duration_seconds?: number | null;
+            /** Embed Source */
+            embed_source?: ("preview" | "local_core" | "local_segment") | null;
             /** Genre */
             genre?: string | null;
             /**
@@ -2946,6 +3022,11 @@ export interface components {
              * @default false
              */
             is_heard: boolean;
+            /**
+             * Is Liked
+             * @default false
+             */
+            is_liked: boolean;
             /** Key */
             key?: string | null;
             /** Local Path */
@@ -2997,6 +3078,8 @@ export interface components {
             bpm?: number | null;
             /** Duration Seconds */
             duration_seconds?: number | null;
+            /** Embed Source */
+            embed_source?: ("preview" | "local_core" | "local_segment") | null;
             /** Genre */
             genre?: string | null;
             /**
@@ -3016,6 +3099,11 @@ export interface components {
              * @default false
              */
             is_heard: boolean;
+            /**
+             * Is Liked
+             * @default false
+             */
+            is_liked: boolean;
             /** Key */
             key?: string | null;
             /** Local Path */
@@ -3883,6 +3971,38 @@ export interface operations {
             };
         };
     };
+    list_liked_tracks_api_catalog_liked_tracks_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LikedTracksResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     preview_remote_artist_api_catalog_preview_artist_get: {
         parameters: {
             query: {
@@ -4162,6 +4282,7 @@ export interface operations {
                 limit?: number;
                 liked_weight?: number;
                 local_weight?: number;
+                liked_track_weight?: number;
                 max_per_artist?: number;
                 hide_heard?: boolean;
                 exclude_local?: boolean;
@@ -4300,6 +4421,7 @@ export interface operations {
         parameters: {
             query?: {
                 force?: boolean;
+                auto_reindex?: boolean;
             };
             header?: never;
             path: {
@@ -4316,6 +4438,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrackDTO"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_track_liked_api_catalog_tracks__track_id__like_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                track_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LikeTrackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LikeTrackResponse"];
                 };
             };
             /** @description Validation Error */
@@ -5204,6 +5361,7 @@ export interface operations {
         parameters: {
             query?: {
                 force?: boolean;
+                auto_reindex?: boolean;
             };
             header?: never;
             path: {

@@ -348,7 +348,9 @@ test("ArtistsHub and ArtistModal clamp out-of-range page back when deleting the 
     local_path: null,
     has_local_file: false,
     is_heard: false,
+    is_liked: false,
     is_embedded: false,
+    embed_source: null,
   });
 
   let allArtists = [

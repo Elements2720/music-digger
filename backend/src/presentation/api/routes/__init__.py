@@ -49,4 +49,17 @@ async def acquire_catalog_write_lock(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-__all__ = ["acquire_catalog_write_lock", "get_container", "get_job_manager"]
+async def load_liked_track_ids(container: Any) -> frozenset[str]:
+    """Return all liked track IDs, or empty when the stub container omits the repo."""
+    repo = getattr(container, "liked_track_repository", None)
+    if repo is None:
+        return frozenset()
+    return frozenset(await repo.get_liked_ids())
+
+
+__all__ = [
+    "acquire_catalog_write_lock",
+    "get_container",
+    "get_job_manager",
+    "load_liked_track_ids",
+]

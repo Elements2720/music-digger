@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from domain.entities.search import SearchFilter
@@ -68,6 +69,9 @@ from ..schemas import (
     LatestCleanupRunResponse,
     LikeArtistResponse,
     LikedArtistsResponse,
+    LikedTracksResponse,
+    LikeTrackRequest,
+    LikeTrackResponse,
     PurgeMalformedSeedsResponse,
     RecentTracksResponse,
     ResetEmbeddingsRequest,
@@ -105,7 +109,7 @@ from ..schemas import (
     similar_artist_payload,
     track_payload,
 )
-from . import acquire_catalog_write_lock, get_container
+from . import acquire_catalog_write_lock, get_container, load_liked_track_ids
 
 router = APIRouter(prefix="/api", tags=["catalog"])
 LOGGER = logging.getLogger(__name__)
@@ -175,8 +179,9 @@ async def search_tracks(
     heard = await container.track_repository.get_heard_ids_for(
         [track.id for track in tracks]
     )
+    liked = await load_liked_track_ids(container)
     return {
-        "tracks": [track_payload(track, heard=heard) for track in tracks],
+        "tracks": [track_payload(track, heard=heard, liked=liked) for track in tracks],
         "query": q,
     }
 
@@ -221,7 +226,8 @@ async def filter_catalog(
 
     tracks = await container.track_repository.find_by_filter(search_filter)
     heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
-    return {"tracks": [track_payload(t, heard=heard) for t in tracks]}
+    liked = await load_liked_track_ids(container)
+    return {"tracks": [track_payload(t, heard=heard, liked=liked) for t in tracks]}
 
 
 @router.get("/tracks/recent", response_model=RecentTracksResponse)
@@ -237,8 +243,9 @@ async def recent_tracks(
     heard = await container.track_repository.get_heard_ids_for(
         [track.id for track in tracks]
     )
+    liked = await load_liked_track_ids(container)
     return {
-        "tracks": [track_payload(track, heard=heard) for track in tracks],
+        "tracks": [track_payload(track, heard=heard, liked=liked) for track in tracks],
         "embedded_total": await container.track_repository.count_embedded(),
     }
 
@@ -312,9 +319,12 @@ async def dig(
     heard = await container.track_repository.get_heard_ids_for(
         [result.reference.id, *(match.track.id for match in result.matches)]
     )
+    liked = await load_liked_track_ids(container)
     return {
-        "reference": track_payload(result.reference, heard=heard),
-        "matches": [match_payload(match, heard=heard) for match in result.matches],
+        "reference": track_payload(result.reference, heard=heard, liked=liked),
+        "matches": [
+            match_payload(match, heard=heard, liked=liked) for match in result.matches
+        ],
     }
 
 
@@ -340,9 +350,10 @@ async def vibe_search(
     heard = await container.track_repository.get_heard_ids_for(
         [match.track.id for match in matches]
     )
+    liked = await load_liked_track_ids(container)
     return {
         "query": payload.query,
-        "matches": [match_payload(match, heard=heard) for match in matches],
+        "matches": [match_payload(match, heard=heard, liked=liked) for match in matches],
     }
 
 
@@ -431,11 +442,65 @@ async def get_track_audio(
     )
 
 
+@router.put("/catalog/tracks/{track_id}/like", response_model=LikeTrackResponse)
+async def set_track_liked(
+    track_id: str,
+    payload: LikeTrackRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Lock-free SQLite WAL like/unlike toggle so likes never 409 during jobs."""
+    liked_repo = getattr(container, "liked_track_repository", None)
+    if liked_repo is None:
+        raise HTTPException(status_code=500, detail="LikedTrackRepository unavailable")
+    # get_many reads SQLite only; get_by_id would also load the vector.
+    if not await container.track_repository.get_many([track_id]):
+        raise HTTPException(status_code=404, detail=f"track {track_id!r} not found")
+    if payload.liked:
+        try:
+            await liked_repo.like(track_id)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"track {track_id!r} not found"
+            ) from exc
+    else:
+        await liked_repo.unlike(track_id)
+    container.track_repository.invalidate_all_caches()
+    return {"track_id": track_id, "is_liked": payload.liked}
+
+
+@router.get("/catalog/liked-tracks", response_model=LikedTracksResponse)
+async def list_liked_tracks(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """List user-liked tracks ordered by most recently liked first."""
+    liked_repo = getattr(container, "liked_track_repository", None)
+    if liked_repo is None:
+        return {"tracks": [], "total": 0}
+    entries = await liked_repo.list_all(limit=limit, offset=offset)
+    total = await liked_repo.count()
+    ids = [entry.track_id for entry in entries]
+    if not ids:
+        return {"tracks": [], "total": total}
+    found = await container.track_repository.get_many(ids)
+    by_id = {track.id: track for track in found}
+    ordered = [by_id[tid] for tid in ids if tid in by_id]
+    heard = await container.track_repository.get_heard_ids_for([t.id for t in ordered])
+    liked_set = frozenset(t.id for t in ordered)
+    return {
+        "tracks": [track_payload(t, heard=heard, liked=liked_set) for t in ordered],
+        "total": total,
+    }
+
+
 @router.post("/catalog/tracks/{track_id}/download", response_model=TrackDTO)
 @router.post("/tracks/{track_id}/download", response_model=TrackDTO)
 async def download_track(
     track_id: str,
+    request: Request,
     force: bool = Query(False),
+    auto_reindex: bool = Query(False),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Download single track audio and persist local_path."""
@@ -457,11 +522,16 @@ async def download_track(
         raise HTTPException(
             status_code=404, detail=f"Track {track_id!r} not found after download"
         )
+    if auto_reindex:
+        worker = getattr(request.app.state, "local_reindex_worker", None)
+        if worker is not None:
+            worker.enqueue(track_id)
     LOGGER.info(
         "Single-track download completed: %s (%s)", track_id, track.display_name
     )
     heard = await container.track_repository.get_heard_ids_for([track_id])
-    return track_payload(track, heard=heard)
+    liked = await load_liked_track_ids(container)
+    return track_payload(track, heard=heard, liked=liked)
 
 
 @router.post("/catalog/tracks/lookup", response_model=TrackLookupResponse)
@@ -477,7 +547,8 @@ async def lookup_tracks(
     by_id = {track.id: track for track in found}
     ordered = [by_id[tid] for tid in deduped if tid in by_id]
     heard = await container.track_repository.get_heard_ids_for([t.id for t in ordered])
-    return {"tracks": [track_payload(t, heard=heard) for t in ordered]}
+    liked = await load_liked_track_ids(container)
+    return {"tracks": [track_payload(t, heard=heard, liked=liked) for t in ordered]}
 
 
 @router.get("/catalog/analytics", response_model=CatalogAnalyticsDTO)
@@ -524,6 +595,7 @@ async def _dashboard_summary_payload(container: Any) -> dict[str, Any]:
         else 0
     )
     recent_heard = await tracks.get_heard_ids_for([t.id for t in recent])
+    recent_liked = await load_liked_track_ids(container)
     return {
         "stats": {
             "seeds": seed_counts,
@@ -537,7 +609,9 @@ async def _dashboard_summary_payload(container: Any) -> dict[str, Any]:
         "analytics": (
             catalog_analytics_payload(analytics) if analytics is not None else None
         ),
-        "recent_tracks": [track_payload(t, heard=recent_heard) for t in recent],
+        "recent_tracks": [
+            track_payload(t, heard=recent_heard, liked=recent_liked) for t in recent
+        ],
     }
 
 
@@ -569,6 +643,7 @@ async def _dashboard_sections(container: Any) -> dict[str, Any]:
         tracks.list_embedded(12, features_first=True),
     )
     recent_heard = await tracks.get_heard_ids_for([t.id for t in recent])
+    recent_liked = await load_liked_track_ids(container)
     set_counts = (
         await container.set_repository.count()
         if getattr(container, "set_repository", None)
@@ -585,7 +660,9 @@ async def _dashboard_sections(container: Any) -> dict[str, Any]:
             "sets": {"total": set_counts},
         },
         "analytics": catalog_analytics_payload(analytics),
-        "recent_tracks": [track_payload(t, heard=recent_heard) for t in recent],
+        "recent_tracks": [
+            track_payload(t, heard=recent_heard, liked=recent_liked) for t in recent
+        ],
     }
 
 
@@ -621,6 +698,7 @@ async def get_artists_summary(
         if getattr(container, "liked_artist_repository", None)
         else frozenset()
     )
+    liked_track_ids = await load_liked_track_ids(container)
     mode = taste_mode if taste_mode in ("local", "liked", "both") else "both"
     extra_kwargs: dict[str, Any] = {}
     if genres:
@@ -640,6 +718,7 @@ async def get_artists_summary(
         offset=offset,
         taste_mode=mode,
         liked_artist_keys=liked_keys,
+        liked_track_ids=liked_track_ids,
         liked_only=liked_only,
         include_taste=include_taste,
         **extra_kwargs,
@@ -661,10 +740,12 @@ async def get_artist_taste_badges(
         if getattr(container, "liked_artist_repository", None)
         else frozenset()
     )
+    liked_track_ids = await load_liked_track_ids(container)
     scores = await container.track_repository.get_artist_taste_scores_for_artists(
         req.artists,
         mode=req.taste_mode,
         liked_artist_keys=liked_keys,
+        liked_track_ids=liked_track_ids,
     )
     return {"scores": scores}
 
@@ -677,6 +758,7 @@ async def get_taste_ranking(
     limit: int = Query(50, ge=1, le=500),
     liked_weight: float = Query(2.0, ge=0.0, le=10.0),
     local_weight: float = Query(1.0, ge=0.0, le=10.0),
+    liked_track_weight: float = Query(3.0, ge=0.0, le=10.0),
     max_per_artist: int = Query(0, ge=0, le=50),
     hide_heard: bool = Query(False),
     exclude_local: bool = Query(False),
@@ -701,6 +783,7 @@ async def get_taste_ranking(
         if getattr(container, "liked_artist_repository", None)
         else frozenset()
     )
+    liked_track_ids = await load_liked_track_ids(container)
     taste_mode = mode if mode in ("local", "liked", "both") else "both"
     extra_kwargs: dict[str, Any] = {}
     if exclude_liked_artists:
@@ -714,10 +797,12 @@ async def get_taste_ranking(
                 await container.track_repository.find_taste_matches(
                     mode=taste_mode,
                     liked_artist_keys=liked_keys,
+                    liked_track_ids=liked_track_ids,
                     genre=genre,
                     source=source,
                     liked_weight=liked_weight,
                     local_weight=local_weight,
+                    liked_track_weight=liked_track_weight,
                     max_per_artist=max_per_artist,
                     hide_heard=hide_heard,
                     exclude_local=exclude_local,
@@ -733,10 +818,12 @@ async def get_taste_ranking(
             ranking = await container.track_repository.get_track_taste_ranking(
                 mode=taste_mode,
                 liked_artist_keys=liked_keys,
+                liked_track_ids=liked_track_ids,
                 genre=genre,
                 source=source,
                 liked_weight=liked_weight,
                 local_weight=local_weight,
+                liked_track_weight=liked_track_weight,
                 max_per_artist=max_per_artist,
                 hide_heard=hide_heard,
                 exclude_local=exclude_local,
@@ -757,7 +844,10 @@ async def get_taste_ranking(
     by_id = {t.id: t for t in tracks}
     heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     matches = [
-        {**track_payload(by_id[tid], heard=heard), "taste_percent": score}
+        {
+            **track_payload(by_id[tid], heard=heard, liked=liked_track_ids),
+            "taste_percent": score,
+        }
         for tid, score in ordered
         if tid in by_id
     ]
@@ -776,9 +866,10 @@ async def get_artist_tracks(
         artist_name, limit=limit, offset=offset
     )
     heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
+    liked = await load_liked_track_ids(container)
     return {
         "artist": artist_name,
-        "tracks": [track_payload(t, heard=heard) for t in tracks],
+        "tracks": [track_payload(t, heard=heard, liked=liked) for t in tracks],
     }
 
 
@@ -1054,11 +1145,12 @@ async def list_staged_review_tracks(
     items, total = await repo.list_staged(
         reason=reason, artist_query=artist_query, limit=limit, offset=offset
     )
+    liked = await load_liked_track_ids(container)
     return {
         "total": total,
         "items": [
             {
-                "track": track_payload(item.track),
+                "track": track_payload(item.track, liked=liked),
                 "reason": item.reason,
                 "seed_name": item.seed_name,
                 "created_at": item.created_at,
@@ -1331,6 +1423,7 @@ async def preview_index_queue(
             limit=req.limit,
             max_failures=999_999 if req.retry_failed else 3,
             reindex=req.reindex,
+            local_upgrade_only=req.local_upgrade_only,
             artists=tuple(req.artists),
             liked_only=req.liked_only,
             prioritize_liked=req.prioritize_liked,

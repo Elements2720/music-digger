@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -704,6 +705,95 @@ def liked_artists_cmd() -> None:
                     item.artist_name,
                     item.normalized_key,
                     str(item.created_at or "-"),
+                )
+            console.print(table)
+
+    _run(run())
+
+
+@app.command("like-track")
+def like_track_cmd(
+    track_id: str = typer.Argument(..., help="Track ID to like."),
+) -> None:
+    """Like a specific catalog track (3.0x default taste weight)."""
+
+    async def run() -> None:
+        async with Container() as container:
+            clean = track_id.strip()
+            if not clean:
+                console.print("[red]Error:[/] Track ID must not be empty.")
+                raise typer.Exit(1)
+            assert container.track_repository is not None
+            assert container.liked_track_repository is not None
+            found = await container.track_repository.get_many([clean])
+            if not found:
+                console.print(f"[red]Error:[/] Track '{clean}' not found.")
+                raise typer.Exit(1)
+            try:
+                await container.liked_track_repository.like(clean)
+            except sqlite3.IntegrityError:
+                console.print(f"[red]Error:[/] Track '{clean}' not found.")
+                raise typer.Exit(1) from None
+            container.track_repository.invalidate_all_caches()
+            console.print(f"[green]Liked track:[/] {found[0].display_name} ({clean})")
+
+    _run(run())
+
+
+@app.command("unlike-track")
+def unlike_track_cmd(
+    track_id: str = typer.Argument(..., help="Track ID to unlike."),
+) -> None:
+    """Remove a track from your liked tracks."""
+
+    async def run() -> None:
+        async with Container() as container:
+            clean = track_id.strip()
+            assert container.track_repository is not None
+            assert container.liked_track_repository is not None
+            deleted = await container.liked_track_repository.unlike(clean)
+            container.track_repository.invalidate_all_caches()
+            if deleted:
+                console.print(f"[green]Unliked track:[/] {clean}")
+            else:
+                console.print(f"[yellow]Track '{clean}' was not liked.[/]")
+
+    _run(run())
+
+
+@app.command("liked-tracks")
+def liked_tracks_cmd(
+    limit: int = typer.Option(100, "--limit", min=1, help="Max tracks to show."),
+) -> None:
+    """List liked tracks, newest first."""
+
+    async def run() -> None:
+        async with Container() as container:
+            assert container.track_repository is not None
+            assert container.liked_track_repository is not None
+            entries = await container.liked_track_repository.list_all(limit=limit)
+            if not entries:
+                console.print(
+                    "[dim]No liked tracks yet. Use `dig like-track <track_id>`.[/]"
+                )
+                return
+            ids = [entry.track_id for entry in entries]
+            found = await container.track_repository.get_many(ids)
+            by_id = {track.id: track for track in found}
+            table = Table(title=f"Liked Tracks ({len(entries)})")
+            table.add_column("Track ID", style="dim")
+            table.add_column("Artist")
+            table.add_column("Title")
+            table.add_column("Embed Source", style="dim")
+            table.add_column("Liked At", style="dim")
+            for entry in entries:
+                track = by_id.get(entry.track_id)
+                table.add_row(
+                    entry.track_id,
+                    track.artist if track is not None else "-",
+                    track.title if track is not None else "-",
+                    str(track.embed_source or "-") if track is not None else "-",
+                    str(entry.created_at or "-"),
                 )
             console.print(table)
 

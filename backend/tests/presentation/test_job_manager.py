@@ -585,7 +585,8 @@ async def test_download_tracks_job_streams_progress_and_finishes() -> None:
     progress = [event for event in events if event["type"] == "progress"]
     assert len(progress) >= 2
     assert progress[-1]["job"]["processed"] == 2
-    assert progress[-1]["job"]["stage"] == "downloading"
+    assert progress[-2]["job"]["stage"] == "downloading"
+    assert progress[-1]["job"]["stage"] == "re-indexing local audio"
 
     snapshot = manager.snapshot()
     assert snapshot is not None
@@ -598,6 +599,8 @@ async def test_download_tracks_job_streams_progress_and_finishes() -> None:
         "failed": 0,
         "errors": [],
         "timings": {},
+        "reindexed": 2,
+        "reindex_failed": 1,
     }
 
 
@@ -1279,5 +1282,148 @@ async def test_analyze_set_job_acquires_catalog_write_lock() -> None:
     assert snapshot["status"] == "done"
     assert lock_ops == ["job:analyze-set"]
     assert held_during_execute == [True]
+
+
+async def test_index_job_forwards_local_upgrade_only() -> None:
+    container = make_container()
+    preview_calls: list[dict[str, Any]] = []
+    exec_calls: list[dict[str, Any]] = []
+    orig_preview = container.track_repository.preview_index_queue
+
+    async def _spy_preview(**kwargs: Any) -> Any:
+        preview_calls.append(kwargs)
+        return await orig_preview(**kwargs)
+
+    async def _spy_exec(**kwargs: Any) -> Any:
+        exec_calls.append(kwargs)
+        return container.index_catalog.result if hasattr(container.index_catalog, "result") else type(
+            "R",
+            (),
+            {
+                "processed": 0,
+                "failed": 0,
+                "embedded_total": 0,
+                "elapsed_seconds": 0.1,
+                "tracks_per_minute": 0.0,
+                "cold_start_seconds": 0.0,
+                "input_wait_seconds": 0.0,
+                "embed_call_seconds": 0.0,
+                "persist_seconds": 0.0,
+                "oom_retries": 0,
+                "cpu_fallbacks": 0,
+            },
+        )()
+
+    container.track_repository.preview_index_queue = _spy_preview
+    container.index_catalog.execute = _spy_exec
+
+    manager = make_manager(container)
+    await manager.start("index", {"limit": 50, "local_upgrade_only": True})
+    await manager.wait()
+
+    snapshot = manager.snapshot()
+    assert snapshot is not None
+    assert snapshot["status"] == "done"
+    assert preview_calls[0]["local_upgrade_only"] is True
+    assert exec_calls[0]["local_upgrade_only"] is True
+
+
+async def test_download_tracks_job_auto_reindex_captures_only_new_downloads() -> None:
+    from domain.use_cases.download_tracks import (
+        BatchDownloadProgress,
+        BatchDownloadResult,
+    )
+
+    container = make_container()
+    reindex_calls: list[dict[str, Any]] = []
+
+    async def _fake_download_many(track_ids, *, skip_existing=True, progress=None):
+        del skip_existing
+        # 1st skipped, 2nd downloaded, 3rd failed, 4th downloaded
+        events = [
+            BatchDownloadProgress(0, 4, 0, 0, 0, "Skip Track", phase="starting", stage="starting"),
+            BatchDownloadProgress(1, 4, 0, 1, 0, "Skip Track", phase="completed", stage="downloading"),
+            BatchDownloadProgress(2, 4, 1, 1, 0, "New A", phase="completed", stage="downloading"),
+            BatchDownloadProgress(3, 4, 1, 1, 1, "Broken", phase="completed", stage="downloading"),
+            BatchDownloadProgress(4, 4, 2, 1, 1, "New B", phase="completed", stage="downloading"),
+        ]
+        if progress is not None:
+            for ev in events:
+                progress(ev)
+        return BatchDownloadResult(
+            total=len(track_ids),
+            downloaded=2,
+            skipped=1,
+            failed=1,
+            errors=("Broken: boom",),
+        )
+
+    async def _spy_exec(**kwargs: Any) -> Any:
+        reindex_calls.append(kwargs)
+        return type("R", (), {"processed": 2, "failed": 0})()
+
+    container.download_tracks.download_many = _fake_download_many
+    container.index_catalog.execute = _spy_exec
+
+    manager = make_manager(container)
+    await manager.start(
+        "download-tracks",
+        {"track_ids": ["t:skip", "t:new-a", "t:broken", "t:new-b"]},
+    )
+    await manager.wait()
+
+    snapshot = manager.snapshot()
+    assert snapshot is not None
+    assert snapshot["status"] == "done"
+    assert len(reindex_calls) == 1
+    assert list(reindex_calls[0]["track_ids"]) == ["t:new-a", "t:new-b"]
+    assert reindex_calls[0]["reindex"] is True
+    assert reindex_calls[0]["limit"] == 2
+    assert snapshot["result"]["reindexed"] == 2
+    assert snapshot["result"]["reindex_failed"] == 0
+
+
+async def test_download_tracks_job_auto_reindex_false_skips_and_errors_nonfatal() -> None:
+    from domain.use_cases.download_tracks import (
+        BatchDownloadProgress,
+        BatchDownloadResult,
+    )
+
+    container = make_container()
+    reindex_calls: list[dict[str, Any]] = []
+
+    async def _fake_download_many(track_ids, *, skip_existing=True, progress=None):
+        del skip_existing
+        if progress is not None:
+            progress(BatchDownloadProgress(1, 1, 1, 0, 0, "New A", phase="completed", stage="downloading"))
+        return BatchDownloadResult(total=len(track_ids), downloaded=1, skipped=0, failed=0, errors=())
+
+    async def _boom_exec(**kwargs: Any) -> Any:
+        reindex_calls.append(kwargs)
+        raise RuntimeError("GPU unavailable")
+
+    container.download_tracks.download_many = _fake_download_many
+    container.index_catalog.execute = _boom_exec
+
+    # Case 1: auto_reindex=False skips completely
+    manager = make_manager(container)
+    await manager.start("download-tracks", {"track_ids": ["t:new-a"], "auto_reindex": False})
+    await manager.wait()
+    snap = manager.snapshot()
+    assert snap is not None
+    assert snap["status"] == "done"
+    assert reindex_calls == []
+    assert "reindexed" not in snap["result"]
+
+    # Case 2: auto_reindex=True non-cancellation error does not fail download job
+    manager2 = make_manager(container)
+    await manager2.start("download-tracks", {"track_ids": ["t:new-a"], "auto_reindex": True})
+    await manager2.wait()
+    snap2 = manager2.snapshot()
+    assert snap2 is not None
+    assert snap2["status"] == "done"
+    assert len(reindex_calls) == 1
+    assert "GPU unavailable" in snap2["result"]["reindex_error"]
+
 
 

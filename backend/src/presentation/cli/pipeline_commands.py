@@ -68,6 +68,11 @@ def index(
         "--reindex",
         help="Re-embed tracks that already have embeddings (after ML changes).",
     ),
+    upgrade_local: bool = typer.Option(
+        False,
+        "--upgrade-local",
+        help="Re-embed local/downloaded tracks lacking 3-zone local_core embeddings.",
+    ),
     turbo: bool = typer.Option(
         False,
         "--turbo",
@@ -159,7 +164,7 @@ def index(
             max_failures_val = 10**9 if retry_failed else 3
             if parsed_track_ids:
                 total_estimate = len(parsed_track_ids)
-            elif parsed_artists or liked_only:
+            elif parsed_artists or liked_only or upgrade_local:
                 liked_keys = (
                     await container.liked_artist_repository.get_liked_keys()
                     if getattr(container, "liked_artist_repository", None) is not None
@@ -169,6 +174,7 @@ def index(
                     limit=limit or 10**9,
                     max_failures=max_failures_val,
                     reindex=reindex,
+                    local_upgrade_only=upgrade_local,
                     artists=parsed_artists,
                     liked_only=liked_only,
                     prioritize_liked=prioritize_liked,
@@ -232,6 +238,8 @@ def index(
                     selective_kwargs["liked_only"] = True
                 if prioritize_liked:
                     selective_kwargs["prioritize_liked"] = True
+                if upgrade_local:
+                    selective_kwargs["local_upgrade_only"] = True
                 try:
                     async with container.catalog_write_lock.acquire("index"):
                         result = await container.index_catalog.execute(

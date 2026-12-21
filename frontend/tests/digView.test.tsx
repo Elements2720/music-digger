@@ -228,7 +228,9 @@ test("DigView clears selected tracks when submitting a new Vibe/Filter search in
     local_path: null,
     has_local_file: false,
     is_heard: false,
+    is_liked: false,
     is_embedded: true,
+    embed_source: null,
   };
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {

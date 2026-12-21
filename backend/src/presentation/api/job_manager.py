@@ -403,12 +403,13 @@ class JobManager:
         scoped_artists: list[str] = list(config.get("artists") or [])
         liked_only = bool(config.get("liked_only", False))
         prioritize_liked = bool(config.get("prioritize_liked", False))
+        local_upgrade_only = bool(config.get("local_upgrade_only", False))
         max_failures = _UNLIMITED if config["retry_failed"] else 3
         liked_repo = getattr(container, "liked_artist_repository", None)
 
         if scoped_track_ids:
             estimate = len(scoped_track_ids)
-        elif scoped_artists or liked_only:
+        elif scoped_artists or liked_only or local_upgrade_only:
             liked_keys = (
                 await liked_repo.get_liked_keys()
                 if liked_repo is not None
@@ -419,6 +420,7 @@ class JobManager:
                     limit=limit,
                     max_failures=max_failures,
                     reindex=config["reindex"],
+                    local_upgrade_only=local_upgrade_only,
                     artists=tuple(scoped_artists),
                     liked_only=liked_only,
                     prioritize_liked=prioritize_liked,
@@ -434,6 +436,7 @@ class JobManager:
                     limit=limit,
                     max_failures=max_failures,
                     reindex=config["reindex"],
+                    local_upgrade_only=local_upgrade_only,
                     artists=tuple(scoped_artists),
                     liked_only=liked_only,
                     prioritize_liked=prioritize_liked,
@@ -585,6 +588,8 @@ class JobManager:
                 exec_kwargs["liked_only"] = True
             if prioritize_liked:
                 exec_kwargs["prioritize_liked"] = True
+            if local_upgrade_only:
+                exec_kwargs["local_upgrade_only"] = True
 
             try:
                 result = await catalog.execute(**exec_kwargs)
@@ -935,6 +940,8 @@ class JobManager:
             message=job.message,
         )
         seen_error_count = 0
+        prev_downloaded = 0
+        newly_downloaded_ids: list[str] = []
 
         stage_labels = {
             "starting": "Starting",
@@ -947,11 +954,16 @@ class JobManager:
         }
 
         def on_progress(p: Any) -> None:
-            nonlocal seen_error_count
+            nonlocal seen_error_count, prev_downloaded
             elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
             speed = round(p.processed / elapsed, 2) if p.processed > 0 else None
             phase = getattr(p, "phase", "completed")
             stage = getattr(p, "stage", "downloading")
+
+            if phase == "completed" and p.downloaded > prev_downloaded:
+                if 1 <= p.processed <= len(track_ids):
+                    newly_downloaded_ids.append(track_ids[p.processed - 1])
+                prev_downloaded = p.downloaded
 
             if p.failed > seen_error_count:
                 seen_error_count = p.failed
@@ -1018,6 +1030,40 @@ class JobManager:
 
         if outcome == "failed":
             raise RuntimeError(f"All {result.failed} track download(s) failed")
+
+        if (
+            config.get("auto_reindex", True)
+            and newly_downloaded_ids
+            and getattr(container, "index_catalog", None) is not None
+        ):
+            self._progress(
+                job,
+                stage="re-indexing local audio",
+                processed=result.total,
+                failed=result.failed,
+                total=result.total,
+                message=f"Re-indexing {len(newly_downloaded_ids)} downloaded track(s)...",
+            )
+            try:
+                idx_res = await container.index_catalog.execute(
+                    track_ids=newly_downloaded_ids,
+                    reindex=True,
+                    limit=len(newly_downloaded_ids),
+                    max_failures=3,
+                    batch_size=min(16, len(newly_downloaded_ids)),
+                )
+                job.result["reindexed"] = idx_res.processed
+                job.result["reindex_failed"] = idx_res.failed
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOGGER.warning(
+                    "job download-tracks post-download re-index failed: %s",
+                    exc,
+                    exc_info=True,
+                )
+                job.result["reindex_error"] = _format_single_line_error(exc)
+
         if outcome == "partial":
             job.message = (
                 f"Downloaded {result.downloaded}/{result.total} ({result.failed} failed)"

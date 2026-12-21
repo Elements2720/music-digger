@@ -33,7 +33,9 @@ function makeTrack(id: string, overrides: Partial<Track> = {}): Track {
     local_path: `D:/Music/${id}.flac`,
     has_local_file: true,
     is_heard: false,
+    is_liked: false,
     is_embedded: false,
+    embed_source: null,
     ...overrides,
   };
 }

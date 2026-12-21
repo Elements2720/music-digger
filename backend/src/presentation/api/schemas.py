@@ -220,6 +220,7 @@ class IndexQueuePreviewRequest(BaseModel):
     limit: int = Field(default=500, ge=0, le=1_000_000_000)
     retry_failed: bool = False
     reindex: bool = False
+    local_upgrade_only: bool = False
     artists: list[str] = Field(default_factory=list)
     liked_only: bool = False
     prioritize_liked: bool = False
@@ -272,13 +273,19 @@ class TrackDTO(BaseModel):
     local_path: str | None = None
     has_local_file: bool = False
     is_heard: bool = False
+    is_liked: bool = False
     is_embedded: bool = False
+    embed_source: Literal["preview", "local_core", "local_segment"] | None = None
 
     @classmethod
     def from_domain(
-        cls, track: Any, *, heard: frozenset[str] = frozenset()
+        cls,
+        track: Any,
+        *,
+        heard: frozenset[str] = frozenset(),
+        liked: frozenset[str] = frozenset(),
     ) -> TrackDTO:
-        data = track_payload(track, heard=heard)
+        data = track_payload(track, heard=heard, liked=liked)
         return cls(**data)
 
 
@@ -327,6 +334,8 @@ class CatalogAnalyticsDTO(BaseModel):
     total_local: int
     total_itunes: int
     local_taste_count: int = 0
+    local_upgrade_pending_count: int = 0
+    liked_tracks_count: int = 0
     genres: list[GenreStatDTO]
     bpm_buckets: list[BpmBucketStatDTO]
     sources: list[SourceStatDTO]
@@ -655,6 +664,20 @@ class UnlikeArtistResponse(BaseModel):
     artist: str
 
 
+class LikeTrackRequest(BaseModel):
+    liked: bool
+
+
+class LikeTrackResponse(BaseModel):
+    track_id: str
+    is_liked: bool
+
+
+class LikedTracksResponse(BaseModel):
+    tracks: list[TrackDTO]
+    total: int
+
+
 class SimilarArtistDTO(BaseModel):
     artist: str
     similarity_percent: float
@@ -948,7 +971,12 @@ class PilotImportResponse(BaseModel):
 # ------------------------------------------------------------------ serializers
 
 
-def track_payload(track: Any, *, heard: frozenset[str] = frozenset()) -> dict[str, Any]:
+def track_payload(
+    track: Any,
+    *,
+    heard: frozenset[str] = frozenset(),
+    liked: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """Flatten a :class:`~domain.entities.track.Track` for the browser."""
     has_local = bool(getattr(track, "local_path", None))
     preview_url = track.preview_url
@@ -971,10 +999,12 @@ def track_payload(track: Any, *, heard: frozenset[str] = frozenset()) -> dict[st
         "local_path": getattr(track, "local_path", None),
         "has_local_file": has_local,
         "is_heard": track.id in heard,
+        "is_liked": track.id in liked,
         "is_embedded": bool(
             getattr(track, "is_embedded", False)
             or getattr(track, "embedding", None) is not None
         ),
+        "embed_source": getattr(track, "embed_source", None),
     }
 
 
@@ -982,12 +1012,13 @@ def match_payload(
     match: Any,
     *,
     heard: frozenset[str] = frozenset(),
+    liked: frozenset[str] = frozenset(),
     track_override: Any | None = None,
 ) -> dict[str, Any]:
     """Flatten a :class:`~domain.entities.dj_set.TrackMatch`."""
     track = track_override if track_override is not None else match.track
     return {
-        "track": track_payload(track, heard=heard),
+        "track": track_payload(track, heard=heard, liked=liked),
         "similarity": match.similarity_percent,
         "is_exact_id": match.is_exact_id,
     }
@@ -997,6 +1028,7 @@ def passage_payload(
     passage: Any,
     *,
     heard: frozenset[str] = frozenset(),
+    liked: frozenset[str] = frozenset(),
     tracks_by_id: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Flatten one analyzed DJ-set passage and its candidate matches."""
@@ -1016,6 +1048,7 @@ def passage_payload(
             match_payload(
                 match,
                 heard=heard,
+                liked=liked,
                 track_override=(
                     tracks_by_id.get(match.track.id) if tracks_by_id else None
                 ),
@@ -1212,6 +1245,10 @@ def catalog_analytics_payload(analytics: Any) -> dict[str, Any]:
         "total_local": analytics.total_local,
         "total_itunes": analytics.total_itunes,
         "local_taste_count": getattr(analytics, "local_taste_count", 0),
+        "local_upgrade_pending_count": int(
+            getattr(analytics, "local_upgrade_pending_count", 0)
+        ),
+        "liked_tracks_count": int(getattr(analytics, "liked_tracks_count", 0)),
         "genres": [genre_stat_payload(g) for g in analytics.genres],
         "bpm_buckets": [bpm_bucket_stat_payload(b) for b in analytics.bpm_buckets],
         "sources": [source_stat_payload(s) for s in analytics.sources],
@@ -1290,19 +1327,25 @@ def transition_evaluation_payload(ev: Any) -> dict[str, Any]:
 
 
 def next_track_suggestion_payload(
-    sug: Any, *, heard: frozenset[str] = frozenset()
+    sug: Any,
+    *,
+    heard: frozenset[str] = frozenset(),
+    liked: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     return {
-        "track": track_payload(sug.track, heard=heard),
+        "track": track_payload(sug.track, heard=heard, liked=liked),
         "evaluation": transition_evaluation_payload(sug.evaluation),
     }
 
 
 def bridge_suggestion_payload(
-    bridge: Any, *, heard: frozenset[str] = frozenset()
+    bridge: Any,
+    *,
+    heard: frozenset[str] = frozenset(),
+    liked: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     return {
-        "bridge_track": track_payload(bridge.bridge_track, heard=heard),
+        "bridge_track": track_payload(bridge.bridge_track, heard=heard, liked=liked),
         "eval_from_a": transition_evaluation_payload(bridge.eval_from_a),
         "eval_to_b": transition_evaluation_payload(bridge.eval_to_b),
         "combined_score": bridge.combined_score,
@@ -1314,6 +1357,7 @@ def planned_set_payload(
     *,
     tracks: Sequence[Any] | None = None,
     heard: frozenset[str] = frozenset(),
+    liked: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": pset.id,
@@ -1324,5 +1368,5 @@ def planned_set_payload(
         "updated_at": pset.updated_at,
     }
     if tracks is not None:
-        payload["tracks"] = [track_payload(t, heard=heard) for t in tracks]
+        payload["tracks"] = [track_payload(t, heard=heard, liked=liked) for t in tracks]
     return payload
