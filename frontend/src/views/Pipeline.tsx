@@ -25,6 +25,7 @@ import {
   type IndexPreset,
   JOBS,
   type PipelineStage,
+  TURBO_DEFAULTS,
   TURBO_MANAGED_KEYS,
   applyIndexPreset,
   buildIndexPreviewPayload,
@@ -39,11 +40,18 @@ const downloadTracksSpec = JOBS.find((j) => j.kind === "download-tracks")!;
 function isIndexFieldAtDefault(
   key: string,
   value: string | number | boolean,
+  turboEnabled: boolean,
 ): boolean {
   const def = indexDefaults[key];
   if (typeof def === "boolean") return Boolean(value) === def;
   const trimmed = String(value ?? "").trim();
-  if (trimmed === "" && TURBO_MANAGED_KEYS.has(key)) return true;
+  if (TURBO_MANAGED_KEYS.has(key)) {
+    if (trimmed === "") return true;
+    if (turboEnabled) {
+      const turboDef = TURBO_DEFAULTS[key] ?? "";
+      return trimmed.toLowerCase() === turboDef.toLowerCase();
+    }
+  }
   if (typeof def === "number") {
     return trimmed !== "" && Number(trimmed) === def;
   }
@@ -239,6 +247,8 @@ export function PipelineView() {
     nextValue: string | number | boolean,
   ) => {
     const resetAllowMissing = key === "electronic_only" && !Boolean(nextValue);
+    const nextTurbo =
+      key === "turbo" ? Boolean(nextValue) : Boolean(indexValues.turbo);
     setIndexValues((v) => {
       if (resetAllowMissing) {
         return {
@@ -251,13 +261,23 @@ export function PipelineView() {
     });
     setIndexDirtyKeys((prev) => {
       const next = new Set(prev);
-      if (isIndexFieldAtDefault(key, nextValue)) {
+      if (isIndexFieldAtDefault(key, nextValue, nextTurbo)) {
         next.delete(key);
       } else {
         next.add(key);
       }
       if (resetAllowMissing) {
         next.delete("allow_missing_genre");
+      }
+      if (key === "turbo") {
+        for (const managedKey of TURBO_MANAGED_KEYS) {
+          if (
+            next.has(managedKey) &&
+            isIndexFieldAtDefault(managedKey, indexValues[managedKey], nextTurbo)
+          ) {
+            next.delete(managedKey);
+          }
+        }
       }
       if (next.size === prev.size && [...next].every((k) => prev.has(k))) {
         return prev;
@@ -268,11 +288,12 @@ export function PipelineView() {
 
   const handleSelectIndexPreset = (preset: IndexPreset) => {
     const patch = applyIndexPreset({}, preset);
+    const turboEnabled = Boolean(indexValues.turbo);
     setIndexValues((v) => applyIndexPreset(v, preset));
     setIndexDirtyKeys((prev) => {
       const next = new Set(prev);
       for (const [key, value] of Object.entries(patch)) {
-        if (isIndexFieldAtDefault(key, value)) {
+        if (isIndexFieldAtDefault(key, value, turboEnabled)) {
           next.delete(key);
         } else {
           next.add(key);

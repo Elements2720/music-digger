@@ -864,9 +864,7 @@ test("Stage 2 displays honest trusted_pending=0 / untrusted_pending=70983 counts
 
   const guidance = screen.getByTestId("fetch-empty-guidance");
   assert.ok(within(guidance).getByRole("button", { name: /Discover in Stage 1/i }));
-  const includeSnowballBtn = within(guidance).getByRole("button", {
-    name: /Include snowball seeds/i,
-  });
+  assert.ok(within(guidance).getByRole("button", { name: /Include snowball seeds/i }));
 
   const artistsLimitInput = document.getElementById(
     "pipeline-fetch-artists-limit",
@@ -907,7 +905,6 @@ test("Stage 2 displays honest trusted_pending=0 / untrusted_pending=70983 counts
     document.body.textContent ?? "",
     /70,983\s*untrusted snowball seeds included/i,
   );
-  assert.ok(includeSnowballBtn);
 
   await user.click(fetchBtn);
   await waitFor(() => {
@@ -1031,18 +1028,57 @@ test("Stage 3 displays Turbo placeholders (8/auto/32/24), enforces max bounds, a
   await user.type(cpuWorkersInput, "10");
   assert.match(document.body.textContent ?? "", /TURBO · Custom/);
 
-  // Edit back to non-turbo default (6) -> clears dirty flag and restores Turbo placeholder
-  fireEvent.change(cpuWorkersInput, { target: { value: "6" } });
+  // Edit to Turbo default (8) -> clears dirty flag and restores Turbo placeholder
+  fireEvent.change(cpuWorkersInput, { target: { value: "8" } });
   assert.equal(cpuWorkersInput.value, "");
   assert.equal(cpuWorkersInput.placeholder, "8");
   assert.equal((document.body.textContent ?? "").includes("TURBO · Custom"), false);
 
+  // Typing non-Turbo default values (6 / 16) under Turbo must stay visible as overrides
+  fireEvent.change(cpuWorkersInput, { target: { value: "6" } });
+  assert.equal(cpuWorkersInput.value, "6");
+  assert.match(document.body.textContent ?? "", /TURBO · Custom/);
+
+  fireEvent.change(trackBatchInput, { target: { value: "16" } });
+  assert.equal(trackBatchInput.value, "16");
+
+  // Submit with 6 & 16 explicit overrides under Turbo
   await user.click(screen.getByRole("button", { name: /START INDEXING/i }));
   await waitFor(() => {
     assert.equal(startJobCalls.length, 1);
   });
   assert.equal(startJobCalls[0]!.params.turbo, true);
-  assert.equal("cpu_workers" in startJobCalls[0]!.params, false);
+  assert.equal(startJobCalls[0]!.params.cpu_workers, 6);
+  assert.equal(startJobCalls[0]!.params.track_batch_size, 16);
+
+  resetJobsStore();
+
+  // Reset cpu_workers to "" and track_batch_size to "32" (Turbo default) -> clears overrides
+  fireEvent.change(cpuWorkersInput, { target: { value: "" } });
+  fireEvent.change(trackBatchInput, { target: { value: "32" } });
+  assert.equal(cpuWorkersInput.value, "");
+  assert.equal(cpuWorkersInput.placeholder, "8");
+  assert.equal(trackBatchInput.value, "");
+  assert.equal(trackBatchInput.placeholder, "32");
+  assert.equal((document.body.textContent ?? "").includes("TURBO · Custom"), false);
+
+  await user.click(screen.getByRole("button", { name: /START INDEXING/i }));
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 2);
+  });
+  assert.equal(startJobCalls[1]!.params.turbo, true);
+  assert.equal("cpu_workers" in startJobCalls[1]!.params, false);
+  assert.equal("track_batch_size" in startJobCalls[1]!.params, false);
+
+  // Toggling Turbo off and back on re-evaluates existing dirty keys against active baseline
+  await user.type(cpuWorkersInput, "6");
+  assert.equal(cpuWorkersInput.value, "6");
+  assert.match(document.body.textContent ?? "", /TURBO · Custom/);
+  await user.click(screen.getByLabelText(/TURBO MODE/i)); // off -> 6 matches non-Turbo default, clears dirty
+  await user.click(screen.getByLabelText(/TURBO MODE/i)); // on -> clean Turbo placeholder
+  assert.equal(cpuWorkersInput.value, "");
+  assert.equal(cpuWorkersInput.placeholder, "8");
+  assert.equal((document.body.textContent ?? "").includes("TURBO · Custom"), false);
 });
 
 test("Manual download-tracks reads autoReindexOnDownload from settingsStore and partial {} stats disable Stage 2 safely", async () => {
