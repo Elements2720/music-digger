@@ -12,6 +12,7 @@ from domain.entities.search import SearchFilter
 from domain.entities.track import (
     BlacklistEntry,
     LikedArtist,
+    LikedTrack,
     SeedArtist,
     SeedStatus,
     Track,
@@ -28,6 +29,7 @@ from domain.interfaces.repositories import (
     ICleanupRunRepository,
     IColabWorkTracker,
     ILikedArtistRepository,
+    ILikedTrackRepository,
     ISeedRepository,
     IStagedReviewRepository,
     ITrackRepository,
@@ -171,13 +173,26 @@ class FakeTrackRepository(ITrackRepository):
         offset: int = 0,
         taste_mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
         liked_only: bool = False,
         include_taste: bool = True,
         include_artwork: bool = True,
     ) -> tuple[Sequence[ArtistSummary], int]:
         from domain._validation import normalize_artist_key
 
-        del genres, genre_mode, min_year, max_year, include_unknown_year, taste_mode, include_taste, include_artwork
+        del (
+            genres,
+            genre_mode,
+            min_year,
+            max_year,
+            include_unknown_year,
+            taste_mode,
+            liked_track_ids,
+            liked_track_weight,
+            include_taste,
+            include_artwork,
+        )
         by_artist: dict[str, list[Track]] = {}
         for t in self.tracks.values():
             by_artist.setdefault(t.artist, []).append(t)
@@ -257,7 +272,10 @@ class FakeTrackRepository(ITrackRepository):
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, float], int]:
+        del mode, liked_track_ids, liked_track_weight
         scores: dict[str, float] = getattr(self, "artist_taste_map", {})
         return (dict(scores), len(liked_artist_keys))
 
@@ -266,7 +284,13 @@ class FakeTrackRepository(ITrackRepository):
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, tuple[float, int]], int]:
+        del mode, liked_track_weight
+        calls = getattr(self, "taste_score_calls", None)
+        if calls is not None:
+            calls.append(liked_track_ids)
         scores: dict[str, float] = getattr(self, "artist_taste_map", {})
         counts: dict[str, int] = getattr(self, "artist_taste_counts", {})
         out: dict[str, tuple[float, int]] = {}
@@ -1724,4 +1748,146 @@ async def test_manage_catalog_similar_liked_preview_remote_and_discover_related_
     persisted_seed = await seed_repo.get_by_name("Adriatique")
     assert persisted_seed is not None
     assert persisted_seed.source == "liked-related"
+
+
+class FakeLikedTrackRepository(ILikedTrackRepository):
+    def __init__(self, track_ids: Sequence[str] = ()) -> None:
+        self._ordered: list[str] = list(track_ids)
+
+    async def like(self, track_id: str) -> LikedTrack:
+        if track_id not in self._ordered:
+            self._ordered.insert(0, track_id)
+        return LikedTrack(track_id=track_id)
+
+    async def unlike(self, track_id: str) -> bool:
+        if track_id in self._ordered:
+            self._ordered.remove(track_id)
+            return True
+        return False
+
+    async def is_liked(self, track_id: str) -> bool:
+        return track_id in self._ordered
+
+    async def get_liked_ids(self) -> frozenset[str]:
+        return frozenset(self._ordered)
+
+    async def list_all(
+        self, *, limit: int = 200, offset: int = 0
+    ) -> Sequence[LikedTrack]:
+        return tuple(
+            LikedTrack(track_id=tid)
+            for tid in self._ordered[offset : offset + limit]
+        )
+
+    async def count(self) -> int:
+        return len(self._ordered)
+
+
+@pytest.mark.asyncio
+async def test_bulk_cleanup_protects_artist_with_liked_track_and_passes_liked_track_ids() -> None:
+    emb = EmbeddingVector(tuple([0.1] * 8))
+    tracks = [
+        Track(id="t_fav", title="Gem", artist="TrackLikedDJ", genre="Techno", embedding=emb),
+        Track(id="t_other", title="Other", artist="UnlikedDJ", genre="Techno", embedding=emb),
+    ]
+    repo = FakeTrackRepository(tracks)
+    repo.artist_taste_map = {"TrackLikedDJ": 10.0, "UnlikedDJ": 10.0}  # type: ignore[attr-defined]
+    repo.taste_score_calls = []  # type: ignore[attr-defined]
+    liked_track_repo = FakeLikedTrackRepository(["t_fav"])
+
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        liked_artist_repository=FakeLikedArtistRepository(),
+        liked_track_repository=liked_track_repo,
+    )
+
+    preview_protected = await manage.preview_bulk_cleanup(
+        BulkCleanupCriteria(max_taste_percent=50.0, protect_liked=True)
+    )
+    assert [a.artist for a in preview_protected.sample_artists] == ["UnlikedDJ"]
+    assert repo.taste_score_calls == [frozenset({"t_fav"})]  # type: ignore[attr-defined]
+
+    preview_unprotected = await manage.preview_bulk_cleanup(
+        BulkCleanupCriteria(max_taste_percent=50.0, protect_liked=False)
+    )
+    assert {a.artist for a in preview_unprotected.sample_artists} == {
+        "TrackLikedDJ",
+        "UnlikedDJ",
+    }
+
+
+@pytest.mark.asyncio
+async def test_discover_related_from_taste_preserves_liked_track_recency_order() -> None:
+    from domain.interfaces.catalog import ISeedDiscovery
+
+    class ReversedGetManyRepo(FakeTrackRepository):
+        async def get_many(self, track_ids: Sequence[str]) -> Sequence[Track]:
+            # Deliberately reverse order to simulate unordered SQLite IN (...) results
+            found = [self.tracks[tid] for tid in track_ids if tid in self.tracks]
+            return tuple(reversed(found))
+
+    class SpyDiscovery(ISeedDiscovery):
+        def __init__(self) -> None:
+            self.called_roots: list[str] = []
+
+        async def discover(self, **kwargs):
+            raise AssertionError("discover must not be called")
+
+        async def list_related_artists(self, artist_name: str, *, limit: int = 10):
+            self.called_roots.append(artist_name)
+            return (
+                SeedArtist(
+                    f"Related to {artist_name}",
+                    0.9,
+                    "electronic",
+                    source="deezer-graph",
+                ),
+            )
+
+    repo = ReversedGetManyRepo(
+        [
+            Track(id="t_newest", title="New", artist="Newest Track Artist", genre="Techno"),
+            Track(id="t_older", title="Old", artist="Older Track Artist", genre="Techno"),
+        ]
+    )
+    liked_track_repo = FakeLikedTrackRepository(["t_newest", "t_older"])
+    liked_artist_repo = FakeLikedArtistRepository(["Liked Artist Root"])
+    discovery = SpyDiscovery()
+
+    manage = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        liked_artist_repository=liked_artist_repo,
+        liked_track_repository=liked_track_repo,
+        seed_discovery=discovery,
+    )
+
+    # Zero liked artists + max_roots=1 must pick the NEWEST liked track's artist
+    manage_tracks_only = ManageCatalog(
+        track_repository=repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=FakeBlacklistRepository(),
+        liked_artist_repository=FakeLikedArtistRepository(),
+        liked_track_repository=liked_track_repo,
+        seed_discovery=discovery,
+    )
+    cands = await manage_tracks_only.discover_related_from_taste(
+        source_mode="liked", max_roots=1, related_per_root=5
+    )
+    assert discovery.called_roots == ["Newest Track Artist"]
+    assert [c.artist for c in cands] == ["Related to Newest Track Artist"]
+
+    # With liked artist present, liked artists come first, then liked tracks in list_all() order
+    discovery.called_roots.clear()
+    await manage.discover_related_from_taste(
+        source_mode="liked", max_roots=3, related_per_root=5
+    )
+    assert discovery.called_roots == [
+        "Liked Artist Root",
+        "Newest Track Artist",
+        "Older Track Artist",
+    ]
 

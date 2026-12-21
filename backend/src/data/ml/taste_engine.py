@@ -75,6 +75,7 @@ class SklearnTasteEngine:
         *,
         weights: Sequence[float] | None = None,
         artist_keys: Sequence[str] | None = None,
+        exempt_artist_cap_mask: Sequence[bool] | None = None,
     ) -> TasteProfile:
         """Fit a spherical multi-prototype taste profile over positive-weight seeds."""
         raw_count = len(seed_vectors)
@@ -84,6 +85,11 @@ class SklearnTasteEngine:
             raise ValueError("weights length must match seed_vectors")
         if artist_keys is not None and len(artist_keys) != raw_count:
             raise ValueError("artist_keys length must match seed_vectors")
+        if (
+            exempt_artist_cap_mask is not None
+            and len(exempt_artist_cap_mask) != raw_count
+        ):
+            raise ValueError("exempt_artist_cap_mask length must match seed_vectors")
 
         mat = np.asarray(seed_vectors, dtype=np.float64)
         if mat.ndim != 2 or mat.shape[1] == 0:
@@ -120,11 +126,32 @@ class SklearnTasteEngine:
                 for artist, keep in zip(kept_artists, nonzero, strict=True)
                 if keep
             ]
-            counts = Counter(a for a in kept_artists if a)
+            if exempt_artist_cap_mask is not None:
+                kept_exempt = [
+                    bool(exempt_artist_cap_mask[idx])
+                    for idx in range(raw_count)
+                    if finite_rows[idx]
+                ]
+                kept_exempt = [
+                    flag
+                    for flag, keep in zip(kept_exempt, nonzero, strict=True)
+                    if keep
+                ]
+            else:
+                kept_exempt = [False] * n_seeds
+            counts = Counter(
+                a
+                for a, exempt in zip(kept_artists, kept_exempt, strict=True)
+                if a and not exempt
+            )
             eff_weights = np.array(
                 [
-                    bw / math.sqrt(counts[a]) if a and counts[a] > 1 else bw
-                    for bw, a in zip(base_weights, kept_artists, strict=True)
+                    bw / math.sqrt(counts[a])
+                    if (not exempt and a and counts[a] > 1)
+                    else bw
+                    for bw, a, exempt in zip(
+                        base_weights, kept_artists, kept_exempt, strict=True
+                    )
                 ],
                 dtype=np.float64,
             )

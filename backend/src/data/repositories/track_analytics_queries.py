@@ -20,6 +20,11 @@ from domain.entities.analytics import (
 )
 from domain.genres import genre_matches_token_or_family
 from domain.interfaces.repositories import CleanupTrackRef
+from domain.taste_hygiene import (
+    build_hygienic_artist_seed_weights,
+    compute_representative_artist_score,
+    is_non_core_taste_variant,
+)
 from domain.value_objects.audio_features import EmbeddingVector
 
 from ..normalization import normalize_artist_key
@@ -157,38 +162,53 @@ class TrackAnalyticsQueriesMixin:
         *,
         mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
         track_batch_size: int = 500,
     ) -> dict[str, float]:
-        """Compute multi-cluster taste scores for ``artist_names`` in bounded track batches."""
+        """Compute top-50% representative taste scores for ``artist_names`` in bounded track batches."""
+        if liked_track_weight < 0.0:
+            raise ValueError("liked_track_weight must be >= 0")
         await self._sync_catalog_revision()
         names = list(dict.fromkeys(a for a in artist_names if a))
         if not names:
             return {}
 
-        cache_key = (mode, frozenset(liked_artist_keys))
+        liked_track_norm = frozenset(
+            tid.strip() for tid in liked_track_ids if tid and tid.strip()
+        )
+        cache_key = (
+            mode,
+            frozenset(liked_artist_keys),
+            liked_track_norm,
+            float(liked_track_weight),
+        )
         cached = self._taste_scores_cache.get(cache_key)
         if cached is not None:
             cached_scores, _ = cached
             return {name: cached_scores[name] for name in names if name in cached_scores}
 
         profile = await self._get_or_compute_taste_clusters(
-            mode=mode, liked_artist_keys=liked_artist_keys
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            liked_track_ids=liked_track_norm,
+            liked_track_weight=liked_track_weight,
         )
         if profile.is_empty or profile.seed_count == 0:
             return {}
 
         batch_limit = max(1, track_batch_size)
-        accum: dict[str, list[float]] = {}
+        accum: dict[str, list[tuple[float, bool]]] = {}
         batch_ids: list[str] = []
-        batch_artist_by_tid: dict[str, str] = {}
+        batch_meta_by_tid: dict[str, tuple[str, bool]] = {}
 
         async def _flush_batch() -> None:
             if not batch_ids:
                 return
             ids_copy = list(batch_ids)
-            artists_copy = dict(batch_artist_by_tid)
+            meta_copy = dict(batch_meta_by_tid)
             batch_ids.clear()
-            batch_artist_by_tid.clear()
+            batch_meta_by_tid.clear()
             per_cluster = [
                 await self._vectors.score_track_ids_against_vector(
                     cluster.centroid, ids_copy, batch_size=batch_limit
@@ -199,30 +219,39 @@ class TrackAnalyticsQueriesMixin:
                 profile, per_cluster
             )
             for tid, pct in track_scores.items():
-                artist = artists_copy.get(tid)
-                if artist is not None:
-                    accum.setdefault(artist, []).append(pct)
+                meta = meta_copy.get(tid)
+                if meta is not None:
+                    artist, non_core = meta
+                    accum.setdefault(artist, []).append((pct, non_core))
 
         for start in range(0, len(names), 900):
             chunk = names[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
-                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND artist IN ({placeholders}) AND {_NOT_BLACKLISTED_SQL}",
+                f"SELECT id, artist, title, duration_sec FROM tracks WHERE is_embedded = 1 AND artist IN ({placeholders}) AND {_NOT_BLACKLISTED_SQL}",
                 tuple(chunk),
             )
             for row in rows:
                 tid = str(row["id"])
+                dur = (
+                    float(row["duration_sec"])
+                    if row["duration_sec"] is not None
+                    else None
+                )
+                non_core = is_non_core_taste_variant(str(row["title"] or ""), dur)
                 batch_ids.append(tid)
-                batch_artist_by_tid[tid] = str(row["artist"])
+                batch_meta_by_tid[tid] = (str(row["artist"]), non_core)
                 if len(batch_ids) >= batch_limit:
                     await _flush_batch()
 
         await _flush_batch()
-        return {
-            artist: round(sum(vals) / len(vals), 1)
-            for artist, vals in accum.items()
-            if vals
-        }
+        out: dict[str, float] = {}
+        for artist, pairs in accum.items():
+            if pairs:
+                core_scores = [s for s, non_core in pairs if not non_core]
+                kept_scores = core_scores if core_scores else [s for s, _ in pairs]
+                out[artist] = compute_representative_artist_score(kept_scores)
+        return out
 
     async def preview_index_queue(
         self,
@@ -333,31 +362,47 @@ class TrackAnalyticsQueriesMixin:
         )
 
         embedded_rows = await self._sqlite.fetchall(
-            f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+            f"SELECT id, artist, title, duration_sec FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
-        seed_ids: list[str] = []
-        seed_artists: list[str] = []
-        non_seed_rows: list[tuple[str, str]] = []
+        seed_groups: dict[str, list[tuple[str, str, str, float | None]]] = {}
+        non_seed_rows: list[tuple[str, str, bool]] = []
         for r in embedded_rows:
             tid = str(r["id"])
             art = str(r["artist"])
+            title = str(r["title"] or "")
+            dur = (
+                float(r["duration_sec"]) if r["duration_sec"] is not None else None
+            )
             ak = normalize_artist_key(art)
             if ak in seed_norm:
-                seed_ids.append(tid)
-                seed_artists.append(ak)
+                seed_groups.setdefault(ak, []).append((tid, art, title, dur))
             else:
-                non_seed_rows.append((tid, art))
+                non_seed_rows.append((tid, art, is_non_core_taste_variant(title, dur)))
+
+        seed_ids: list[str] = []
+        seed_weights: list[float] = []
+        seed_artists: list[str] = []
+        for ak, group_rows in seed_groups.items():
+            hygienic = build_hygienic_artist_seed_weights(group_rows, base_weight=1.0)
+            for tid, _art, _title, _dur in group_rows:
+                w = hygienic.get(tid)
+                if w is not None and w > 0.0:
+                    seed_ids.append(tid)
+                    seed_weights.append(w)
+                    seed_artists.append(ak)
 
         if not seed_ids:
             return (0, ())
 
         vec_map = await self._vectors.fetch_seed_vectors(seed_ids, batch_size=500)
         present_vecs: list[tuple[float, ...]] = []
+        present_weights: list[float] = []
         present_artists: list[str] = []
-        for tid, ak in zip(seed_ids, seed_artists, strict=True):
+        for tid, w, ak in zip(seed_ids, seed_weights, seed_artists, strict=True):
             vec = vec_map.get(tid)
             if vec is not None:
                 present_vecs.append(vec)
+                present_weights.append(w)
                 present_artists.append(ak)
 
         if not present_vecs:
@@ -367,11 +412,13 @@ class TrackAnalyticsQueriesMixin:
             profile = await asyncio.to_thread(
                 self._taste_engine.fit_profile,
                 present_vecs,
+                weights=present_weights,
                 artist_keys=present_artists,
             )
         else:
             profile = self._taste_engine.fit_profile(
                 present_vecs,
+                weights=present_weights,
                 artist_keys=present_artists,
             )
         if profile.is_empty:
@@ -385,13 +432,13 @@ class TrackAnalyticsQueriesMixin:
         if not track_sims:
             return (len(present_vecs), ())
 
-        artist_scores: dict[str, list[float]] = {}
-        for tid, art in non_seed_rows:
+        artist_pairs: dict[str, list[tuple[float, bool]]] = {}
+        for tid, art, non_core in non_seed_rows:
             pct = track_sims.get(tid)
             if pct is not None:
-                artist_scores.setdefault(art, []).append(pct)
+                artist_pairs.setdefault(art, []).append((pct, non_core))
 
-        if not artist_scores:
+        if not artist_pairs:
             return (len(present_vecs), ())
 
         artist_rows = await self._sqlite.fetchall(
@@ -416,14 +463,16 @@ class TrackAnalyticsQueriesMixin:
         for row in artist_rows:
             art = str(row["artist"])
             norm_k = normalize_artist_key(art)
-            scores = artist_scores.get(art)
-            if norm_k in seed_norm or not scores:
+            pairs = artist_pairs.get(art)
+            if norm_k in seed_norm or not pairs:
                 continue
             y_min = int(row["year_min"]) if row["year_min"] is not None else None
             y_max = int(row["year_max"]) if row["year_max"] is not None else None
             if min_year is not None and (y_max is None or y_max < min_year):
                 continue
-            avg_sim = round(sum(scores) / len(scores), 1)
+            core_scores = [s for s, non_core in pairs if not non_core]
+            kept_scores = core_scores if core_scores else [s for s, _ in pairs]
+            avg_sim = compute_representative_artist_score(kept_scores)
             b_min = float(row["bpm_min"]) if row["bpm_min"] is not None else None
             b_max = float(row["bpm_max"]) if row["bpm_max"] is not None else None
             matches.append(
@@ -650,8 +699,18 @@ class TrackAnalyticsQueriesMixin:
         *,
         mode: Literal["local", "liked", "both"],
         liked_artist_keys: frozenset[str],
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> dict[str, float]:
-        cache_key = (mode, frozenset(liked_artist_keys))
+        liked_track_norm = frozenset(
+            tid.strip() for tid in liked_track_ids if tid and tid.strip()
+        )
+        cache_key = (
+            mode,
+            frozenset(liked_artist_keys),
+            liked_track_norm,
+            float(liked_track_weight),
+        )
         cached = self._taste_scores_cache.get(cache_key)
         if cached is not None:
             return cached[0]
@@ -673,6 +732,8 @@ class TrackAnalyticsQueriesMixin:
         offset: int = 0,
         taste_mode: Literal["local", "liked", "both"] = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
         liked_only: bool = False,
         include_taste: bool = True,
         include_artwork: bool = True,
@@ -715,13 +776,19 @@ class TrackAnalyticsQueriesMixin:
 
         if is_taste_sort or include_taste:
             taste_with_counts, _ = await self.get_artist_taste_scores_with_counts(
-                mode=taste_mode, liked_artist_keys=liked_artist_keys
+                mode=taste_mode,
+                liked_artist_keys=liked_artist_keys,
+                liked_track_ids=liked_track_ids,
+                liked_track_weight=liked_track_weight,
             )
             taste_scores = {a: pair[0] for a, pair in taste_with_counts.items()}
             scored_counts = {a: pair[1] for a, pair in taste_with_counts.items()}
         else:
             taste_scores = self._get_warm_artist_taste_scores(
-                mode=taste_mode, liked_artist_keys=liked_artist_keys
+                mode=taste_mode,
+                liked_artist_keys=liked_artist_keys,
+                liked_track_ids=liked_track_ids,
+                liked_track_weight=liked_track_weight,
             )
             scored_counts = {}
 

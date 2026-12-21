@@ -40,6 +40,7 @@ def _track(
     embedding: EmbeddingVector | None = None,
     source: str = "itunes",
     preview_url: str | None = "https://example.test/preview.m4a",
+    duration_seconds: float | None = 300.0,
     **extra: object,
 ) -> Track:
     return Track(
@@ -50,7 +51,7 @@ def _track(
         source=source,
         external_id=track_id.replace("itunes:", ""),
         preview_url=preview_url,
-        duration_seconds=300.0,
+        duration_seconds=duration_seconds,
         **extra,  # type: ignore[arg-type]
     )
 
@@ -3398,13 +3399,13 @@ async def test_sync_catalog_revision_only_ignores_sqlite_operational_error(
     async def raise_operational(*_args, **_kwargs):
         raise sqlite3.OperationalError("no such table: cache_revisions")
 
-    monkeypatch.setattr(repository._sqlite, "fetchone", raise_operational)
+    monkeypatch.setattr(repository._sqlite, "fetchall", raise_operational)
     await repository._sync_catalog_revision()
 
     async def raise_runtime(*_args, **_kwargs):
         raise RuntimeError("unexpected sqlite wrapper bug")
 
-    monkeypatch.setattr(repository._sqlite, "fetchone", raise_runtime)
+    monkeypatch.setattr(repository._sqlite, "fetchall", raise_runtime)
     with pytest.raises(RuntimeError, match="unexpected sqlite wrapper bug"):
         await repository._sync_catalog_revision()
 
@@ -3480,7 +3481,7 @@ async def test_ttl_cache_cold_start_hit_upsert_no_post_refresh_tx2_coalesce_and_
         _ = await cold_repo.get_artist_taste_scores(
             mode="both", liked_artist_keys=liked_set
         )
-        assert ("both", liked_set) in cold_repo._taste_scores_cache
+        assert ("both", liked_set, frozenset(), 3.0) in cold_repo._taste_scores_cache
 
         # Synced repo must NOT call vectors.refresh() after its own upsert_many,
         # and tx2 must preserve existing bpm/camelot_key via COALESCE when reindexing with None
@@ -3924,6 +3925,363 @@ async def test_row_to_track_reads_is_embedded_without_trusting_metadata_only_wri
     assert row_to_track(emb_row).is_embedded is True
     loaded_many = await repository.get_many(["itunes:committed"])
     assert loaded_many[0].is_embedded is True
+
+
+async def test_select_taste_seeds_hygiene_dedup_fallback_and_liked_tracks(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:core",
+                title="Main Anthem",
+                artist="Mixed DJ",
+                duration_seconds=240.0,
+                embedding=_axis_vector(0, 1.0),
+            ),
+            _track(
+                "itunes:short",
+                title="Short Cut",
+                artist="Mixed DJ",
+                duration_seconds=60.0,
+                embedding=_axis_vector(1, 1.0),
+            ),
+            _track(
+                "itunes:intro",
+                title="Club Opener (Intro Edit)",
+                artist="Mixed DJ",
+                duration_seconds=240.0,
+                embedding=_axis_vector(2, 1.0),
+            ),
+            _track(
+                "itunes:mixed",
+                title="Set Cut (Mixed)",
+                artist="Mixed DJ",
+                duration_seconds=240.0,
+                embedding=_axis_vector(3, 1.0),
+            ),
+            # 6 remixes/versions of the same base song "Solaris"
+            _track("itunes:r1", title="Solaris (Original Mix)", artist="Mixed DJ", duration_seconds=240.0, embedding=_axis_vector(0, 0.9)),
+            _track("itunes:r2", title="Solaris (Extended Mix)", artist="Mixed DJ", duration_seconds=240.0, embedding=_axis_vector(0, 0.9)),
+            _track("itunes:r3", title="Solaris (Radio Edit)", artist="Mixed DJ", duration_seconds=240.0, embedding=_axis_vector(0, 0.9)),
+            _track("itunes:r4", title="Solaris (VIP)", artist="Mixed DJ", duration_seconds=240.0, embedding=_axis_vector(0, 0.9)),
+            _track("itunes:r5", title="Solaris (Club Edit)", artist="Mixed DJ", duration_seconds=240.0, embedding=_axis_vector(0, 0.9)),
+            _track("itunes:r6", title="Solaris (Artist Remix)", artist="Mixed DJ", duration_seconds=240.0, embedding=_axis_vector(0, 0.9)),
+            # 100%-non-core liked artist must fall back cleanly instead of returning 0 seeds
+            _track(
+                "itunes:nc1",
+                title="Only Intro (Intro Edit)",
+                artist="Short Cuts Only",
+                duration_seconds=60.0,
+                embedding=_axis_vector(4, 1.0),
+            ),
+            _track(
+                "itunes:nc2",
+                title="Only Mixed (Mixed)",
+                artist="Short Cuts Only",
+                duration_seconds=120.0,
+                embedding=_axis_vector(5, 1.0),
+            ),
+            # Local track by liked artist (for additive mode="both" test)
+            _track(
+                "local:liked_core",
+                title="Local Anthem",
+                artist="Mixed DJ",
+                source="local",
+                local_path="D:/Music/local_anthem.flac",
+                duration_seconds=300.0,
+                embedding=_axis_vector(0, 0.95),
+            ),
+            # Short non-core track by unliked artist, explicitly liked as track
+            _track(
+                "itunes:solo_fav",
+                title="Tiny Gem",
+                artist="Other DJ",
+                duration_seconds=45.0,
+                embedding=_axis_vector(6, 1.0),
+            ),
+        ]
+    )
+
+    liked_artists = frozenset({"mixed dj", "short cuts only"})
+    liked_tracks = frozenset({"itunes:intro", "itunes:solo_fav", "local:liked_core"})
+
+    # 1. mode="liked" returns 4-tuple with hygiene, dedup, fallback, and exempt liked tracks
+    s_ids, s_weights, s_artists, s_exempt = await repository._select_taste_seeds(
+        mode="liked",
+        liked_artist_keys=liked_artists,
+        liked_track_ids=liked_tracks,
+        liked_weight=2.0,
+        local_weight=1.0,
+        liked_track_weight=3.0,
+    )
+    by_id = {
+        tid: (w, ak, ex)
+        for tid, w, ak, ex in zip(s_ids, s_weights, s_artists, s_exempt, strict=True)
+    }
+    assert "itunes:short" not in by_id
+    assert "itunes:mixed" not in by_id
+    assert by_id["itunes:core"] == pytest.approx((2.0, "mixed dj", False))
+    for i in range(1, 7):
+        w, ak, ex = by_id[f"itunes:r{i}"]
+        assert w == pytest.approx(2.0 / 6.0)
+        assert ak == "mixed dj"
+        assert ex is False
+    # 100%-non-core fallback keeps both tracks
+    assert by_id["itunes:nc1"] == pytest.approx((2.0, "short cuts only", False))
+    assert by_id["itunes:nc2"] == pytest.approx((2.0, "short cuts only", False))
+    # Explicit liked tracks bypass hygiene and set exempt=True
+    assert by_id["itunes:intro"] == pytest.approx((3.0, "mixed dj", True))
+    assert by_id["itunes:solo_fav"] == pytest.approx((3.0, "other dj", True))
+    # Track that is both liked-artist core AND explicitly liked sums weights additively
+    assert by_id["local:liked_core"] == pytest.approx((5.0, "mixed dj", True))
+
+    # 2. mode="both" sums local_weight + liked_weight/C + liked_track_weight
+    b_ids, b_weights, b_artists, b_exempt = await repository._select_taste_seeds(
+        mode="both",
+        liked_artist_keys=liked_artists,
+        liked_track_ids=liked_tracks,
+        liked_weight=2.0,
+        local_weight=1.0,
+        liked_track_weight=3.0,
+    )
+    b_by_id = {
+        tid: (w, ak, ex)
+        for tid, w, ak, ex in zip(b_ids, b_weights, b_artists, b_exempt, strict=True)
+    }
+    assert b_by_id["local:liked_core"] == pytest.approx((6.0, "mixed dj", True))
+    assert b_by_id["itunes:intro"] == pytest.approx((3.0, "mixed dj", True))
+    assert b_by_id["itunes:solo_fav"] == pytest.approx((3.0, "other dj", True))
+
+    # 3. mode="local" ignores liked_track_ids completely
+    l_ids, l_weights, _l_artists, l_exempt = await repository._select_taste_seeds(
+        mode="local",
+        liked_artist_keys=liked_artists,
+        liked_track_ids=liked_tracks,
+        local_weight=1.5,
+        liked_track_weight=3.0,
+    )
+    assert l_ids == ["local:liked_core"]
+    assert l_weights == [1.5]
+    assert l_exempt == [False]
+
+    # 4. single seed_artist applies hygiene, dedup, and 100%-non-core fallback
+    sa_ids, sa_weights, _sa_artists, sa_exempt = await repository._select_taste_seeds(
+        seed_artist="Mixed DJ"
+    )
+    sa_by_id = {tid: (w, ex) for tid, w, ex in zip(sa_ids, sa_weights, sa_exempt, strict=True)}
+    assert "itunes:short" not in sa_by_id
+    assert "itunes:intro" not in sa_by_id
+    assert "itunes:mixed" not in sa_by_id
+    assert sa_by_id["itunes:core"] == pytest.approx((1.0, False))
+    assert sa_by_id["itunes:r1"] == pytest.approx((1.0 / 6.0, False))
+
+    fb_ids, fb_weights, _fb_artists, _fb_exempt = await repository._select_taste_seeds(
+        seed_artist="Short Cuts Only"
+    )
+    assert set(fb_ids) == {"itunes:nc1", "itunes:nc2"}
+    assert fb_weights == [1.0, 1.0]
+
+
+async def test_liked_tracks_dual_revision_sync_and_cache_keys(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sqlite = SQLiteClient(tmp_path / "liked_rev.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        await repo.upsert_many(
+            [
+                _track("itunes:t0", title="Axis 0", artist="Artist A", embedding=_axis_vector(0, 1.0)),
+                _track("itunes:t1", title="Axis 1", artist="Artist B", embedding=_axis_vector(1, 1.0)),
+            ]
+        )
+
+        # Warm both catalog analytics and taste caches
+        a0 = await repo.get_catalog_analytics()
+        assert a0.liked_tracks_count == 0
+        s_w3, _ = await repo.get_artist_taste_scores(
+            mode="liked",
+            liked_artist_keys=frozenset({"artist a"}),
+            liked_track_ids=frozenset({"itunes:t1"}),
+            liked_track_weight=3.0,
+        )
+        s_w0, _ = await repo.get_artist_taste_scores(
+            mode="liked",
+            liked_artist_keys=frozenset({"artist a"}),
+            liked_track_ids=frozenset({"itunes:t1"}),
+            liked_track_weight=0.0,
+        )
+        assert s_w3["Artist B"] > s_w0["Artist B"]
+        assert ("liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 3.0) in repo._taste_scores_cache
+        assert ("liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 0.0) in repo._taste_scores_cache
+        warm_w3 = repo._get_warm_artist_taste_scores(
+            mode="liked",
+            liked_artist_keys=frozenset({"artist a"}),
+            liked_track_ids=frozenset({"itunes:t1"}),
+            liked_track_weight=3.0,
+        )
+        warm_w0 = repo._get_warm_artist_taste_scores(
+            mode="liked",
+            liked_artist_keys=frozenset({"artist a"}),
+            liked_track_ids=frozenset({"itunes:t1"}),
+            liked_track_weight=0.0,
+        )
+        assert warm_w3["Artist B"] > warm_w0["Artist B"]
+
+        # Mutate liked_tracks directly in SQLite (bumps scope='liked_tracks' only!)
+        refresh_calls = 0
+        orig_refresh = vectors.refresh
+
+        async def spy_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            await orig_refresh()
+
+        monkeypatch.setattr(vectors, "refresh", spy_refresh)
+        await sqlite.execute("INSERT INTO liked_tracks (track_id) VALUES ('itunes:t1')")
+
+        a1 = await repo.get_catalog_analytics()
+        assert a1.liked_tracks_count == 1
+        assert refresh_calls == 0
+        assert not repo._taste_scores_cache
+
+        repo.invalidate_all_caches()
+        assert repo._seen_catalog_revision == -1
+        assert repo._seen_liked_tracks_revision == -1
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+async def test_exclude_liked_artists_excludes_liked_track_ids_exact_and_approx(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            _track("itunes:liked_track", title="Fav", artist="Unliked Owner", embedding=_axis_vector(0, 1.0)),
+            _track("itunes:cand1", title="C1", artist="Cand 1", embedding=_axis_vector(0, 0.99)),
+            _track("itunes:cand2", title="C2", artist="Cand 2", embedding=_axis_vector(0, 0.98)),
+            _track("itunes:cand3", title="C3", artist="Cand 3", embedding=_axis_vector(0, 0.97)),
+            _track("itunes:by_liked_artist", title="LA", artist="Liked DJ", embedding=_axis_vector(0, 1.0)),
+        ]
+    )
+    liked_tracks = frozenset({"itunes:liked_track"})
+
+    # Exact path with EMPTY liked_artist_keys and max_per_artist=0 (need_artist=False!)
+    exact_rank = await repository.get_track_taste_ranking(
+        mode="liked",
+        liked_artist_keys=frozenset(),
+        liked_track_ids=liked_tracks,
+        exclude_liked_artists=True,
+        max_per_artist=0,
+    )
+    assert "itunes:liked_track" not in exact_rank
+    assert {"itunes:cand1", "itunes:cand2", "itunes:cand3"} <= set(exact_rank)
+
+    # Approx path with EMPTY liked_artist_keys must widen candidate_limit & exclude liked_track_ids
+    approx_hits = await repository.find_taste_matches(
+        mode="liked",
+        liked_artist_keys=frozenset(),
+        liked_track_ids=liked_tracks,
+        exclude_liked_artists=True,
+        limit=3,
+        approx=True,
+    )
+    approx_ids = [tid for tid, _ in approx_hits]
+    assert "itunes:liked_track" not in approx_ids
+    assert len(approx_ids) == 3
+
+    # Combined liked artist + liked track exclusion
+    both_exact = await repository.get_track_taste_ranking(
+        mode="liked",
+        liked_artist_keys=frozenset({"liked dj"}),
+        liked_track_ids=liked_tracks,
+        exclude_liked_artists=True,
+    )
+    assert "itunes:liked_track" not in both_exact
+    assert "itunes:by_liked_artist" not in both_exact
+
+    both_approx = await repository.find_taste_matches(
+        mode="liked",
+        liked_artist_keys=frozenset({"liked dj"}),
+        liked_track_ids=liked_tracks,
+        exclude_liked_artists=True,
+        limit=3,
+        approx=True,
+    )
+    both_approx_ids = [tid for tid, _ in both_approx]
+    assert "itunes:liked_track" not in both_approx_ids
+    assert "itunes:by_liked_artist" not in both_approx_ids
+
+
+async def test_artist_top_50_percent_scoring_and_seed_hygiene_all_3_sites(
+    repository: HybridTrackRepository,
+) -> None:
+    await repository.upsert_many(
+        [
+            # Seed artist with 1 core track on axis 0 + 1 non-core Intro Edit on axis 1
+            _track(
+                "local:seed_core",
+                title="Main Seed",
+                artist="Seed Hero",
+                source="local",
+                local_path="D:/Music/seed.flac",
+                duration_seconds=260.0,
+                embedding=_axis_vector(0, 1.0),
+            ),
+            _track(
+                "itunes:seed_intro",
+                title="Warmup (Intro Edit)",
+                artist="Seed Hero",
+                duration_seconds=200.0,
+                embedding=_axis_vector(1, 1.0),
+            ),
+            # Output artist "Club Hero": 2 high core (~100%), 2 low core (~low), 2 non-core fillers (~low)
+            _track("itunes:ch1", title="Peak 1", artist="Club Hero", duration_seconds=260.0, embedding=_axis_vector(0, 1.0)),
+            _track("itunes:ch2", title="Peak 2", artist="Club Hero", duration_seconds=260.0, embedding=_axis_vector(0, 1.0)),
+            _track("itunes:ch3", title="Off 1", artist="Club Hero", duration_seconds=260.0, embedding=_axis_vector(2, 1.0)),
+            _track("itunes:ch4", title="Off 2", artist="Club Hero", duration_seconds=260.0, embedding=_axis_vector(2, 1.0)),
+            _track("itunes:ch5", title="Short Interlude", artist="Club Hero", duration_seconds=50.0, embedding=_axis_vector(3, 1.0)),
+            _track("itunes:ch6", title="Live Filler (Mixed)", artist="Club Hero", duration_seconds=220.0, embedding=_axis_vector(3, 1.0)),
+            # Output artist "All Non Core": 100% non-core tracks -> fallback must keep them all
+            _track("itunes:an1", title="Cut A (Intro Edit)", artist="All Non Core", duration_seconds=60.0, embedding=_axis_vector(0, 1.0)),
+            _track("itunes:an2", title="Cut B (Mixed)", artist="All Non Core", duration_seconds=120.0, embedding=_axis_vector(0, 1.0)),
+            _track("itunes:an3", title="Cut C (Outro)", artist="All Non Core", duration_seconds=60.0, embedding=_axis_vector(4, 1.0)),
+        ]
+    )
+
+    with_counts, _ = await repository.get_artist_taste_scores_with_counts(
+        mode="liked", liked_artist_keys=frozenset({"seed hero"})
+    )
+    # Club Hero: 4 core tracks kept -> top 50% (top 2) are both ~100% (not dragged down by Off 1/2 or fillers)
+    assert with_counts["Club Hero"][0] >= 95.0
+    assert with_counts["Club Hero"][1] == 4
+    # All Non Core: fallback keeps all 3 -> top 50% (top 2) are both ~100%
+    assert with_counts["All Non Core"][0] >= 95.0
+    assert with_counts["All Non Core"][1] == 3
+
+    # Clear cache so get_artist_taste_scores_for_artists executes its own path
+    repository.invalidate_all_caches()
+    for_artists = await repository.get_artist_taste_scores_for_artists(
+        ["Club Hero", "All Non Core"],
+        mode="liked",
+        liked_artist_keys=frozenset({"seed hero"}),
+    )
+    assert for_artists["Club Hero"] == with_counts["Club Hero"][0]
+    assert for_artists["All Non Core"] == with_counts["All Non Core"][0]
+
+    # find_similar_artists_by_seed_keys uses hygienic seed weights (excludes seed Intro Edit)
+    # AND Top-50% scoring (matching Club Hero and All Non Core)
+    used, sim_matches = await repository.find_similar_artists_by_seed_keys(
+        frozenset({"seed hero"}), limit=10
+    )
+    assert used == 1
+    sim_by_artist = {m.artist: m.similarity_percent for m in sim_matches}
+    assert sim_by_artist["Club Hero"] >= 95.0
+    assert sim_by_artist["All Non Core"] >= 95.0
 
 
 async def test_embed_source_persistence_metadata_preservation_rollback_and_reset(

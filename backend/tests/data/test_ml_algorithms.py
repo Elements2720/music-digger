@@ -345,3 +345,62 @@ def test_taste_engine_csls_penalizes_dense_hub_vectors_and_mmr_diversifies_top_l
     assert top3_mmr[0].startswith("axis0_clone_")
     assert "axis1_gem" in top3_mmr
     assert with_mmr["axis1_gem"] == no_mmr["axis1_gem"]
+
+
+def test_taste_engine_exempt_artist_cap_mask_preserves_full_weight() -> None:
+    """exempt_artist_cap_mask excludes exempt liked tracks from counts[a] and 1/sqrt(n) attenuation."""
+    dim = 16
+    engine = SklearnTasteEngine()
+
+    # Case 1: K=1 analytical check (n_seeds = 5 >= 4).
+    # 4 non-exempt tracks by 'prolific_dj' on axis 0 (weight 2.0 each)
+    # + 1 exempt liked track by 'prolific_dj' on axis 1 (weight 3.0).
+    # Expected: counts['prolific_dj'] == 4 (NOT 5), so axis 0 gets 4 * (2.0 / sqrt(4)) = 4.0
+    # and the exempt track keeps full 3.0 on axis 1 -> centroid[1] / centroid[0] == 0.75.
+    seeds_k1 = [_unit_axis_vec(dim, 0) for _ in range(4)] + [_unit_axis_vec(dim, 1)]
+    weights_k1 = [2.0, 2.0, 2.0, 2.0, 3.0]
+    artists_k1 = ["prolific_dj"] * 5
+
+    p_exempt = engine.fit_profile(
+        seeds_k1,
+        weights=weights_k1,
+        artist_keys=artists_k1,
+        exempt_artist_cap_mask=[False, False, False, False, True],
+    )
+    assert len(p_exempt.clusters) == 1
+    c_exempt = p_exempt.clusters[0].centroid
+    assert c_exempt[1] / c_exempt[0] == pytest.approx(0.75, abs=1e-6)
+    assert p_exempt.clusters[0].prior == pytest.approx(7.0, abs=1e-6)
+
+    # Without exemption: counts['prolific_dj'] == 5, so ratio is 3.0 / 8.0 == 0.375.
+    p_default = engine.fit_profile(
+        seeds_k1, weights=weights_k1, artist_keys=artists_k1
+    )
+    c_default = p_default.clusters[0].centroid
+    assert c_default[1] / c_default[0] == pytest.approx(0.375, abs=1e-6)
+
+    # Case 2: Multi-cluster check with prolific artist (16 non-exempt + 1 exempt track).
+    seeds_multi = (
+        [_unit_axis_vec(dim, 0, jitter_axis=2 + (i % 4), jitter=0.01) for i in range(16)]
+        + [_unit_axis_vec(dim, 1, jitter_axis=10, jitter=0.01)]
+        + [_unit_axis_vec(dim, 1, jitter_axis=11 + i, jitter=0.01) for i in range(4)]
+    )
+    weights_multi = [2.0] * 16 + [3.0] + [1.0] * 4
+    artists_multi = ["prolific_dj"] * 17 + ["solo_a", "solo_b", "solo_c", "solo_d"]
+    exempt_multi = [False] * 16 + [True] + [False] * 4
+
+    p_multi = engine.fit_profile(
+        seeds_multi,
+        weights=weights_multi,
+        artist_keys=artists_multi,
+        exempt_artist_cap_mask=exempt_multi,
+    )
+    axis0_mass = sum(c.prior for c in p_multi.clusters if abs(c.centroid[0]) > abs(c.centroid[1]))
+    axis1_mass = sum(c.prior for c in p_multi.clusters if abs(c.centroid[1]) > abs(c.centroid[0]))
+    # Axis 0: 16 * (2.0 / sqrt(16)) = 8.0. Axis 1: 3.0 (exempt) + 4 * 1.0 = 7.0.
+    assert axis0_mass == pytest.approx(8.0, abs=1e-6)
+    assert axis1_mass == pytest.approx(7.0, abs=1e-6)
+
+    # Case 3: mismatched mask length raises ValueError.
+    with pytest.raises(ValueError, match="exempt_artist_cap_mask"):
+        engine.fit_profile(seeds_k1, exempt_artist_cap_mask=[True])

@@ -514,6 +514,8 @@ class FakeTrackRepository(ITrackRepository):
         offset: int = 0,
         taste_mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
         liked_only: bool = False,
         include_taste: bool = True,
         include_artwork: bool = True,
@@ -521,7 +523,7 @@ class FakeTrackRepository(ITrackRepository):
         from domain._validation import normalize_artist_key
         from domain.genres import genre_matches_token_or_family
 
-        del taste_mode, include_artwork
+        del taste_mode, liked_track_ids, liked_track_weight, include_artwork
         self.last_include_taste = include_taste
         wanted_genres = tuple(
             dict.fromkeys(
@@ -673,7 +675,10 @@ class FakeTrackRepository(ITrackRepository):
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, float], int]:
+        del mode, liked_artist_keys, liked_track_ids, liked_track_weight
         local_count = sum(1 for t in self.tracks.values() if t.source == "local")
         return ({}, local_count)
 
@@ -682,9 +687,14 @@ class FakeTrackRepository(ITrackRepository):
         *,
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
+        liked_track_ids: frozenset[str] = frozenset(),
+        liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, tuple[float, int]], int]:
         scores, seed_cnt = await self.get_artist_taste_scores(
-            mode=mode, liked_artist_keys=liked_artist_keys
+            mode=mode,
+            liked_artist_keys=liked_artist_keys,
+            liked_track_ids=liked_track_ids,
+            liked_track_weight=liked_track_weight,
         )
         return ({a: (pct, 1) for a, pct in scores.items()}, seed_cnt)
 

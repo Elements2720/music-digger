@@ -51,6 +51,7 @@ from ..interfaces.repositories import (
     ICleanupRunRepository,
     IColabWorkTracker,
     ILikedArtistRepository,
+    ILikedTrackRepository,
     ISeedRepository,
     IStagedReviewRepository,
     ITrackRepository,
@@ -359,6 +360,7 @@ class ManageCatalog:
         seed_repository: ISeedRepository,
         blacklist_repository: IBlacklistRepository,
         liked_artist_repository: ILikedArtistRepository | None = None,
+        liked_track_repository: ILikedTrackRepository | None = None,
         cleanup_run_repository: ICleanupRunRepository | None = None,
         colab_work_tracker: IColabWorkTracker | None = None,
         staged_review_repository: IStagedReviewRepository | None = None,
@@ -371,6 +373,7 @@ class ManageCatalog:
         self._seed_repository = seed_repository
         self._blacklist_repository = blacklist_repository
         self._liked_artist_repository = liked_artist_repository
+        self._liked_track_repository = liked_track_repository
         self._cleanup_run_repository = cleanup_run_repository
         self._colab_work_tracker = colab_work_tracker
         self._staged_review_repository = staged_review_repository
@@ -646,6 +649,22 @@ class ManageCatalog:
         if source_mode in ("liked", "both"):
             for item in liked_list:
                 _push_root(item.artist_name)
+            if self._liked_track_repository is not None:
+                liked_track_items = await self._liked_track_repository.list_all(
+                    limit=max(200, max_roots_val * 5)
+                )
+                if liked_track_items:
+                    ordered_track_ids = [item.track_id for item in liked_track_items]
+                    by_id: dict[str, Track] = {}
+                    for i in range(0, len(ordered_track_ids), _CHUNK_SIZE):
+                        for t in await self._track_repository.get_many(
+                            ordered_track_ids[i : i + _CHUNK_SIZE]
+                        ):
+                            by_id[t.id] = t
+                    for item in liked_track_items:
+                        track = by_id.get(item.track_id)
+                        if track is not None:
+                            _push_root(track.artist)
 
         if source_mode in ("local", "both"):
             local_summaries, _ = await self._track_repository.list_artists_summary(
@@ -967,6 +986,21 @@ class ManageCatalog:
         if self._liked_artist_repository is not None:
             liked_keys = await self._liked_artist_repository.get_liked_keys()
 
+        liked_track_ids: frozenset[str] = frozenset()
+        if self._liked_track_repository is not None:
+            liked_track_ids = await self._liked_track_repository.get_liked_ids()
+
+        protected_liked_artist_keys = set(liked_keys)
+        if criteria.protect_liked and liked_track_ids:
+            liked_id_list = sorted(liked_track_ids)
+            for i in range(0, len(liked_id_list), _CHUNK_SIZE):
+                for lt in await self._track_repository.get_many(
+                    liked_id_list[i : i + _CHUNK_SIZE]
+                ):
+                    nk = normalize_artist_key(lt.artist)
+                    if nk:
+                        protected_liked_artist_keys.add(nk)
+
         colab_outstanding: frozenset[str] = frozenset()
         if criteria.protect_colab and self._colab_work_tracker is not None:
             colab_outstanding = await self._colab_work_tracker.list_outstanding_track_ids()
@@ -983,7 +1017,9 @@ class ManageCatalog:
         if criteria.max_taste_percent is not None:
             scores_with_counts, _ = (
                 await self._track_repository.get_artist_taste_scores_with_counts(
-                    mode=criteria.taste_mode, liked_artist_keys=liked_keys
+                    mode=criteria.taste_mode,
+                    liked_artist_keys=liked_keys,
+                    liked_track_ids=liked_track_ids,
                 )
             )
 
@@ -1013,6 +1049,7 @@ class ManageCatalog:
                 include_unknown_year=criteria.include_unknown_year,
                 taste_mode=criteria.taste_mode,
                 liked_artist_keys=liked_keys,
+                liked_track_ids=liked_track_ids,
                 liked_only=criteria.liked_only,
                 include_taste=criteria.max_taste_percent is not None,
                 sort="tracks_desc",
@@ -1101,7 +1138,9 @@ class ManageCatalog:
                         continue
 
             norm_k = normalize_artist_key(artist.artist)
-            if criteria.protect_liked and (artist.is_liked or norm_k in liked_keys):
+            if criteria.protect_liked and (
+                artist.is_liked or norm_k in protected_liked_artist_keys
+            ):
                 continue
             if criteria.protect_local and (
                 "local" in artist.sources or norm_k in local_artist_keys

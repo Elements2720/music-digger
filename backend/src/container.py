@@ -50,6 +50,7 @@ from data.ml.tracklist_aligner import HungarianTracklistAligner
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository
 from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
 from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
+from data.repositories.liked_track_repository import SQLiteLikedTrackRepository
 from data.repositories.planned_set_repository import SQLitePlannedSetRepository
 from data.repositories.seed_repository import SQLiteSeedRepository
 from data.repositories.set_repository import HybridSetRepository
@@ -377,6 +378,7 @@ class Container:
         self.track_repository: HybridTrackRepository | None = None
         self.blacklist_repository: SQLiteBlacklistRepository | None = None
         self.liked_artist_repository: SQLiteLikedArtistRepository | None = None
+        self.liked_track_repository: SQLiteLikedTrackRepository | None = None
         self.planned_set_repository: SQLitePlannedSetRepository | None = None
         self.manage_catalog: ManageCatalog | None = None
         self.dj_set_helper: DJSetHelper | None = None
@@ -492,6 +494,7 @@ class Container:
         await vectors.connect()
         blacklist_repository = SQLiteBlacklistRepository(sqlite)
         liked_artist_repository = SQLiteLikedArtistRepository(sqlite)
+        liked_track_repository = SQLiteLikedTrackRepository(sqlite)
         planned_set_repository = SQLitePlannedSetRepository(sqlite)
         seed_repository = SQLiteSeedRepository(sqlite, blacklist=blacklist_repository)
         track_repository = HybridTrackRepository(
@@ -539,6 +542,7 @@ class Container:
         self.vectors = vectors
         self.blacklist_repository = blacklist_repository
         self.liked_artist_repository = liked_artist_repository
+        self.liked_track_repository = liked_track_repository
         self.planned_set_repository = planned_set_repository
         self.seed_repository = seed_repository
         staged_review_repository = SQLiteStagedReviewRepository(sqlite)
@@ -609,6 +613,7 @@ class Container:
             seed_repository=seed_repository,
             blacklist_repository=blacklist_repository,
             liked_artist_repository=liked_artist_repository,
+            liked_track_repository=liked_track_repository,
             cleanup_run_repository=self.cleanup_run_repository,
             colab_work_tracker=self.colab_work_tracker,
             staged_review_repository=staged_review_repository,
