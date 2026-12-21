@@ -185,3 +185,53 @@ test("index serializes local_upgrade_only and preview payload coerces allow_miss
   assert.equal(electronicPreview.electronic_only, true);
   assert.equal(electronicPreview.allow_missing_genre, false);
 });
+
+test("fetch-metadata exposes trusted_seeds_only, retry_filtered, strict_review_broad_electronic and max bounds match job_schemas.py", () => {
+  const fetchMetadataSpec = JOBS.find((j) => j.kind === "fetch-metadata")!;
+  const defaults = defaultValuesForSpec(fetchMetadataSpec);
+  assert.equal(defaults.trusted_seeds_only, true);
+  assert.equal(defaults.retry_filtered, false);
+  assert.equal(defaults.strict_review_broad_electronic, true);
+
+  const artistsLimitField = fetchMetadataSpec.fields.find((f) => f.key === "artists_limit")!;
+  assert.equal(artistsLimitField.max, 5000);
+
+  const params = buildJobParams(fetchMetadataSpec, {
+    ...defaults,
+    trusted_seeds_only: false,
+    retry_filtered: true,
+    strict_review_broad_electronic: false,
+  });
+  assert.equal(params.trusted_seeds_only, false);
+  assert.equal(params.retry_filtered, true);
+  assert.equal(params.strict_review_broad_electronic, false);
+
+  const seedItunesSpec = JOBS.find((j) => j.kind === "seed-itunes")!;
+  assert.match(seedItunesSpec.label, /iTunes Keywords/i);
+
+  const fetchArtistSpec = JOBS.find((j) => j.kind === "fetch-artist")!;
+  const relatedField = fetchArtistSpec.fields.find((f) => f.key === "related_limit")!;
+  assert.equal(relatedField.min, 0);
+  assert.equal(relatedField.max, 100);
+
+  const seedCrawlSpec = JOBS.find((j) => j.kind === "seed-crawl")!;
+  assert.equal(seedCrawlSpec.fields.find((f) => f.key === "electronic_limit")!.max, 50000);
+  assert.equal(seedCrawlSpec.fields.find((f) => f.key === "general_limit")!.max, 50000);
+
+  assert.equal(indexSpec.fields.find((f) => f.key === "limit")!.default_, 0);
+  assert.equal(indexSpec.fields.find((f) => f.key === "track_batch_size")!.max, 512);
+  assert.equal(indexSpec.fields.find((f) => f.key === "cpu_workers")!.max, 64);
+  assert.equal(indexSpec.fields.find((f) => f.key === "download_concurrency")!.max, 128);
+});
+
+test("buildJobParams and buildIndexPreviewPayload preserve comma-containing artist arrays verbatim", () => {
+  const values = {
+    ...defaultValuesForSpec(indexSpec),
+    artists: ["Earth, Wind & Fire", " Solomun ", ""],
+  };
+  const params = buildJobParams(indexSpec, values, new Set(["artists"]));
+  assert.deepEqual(params.artists, ["Earth, Wind & Fire", "Solomun"]);
+
+  const preview = buildIndexPreviewPayload(values);
+  assert.deepEqual(preview.artists, ["Earth, Wind & Fire", "Solomun"]);
+});

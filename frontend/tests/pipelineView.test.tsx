@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, test } from "vitest";
 import { useJobsStore } from "../src/stores/jobsStore.ts";
+import { useSettingsStore } from "../src/stores/settingsStore.ts";
 import type { JobSnapshot } from "../src/types/apiTypes.ts";
 import { PipelineView } from "../src/views/Pipeline.tsx";
 
@@ -194,6 +195,7 @@ function renderPipeline() {
 afterEach(() => {
   cleanup();
   resetJobsStore();
+  useSettingsStore.getState().resetToDefaults();
   globalThis.fetch = originalFetch;
 });
 
@@ -458,7 +460,14 @@ test("Funnel tab switching works across Stages 1, 2, and 3 and Stage 2 links to 
   const user = userEvent.setup();
   installMockFetch({
     stats: {
-      seeds: { total: 40, pending: 15, fetched: 25, failed: 0 },
+      seeds: {
+        total: 40,
+        pending: 15,
+        trusted_pending: 15,
+        untrusted_pending: 0,
+        fetched: 25,
+        failed: 0,
+      },
       sets: { total: 0, completed: 0 },
       tracks: { total: 150, embedded: 50, pending: 100, failed: 0 },
     },
@@ -472,7 +481,11 @@ test("Funnel tab switching works across Stages 1, 2, and 3 and Stage 2 links to 
   await screen.findByRole("button", { name: /IMPORT FOLDER/i });
 
   // Stage 2
-  await user.click(screen.getByRole("tab", { name: /2\.\s*FETCH TRACKS/i }));
+  const stage2Tab = screen.getByRole("tab", { name: /2\.\s*FETCH TRACKS/i });
+  await waitFor(() => {
+    assert.match(stage2Tab.textContent ?? "", /15 ready/i);
+  });
+  await user.click(stage2Tab);
   const seedsLink = await screen.findByRole("link", {
     name: /Manage \/ purge seeds/i,
   });
@@ -809,4 +822,318 @@ test("LiveRunBar renders seed-crawl 0 new pending summary and Go to Stage 2 CTA"
   assert.match(summary.textContent ?? "", /100 already known/i);
   assert.ok(within(summary).getByRole("button", { name: /Go to Stage 2/i }));
   assert.ok(within(summary).getByRole("link", { name: /Manage Seeds/i }));
+});
+
+test("Stage 2 displays honest trusted_pending=0 / untrusted_pending=70983 counts, guidance CTAs, and snowball/retry/strict options", async () => {
+  const user = userEvent.setup();
+  const { startJobCalls } = installMockFetch({
+    stats: {
+      seeds: {
+        total: 70983,
+        pending: 70983,
+        trusted_pending: 0,
+        untrusted_pending: 70983,
+        fetched: 0,
+        failed: 0,
+      },
+      sets: { total: 0, completed: 0 },
+      tracks: { total: 10, embedded: 10, pending: 0, failed: 0 },
+    },
+  });
+  renderPipeline();
+
+  await screen.findByTestId("index-queue-preview");
+  const stage2Tab = screen.getByRole("tab", { name: /2\.\s*FETCH TRACKS/i });
+  await waitFor(() => {
+    assert.match(stage2Tab.textContent ?? "", /0 ready/i);
+    assert.match(stage2Tab.textContent ?? "", /70,983 snowball/i);
+  });
+
+  await user.click(stage2Tab);
+  await screen.findByRole("link", { name: /Manage \/ purge seeds/i });
+  assert.match(document.body.textContent ?? "", /0\s*trusted pending seeds ready/i);
+  assert.match(
+    document.body.textContent ?? "",
+    /70,983\s*untrusted snowball seeds hidden/i,
+  );
+
+  const fetchBtn = screen.getByRole("button", {
+    name: /FETCH PENDING TRACKS/i,
+  }) as HTMLButtonElement;
+  assert.equal(fetchBtn.disabled, true);
+
+  const guidance = screen.getByTestId("fetch-empty-guidance");
+  assert.ok(within(guidance).getByRole("button", { name: /Discover in Stage 1/i }));
+  const includeSnowballBtn = within(guidance).getByRole("button", {
+    name: /Include snowball seeds/i,
+  });
+
+  const artistsLimitInput = document.getElementById(
+    "pipeline-fetch-artists-limit",
+  ) as HTMLInputElement;
+  assert.equal(artistsLimitInput.max, "5000");
+
+  await user.click(screen.getByText(/^Advanced options$/i));
+  const snowballCheckbox = screen.getByLabelText(
+    /Include snowball \/ untrusted seeds/i,
+  ) as HTMLInputElement;
+  const retryFilteredCheckbox = screen.getByLabelText(
+    /Retry filtered \/ review-only seeds/i,
+  ) as HTMLInputElement;
+  const strictReviewCheckbox = screen.getByLabelText(
+    /Strict review broad Dance\/Electronic/i,
+  ) as HTMLInputElement;
+
+  assert.equal(snowballCheckbox.checked, false);
+  assert.equal(retryFilteredCheckbox.checked, false);
+  assert.equal(strictReviewCheckbox.checked, true);
+
+  // Toggling retry_filtered unlocks fetch even with 0 trusted pending
+  await user.click(retryFilteredCheckbox);
+  assert.equal(fetchBtn.disabled, false);
+  assert.equal(screen.queryByTestId("fetch-empty-guidance"), null);
+  await user.click(retryFilteredCheckbox);
+  assert.equal(fetchBtn.disabled, true);
+
+  // 1-click Include snowball seeds button flips trusted_seeds_only -> false
+  await user.click(
+    within(screen.getByTestId("fetch-empty-guidance")).getByRole("button", {
+      name: /Include snowball seeds/i,
+    }),
+  );
+  assert.equal(snowballCheckbox.checked, true);
+  assert.equal(fetchBtn.disabled, false);
+  assert.match(
+    document.body.textContent ?? "",
+    /70,983\s*untrusted snowball seeds included/i,
+  );
+  assert.ok(includeSnowballBtn);
+
+  await user.click(fetchBtn);
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 1);
+  });
+  assert.equal(startJobCalls[0]!.kind, "fetch-metadata");
+  assert.equal(startJobCalls[0]!.params.trusted_seeds_only, false);
+  assert.equal(startJobCalls[0]!.params.retry_filtered, false);
+  assert.equal(startJobCalls[0]!.params.strict_review_broad_electronic, true);
+
+  // Uncheck snowball again and verify Discover in Stage 1 jumps to Stage 1
+  await user.click(snowballCheckbox);
+  await user.click(
+    within(screen.getByTestId("fetch-empty-guidance")).getByRole("button", {
+      name: /Discover in Stage 1/i,
+    }),
+  );
+  await screen.findByRole("button", { name: /IMPORT FOLDER/i });
+});
+
+test("Stage 1 shows destination badges, splits liked/local seed toggles, and enforces max bounds", async () => {
+  const user = userEvent.setup();
+  const { startJobCalls } = installMockFetch();
+  renderPipeline();
+
+  await screen.findByTestId("index-queue-preview");
+  await user.click(screen.getByRole("tab", { name: /1\.\s*ADD MUSIC/i }));
+
+  const localSection = screen.getByRole("region", { name: "Import local folder" });
+  assert.ok(within(localSection).getByText(/Direct to Library/i));
+
+  const artistSection = screen.getByRole("region", { name: "Add or discover artists" });
+  assert.ok(within(artistSection).getByText(/Direct to Library/i));
+
+  await user.click(within(artistSection).getByText(/^Advanced options$/i));
+  const relatedLimitInput = document.getElementById(
+    "pipeline-artist-related-limit",
+  ) as HTMLInputElement;
+  assert.equal(relatedLimitInput.min, "0");
+  assert.equal(relatedLimitInput.max, "100");
+  assert.equal(relatedLimitInput.disabled, true);
+  await user.click(
+    within(artistSection).getByLabelText(/Discover related artists/i),
+  );
+  assert.equal(relatedLimitInput.disabled, false);
+
+  // Related & Charts: split independent toggles
+  await user.click(within(artistSection).getByRole("button", { name: /Related & Charts/i }));
+  assert.ok(within(artistSection).getByText("Seeds → Stage 2"));
+
+  const likedToggle = within(artistSection).getByLabelText(
+    /From my liked artists/i,
+  ) as HTMLInputElement;
+  const localToggle = within(artistSection).getByLabelText(
+    /From my local artists/i,
+  ) as HTMLInputElement;
+  assert.equal(likedToggle.checked, false);
+  assert.equal(localToggle.checked, false);
+
+  await user.click(likedToggle);
+  assert.equal(likedToggle.checked, true);
+  assert.equal(localToggle.checked, false);
+
+  await user.click(within(artistSection).getByText(/^Advanced options$/i));
+  assert.equal(
+    (document.getElementById("pipeline-crawl-elec") as HTMLInputElement).max,
+    "50000",
+  );
+  assert.equal(
+    (document.getElementById("pipeline-crawl-gen") as HTMLInputElement).max,
+    "50000",
+  );
+
+  await user.click(within(artistSection).getByRole("button", { name: /CRAWL SEEDS/i }));
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 1);
+  });
+  assert.equal(startJobCalls[0]!.kind, "seed-crawl");
+  assert.equal(startJobCalls[0]!.params.use_liked_seeds, true);
+  assert.equal(startJobCalls[0]!.params.use_local_seeds, false);
+
+  // iTunes Keywords
+  await user.click(within(artistSection).getByRole("button", { name: /iTunes Keywords/i }));
+  assert.ok(within(artistSection).getByText("Tracks → Stage 3 · Seeds → Stage 2"));
+
+  // Ask AI
+  await user.click(within(artistSection).getByRole("button", { name: /Ask AI/i }));
+  assert.ok(within(artistSection).getByText("Seeds → Stage 2"));
+});
+
+test("Stage 3 displays Turbo placeholders (8/auto/32/24), enforces max bounds, and clears indexDirtyKeys on reset to default", async () => {
+  const user = userEvent.setup();
+  const { startJobCalls } = installMockFetch();
+  renderPipeline();
+
+  await screen.findByTestId("index-queue-preview");
+  await user.click(screen.getByText(/Hardware & Filters/i));
+
+  const trackBatchInput = screen.getByLabelText(/Track batch size/i) as HTMLInputElement;
+  const clapBatchInput = screen.getByLabelText(/CLAP window batch/i) as HTMLInputElement;
+  const cpuWorkersInput = screen.getByLabelText(/CPU workers/i) as HTMLInputElement;
+  const dlConcurrencyInput = screen.getByLabelText(
+    /Download concurrency/i,
+  ) as HTMLInputElement;
+
+  assert.equal(trackBatchInput.max, "512");
+  assert.equal(cpuWorkersInput.max, "64");
+  assert.equal(dlConcurrencyInput.max, "128");
+
+  await user.click(screen.getByLabelText(/TURBO MODE/i));
+
+  assert.equal(trackBatchInput.value, "");
+  assert.equal(trackBatchInput.placeholder, "32");
+  assert.equal(clapBatchInput.value, "");
+  assert.equal(clapBatchInput.placeholder, "auto");
+  assert.equal(cpuWorkersInput.value, "");
+  assert.equal(cpuWorkersInput.placeholder, "8");
+  assert.equal(dlConcurrencyInput.value, "");
+  assert.equal(dlConcurrencyInput.placeholder, "24");
+
+  await user.type(cpuWorkersInput, "10");
+  assert.match(document.body.textContent ?? "", /TURBO · Custom/);
+
+  // Edit back to non-turbo default (6) -> clears dirty flag and restores Turbo placeholder
+  fireEvent.change(cpuWorkersInput, { target: { value: "6" } });
+  assert.equal(cpuWorkersInput.value, "");
+  assert.equal(cpuWorkersInput.placeholder, "8");
+  assert.equal((document.body.textContent ?? "").includes("TURBO · Custom"), false);
+
+  await user.click(screen.getByRole("button", { name: /START INDEXING/i }));
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 1);
+  });
+  assert.equal(startJobCalls[0]!.params.turbo, true);
+  assert.equal("cpu_workers" in startJobCalls[0]!.params, false);
+});
+
+test("Manual download-tracks reads autoReindexOnDownload from settingsStore and partial {} stats disable Stage 2 safely", async () => {
+  const user = userEvent.setup();
+  useSettingsStore.setState({ autoReindexOnDownload: false });
+  const { startJobCalls } = installMockFetch({ stats: {} });
+  renderPipeline();
+
+  await screen.findByTestId("index-queue-preview");
+  await user.click(screen.getByRole("tab", { name: /2\.\s*FETCH TRACKS/i }));
+  assert.match(document.body.textContent ?? "", /0\s*trusted pending seeds ready/i);
+  assert.equal(
+    (screen.getByRole("button", { name: /FETCH PENDING TRACKS/i }) as HTMLButtonElement)
+      .disabled,
+    true,
+  );
+
+  const details = screen.getByTestId(
+    "utilities-manual-jobs",
+  ) as HTMLDetailsElement;
+  await user.click(within(details).getByText(/Utilities & Manual Jobs/i));
+  const autoReindexBox = within(details).getByLabelText(
+    /Auto re-index after download/i,
+  ) as HTMLInputElement;
+  assert.equal(autoReindexBox.checked, false);
+
+  await user.type(within(details).getByLabelText(/TRACK IDS/i), "t9");
+  await user.click(within(details).getByRole("button", { name: /DOWNLOAD TRACKS/i }));
+
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 1);
+  });
+  assert.equal(startJobCalls[0]!.params.auto_reindex, false);
+});
+
+test("PipelineView skips duplicate import-colab query invalidations on job completion", async () => {
+  installMockFetch({
+    currentJob: {
+      active: true,
+      job: {
+        kind: "import-colab",
+        status: "running",
+        stage: "Saving tracks",
+        processed: 1,
+        total: 2,
+        failed: 0,
+        message: "",
+        params: {},
+        started_at: 700,
+        finished_at: null,
+        result: null,
+        error: null,
+      },
+    },
+  });
+  const { client } = renderPipeline();
+  await screen.findByTestId("pilot-import-progress");
+
+  let invalidationCalls = 0;
+  const origInvalidate = client.invalidateQueries.bind(client);
+  client.invalidateQueries = ((...args: Parameters<typeof client.invalidateQueries>) => {
+    invalidationCalls += 1;
+    return origInvalidate(...args);
+  }) as typeof client.invalidateQueries;
+
+  useJobsStore.setState({
+    job: {
+      kind: "import-colab",
+      status: "done",
+      stage: "Done",
+      processed: 2,
+      total: 2,
+      failed: 0,
+      message: "",
+      params: {},
+      started_at: 700,
+      finished_at: 710,
+      result: {
+        imported: 2,
+        failed: 0,
+        skipped_time_limit: 0,
+        skipped_locally: 0,
+        duplicates_skipped: 0,
+        remaining: 0,
+        total_transfer_bytes: 512,
+      },
+      error: null,
+    },
+    active: false,
+  });
+
+  await screen.findByTestId("pilot-import-report");
+  assert.equal(invalidationCalls, 0);
 });

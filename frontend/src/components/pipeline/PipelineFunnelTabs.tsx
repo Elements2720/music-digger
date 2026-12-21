@@ -6,7 +6,8 @@ import type { PipelineStage } from "../../views/pipelineParams";
 export function PipelineFunnelTabs({
   stage,
   onStageChange,
-  pendingSeeds,
+  trustedPending,
+  untrustedPending,
   eligiblePending,
   localUpgradePending,
   addStage,
@@ -15,7 +16,8 @@ export function PipelineFunnelTabs({
 }: {
   stage: PipelineStage;
   onStageChange: (next: PipelineStage) => void;
-  pendingSeeds: number;
+  trustedPending: number;
+  untrustedPending: number;
   eligiblePending: number;
   localUpgradePending: number;
   addStage: ReactNode;
@@ -86,8 +88,13 @@ export function PipelineFunnelTabs({
             <span className="font-mono text-[11px] font-semibold tracking-[0.12em]">
               2. FETCH TRACKS
             </span>
-            <span className="flex items-center gap-1.5 font-sans text-[11px] font-normal tracking-normal normal-case text-ink-faint">
-              <span className="font-num">{fmtCount(pendingSeeds)} pending</span>
+            <span className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] font-normal tracking-normal normal-case text-ink-faint">
+              <span className="font-num">{fmtCount(trustedPending)} ready</span>
+              {untrustedPending > 0 && trustedPending === 0 ? (
+                <span className="font-num text-ink-faint/80">
+                  · {fmtCount(untrustedPending)} snowball
+                </span>
+              ) : null}
             </span>
           </Tabs.Trigger>
 

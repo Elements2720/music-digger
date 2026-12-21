@@ -21,6 +21,7 @@ import {
   COLAB_NOTEBOOK_PATH,
   type IndexMode,
   type IndexPreset,
+  TURBO_DEFAULTS,
   deriveIndexPreset,
   formatHardwareSummary,
 } from "../../views/pipelineParams";
@@ -146,6 +147,10 @@ export function IndexAudioStage({
   const activePreset = deriveIndexPreset(values);
   const turboEnabled = Boolean(values.turbo);
   const electronicOnly = Boolean(values.electronic_only);
+  const hardwareInputValue = (key: string, fallback: string) =>
+    turboEnabled && !dirtyKeys.has(key) ? "" : String(values[key] ?? fallback);
+  const hardwarePlaceholder = (key: string, fallback: string) =>
+    turboEnabled && !dirtyKeys.has(key) ? (TURBO_DEFAULTS[key] ?? fallback) : fallback;
   const numericLimit =
     String(values.limit ?? "0").trim() === ""
       ? 0
@@ -287,9 +292,14 @@ export function IndexAudioStage({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
-                Limit
-              </span>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                  Limit
+                </span>
+                <span className="font-mono text-[9px] text-ink-faint">
+                  0 = all (CLI/API default 500)
+                </span>
+              </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {LIMIT_PILLS.map((p) => (
                   <button
@@ -440,8 +450,10 @@ export function IndexAudioStage({
                       id="pipeline-track-batch"
                       type="number"
                       min={1}
+                      max={512}
+                      placeholder={hardwarePlaceholder("track_batch_size", "16")}
                       className="input min-h-11 text-xs"
-                      value={String(values.track_batch_size ?? "16")}
+                      value={hardwareInputValue("track_batch_size", "16")}
                       onChange={(e) =>
                         onUpdateField("track_batch_size", e.target.value)
                       }
@@ -457,9 +469,12 @@ export function IndexAudioStage({
                     <input
                       id="pipeline-clap-batch"
                       type="text"
-                      placeholder="auto or positive int"
+                      placeholder={hardwarePlaceholder(
+                        "batch_size",
+                        "auto or positive int",
+                      )}
                       className="input min-h-11 text-xs"
-                      value={String(values.batch_size ?? "auto")}
+                      value={hardwareInputValue("batch_size", "auto")}
                       onChange={(e) => onUpdateField("batch_size", e.target.value)}
                     />
                   </div>
@@ -474,8 +489,10 @@ export function IndexAudioStage({
                       id="pipeline-cpu-workers"
                       type="number"
                       min={1}
+                      max={64}
+                      placeholder={hardwarePlaceholder("cpu_workers", "6")}
                       className="input min-h-11 text-xs"
-                      value={String(values.cpu_workers ?? "6")}
+                      value={hardwareInputValue("cpu_workers", "6")}
                       onChange={(e) => onUpdateField("cpu_workers", e.target.value)}
                     />
                   </div>
@@ -490,8 +507,10 @@ export function IndexAudioStage({
                       id="pipeline-dl-concurrency"
                       type="number"
                       min={1}
+                      max={128}
+                      placeholder={hardwarePlaceholder("download_concurrency", "16")}
                       className="input min-h-11 text-xs"
-                      value={String(values.download_concurrency ?? "16")}
+                      value={hardwareInputValue("download_concurrency", "16")}
                       onChange={(e) =>
                         onUpdateField("download_concurrency", e.target.value)
                       }

@@ -27,7 +27,16 @@ export const JOBS: JobSpec[] = [
     label: "index — embed pending previews",
     desc: "Decode previews, extract BPM/key, embed with CLAP into LanceDB.",
     fields: [
-      { key: "limit", label: "LIMIT (0 = ALL)", type: "number", default_: 0, min: 0 },
+      // Intentionally defaults to 0 (ALL) in the /pipeline UI, vs 500 in CLI/API
+      // (job_schemas.py, pipeline_commands.py) to guard against accidental huge un-scoped runs.
+      {
+        key: "limit",
+        label: "LIMIT (0 = ALL; CLI/API DEFAULT 500)",
+        type: "number",
+        default_: 0,
+        min: 0,
+        hint: "UI defaults to 0 (all pending); CLI/API default to 500.",
+      },
       {
         key: "artists",
         label: "TARGET ARTISTS (COMMA-SEPARATED, BLANK = ALL)",
@@ -41,6 +50,7 @@ export const JOBS: JobSpec[] = [
         type: "number",
         default_: 16,
         min: 1,
+        max: 512,
       },
       {
         key: "batch_size",
@@ -55,6 +65,7 @@ export const JOBS: JobSpec[] = [
         type: "number",
         default_: 6,
         min: 1,
+        max: 64,
       },
       {
         key: "download_concurrency",
@@ -62,6 +73,7 @@ export const JOBS: JobSpec[] = [
         type: "number",
         default_: 16,
         min: 1,
+        max: 128,
       },
       {
         key: "turbo",
@@ -135,8 +147,22 @@ export const JOBS: JobSpec[] = [
     label: "seed-crawl — crawl genre seeds",
     desc: "Crawl genre seeds from public charts into SQLite.",
     fields: [
-      { key: "electronic_limit", label: "ELECTRONIC SEEDS", type: "number", default_: 1000, min: 0 },
-      { key: "general_limit", label: "GENERAL SEEDS", type: "number", default_: 300, min: 0 },
+      {
+        key: "electronic_limit",
+        label: "ELECTRONIC SEEDS",
+        type: "number",
+        default_: 1000,
+        min: 0,
+        max: 50000,
+      },
+      {
+        key: "general_limit",
+        label: "GENERAL SEEDS",
+        type: "number",
+        default_: 300,
+        min: 0,
+        max: 50000,
+      },
       {
         key: "max_depth",
         label: "DEEZER RELATED-ARTIST DEPTH",
@@ -175,8 +201,8 @@ export const JOBS: JobSpec[] = [
   },
   {
     kind: "seed-itunes",
-    label: "seed-itunes — expand via iTunes charts",
-    desc: "Expand seeds via iTunes charts, rate limited to 18 req/min.",
+    label: "seed-itunes — iTunes Keywords",
+    desc: "Expand tracks and seeds via iTunes keyword/label search, rate limited to 18 req/min.",
     fields: [
       {
         key: "terms",
@@ -221,7 +247,14 @@ export const JOBS: JobSpec[] = [
     label: "fetch-metadata — pull Deezer/iTunes metadata",
     desc: "Pull Deezer/iTunes metadata for pending seeds (rate limited).",
     fields: [
-      { key: "artists_limit", label: "ARTISTS THIS RUN", type: "number", default_: 50, min: 1 },
+      {
+        key: "artists_limit",
+        label: "ARTISTS THIS RUN",
+        type: "number",
+        default_: 50,
+        min: 1,
+        max: 5000,
+      },
       {
         key: "tracks_per_artist",
         label: "TRACKS PER ARTIST (MAX 200)",
@@ -232,7 +265,25 @@ export const JOBS: JobSpec[] = [
       },
       { key: "min_year", label: "MINIMUM RELEASE YEAR", type: "number", default_: "", min: 1900, max: 2100 },
       { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: true },
+      {
+        key: "trusted_seeds_only",
+        label: "TRUSTED SEEDS ONLY",
+        type: "checkbox",
+        default_: true,
+      },
       { key: "retry_failed", label: "RETRY SEEDS MARKED FAILED", type: "checkbox", default_: false },
+      {
+        key: "retry_filtered",
+        label: "RETRY FILTERED / REVIEW-ONLY SEEDS",
+        type: "checkbox",
+        default_: false,
+      },
+      {
+        key: "strict_review_broad_electronic",
+        label: "STRICT REVIEW BROAD DANCE/ELECTRONIC",
+        type: "checkbox",
+        default_: true,
+      },
       {
         key: "auto_index",
         label: "AUTO-INDEX EMBEDDINGS IMMEDIATELY",
@@ -276,7 +327,7 @@ export const JOBS: JobSpec[] = [
         type: "checkbox",
         default_: false,
       },
-      { key: "related_limit", label: "RELATED ARTISTS LIMIT", type: "number", default_: 10, min: 1, max: 50 },
+      { key: "related_limit", label: "RELATED ARTISTS LIMIT", type: "number", default_: 10, min: 0, max: 100 },
     ],
   },
   {
@@ -314,12 +365,23 @@ export const JOBS: JobSpec[] = [
   },
 ];
 
-const TURBO_MANAGED_KEYS = new Set([
+export type JobFormValue = string | number | boolean | readonly string[];
+
+export const TURBO_MANAGED_KEYS = new Set([
   "track_batch_size",
   "batch_size",
   "cpu_workers",
   "download_concurrency",
 ]);
+
+export const TURBO_DEFAULTS: Readonly<Record<string, string>> = {
+  cpu_workers: "8",
+  batch_size: "auto",
+  track_batch_size: "32",
+  download_concurrency: "24",
+};
+
+const LIST_PARAM_KEYS = new Set(["track_ids", "terms", "artists"]);
 
 export function defaultValuesForSpec(
   spec: JobSpec,
@@ -333,10 +395,12 @@ export function defaultValuesForSpec(
  * When ``turbo`` is checked on ``index``, untouched default hardware fields are
  * omitted so backend Turbo defaults (8 workers, 24 downloads, 32 tracks/batch,
  * auto windows) take effect, while deliberately edited fields still override.
+ * Array-valued ``artists`` / ``terms`` / ``track_ids`` preserve comma-containing
+ * entries verbatim.
  */
 export function buildJobParams(
   spec: JobSpec,
-  values: Record<string, string | number | boolean>,
+  values: Readonly<Record<string, JobFormValue>>,
   dirtyKeys: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> {
   const turboEnabled = spec.kind === "index" && Boolean(values.turbo);
@@ -352,6 +416,9 @@ export function buildJobParams(
       if (Number.isFinite(n)) params[f.key] = n;
     } else if (f.type === "checkbox") {
       params[f.key] = Boolean(v);
+    } else if (LIST_PARAM_KEYS.has(f.key) && Array.isArray(v)) {
+      const items = v.map((x) => String(x ?? "").trim()).filter(Boolean);
+      if (items.length > 0) params[f.key] = items;
     } else {
       const s = String(v ?? "").trim();
       if (s) {
@@ -364,13 +431,12 @@ export function buildJobParams(
                 ? parsed
                 : s;
         } else {
-          params[f.key] =
-            f.key === "track_ids" || f.key === "terms" || f.key === "artists"
-              ? s
-                  .split(",")
-                  .map((x) => x.trim())
-                  .filter(Boolean)
-              : s;
+          params[f.key] = LIST_PARAM_KEYS.has(f.key)
+            ? s
+                .split(",")
+                .map((x) => x.trim())
+                .filter(Boolean)
+            : s;
         }
       }
     }
@@ -479,7 +545,7 @@ export function formatHardwareSummary(
 }
 
 export function buildIndexPreviewPayload(
-  values: Record<string, string | number | boolean>,
+  values: Readonly<Record<string, JobFormValue>>,
 ): IndexQueuePreviewPayload {
   const rawLimit = String(values.limit ?? "0").trim();
   const parsedLimit = rawLimit === "" ? 0 : Math.max(0, Number(rawLimit) || 0);
@@ -488,13 +554,14 @@ export function buildIndexPreviewPayload(
     rawMinYear && Number.isFinite(Number(rawMinYear))
       ? Number(rawMinYear)
       : undefined;
-  const rawArtists = String(values.artists ?? "").trim();
-  const artists = rawArtists
-    ? rawArtists
+  const rawArtists = values.artists;
+  const artists = Array.isArray(rawArtists)
+    ? rawArtists.map((x) => String(x ?? "").trim()).filter(Boolean)
+    : String(rawArtists ?? "")
+        .trim()
         .split(",")
         .map((x) => x.trim())
-        .filter(Boolean)
-    : [];
+        .filter(Boolean);
   const electronicOnly = Boolean(values.electronic_only);
   return {
     limit: parsedLimit,

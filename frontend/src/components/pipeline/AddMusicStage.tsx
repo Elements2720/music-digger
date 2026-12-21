@@ -15,11 +15,15 @@ const seedCrawlSpec = JOBS.find((j) => j.kind === "seed-crawl")!;
 const seedItunesSpec = JOBS.find((j) => j.kind === "seed-itunes")!;
 const seedLlmSpec = JOBS.find((j) => j.kind === "seed-llm")!;
 
-const ARTIST_MODES: Array<{ id: ArtistMode; label: string }> = [
-  { id: "single", label: "Single Artist" },
-  { id: "related", label: "Related & Charts" },
-  { id: "itunes", label: "iTunes Keywords" },
-  { id: "ai", label: "Ask AI" },
+const ARTIST_MODES: Array<{ id: ArtistMode; label: string; destination: string }> = [
+  { id: "single", label: "Single Artist", destination: "Direct to Library" },
+  { id: "related", label: "Related & Charts", destination: "Seeds → Stage 2" },
+  {
+    id: "itunes",
+    label: "iTunes Keywords",
+    destination: "Tracks → Stage 3 · Seeds → Stage 2",
+  },
+  { id: "ai", label: "Ask AI", destination: "Seeds → Stage 2" },
 ];
 
 export function AddMusicStage({
@@ -60,14 +64,8 @@ export function AddMusicStage({
     void onStartJob("fetch-artist", params);
   };
 
-  const submitCrawl = (usePersonalRoots: boolean) => {
-    const merged = {
-      ...crawlValues,
-      use_liked_seeds: usePersonalRoots,
-      use_local_seeds: usePersonalRoots,
-    };
-    setCrawlValues(merged);
-    void onStartJob("seed-crawl", buildJobParams(seedCrawlSpec, merged));
+  const submitCrawl = () => {
+    void onStartJob("seed-crawl", buildJobParams(seedCrawlSpec, crawlValues));
   };
 
   const submitItunes = () => {
@@ -84,8 +82,13 @@ export function AddMusicStage({
         <PanelHead
           title="IMPORT LOCAL FOLDER"
           right={
-            <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-ink-faint">
-              3-zone 90s core audio
+            <span className="flex flex-wrap items-center justify-end gap-2">
+              <span className="pill !text-[9px] text-accent">
+                Direct to Library
+              </span>
+              <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-ink-faint">
+                3-zone 90s core audio
+              </span>
             </span>
           }
         />
@@ -205,6 +208,12 @@ export function AddMusicStage({
                 {m.label}
               </button>
             ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="pill !text-[9px] text-accent">
+              {ARTIST_MODES.find((m) => m.id === artistMode)?.destination}
+            </span>
           </div>
 
           {artistMode === "single" ? (
@@ -331,16 +340,21 @@ export function AddMusicStage({
                   <div className="flex flex-col gap-1">
                     <label
                       htmlFor="pipeline-artist-related-limit"
-                      className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
+                      className={`font-mono text-[10px] uppercase tracking-[0.08em] ${
+                        Boolean(singleValues.discover_related)
+                          ? "text-ink-dim"
+                          : "text-ink-faint opacity-60"
+                      }`}
                     >
-                      Related artists limit
+                      Related artists limit (0–100)
                     </label>
                     <input
                       id="pipeline-artist-related-limit"
                       type="number"
-                      min={1}
-                      max={50}
-                      className="input min-h-11 text-xs"
+                      min={0}
+                      max={100}
+                      disabled={!Boolean(singleValues.discover_related)}
+                      className="input min-h-11 text-xs disabled:cursor-not-allowed disabled:opacity-50"
                       value={String(singleValues.related_limit ?? "10")}
                       onChange={(e) =>
                         setSingleValues((v) => ({
@@ -358,24 +372,46 @@ export function AddMusicStage({
           {artistMode === "related" ? (
             <div className="flex flex-col gap-3">
               <p className="text-xs leading-relaxed text-ink-dim">
-                Crawl new seed artists from Deezer&apos;s related-artist graph or public electronic charts into Stage 2.
+                Crawl new seed artists from Deezer&apos;s related-artist graph or public electronic charts into Stage 2. Leave both root toggles unchecked to crawl electronic charts.
               </p>
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-heading">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(crawlValues.use_liked_seeds)}
+                    onChange={(e) =>
+                      setCrawlValues((v) => ({
+                        ...v,
+                        use_liked_seeds: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>From my liked artists</span>
+                </label>
+                <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-heading">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(crawlValues.use_local_seeds)}
+                    onChange={(e) =>
+                      setCrawlValues((v) => ({
+                        ...v,
+                        use_local_seeds: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>From my local artists</span>
+                </label>
+              </div>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   className="btn btn-primary min-h-11 px-4 font-mono text-[10px]"
-                  onClick={() => submitCrawl(true)}
+                  onClick={submitCrawl}
                   disabled={busy}
                 >
-                  From My Liked &amp; Local Artists
-                </button>
-                <button
-                  type="button"
-                  className="btn min-h-11 px-4 font-mono text-[10px]"
-                  onClick={() => submitCrawl(false)}
-                  disabled={busy}
-                >
-                  Electronic Charts
+                  CRAWL SEEDS
                 </button>
               </div>
 
@@ -400,6 +436,7 @@ export function AddMusicStage({
                       id="pipeline-crawl-elec"
                       type="number"
                       min={0}
+                      max={50000}
                       className="input min-h-11 text-xs"
                       value={String(crawlValues.electronic_limit ?? "1000")}
                       onChange={(e) =>
@@ -421,6 +458,7 @@ export function AddMusicStage({
                       id="pipeline-crawl-gen"
                       type="number"
                       min={0}
+                      max={50000}
                       className="input min-h-11 text-xs"
                       value={String(crawlValues.general_limit ?? "300")}
                       onChange={(e) =>

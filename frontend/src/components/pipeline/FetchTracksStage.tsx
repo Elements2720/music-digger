@@ -14,13 +14,19 @@ const ARTIST_COUNT_PRESETS = [10, 25, 50, 100] as const;
 
 export function FetchTracksStage({
   pendingSeeds,
+  trustedPending,
+  untrustedPending,
   active,
   starting,
+  onGoToAddStage,
   onStartJob,
 }: {
   pendingSeeds: number;
+  trustedPending: number;
+  untrustedPending: number;
   active: boolean;
   starting: boolean;
+  onGoToAddStage: () => void;
   onStartJob: (kind: string, params: Record<string, unknown>) => Promise<void>;
 }) {
   const [values, setValues] = useState(() =>
@@ -29,12 +35,22 @@ export function FetchTracksStage({
 
   const busy = active || starting;
   const currentLimit = Number(values.artists_limit ?? 50);
+  const trustedSeedsOnly = Boolean(values.trusted_seeds_only);
+  const retryFailed = Boolean(values.retry_failed);
+  const retryFiltered = Boolean(values.retry_filtered);
+  const strictReview = Boolean(values.strict_review_broad_electronic);
+  const effectiveAvailable = trustedSeedsOnly ? trustedPending : pendingSeeds;
+  const showEmptyGuidance =
+    effectiveAvailable === 0 && !retryFailed && !retryFiltered;
 
   const defaultsSummary = [
+    trustedSeedsOnly ? "Trusted only" : "All incl. snowball",
     `${String(values.tracks_per_artist ?? 200)} tracks/artist`,
     values.min_year ? `from ${String(values.min_year)}` : null,
     Boolean(values.electronic_only) ? "Electronic only" : "All genres",
-    Boolean(values.retry_failed) ? "Retry failed on" : "Retry failed off",
+    strictReview ? "Strict review on" : "Strict review off",
+    retryFailed ? "Retry failed on" : "Retry failed off",
+    retryFiltered ? "Retry filtered on" : "Retry filtered off",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -61,11 +77,53 @@ export function FetchTracksStage({
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <p className="text-sm text-ink-dim">
             <strong className="font-num text-heading">
-              {fmtCount(pendingSeeds)}
+              {fmtCount(trustedPending)}
             </strong>{" "}
-            pending seed {pendingSeeds === 1 ? "artist" : "artists"} waiting for metadata pull.
+            trusted pending {trustedPending === 1 ? "seed" : "seeds"} ready
+            {untrustedPending > 0 ? (
+              <span className="text-ink-faint">
+                {" "}
+                · <span className="font-num">{fmtCount(untrustedPending)}</span> untrusted snowball{" "}
+                {untrustedPending === 1 ? "seed" : "seeds"}{" "}
+                {trustedSeedsOnly ? "hidden" : "included"}
+              </span>
+            ) : null}
+            .
           </p>
         </div>
+
+        {showEmptyGuidance ? (
+          <div
+            data-testid="fetch-empty-guidance"
+            className="flex flex-col gap-2.5 rounded-console border border-line bg-panel-2/60 p-3 text-xs text-ink-dim"
+          >
+            <p className="text-ink-dim">
+              {trustedSeedsOnly && untrustedPending > 0
+                ? "No trusted pending seeds are ready. Discover new seeds in Stage 1 or opt in to pull untrusted snowball seeds."
+                : "No eligible pending seeds are ready for metadata pull. Discover seeds in Stage 1 or enable retry options in Advanced options."}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="btn min-h-11 px-3 font-mono text-[10px] sm:min-h-8"
+                onClick={onGoToAddStage}
+              >
+                Discover in Stage 1
+              </button>
+              {trustedSeedsOnly && untrustedPending > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-accent min-h-11 px-3 font-mono text-[10px] sm:min-h-8"
+                  onClick={() =>
+                    setValues((v) => ({ ...v, trusted_seeds_only: false }))
+                  }
+                >
+                  Include snowball seeds
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         <div className="flex flex-col gap-2">
           <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
@@ -92,6 +150,7 @@ export function FetchTracksStage({
               id="pipeline-fetch-artists-limit"
               type="number"
               min={1}
+              max={5000}
               className="input min-h-11 w-28 text-xs sm:min-h-9"
               value={String(values.artists_limit ?? "50")}
               onChange={(e) =>
@@ -179,13 +238,52 @@ export function FetchTracksStage({
             <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
               <input
                 type="checkbox"
-                checked={Boolean(values.retry_failed)}
+                checked={retryFailed}
                 onChange={(e) =>
                   setValues((v) => ({ ...v, retry_failed: e.target.checked }))
                 }
                 className="h-4 w-4 shrink-0 accent-accent"
               />
               <span>Retry seeds marked failed</span>
+            </label>
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+              <input
+                type="checkbox"
+                checked={!trustedSeedsOnly}
+                onChange={(e) =>
+                  setValues((v) => ({
+                    ...v,
+                    trusted_seeds_only: !e.target.checked,
+                  }))
+                }
+                className="h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>Include snowball / untrusted seeds</span>
+            </label>
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+              <input
+                type="checkbox"
+                checked={retryFiltered}
+                onChange={(e) =>
+                  setValues((v) => ({ ...v, retry_filtered: e.target.checked }))
+                }
+                className="h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>Retry filtered / review-only seeds</span>
+            </label>
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim sm:col-span-2">
+              <input
+                type="checkbox"
+                checked={strictReview}
+                onChange={(e) =>
+                  setValues((v) => ({
+                    ...v,
+                    strict_review_broad_electronic: e.target.checked,
+                  }))
+                }
+                className="h-4 w-4 shrink-0 accent-accent"
+              />
+              <span>Strict review broad Dance/Electronic</span>
             </label>
           </div>
         </details>
@@ -195,7 +293,7 @@ export function FetchTracksStage({
             type="button"
             className="btn btn-primary min-h-11 px-4 font-mono text-[10px]"
             onClick={submit}
-            disabled={busy}
+            disabled={busy || showEmptyGuidance}
           >
             <DownloadCloud size={14} aria-hidden="true" />
             {starting ? "STARTING…" : "FETCH PENDING TRACKS"}

@@ -11,6 +11,7 @@ import { PipelineFunnelTabs } from "../components/pipeline/PipelineFunnelTabs";
 import { ErrorState } from "../components/ui";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useJobsStore } from "../stores/jobsStore";
+import { useSettingsStore } from "../stores/settingsStore";
 import type {
   PilotExportSummary,
   PilotImportResponse,
@@ -24,6 +25,7 @@ import {
   type IndexPreset,
   JOBS,
   type PipelineStage,
+  TURBO_MANAGED_KEYS,
   applyIndexPreset,
   buildIndexPreviewPayload,
   buildJobParams,
@@ -31,7 +33,22 @@ import {
 } from "./pipelineParams";
 
 const indexSpec = JOBS.find((j) => j.kind === "index")!;
+const indexDefaults = defaultValuesForSpec(indexSpec);
 const downloadTracksSpec = JOBS.find((j) => j.kind === "download-tracks")!;
+
+function isIndexFieldAtDefault(
+  key: string,
+  value: string | number | boolean,
+): boolean {
+  const def = indexDefaults[key];
+  if (typeof def === "boolean") return Boolean(value) === def;
+  const trimmed = String(value ?? "").trim();
+  if (trimmed === "" && TURBO_MANAGED_KEYS.has(key)) return true;
+  if (typeof def === "number") {
+    return trimmed !== "" && Number(trimmed) === def;
+  }
+  return trimmed.toLowerCase() === String(def ?? "").trim().toLowerCase();
+}
 
 export function PipelineView() {
   const qc = useQueryClient();
@@ -72,7 +89,9 @@ export function PipelineView() {
 
   const [dlTrackIds, setDlTrackIds] = useState("");
   const [dlSkipExisting, setDlSkipExisting] = useState(true);
-  const [dlAutoReindex, setDlAutoReindex] = useState(true);
+  const [dlAutoReindex, setDlAutoReindex] = useState(
+    () => useSettingsStore.getState().autoReindexOnDownload,
+  );
 
   const [pilotLimitInput, setPilotLimitInput] = useState("20000");
   const [pilotBatchSizeInput, setPilotBatchSizeInput] = useState("1000");
@@ -85,7 +104,6 @@ export function PipelineView() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const reselectResultsInputRef = useRef<HTMLInputElement | null>(null);
   const verifyUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const lastFinishedPilotKeyRef = useRef<string | null>(null);
 
   const statsQuery = useQuery({
     queryKey: ["stats"],
@@ -105,6 +123,8 @@ export function PipelineView() {
   });
 
   const pendingSeeds = statsQuery.data?.seeds?.pending ?? 0;
+  const trustedPending = statsQuery.data?.seeds?.trusted_pending ?? 0;
+  const untrustedPending = statsQuery.data?.seeds?.untrusted_pending ?? 0;
   const localUpgradePending = analyticsQuery.data?.local_upgrade_pending_count ?? 0;
   const pilotStatus = pilotStatusQuery.data ?? null;
   const eligiblePending = pilotStatus?.eligible_pending ?? 0;
@@ -181,21 +201,6 @@ export function PipelineView() {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    if (!job || job.kind !== "import-colab" || job.status !== "done") return;
-    const key = `${job.started_at ?? ""}:${job.finished_at ?? ""}:${job.status}`;
-    if (lastFinishedPilotKeyRef.current === key) return;
-    lastFinishedPilotKeyRef.current = key;
-    void qc.invalidateQueries({ queryKey: ["pilot-status"] });
-    void qc.invalidateQueries({ queryKey: ["pilot-exports"] });
-    void qc.invalidateQueries({ queryKey: ["artists"] });
-    void qc.invalidateQueries({ queryKey: ["tracks"] });
-    void qc.invalidateQueries({ queryKey: ["dashboard"] });
-    void qc.invalidateQueries({ queryKey: ["stats"] });
-    void qc.invalidateQueries({ queryKey: ["catalog-analytics"] });
-    void qc.invalidateQueries({ queryKey: ["index-queue-preview"] });
-  }, [job, qc]);
-
   const visibleJob =
     job && (active || dismissedRunKey !== currentRunKey) ? job : null;
 
@@ -233,8 +238,9 @@ export function PipelineView() {
     key: string,
     nextValue: string | number | boolean,
   ) => {
+    const resetAllowMissing = key === "electronic_only" && !Boolean(nextValue);
     setIndexValues((v) => {
-      if (key === "electronic_only" && !Boolean(nextValue)) {
+      if (resetAllowMissing) {
         return {
           ...v,
           electronic_only: false,
@@ -244,21 +250,34 @@ export function PipelineView() {
       return { ...v, [key]: nextValue };
     });
     setIndexDirtyKeys((prev) => {
-      if (prev.has(key)) return prev;
       const next = new Set(prev);
-      next.add(key);
+      if (isIndexFieldAtDefault(key, nextValue)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      if (resetAllowMissing) {
+        next.delete("allow_missing_genre");
+      }
+      if (next.size === prev.size && [...next].every((k) => prev.has(k))) {
+        return prev;
+      }
       return next;
     });
   };
 
   const handleSelectIndexPreset = (preset: IndexPreset) => {
+    const patch = applyIndexPreset({}, preset);
     setIndexValues((v) => applyIndexPreset(v, preset));
     setIndexDirtyKeys((prev) => {
       const next = new Set(prev);
-      next.add("prioritize_liked");
-      next.add("liked_only");
-      next.add("local_upgrade_only");
-      if (preset === "upgrade-local") next.add("limit");
+      for (const [key, value] of Object.entries(patch)) {
+        if (isIndexFieldAtDefault(key, value)) {
+          next.delete(key);
+        } else {
+          next.add(key);
+        }
+      }
       return next;
     });
   };
@@ -457,7 +476,8 @@ export function PipelineView() {
       <PipelineFunnelTabs
         stage={stage}
         onStageChange={setStage}
-        pendingSeeds={pendingSeeds}
+        trustedPending={trustedPending}
+        untrustedPending={untrustedPending}
         eligiblePending={eligiblePending}
         localUpgradePending={localUpgradePending}
         addStage={
@@ -470,8 +490,11 @@ export function PipelineView() {
         fetchStage={
           <FetchTracksStage
             pendingSeeds={pendingSeeds}
+            trustedPending={trustedPending}
+            untrustedPending={untrustedPending}
             active={active}
             starting={starting}
+            onGoToAddStage={() => setStage("add")}
             onStartJob={startJob}
           />
         }
