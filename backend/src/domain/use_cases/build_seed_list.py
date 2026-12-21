@@ -170,8 +170,10 @@ class BuildSeedList:
             for key in await self._seed_repository.list_known_artist_keys():
                 if key and key not in excluded_by_key:
                     excluded_by_key[key] = key
+        blocked_keys: frozenset[str] = frozenset()
         if self._blacklist_repository is not None:
-            for key in await self._blacklist_repository.get_blocked_artist_keys():
+            blocked_keys = await self._blacklist_repository.get_blocked_artist_keys()
+            for key in blocked_keys:
                 if key and key not in excluded_by_key:
                     excluded_by_key[key] = key
         excluded_tuple = tuple(excluded_by_key.values())
@@ -223,7 +225,26 @@ class BuildSeedList:
             new_pending += summary.inserted_pending
             already_known += summary.updated_existing
         if llm_generated:
-            written += await self._seed_repository.upsert_many(llm_generated)
+            eligible_llm = [
+                seed
+                for seed in llm_generated
+                if normalize_artist_key(seed.name) not in blocked_keys
+            ]
+            if eligible_llm:
+                existing_llm = await self._seed_repository.get_by_names(
+                    [seed.name for seed in eligible_llm]
+                )
+                seen_llm_keys: set[str] = set()
+                for seed in eligible_llm:
+                    key = normalize_artist_key(seed.name)
+                    if not key or key in seen_llm_keys:
+                        continue
+                    seen_llm_keys.add(key)
+                    if key in existing_llm:
+                        already_known += 1
+                    else:
+                        new_pending += 1
+                written += await self._seed_repository.upsert_many(eligible_llm)
 
         if progress is not None:
             progress(CrawlProgress(stage="writing", name="", depth=None, found=written))

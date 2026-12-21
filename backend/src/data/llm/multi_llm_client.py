@@ -36,11 +36,13 @@ from domain.value_objects.audio_features import TimeRange
 from ..datasources.remote.rate_limiter import Sleep
 from ..datasources.remote.retry import build_async_retrying
 from ..errors import LLMError
+from ..normalization import normalize_artist_key
 
 LOGGER = logging.getLogger(__name__)
 
 _CODE_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.IGNORECASE)
 _MAX_COMMENTS_CHARS: Final[int] = 16_000
+_MAX_EXCLUDED_IN_PROMPT: Final[int] = 200
 
 
 class _SeedArtistItemModel(BaseModel):
@@ -169,10 +171,11 @@ class MultiLLMClient(ILLMService):
         if not genre_list:
             raise ValueError("at least one genre is required")
         excluded = {
-            ftfy.fix_text(name).casefold().strip()
+            normalize_artist_key(ftfy.fix_text(name))
             for name in exclude_artists
-            if name.strip()
+            if isinstance(name, str) and name.strip()
         }
+        excluded.discard("")
         system_prompt = (
             "You are curating a local DJ music catalog. Return ONLY a JSON object "
             'with an "artists" array. Each item must have "name", "category" '
@@ -185,7 +188,11 @@ class MultiLLMClient(ILLMService):
             f"Requested count: {count}",
         ]
         if excluded:
-            user_lines.append("Exclude these artists: " + ", ".join(sorted(excluded)))
+            sorted_excluded = sorted(excluded)
+            shown = sorted_excluded[:_MAX_EXCLUDED_IN_PROMPT]
+            remaining = len(sorted_excluded) - len(shown)
+            suffix = f" (+{remaining} more excluded locally)" if remaining > 0 else ""
+            user_lines.append("Exclude these artists: " + ", ".join(shown) + suffix)
 
         content = await self._chat(
             system_prompt=system_prompt,
@@ -201,8 +208,8 @@ class MultiLLMClient(ILLMService):
             seed = self._seed_from_item(item, genre_list)
             if seed is None:
                 continue
-            key = seed.name.casefold()
-            if key in excluded or key in seen:
+            key = normalize_artist_key(seed.name)
+            if not key or key in excluded or key in seen:
                 continue
             seen.add(key)
             seeds.append(seed)

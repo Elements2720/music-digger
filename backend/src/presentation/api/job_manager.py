@@ -312,7 +312,7 @@ class JobManager:
         self._subscribers.add(queue)
         try:
             current_job = self._job
-            snap = current_job.snapshot() if current_job is not None else None
+            snap = self.snapshot()
             yield ServerSentEvent(data={"type": "state", "job": snap})
 
             # Late-joiner sequence: if a job already finished before subscribe and no
@@ -787,6 +787,7 @@ class JobManager:
         tracks_staged = int(getattr(result, "tracks_staged", 0))
         rate_limited = bool(getattr(result, "rate_limited", False))
         job.processed = result.terms_processed
+        job.failed = result.terms_failed
         job.result = {
             "terms_processed": result.terms_processed,
             "terms_failed": result.terms_failed,
@@ -1442,16 +1443,18 @@ class JobManager:
             job.memory = eff_memory
         eff_total = total if total is not None else job.total
         eta_seconds: float | None = None
-        if (
-            (telemetry is None or telemetry.get("eta_seconds") is None)
-            and self._started_monotonic > 0.0
-            and processed > 0
-            and eff_total is not None
-            and eff_total > processed
-        ):
-            elapsed = time.monotonic() - self._started_monotonic
-            if elapsed >= 2.0:
-                eta_seconds = round(elapsed * (eff_total - processed) / processed, 1)
+        if telemetry is None or telemetry.get("eta_seconds") is None:
+            if eff_total is not None and processed >= eff_total:
+                eta_seconds = 0.0
+            elif (
+                self._started_monotonic > 0.0
+                and processed > 0
+                and eff_total is not None
+                and eff_total > processed
+            ):
+                elapsed = time.monotonic() - self._started_monotonic
+                if elapsed >= 2.0:
+                    eta_seconds = round(elapsed * (eff_total - processed) / processed, 1)
         eff_telemetry: dict[str, Any] | None
         if eta_seconds is not None:
             eff_telemetry = {**(telemetry if telemetry is not None else (job.telemetry or {})), "eta_seconds": eta_seconds}
@@ -1538,6 +1541,12 @@ class JobManager:
         job._final_emitted = True
         if self._cached_memory is not None:
             job.memory = self._cached_memory
+        if (
+            job.status == "done"
+            and job.telemetry is not None
+            and job.telemetry.get("eta_seconds") not in (None, 0, 0.0)
+        ):
+            job.telemetry = {**job.telemetry, "eta_seconds": 0.0}
         event_type = {
             "done": "done",
             "error": "error",

@@ -185,114 +185,119 @@ export const useJobsStore = create<JobsState>()((set, get) => {
   const openStream = () => {
     if (closeStream !== null) return;
     clearReconnectTimer();
-    streamState = "open";
-    lastSseAt = Date.now();
-    closeStream = api.streamJobs(
-      (event: JobEvent) => {
-        lastSseAt = Date.now();
-        streamState = "open";
-        if (event.type === "heartbeat") {
-          return;
-        }
-        const nextLog = appendLog(get().logLines, formatJobLog(event));
-        if (event.type === "progress") {
-          const snap = telemetrySliceFromSnapshot(event.job);
-          set({
-            job: event.job,
-            active: event.job?.status === "running",
-            speed: event.speed ?? null,
-            tracksPerMinute: event.tracks_per_minute ?? snap.tracksPerMinute,
-            etaSeconds: event.eta_seconds ?? snap.etaSeconds,
-            diskWriteMibPerS: event.disk_write_mib_per_s ?? snap.diskWriteMibPerS,
-            diskWriteLabel: event.disk_write_label ?? snap.diskWriteLabel,
-            inputWaitSeconds: event.input_wait_seconds ?? snap.inputWaitSeconds,
-            embedCallSeconds: event.embed_call_seconds ?? snap.embedCallSeconds,
-            persistSeconds: event.persist_seconds ?? snap.persistSeconds,
-            memory:
-              event.memory !== undefined
-                ? normalizeMemory(event.memory)
-                : (normalizeMemory(event.job?.memory) ?? get().memory),
-            error: null,
-            logLines: nextLog,
-          });
-          if (event.job?.status === "running") ensureFallbackPoll();
-        } else if (event.type === "state") {
-          const status = event.job?.status;
-          const isRunning = status === "running";
-          const isTerminal =
-            status === "done" || status === "error" || status === "cancelled";
-          set({
-            job: event.job,
-            active: isRunning,
-            ...telemetrySliceFromSnapshot(event.job),
-            memory:
-              event.job?.memory !== undefined
-                ? normalizeMemory(event.job.memory)
-                : isRunning
-                  ? get().memory
-                  : null,
-            error: event.job?.error ?? null,
-            logLines: nextLog,
-          });
-          if (isRunning) {
-            ensureFallbackPoll();
-          } else {
-            stopFallbackPoll();
-            if (isTerminal) {
-              closeActiveStream();
-            }
+    try {
+      closeStream = api.streamJobs(
+        (event: JobEvent) => {
+          lastSseAt = Date.now();
+          streamState = "open";
+          if (event.type === "heartbeat") {
+            return;
           }
-        } else if (event.type === "done" || event.type === "cancelled") {
-          stopFallbackPoll();
-          closeActiveStream();
-          set({
-            job: event.job,
-            active: false,
-            speed: null,
-            tracksPerMinute: null,
-            etaSeconds: event.type === "done" ? 0 : null,
-            diskWriteMibPerS: null,
-            memory: normalizeMemory(event.job?.memory) ?? get().memory,
-            logLines: nextLog,
-          });
-        } else if (event.type === "error") {
-          stopFallbackPoll();
-          closeActiveStream();
-          set({
-            job: event.job,
-            active: false,
-            speed: null,
-            tracksPerMinute: null,
-            etaSeconds: null,
-            diskWriteMibPerS: null,
-            memory: normalizeMemory(event.job?.memory) ?? get().memory,
-            error: event.message?.trim() || event.job?.error?.trim() || "Job failed",
-            logLines: nextLog,
-          });
-        }
-      },
-      (closed?: boolean) => {
-        streamState = "closed";
-        if (closed) {
-          closeActiveStream();
+          const nextLog = appendLog(get().logLines, formatJobLog(event));
+          if (event.type === "progress") {
+            const snap = telemetrySliceFromSnapshot(event.job);
+            set({
+              job: event.job,
+              active: event.job?.status === "running",
+              speed: event.speed ?? null,
+              tracksPerMinute: event.tracks_per_minute ?? snap.tracksPerMinute,
+              etaSeconds: event.eta_seconds ?? snap.etaSeconds,
+              diskWriteMibPerS: event.disk_write_mib_per_s ?? snap.diskWriteMibPerS,
+              diskWriteLabel: event.disk_write_label ?? snap.diskWriteLabel,
+              inputWaitSeconds: event.input_wait_seconds ?? snap.inputWaitSeconds,
+              embedCallSeconds: event.embed_call_seconds ?? snap.embedCallSeconds,
+              persistSeconds: event.persist_seconds ?? snap.persistSeconds,
+              memory:
+                event.memory !== undefined
+                  ? normalizeMemory(event.memory)
+                  : (normalizeMemory(event.job?.memory) ?? get().memory),
+              error: null,
+              logLines: nextLog,
+            });
+            if (event.job?.status === "running") ensureFallbackPoll();
+          } else if (event.type === "state") {
+            const status = event.job?.status;
+            const isRunning = status === "running";
+            const isTerminal =
+              status === "done" || status === "error" || status === "cancelled";
+            set({
+              job: event.job,
+              active: isRunning,
+              ...telemetrySliceFromSnapshot(event.job),
+              memory:
+                event.job?.memory !== undefined
+                  ? normalizeMemory(event.job.memory)
+                  : isRunning
+                    ? get().memory
+                    : null,
+              error: event.job?.error ?? null,
+              logLines: nextLog,
+            });
+            if (isRunning) {
+              ensureFallbackPoll();
+            } else {
+              stopFallbackPoll();
+              if (isTerminal) {
+                closeActiveStream();
+              }
+            }
+          } else if (event.type === "done" || event.type === "cancelled") {
+            stopFallbackPoll();
+            closeActiveStream();
+            set({
+              job: event.job,
+              active: false,
+              speed: null,
+              tracksPerMinute: null,
+              etaSeconds: event.type === "done" ? 0 : null,
+              diskWriteMibPerS: null,
+              memory: normalizeMemory(event.job?.memory) ?? get().memory,
+              logLines: nextLog,
+            });
+          } else if (event.type === "error") {
+            stopFallbackPoll();
+            closeActiveStream();
+            set({
+              job: event.job,
+              active: false,
+              speed: null,
+              tracksPerMinute: null,
+              etaSeconds: null,
+              diskWriteMibPerS: null,
+              memory: normalizeMemory(event.job?.memory) ?? get().memory,
+              error: event.message?.trim() || event.job?.error?.trim() || "Job failed",
+              logLines: nextLog,
+            });
+          }
+        },
+        (closed?: boolean) => {
+          streamState = "closed";
+          if (closed) {
+            closeActiveStream();
+            if (get().active) {
+              ensureFallbackPoll();
+              if (typeof window !== "undefined" && reconnectTimer === null) {
+                reconnectTimer = window.setTimeout(() => {
+                  reconnectTimer = null;
+                  if (get().active) {
+                    openStream();
+                  }
+                }, 1500);
+              }
+            }
+            return;
+          }
           if (get().active) {
             ensureFallbackPoll();
-            if (typeof window !== "undefined" && reconnectTimer === null) {
-              reconnectTimer = window.setTimeout(() => {
-                reconnectTimer = null;
-                if (get().active) {
-                  openStream();
-                }
-              }, 1500);
-            }
           }
-          return;
-        }
-        if (get().active) {
-          ensureFallbackPoll();
-        }
-      },
-    );
+        },
+      );
+      streamState = "open";
+      lastSseAt = Date.now();
+    } catch {
+      closeStream = null;
+      streamState = "closed";
+    }
   };
 
   return {

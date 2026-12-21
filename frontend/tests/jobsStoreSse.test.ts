@@ -326,7 +326,40 @@ test("start() records lastStartedJobKey so fast jobs completing in one tick rema
     }),
   });
 
-  await useJobsStore.getState().start("seed-crawl", { electronic_limit: 10 });
-  const state = useJobsStore.getState() as unknown as { lastStartedJobKey?: string | null };
-  assert.equal(state.lastStartedJobKey, "seed-crawl:1700000999");
+  const disconnect = useJobsStore.getState().connect();
+  try {
+    await useJobsStore.getState().start("seed-crawl", { electronic_limit: 10 });
+    const state = useJobsStore.getState() as unknown as { lastStartedJobKey?: string | null };
+    assert.equal(state.lastStartedJobKey, "seed-crawl:1700000999");
+  } finally {
+    disconnect();
+  }
+});
+
+test("setJob() keeps streamState closed when api.streamJobs throws synchronously so fallback polling runs", async () => {
+  let currentJobCalls = 0;
+  api.currentJob = async () => {
+    currentJobCalls += 1;
+    return {
+      active: true,
+      job: makeSnapshot({ status: "running" }),
+    };
+  };
+  api.streamJobs = () => {
+    throw new Error("EventSource blocked");
+  };
+
+  const disconnect = useJobsStore.getState().connect();
+  try {
+    useJobsStore.getState().setJob(makeSnapshot({ status: "running" }));
+    // Advance well under SSE_STALL_TIMEOUT_MS (15s) to prove streamState stayed "closed".
+    vi.advanceTimersByTime(2_000);
+    await Promise.resolve();
+    assert.ok(
+      currentJobCalls >= 1,
+      "fallback poll must trigger immediately when streamJobs throws synchronously",
+    );
+  } finally {
+    disconnect();
+  }
 });

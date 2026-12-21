@@ -160,7 +160,7 @@ class _CandidateSource:
                 return
             blocked_artists: frozenset[str] = frozenset()
             blocked_tracks: frozenset[str] = frozenset()
-            if not self._retry_failed and self._blacklist_repository is not None:
+            if self._blacklist_repository is not None:
                 blocked_artists = (
                     await self._blacklist_repository.get_blocked_artist_keys()
                 )
@@ -196,7 +196,7 @@ class _CandidateSource:
                 for track in fetched:
                     if stop_check():
                         return
-                    if not self._retry_failed and (blocked_artists or blocked_tracks):
+                    if blocked_artists or blocked_tracks:
                         if normalize_artist_key(track.artist) in blocked_artists:
                             continue
                         if (

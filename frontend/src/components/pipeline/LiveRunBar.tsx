@@ -288,7 +288,7 @@ export function LiveRunBar({
                     <Link
                       key={cta.key}
                       to={cta.to}
-                      className="btn btn-ghost min-h-8 px-2.5 font-mono text-[10px]"
+                      className="btn btn-ghost min-h-11 sm:min-h-8 px-2.5 font-mono text-[10px]"
                     >
                       {cta.label}
                       <ArrowRight size={12} aria-hidden="true" />
@@ -297,7 +297,7 @@ export function LiveRunBar({
                     <button
                       key={cta.key}
                       type="button"
-                      className="btn min-h-8 px-2.5 font-mono text-[10px]"
+                      className="btn min-h-11 sm:min-h-8 px-2.5 font-mono text-[10px]"
                       onClick={() => onSelectStage(cta.stage!)}
                     >
                       {cta.label}

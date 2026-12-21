@@ -281,3 +281,48 @@ async def test_extract_tracklist_separates_system_user_messages_and_caps_comment
     assert messages[1]["role"] == "user"
     assert len(messages[1]["content"]) <= 16_500
 
+
+async def test_generate_seed_artists_caps_prompt_exclusions_and_filters_full_set() -> None:
+    captured: list[dict[str, Any]] = []
+    # Index 6000 sorts well past the first 200 entries ("artist 0000" .. "artist 0199").
+    exclusions = [f"Artist {idx:04d}" for idx in range(6_050)]
+    hidden_excluded = "ZZZ Hidden Excluded"
+    exclusions.append(hidden_excluded)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_chat_response(
+                {
+                    "artists": [
+                        {"name": hidden_excluded, "category": "electronic"},
+                        {"name": "Fresh Underground DJ", "category": "electronic"},
+                    ]
+                }
+            ),
+        )
+
+    client = _make_client(httpx.MockTransport(handler))
+    try:
+        seeds = await client.generate_seed_artists(
+            genres=("Techno",),
+            count=5,
+            exclude_artists=exclusions,
+        )
+    finally:
+        await client.aclose()
+
+    assert len(captured) == 1
+    user_prompt = captured[0]["messages"][1]["content"]
+    exclude_line = next(
+        line
+        for line in user_prompt.splitlines()
+        if line.startswith("Exclude these artists: ")
+    )
+    assert "(+5851 more excluded locally)" in exclude_line
+    assert "zzz hidden excluded" not in exclude_line
+    listed_part = exclude_line.removeprefix("Exclude these artists: ").split(" (+", 1)[0]
+    assert len([name for name in listed_part.split(", ") if name]) == 200
+    assert [seed.name for seed in seeds] == ["Fresh Underground DJ"]
+

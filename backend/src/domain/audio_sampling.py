@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
 from ._validation import require_float
-from .errors import AudioDecodeError
+from .errors import AudioDecodeError, AudioFileMissingError
 from .value_objects.audio_features import TimeRange
 
 if TYPE_CHECKING:
@@ -144,6 +144,8 @@ async def decode_local_core_audio(
                 sample_rate=sample_rate,
                 channels=channels,
             )
+        except AudioFileMissingError:
+            raise
         except (AudioDecodeError, OSError) as exc:
             if first_error is None:
                 first_error = exc

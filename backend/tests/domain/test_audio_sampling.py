@@ -19,7 +19,7 @@ from domain.audio_sampling import (
     decode_local_core_audio,
 )
 from domain.entities.track import AudioBuffer
-from domain.errors import AudioDecodeError
+from domain.errors import AudioDecodeError, AudioFileMissingError
 from domain.interfaces.audio_engine import IAudioDecoder
 from domain.value_objects.audio_features import TimeRange
 
@@ -201,3 +201,21 @@ async def test_decode_local_core_audio_reraises_first_exception_when_all_fail() 
 
     assert exc_info.value is first_err
     assert len(decoder.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_decode_local_core_audio_fails_fast_on_missing_file() -> None:
+    missing_err = AudioFileMissingError("file vanished")
+    decoder = _StubDecoder(
+        [
+            missing_err,
+            _make_pcm_buffer([0.5, -0.5]),
+            _make_pcm_buffer([0.5, -0.5]),
+        ]
+    )
+
+    with pytest.raises(AudioFileMissingError, match="file vanished") as exc_info:
+        await decode_local_core_audio(decoder, Path("/music/missing.flac"), 360.0)
+
+    assert exc_info.value is missing_err
+    assert len(decoder.calls) == 1

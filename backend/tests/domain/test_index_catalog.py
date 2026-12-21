@@ -2163,7 +2163,7 @@ async def test_explicit_track_ids_enforces_blacklist_and_max_failures_unless_ret
 
     repo.upsert_batches.clear()
     res_retry = await uc.execute(
-        track_ids=["t:failed"],
+        track_ids=["t:failed", "t:bl_artist", "t:bl_track"],
         max_failures=3,
         retry_failed=True,
     )

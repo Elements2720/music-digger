@@ -401,3 +401,68 @@ async def test_build_seed_list_raises_when_llm_requested_without_service() -> No
             llm_count=5,
         )
 
+
+async def test_build_seed_list_counts_llm_new_pending_already_known_and_filters_blacklisted() -> None:
+    from domain.interfaces.llm import ILLMService
+
+    class FakeLLM(ILLMService):
+        def __init__(self, seeds: Sequence[SeedArtist]) -> None:
+            self._seeds = tuple(seeds)
+
+        async def generate_seed_artists(
+            self,
+            *,
+            genres: Sequence[str],
+            count: int = 25,
+            exclude_artists: Sequence[str] = (),
+        ) -> Sequence[SeedArtist]:
+            del genres, count, exclude_artists
+            return self._seeds
+
+        async def extract_tracklist_from_comments(
+            self, comments: Sequence[str], *, context: str | None = None
+        ):
+            del comments, context
+            return ()
+
+        async def tag_track_vibe(self, track):
+            raise NotImplementedError
+
+    class FakeBlacklist(IBlacklistRepository):
+        async def add(self, entry: BlacklistEntry) -> BlacklistEntry: return entry
+        async def remove(self, entry_id: int) -> bool: return False
+        async def list_all(self, **kwargs): return ()
+        async def count(self, **kwargs) -> int: return 1
+        async def get_blocked_artist_keys(self) -> frozenset[str]: return frozenset({"blocked dj"})
+        async def get_blocked_track_keys(self) -> frozenset[str]: return frozenset()
+        async def is_artist_blocked(self, normalized_artist: str) -> bool: return normalized_artist == "blocked dj"
+        async def is_track_blocked(self, normalized_track_key: str) -> bool: return False
+
+    repo = FakeSeedRepository()
+    await repo.upsert_many([SeedArtist("Existing Artist", 0.8, "electronic")])
+    llm = FakeLLM(
+        [
+            SeedArtist("Brand New LLM", 0.7, "electronic", source="llm"),
+            SeedArtist("Existing Artist", 0.6, "electronic", source="llm"),
+            SeedArtist("Blocked DJ", 0.9, "electronic", source="llm"),
+        ]
+    )
+    uc = BuildSeedList(
+        discovery=None,
+        seed_repository=repo,
+        llm_service=llm,
+        blacklist_repository=FakeBlacklist(),
+    )
+    result = await uc.execute(
+        use_deezer=False,
+        llm_genres=("Techno",),
+        llm_count=3,
+    )
+    assert result.llm_generated == 3
+    assert result.written == 2
+    assert result.new_pending == 1
+    assert result.already_known == 1
+    assert await repo.get_by_name("Brand New LLM") is not None
+    assert await repo.get_by_name("Existing Artist") is not None
+    assert await repo.get_by_name("Blocked DJ") is None
+

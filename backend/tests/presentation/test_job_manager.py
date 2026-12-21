@@ -1495,6 +1495,26 @@ async def test_task_5_job_manager_finalization_memory_eta_and_broadcast() -> Non
         telemetry={"eta_seconds": 42.5},
     )
     assert manager._job.telemetry["eta_seconds"] == 42.5
+    manager._progress(
+        manager._job,
+        stage="indexing",
+        processed=10,
+        total=10,
+        message="complete",
+    )
+    assert manager._job.telemetry["eta_seconds"] == 0.0
+    # _emit_final clears stale positive eta_seconds on terminal done
+    manager._job._final_emitted = False
+    manager._job.status = "done"
+    manager._job.telemetry = {"eta_seconds": 17.5}
+    manager._emit_final(manager._job)
+    assert manager._job.telemetry["eta_seconds"] == 0.0
+    # stream_events hydrates cached memory via self.snapshot()
+    manager._job.memory = None
+    assert manager._cached_memory is not None
+    hydrated_stream = manager.stream_events(FakeRequest())
+    first_ev = await hydrated_stream.__anext__()
+    assert first_ev.data["job"]["memory"]["vram_total_mb"] == 6144
 
     # 2. _run_seed_crawl reports new_pending/already_known and clear message
     class _DetailedSeedBuilder:
@@ -1588,7 +1608,7 @@ async def test_task_5_job_manager_finalization_memory_eta_and_broadcast() -> Non
             del kwargs
             return CrawlITunesResult(
                 terms_processed=1,
-                terms_failed=0,
+                terms_failed=2,
                 tracks_found=20,
                 tracks_saved=10,
                 artists_discovered=5,
@@ -1605,6 +1625,7 @@ async def test_task_5_job_manager_finalization_memory_eta_and_broadcast() -> Non
     assert si_snap is not None
     assert si_snap["stage"] == "rate-limited"
     assert si_snap["processed"] == 1
+    assert si_snap["failed"] == 2
     assert si_snap["result"]["tracks_staged"] == 4
     assert si_snap["result"]["rate_limited"] is True
     assert si_snap["message"]
