@@ -892,6 +892,9 @@ class FakeTrackRepository(ITrackRepository):
     async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
         return len(track_ids)
 
+    def invalidate_liked_tracks_cache(self) -> None:
+        return None
+
     def invalidate_all_caches(self) -> None:
         return None
 

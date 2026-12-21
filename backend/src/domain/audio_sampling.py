@@ -99,6 +99,10 @@ def compute_buffer_rms(buffer: AudioBuffer) -> float:
     if sys.byteorder != "little":
         samples.byteswap()
 
+    sum_sq = math.sumprod(samples, samples)
+    if math.isfinite(sum_sq):
+        return math.sqrt(sum_sq / len(samples))
+
     vals = [
         0.0
         if math.isnan(v)

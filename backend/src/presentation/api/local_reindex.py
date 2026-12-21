@@ -111,15 +111,17 @@ class LocalReindexWorker:
         try:
             while not self._closed:
                 first_id = await self._queue.get()
-                self._queued_ids.discard(first_id)
-                if self._coalesce_seconds > 0.0:
-                    await asyncio.sleep(self._coalesce_seconds)
-                if self._closed:
-                    return
-                batch = self._drain_batch(first_id)
-
-                self._in_flight = len(batch)
+                self._in_flight = 1
                 try:
+                    if self._coalesce_seconds > 0.0:
+                        await asyncio.sleep(self._coalesce_seconds)
+                    if self._closed:
+                        self._queued_ids.discard(first_id)
+                        return
+                    batch = self._drain_batch(first_id)
+                    self._queued_ids.discard(first_id)
+
+                    self._in_flight = len(batch)
                     await self._process_batch(batch)
                 finally:
                     self._in_flight = 0

@@ -1,6 +1,6 @@
 # Streaming Audio Index Pipeline
 
-Covers Phase 2 streaming indexing ([spec](../superpowers/specs/2026-11-27-phase2-streaming-index-pipeline-design.md)) and Post-Audit Pillar 1/2 upgrades ([spec](../superpowers/specs/2026-12-16-post-audit-remediation-design.md)): in-RAM PyAV decoding, `scipy` vectorized key/BPM extraction, CLAP GPU auto-batching & core-audio energy pooling, targeted/liked-first indexing, self-healing atomic two-store persistence, job-scoped Turbo execution, feature repair, and the synthetic pipeline benchmark.
+Covers Phase 2 streaming indexing ([spec](../superpowers/specs/2026-11-27-phase2-streaming-index-pipeline-design.md)) and Post-Audit Pillar 1/2 upgrades ([spec](../superpowers/specs/2026-12-16-post-audit-remediation-design.md)): in-RAM PyAV decoding, `scipy` vectorized key/BPM extraction, CLAP GPU auto-batching & Peak-RMS window pooling, targeted/liked-first indexing, self-healing atomic two-store persistence, job-scoped Turbo execution, feature repair, and the synthetic pipeline benchmark.
 
 ## Key Files
 

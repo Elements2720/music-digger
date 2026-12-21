@@ -464,7 +464,7 @@ async def set_track_liked(
             ) from exc
     else:
         await liked_repo.unlike(track_id)
-    container.track_repository.invalidate_all_caches()
+    container.track_repository.invalidate_liked_tracks_cache()
     return {"track_id": track_id, "is_liked": payload.liked}
 
 

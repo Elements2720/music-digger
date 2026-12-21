@@ -1891,3 +1891,12 @@ async def test_discover_related_from_taste_preserves_liked_track_recency_order()
         "Older Track Artist",
     ]
 
+    # source_mode="both": candidate discovered exclusively via a liked-track
+    # artist root gets source="liked-related" and is_liked=False.
+    cands_both = await manage_tracks_only.discover_related_from_taste(
+        source_mode="both", max_roots=3, related_per_root=5
+    )
+    by_artist = {c.artist: c for c in cands_both}
+    assert by_artist["Related to Newest Track Artist"].source == "liked-related"
+    assert by_artist["Related to Newest Track Artist"].is_liked is False
+

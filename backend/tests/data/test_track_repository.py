@@ -4148,6 +4148,25 @@ async def test_liked_tracks_dual_revision_sync_and_cache_keys(
         assert refresh_calls == 0
         assert not repo._taste_scores_cache
 
+        # Invalidate liked-tracks cache only: clears taste/analytics caches
+        # without resetting _seen_catalog_revision or triggering vectors.refresh().
+        prev_cat_rev = repo._seen_catalog_revision
+        assert prev_cat_rev >= 0
+        await repo.get_artist_taste_scores(
+            mode="liked",
+            liked_artist_keys=frozenset({"artist a"}),
+            liked_track_ids=frozenset({"itunes:t1"}),
+            liked_track_weight=3.0,
+        )
+        assert repo._taste_scores_with_counts_cache
+        repo.invalidate_liked_tracks_cache()
+        assert repo._seen_catalog_revision == prev_cat_rev
+        assert repo._seen_liked_tracks_revision == -1
+        assert not repo._taste_scores_with_counts_cache
+        assert not repo._analytics_cache
+        await repo.get_catalog_analytics()
+        assert refresh_calls == 0
+
         repo.invalidate_all_caches()
         assert repo._seen_catalog_revision == -1
         assert repo._seen_liked_tracks_revision == -1
@@ -4507,3 +4526,24 @@ async def test_local_upgrade_queue_analytics_parity_and_reindex_local_only(
         artists=["DJ B"],
     )
     assert reindex_ids == ("local:upg_seg",)
+
+
+@pytest.mark.parametrize("bad_weight", [float("nan"), float("inf"), float("-inf")])
+async def test_liked_track_weight_rejects_non_finite(
+    repository: HybridTrackRepository,
+    bad_weight: float,
+) -> None:
+    with pytest.raises(ValueError, match=">= 0"):
+        await repository.get_track_taste_ranking(liked_track_weight=bad_weight)
+    with pytest.raises(ValueError, match=">= 0"):
+        await repository.find_taste_matches(liked_track_weight=bad_weight)
+    with pytest.raises(ValueError, match=">= 0"):
+        await repository.get_artist_taste_scores_with_counts(
+            liked_track_weight=bad_weight
+        )
+    with pytest.raises(ValueError, match=">= 0"):
+        await repository.get_artist_taste_scores(liked_track_weight=bad_weight)
+    with pytest.raises(ValueError, match=">= 0"):
+        await repository.get_artist_taste_scores_for_artists(
+            ["DJ A"], liked_track_weight=bad_weight
+        )

@@ -632,6 +632,7 @@ class ManageCatalog:
             else ()
         )
         liked_keys = frozenset(normalize_artist_key(a.artist_name) for a in liked_list)
+        liked_root_keys: set[str] = set(liked_keys)
 
         ordered_roots: list[str] = []
         seen_root_keys: set[str] = set()
@@ -664,6 +665,9 @@ class ManageCatalog:
                     for item in liked_track_items:
                         track = by_id.get(item.track_id)
                         if track is not None:
+                            rk = normalize_artist_key(track.artist)
+                            if rk:
+                                liked_root_keys.add(rk)
                             _push_root(track.artist)
 
         if source_mode in ("local", "both"):
@@ -738,7 +742,7 @@ class ManageCatalog:
         for cand_key, (cand_name, base_prio, matched_roots, ext_id) in aggregated.items():
             boosted = min(1.0, round(base_prio + 0.05 * (len(matched_roots) - 1), 4))
             has_liked_root = any(
-                normalize_artist_key(r) in liked_keys for r in matched_roots
+                normalize_artist_key(r) in liked_root_keys for r in matched_roots
             )
             seed_source = (
                 "liked-related"

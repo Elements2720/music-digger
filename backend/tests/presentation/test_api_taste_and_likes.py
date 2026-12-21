@@ -87,7 +87,7 @@ async def test_like_track_is_lock_free_and_invalidates_caches(
         nonlocal invalidated
         invalidated += 1
 
-    container.track_repository.invalidate_all_caches = _spy_invalidate
+    container.track_repository.invalidate_liked_tracks_cache = _spy_invalidate
 
     # Like succeeds with 200 even while catalog_write_lock is held!
     res = await client.put("/api/catalog/tracks/itunes:1/like", json={"liked": True})
@@ -197,8 +197,8 @@ async def test_liked_tracks_list_and_dto_hydration_across_endpoints(
     )
     assert bridge.status_code == 200
     bridge_by_id = {b["bridge_track"]["id"]: b["bridge_track"] for b in bridge.json()["bridges"]}
-    if "itunes:1" in bridge_by_id:
-        assert bridge_by_id["itunes:1"]["is_liked"] is True
+    assert "itunes:1" in bridge_by_id
+    assert bridge_by_id["itunes:1"]["is_liked"] is True
 
 
 async def test_analytics_and_taste_ranking_forward_liked_track_fields(

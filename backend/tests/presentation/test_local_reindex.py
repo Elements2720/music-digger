@@ -101,6 +101,44 @@ async def test_local_reindex_worker_skips_cleanly_when_lock_busy() -> None:
     assert worker.pending_count == 0
 
 
+async def test_local_reindex_worker_coalesce_window_tracks_in_flight_and_dedups() -> None:
+    exec_calls: list[dict[str, Any]] = []
+    done = asyncio.Event()
+
+    async def _execute(**kwargs: Any) -> Any:
+        exec_calls.append(kwargs)
+        done.set()
+        return SimpleNamespace(processed=len(kwargs["track_ids"]), failed=0)
+
+    container = SimpleNamespace(
+        catalog_write_lock=_RecordingLock(busy=False),
+        index_catalog=SimpleNamespace(execute=_execute),
+    )
+    worker = LocalReindexWorker(
+        lambda: container,
+        coalesce_seconds=0.08,
+        max_batch_size=16,
+        max_queue_size=128,
+    )
+
+    assert worker.enqueue("t:first") is True
+    # Yield so _run pops "t:first" and enters asyncio.sleep(coalesce_seconds).
+    await asyncio.sleep(0.015)
+
+    assert worker._queue.qsize() == 0
+    assert worker.pending_count >= 1
+    assert worker.enqueue("t:first") is False
+    assert worker.enqueue("t:second") is True
+    assert worker.pending_count == 2
+
+    await asyncio.wait_for(done.wait(), timeout=2.0)
+    await worker.shutdown(timeout=1.0)
+
+    assert len(exec_calls) == 1
+    assert list(exec_calls[0]["track_ids"]) == ["t:first", "t:second"]
+    assert worker.pending_count == 0
+
+
 async def test_local_reindex_worker_drops_when_queue_full() -> None:
     started = asyncio.Event()
     release = asyncio.Event()

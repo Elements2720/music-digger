@@ -1207,7 +1207,19 @@ async def test_taste_pipeline_console_and_dogfood_ui_e2e() -> None:
 
             # 2. /pipeline 3-Stage Console mobile zero overflow & idle LiveRunBar hidden
             await m_page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
-            await m_page.get_by_role("tab", name="3. INDEX AUDIO").wait_for(state="visible", timeout=15_000)
+            tab_list = m_page.get_by_role("tablist", name="Pipeline stages")
+            stage3_tab = m_page.get_by_role("tab", name="3. INDEX AUDIO")
+            await stage3_tab.wait_for(state="visible", timeout=15_000)
+            await m_page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+            list_box = await tab_list.bounding_box()
+            tab_box = await stage3_tab.bounding_box()
+            assert list_box is not None and tab_box is not None
+            assert (
+                tab_box["x"] >= list_box["x"] - 1
+                and tab_box["x"] + tab_box["width"] <= list_box["x"] + list_box["width"] + 1
+            ), f"Active Stage 3 tab clipped on mobile: tab={tab_box}, list={list_box}"
             assert await m_page.get_by_test_id("live-run-bar").count() == 0
             pipe_mobile_overflow = await m_page.evaluate(
                 "() => document.documentElement.scrollWidth > window.innerWidth + 1"

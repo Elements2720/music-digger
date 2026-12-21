@@ -180,6 +180,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         self._analytics_cache.clear()
         self._genres_cache.clear()
 
+    def invalidate_liked_tracks_cache(self) -> None:
+        self._invalidate_taste_cache()
+        self._seen_liked_tracks_revision = -1
+
     def invalidate_all_caches(self) -> None:
         self._invalidate_taste_cache()
         self._seen_catalog_revision = -1
@@ -485,6 +489,15 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         final_row["genre"] = prev_item.final_row["genre"]
                         resolved_track = replace(
                             resolved_track, genre=final_row["genre"]
+                        )
+                    prev_embed_source = prev_item.final_row.get("embed_source")
+                    if (
+                        final_row.get("embed_source") is None
+                        and prev_embed_source is not None
+                    ):
+                        final_row["embed_source"] = prev_embed_source
+                        resolved_track = replace(
+                            resolved_track, embed_source=prev_embed_source
                         )
                 else:
                     async with connection.execute(
@@ -2123,7 +2136,12 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         diversity: float = 0.0,
     ) -> dict[str, float]:
         """Rank embedded catalog tracks against the multi-cluster taste profile."""
-        if liked_weight < 0.0 or local_weight < 0.0 or liked_track_weight < 0.0:
+        if (
+            liked_weight < 0.0
+            or local_weight < 0.0
+            or not math.isfinite(liked_track_weight)
+            or liked_track_weight < 0.0
+        ):
             raise ValueError("taste weights must be >= 0")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
@@ -2267,7 +2285,12 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         diversity: float = 0.0,
     ) -> Sequence[tuple[str, float]]:
         """Return up to ``limit`` (track_id, similarity_percent) taste matches."""
-        if liked_weight < 0.0 or local_weight < 0.0 or liked_track_weight < 0.0:
+        if (
+            liked_weight < 0.0
+            or local_weight < 0.0
+            or not math.isfinite(liked_track_weight)
+            or liked_track_weight < 0.0
+        ):
             raise ValueError("taste weights must be >= 0")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
@@ -2448,7 +2471,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, tuple[float, int]], int]:
         """Compute top-50% representative taste match AND kept-track count per artist."""
-        if liked_track_weight < 0.0:
+        if not math.isfinite(liked_track_weight) or liked_track_weight < 0.0:
             raise ValueError("liked_track_weight must be >= 0")
         await self._sync_catalog_revision()
         liked_track_norm = frozenset(
@@ -2535,7 +2558,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_track_weight: float = 3.0,
     ) -> tuple[dict[str, float], int]:
         """Compute top-50% representative taste match percentage per artist."""
-        if liked_track_weight < 0.0:
+        if not math.isfinite(liked_track_weight) or liked_track_weight < 0.0:
             raise ValueError("liked_track_weight must be >= 0")
         await self._sync_catalog_revision()
         liked_track_norm = frozenset(

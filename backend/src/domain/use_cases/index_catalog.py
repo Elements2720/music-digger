@@ -590,7 +590,7 @@ class IndexCatalog:
                                 f"Preview decode infrastructure failure: {exc}", exc
                             )
                         if self._classify(exc, stage="decode") == "track":
-                            LOGGER.warning("Preview decode failed for %s: %s", tid, exc)
+                            LOGGER.warning("Audio decode failed for %s: %s", tid, exc)
                             del track
                             await record_failure(tid)
                             embed_buf = None
@@ -600,7 +600,7 @@ class IndexCatalog:
                             stage="decode", track_id=tid, exc=exc, attempt=attempt
                         ):
                             continue
-                        LOGGER.warning("Preview decode failed for %s: %s", tid, exc)
+                        LOGGER.warning("Audio decode failed for %s: %s", tid, exc)
                         del track
                         await record_failure(tid)
                         embed_buf = None
@@ -825,6 +825,7 @@ class IndexCatalog:
                 except Exception as exc:
                     counters.persist_seconds += max(0.0, clock() - t_db0)
                     tracks.clear()
+                    embed_sources.clear()
                     hydrated.clear()
                     abort_run(
                         f"Failed persisting indexed batch: {exc}",

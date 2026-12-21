@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -167,7 +168,7 @@ class TrackAnalyticsQueriesMixin:
         track_batch_size: int = 500,
     ) -> dict[str, float]:
         """Compute top-50% representative taste scores for ``artist_names`` in bounded track batches."""
-        if liked_track_weight < 0.0:
+        if not math.isfinite(liked_track_weight) or liked_track_weight < 0.0:
             raise ValueError("liked_track_weight must be >= 0")
         await self._sync_catalog_revision()
         names = list(dict.fromkeys(a for a in artist_names if a))
