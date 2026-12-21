@@ -22,7 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 import { Dialog } from "radix-ui";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "../api/client";
@@ -192,7 +192,6 @@ function ArtistModal({
         "fetch-artist",
         buildArtistFetchJobParams({
           artist: summary.artist,
-          minYear: summary.year_min ?? undefined,
         }),
       );
       setFetchState("done");
@@ -1413,6 +1412,131 @@ function ArtistsHub({
   );
 }
 
+const SEEDS_PAGE_SIZE = 100;
+const DEFAULT_SEED_SOURCES = [
+  "user",
+  "liked-artist",
+  "local-library",
+  "dj-set",
+  "user-approved-review",
+  "liked-related",
+  "deezer-graph",
+  "deezer",
+  "llm",
+  "itunes-crawl",
+  "itunes-snowball",
+] as const;
+const UNTRUSTED_SEED_SOURCE_SET = new Set(["itunes-snowball", "unknown"]);
+const TRUSTED_SEED_SOURCE_SET = new Set([
+  "user",
+  "liked-artist",
+  "liked-related",
+  "local-library",
+  "llm",
+  "deezer",
+  "deezer-graph",
+  "dj-set",
+  "user-approved-review",
+  "itunes-crawl",
+]);
+
+function isTrustedSeedSource(
+  source: string | null | undefined,
+  bySourceTrust: ReadonlyMap<string, boolean>,
+): boolean {
+  const key = (source ?? "").trim().toLowerCase();
+  if (!key) return false;
+  const mapped = bySourceTrust.get(key);
+  if (mapped !== undefined) return mapped;
+  if (UNTRUSTED_SEED_SOURCE_SET.has(key)) return false;
+  return TRUSTED_SEED_SOURCE_SET.has(key);
+}
+
+function PurgeMalformedButton({
+  onDone,
+  onError,
+}: {
+  onDone: () => void;
+  onError: (message: string) => void;
+}) {
+  const [phase, setPhase] = useState<"idle" | "loading" | "armed">("idle");
+  const [previewCount, setPreviewCount] = useState<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearTimer(), []);
+
+  const reset = () => {
+    clearTimer();
+    setPhase("idle");
+    setPreviewCount(null);
+  };
+
+  const handleClick = async () => {
+    if (phase === "loading") return;
+    if (phase === "idle") {
+      setPhase("loading");
+      try {
+        const res = await api.purgeMalformedSeeds(true);
+        const count = res.removed_seeds ?? res.purged ?? 0;
+        if (count <= 0) {
+          toast.info("No malformed pending seeds found.");
+          reset();
+          return;
+        }
+        setPreviewCount(count);
+        setPhase("armed");
+        clearTimer();
+        timerRef.current = window.setTimeout(() => reset(), 6000);
+      } catch (err) {
+        reset();
+        onError(err instanceof Error ? err.message : "Dry-run failed");
+      }
+      return;
+    }
+    reset();
+    try {
+      const res = await api.purgeMalformedSeeds(false);
+      const removed = res.removed_seeds ?? res.purged ?? 0;
+      toast.success(`Removed ${fmtCount(removed)} malformed seed(s).`);
+      onDone();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Purge failed");
+    }
+  };
+
+  const armed = phase === "armed";
+  return (
+    <button
+      type="button"
+      onClick={() => void handleClick()}
+      disabled={phase === "loading"}
+      title={
+        armed
+          ? "Click again to permanently remove these malformed pending seeds"
+          : "Remove malformed seed names containing stray ) or [ brackets (runs dry-run count first)"
+      }
+      className={
+        armed
+          ? "btn btn-primary !min-h-0 py-1 font-mono text-[10px]"
+          : "btn !min-h-0 py-1 font-mono text-[10px]"
+      }
+    >
+      {phase === "loading"
+        ? "SCANNING…"
+        : armed
+          ? `CONFIRM (${fmtCount(previewCount ?? 0)})?`
+          : "PURGE MALFORMED"}
+    </button>
+  );
+}
+
 function SeedsBlacklist() {
   const qc = useQueryClient();
   const startJob = useJobsStore((s) => s.start);
@@ -1420,6 +1544,8 @@ function SeedsBlacklist() {
   const [seedQ, setSeedQ] = useState("");
   const [seedStatus, setSeedStatus] = useState<string>("");
   const [seedCategory, setSeedCategory] = useState<string>("");
+  const [seedSource, setSeedSource] = useState<string>("");
+  const [seedPage, setSeedPage] = useState(1);
   const [selectedSeeds, setSelectedSeeds] = useState<Set<string>>(new Set());
   const [previewArtist, setPreviewArtist] = useState<string | null>(null);
 
@@ -1433,17 +1559,47 @@ function SeedsBlacklist() {
   const { debounced: debouncedBq } = useDebouncedValue(bq.trim(), 250);
 
   const seedsQuery = useQuery({
-    queryKey: ["seeds", debouncedSeedQ, seedStatus, seedCategory],
-    queryFn: ({ signal }) =>
-      api.seeds(
+    queryKey: [
+      "seeds",
+      debouncedSeedQ,
+      seedStatus,
+      seedCategory,
+      seedSource,
+      seedPage,
+    ],
+    queryFn: async ({ signal }) => {
+      const offset = (seedPage - 1) * SEEDS_PAGE_SIZE;
+      const res = await api.seeds(
         {
           q: debouncedSeedQ || undefined,
           status: seedStatus || undefined,
           category: seedCategory || undefined,
-          limit: 100,
+          source: seedSource || undefined,
+          limit: SEEDS_PAGE_SIZE,
+          offset,
         },
         { signal },
-      ),
+      );
+      if (seedPage > 1 && res.total > 0 && res.seeds.length === 0) {
+        const clamped = clampPage(seedPage, res.total, SEEDS_PAGE_SIZE);
+        if (clamped !== seedPage) {
+          setSeedPage(clamped);
+          return api.seeds(
+            {
+              q: debouncedSeedQ || undefined,
+              status: seedStatus || undefined,
+              category: seedCategory || undefined,
+              source: seedSource || undefined,
+              limit: SEEDS_PAGE_SIZE,
+              offset: (clamped - 1) * SEEDS_PAGE_SIZE,
+            },
+            { signal },
+          );
+        }
+      }
+      return res;
+    },
+    placeholderData: keepPreviousData,
   });
 
   const blacklistQuery = useQuery({
@@ -1456,6 +1612,7 @@ function SeedsBlacklist() {
     void qc.invalidateQueries({ queryKey: ["seeds"] });
     void qc.invalidateQueries({ queryKey: ["blacklist"] });
     void qc.invalidateQueries({ queryKey: ["artists"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard"] });
   };
 
   const addBlacklistMutation = useMutation({
@@ -1477,6 +1634,24 @@ function SeedsBlacklist() {
       setActionError(null);
       setName("");
       setTrackTitle("");
+      invalidateSeedsAndBlacklist();
+    },
+    onError: (err: unknown) => {
+      if (err instanceof Error) setActionError(err.message);
+    },
+  });
+
+  const promoteSeedsMutation = useMutation({
+    mutationFn: async (seedNames: string[]) => api.promoteSeeds(seedNames, false),
+    onSuccess: (res, seedNames) => {
+      setActionError(null);
+      setSelectedSeeds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const n of seedNames) next.delete(n);
+        return next;
+      });
+      toast.success(`Promoted ${fmtCount(res.promoted)} seed(s) to trusted user source.`);
       invalidateSeedsAndBlacklist();
     },
     onError: (err: unknown) => {
@@ -1532,6 +1707,42 @@ function SeedsBlacklist() {
 
   const seeds = seedsQuery.data ?? null;
   const blacklist = blacklistQuery.data ?? null;
+  const breakdown = seeds?.breakdown ?? null;
+  const bySource = useMemo(
+    () => breakdown?.by_source ?? [],
+    [breakdown?.by_source],
+  );
+  const bySourceTrust = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const stat of bySource) {
+      map.set(stat.source.trim().toLowerCase(), Boolean(stat.trusted));
+    }
+    return map;
+  }, [bySource]);
+  const sourceOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const s of [
+      ...bySource.map((item) => item.source),
+      ...DEFAULT_SEED_SOURCES,
+      ...(seedSource ? [seedSource] : []),
+    ]) {
+      const clean = s.trim();
+      const key = clean.toLowerCase();
+      if (clean && !seen.has(key)) {
+        seen.add(key);
+        list.push(clean);
+      }
+    }
+    return list;
+  }, [bySource, seedSource]);
+
+  const trustedPendingCount = breakdown?.trusted_pending ?? 0;
+  const untrustedPendingCount = breakdown?.untrusted_pending ?? 0;
+  const reviewOnlyCount = breakdown?.review_only ?? 0;
+  const filteredEmptyCount = breakdown?.filtered_empty ?? 0;
+  const totalSeedPages = Math.max(1, Math.ceil((seeds?.total ?? 0) / SEEDS_PAGE_SIZE));
+
   const pendingSeedNames = useMemo(
     () => (seeds?.seeds ?? []).filter((s) => s.status === "pending").map((s) => s.name),
     [seeds?.seeds],
@@ -1564,117 +1775,212 @@ function SeedsBlacklist() {
       <section className="panel self-start">
         <PanelHead
           title={`CATALOG SEEDS${seeds ? ` — ${fmtCount(seeds.total)}` : ""}`}
-          right={
-            <span className="flex flex-wrap gap-1">
-              <ConfirmActionButton
-                onConfirm={() =>
-                  api
-                    .purgeSeeds({ status: "failed" })
-                    .then(invalidateSeedsAndBlacklist)
-                    .catch((e) =>
-                      setActionError(e instanceof Error ? e.message : "Purge failed"),
-                    )
-                }
-                label="PURGE FAILED"
-                confirmLabel="CONFIRM?"
-                className="btn !min-h-0 py-1 font-mono text-[10px]"
-              />
-              <ConfirmActionButton
-                onConfirm={() =>
-                  api
-                    .purgeMalformedSeeds(false)
-                    .then(invalidateSeedsAndBlacklist)
-                    .catch((e) =>
-                      setActionError(e instanceof Error ? e.message : "Purge failed"),
-                    )
-                }
-                label="PURGE MALFORMED"
-                confirmLabel="CONFIRM?"
-                title="Remove malformed seed names containing stray ) or [ brackets"
-                className="btn !min-h-0 py-1 font-mono text-[10px]"
-              />
-              <ConfirmActionButton
-                onConfirm={() =>
-                  api
-                    .purgeSeeds({ category: "general" })
-                    .then(invalidateSeedsAndBlacklist)
-                    .catch((e) =>
-                      setActionError(e instanceof Error ? e.message : "Purge failed"),
-                    )
-                }
-                label="PURGE GENERAL"
-                confirmLabel="CONFIRM?"
-                className="btn !min-h-0 py-1 font-mono text-[10px]"
-              />
-              <ConfirmActionButton
-                onConfirm={() =>
-                  api
-                    .purgeSeeds({ status: "pending" })
-                    .then(invalidateSeedsAndBlacklist)
-                    .catch((e) =>
-                      setActionError(e instanceof Error ? e.message : "Purge failed"),
-                    )
-                }
-                label="PURGE PENDING"
-                confirmLabel="CONFIRM?"
-                className="btn btn-danger !min-h-0 py-1 font-mono text-[10px]"
-              />
-            </span>
-          }
         />
+        <div className="flex flex-wrap gap-1 border-b border-line px-3 py-2">
+          <ConfirmActionButton
+            onConfirm={() =>
+              api
+                .purgeSeeds({ status: "failed" })
+                .then(invalidateSeedsAndBlacklist)
+                .catch((e) =>
+                  setActionError(e instanceof Error ? e.message : "Purge failed"),
+                )
+            }
+            label="PURGE FAILED"
+            confirmLabel="CONFIRM?"
+            className="btn !min-h-0 py-1 font-mono text-[10px]"
+          />
+          <PurgeMalformedButton
+            onDone={invalidateSeedsAndBlacklist}
+            onError={(msg) => setActionError(msg)}
+          />
+          <ConfirmActionButton
+            onConfirm={() =>
+              api
+                .purgeSeeds({ source: "itunes-snowball", status: "pending" })
+                .then((res) => {
+                  toast.success(`Purged ${fmtCount(res.purged)} pending snowball seed(s).`);
+                  invalidateSeedsAndBlacklist();
+                })
+                .catch((e) =>
+                  setActionError(e instanceof Error ? e.message : "Purge failed"),
+                )
+            }
+            label="PURGE SNOWBALL"
+            confirmLabel="CONFIRM?"
+            title="Remove pending untrusted itunes-snowball seeds (status=pending)"
+            className="btn !min-h-0 py-1 font-mono text-[10px]"
+          />
+          <ConfirmActionButton
+            onConfirm={() =>
+              api
+                .purgeSeeds({ category: "general", status: "pending" })
+                .then(invalidateSeedsAndBlacklist)
+                .catch((e) =>
+                  setActionError(e instanceof Error ? e.message : "Purge failed"),
+                )
+            }
+            label="PURGE GENERAL (PENDING)"
+            ariaLabel="PURGE GENERAL"
+            title="Remove pending seeds in category 'general' (status=pending)"
+            confirmLabel="CONFIRM?"
+            className="btn !min-h-0 py-1 font-mono text-[10px]"
+          />
+          <ConfirmActionButton
+            onConfirm={() =>
+              api
+                .purgeSeeds({ status: "pending" })
+                .then(invalidateSeedsAndBlacklist)
+                .catch((e) =>
+                  setActionError(e instanceof Error ? e.message : "Purge failed"),
+                )
+            }
+            label="PURGE PENDING"
+            confirmLabel="CONFIRM?"
+            className="btn btn-danger !min-h-0 py-1 font-mono text-[10px]"
+          />
+        </div>
+
+        {breakdown ? (
+          <div
+            data-testid="seed-source-breakdown"
+            className="flex flex-col gap-2 border-b border-line bg-panel-2/40 px-3 py-2"
+          >
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+              <span
+                className="pill"
+                style={{ color: "var(--color-ok)", borderColor: "var(--color-line)" }}
+              >
+                {fmtCount(trustedPendingCount)} TRUSTED
+              </span>
+              <span
+                className="pill"
+                style={{ color: "var(--color-warn)", borderColor: "var(--color-line)" }}
+              >
+                {fmtCount(untrustedPendingCount)} SNOWBALL
+              </span>
+              <span className="pill text-ink-dim">
+                {fmtCount(reviewOnlyCount)} REVIEW ONLY
+              </span>
+              <span className="pill text-ink-dim">
+                {fmtCount(filteredEmptyCount)} FILTERED EMPTY
+              </span>
+            </div>
+            {bySource.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1 font-mono text-[9px] uppercase text-ink-faint">
+                {bySource.map((stat) => {
+                  const activeSource =
+                    seedSource.toLowerCase() === stat.source.toLowerCase();
+                  return (
+                    <button
+                      key={stat.source}
+                      type="button"
+                      onClick={() => {
+                        setSeedSource(activeSource ? "" : stat.source);
+                        setSeedPage(1);
+                      }}
+                      className={`pill cursor-pointer ${
+                        activeSource
+                          ? "pill-active"
+                          : stat.trusted
+                            ? "text-ink-dim"
+                            : "text-warn"
+                      }`}
+                      title={`${stat.trusted ? "Trusted" : "Untrusted snowball"} source: ${fmtCount(stat.pending)} pending / ${fmtCount(stat.total)} total`}
+                    >
+                      {stat.source}: {fmtCount(stat.pending)}/{fmtCount(stat.total)}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="flex flex-col gap-2 border-b border-line p-3">
-          <div className="input-icon-wrap">
-            <Search size={13} aria-hidden />
-            <input
-              className="input !min-h-9 py-1.5 text-xs"
-              placeholder="Search seeds…"
-              value={seedQ}
-              onChange={(e) => setSeedQ(e.target.value)}
-              aria-label="Search seeds"
-            />
+          <div className="flex flex-wrap gap-2">
+            <div className="input-icon-wrap min-w-[160px] flex-1">
+              <Search size={13} aria-hidden />
+              <input
+                className="input !min-h-9 py-1.5 text-xs"
+                placeholder="Search seeds…"
+                value={seedQ}
+                onChange={(e) => {
+                  setSeedQ(e.target.value);
+                  setSeedPage(1);
+                }}
+                aria-label="Search seeds"
+              />
+            </div>
+            <select
+              className="input !min-h-9 !w-auto max-w-[180px] py-1.5 text-xs"
+              value={seedSource}
+              onChange={(e) => {
+                setSeedSource(e.target.value);
+                setSeedPage(1);
+              }}
+              aria-label="Filter seeds by source"
+            >
+              <option value="">ALL SOURCES</option>
+              {sourceOptions.map((src) => (
+                <option key={src} value={src}>
+                  {src.toUpperCase()}
+                </option>
+              ))}
+            </select>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: "", label: "ALL STATUS" },
-                { id: "pending", label: "PENDING" },
-                { id: "fetched", label: "FETCHED" },
-                { id: "failed", label: "FAILED" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id || "all-status"}
-                type="button"
-                aria-pressed={seedStatus === opt.id}
-                onClick={() => setSeedStatus(opt.id)}
-                className={`pill cursor-pointer ${
-                  seedStatus === opt.id ? "pill-active" : "text-ink-dim"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-            <span className="mx-1 text-line-strong">·</span>
-            {(
-              [
-                { id: "", label: "ALL CAT" },
-                { id: "electronic", label: "ELECTRONIC" },
-                { id: "general", label: "GENERAL" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id || "all-cat"}
-                type="button"
-                aria-pressed={seedCategory === opt.id}
-                onClick={() => setSeedCategory(opt.id)}
-                className={`pill cursor-pointer ${
-                  seedCategory === opt.id ? "pill-active" : "text-ink-dim"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: "", label: "ALL STATUS" },
+                  { id: "pending", label: "PENDING" },
+                  { id: "fetched", label: "FETCHED" },
+                  { id: "failed", label: "FAILED" },
+                  { id: "review_only", label: "REVIEW ONLY" },
+                  { id: "filtered_empty", label: "FILTERED EMPTY" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id || "all-status"}
+                  type="button"
+                  aria-pressed={seedStatus === opt.id}
+                  onClick={() => {
+                    setSeedStatus(opt.id);
+                    setSeedPage(1);
+                  }}
+                  className={`pill cursor-pointer ${
+                    seedStatus === opt.id ? "pill-active" : "text-ink-dim"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: "", label: "ALL CAT" },
+                  { id: "electronic", label: "ELECTRONIC" },
+                  { id: "general", label: "GENERAL" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id || "all-cat"}
+                  type="button"
+                  aria-pressed={seedCategory === opt.id}
+                  onClick={() => {
+                    setSeedCategory(opt.id);
+                    setSeedPage(1);
+                  }}
+                  className={`pill cursor-pointer ${
+                    seedCategory === opt.id ? "pill-active" : "text-ink-dim"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {pendingSeedNames.length > 0 || selectedSeeds.size > 0 ? (
@@ -1714,6 +2020,16 @@ function SeedsBlacklist() {
                   </button>
                   <button
                     type="button"
+                    className="btn btn-accent !min-h-0 gap-1 px-2.5 py-1 font-mono text-[10px]"
+                    disabled={promoteSeedsMutation.isPending}
+                    onClick={() =>
+                      promoteSeedsMutation.mutate([...selectedSeeds])
+                    }
+                  >
+                    PROMOTE SELECTED ({selectedSeeds.size})
+                  </button>
+                  <button
+                    type="button"
                     className="btn btn-danger !min-h-0 gap-1 px-2.5 py-1 font-mono text-[10px]"
                     disabled={batchBlacklistSeedsMutation.isPending}
                     onClick={() =>
@@ -1741,70 +2057,119 @@ function SeedsBlacklist() {
             listRole="list"
             itemRole="listitem"
             className="scroll-thin max-h-[420px] overflow-y-auto"
-            renderItem={(s) => (
-              <div className="density-row flex items-center gap-2 border-b border-line px-3 py-2">
-                {s.status === "pending" ? (
-                  <input
-                    type="checkbox"
-                    className="h-4 w-4 shrink-0 accent-accent"
-                    checked={selectedSeeds.has(s.name)}
-                    onChange={() =>
-                      setSelectedSeeds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(s.name)) next.delete(s.name);
-                        else next.add(s.name);
-                        return next;
-                      })
-                    }
-                    aria-label={`Select seed ${s.name}`}
-                  />
-                ) : (
-                  <span className="w-4 shrink-0" aria-hidden />
-                )}
-                <button
-                  type="button"
-                  className="min-w-0 flex-1 text-left"
-                  onClick={() => setPreviewArtist(s.name)}
-                  aria-label={`Preview ${s.name}`}
-                  title="Preview remote 30s audio clips before fetching"
-                >
-                  <span className="block truncate text-sm text-heading hover:text-accent">
-                    {s.name}
-                  </span>
-                  <span className="font-num block text-[11px] uppercase text-ink-dim">
-                    {s.category} · {s.status}
-                    {s.source ? ` · ${s.source}` : ""}
-                  </span>
-                </button>
-                <ConfirmActionButton
-                  onConfirm={() =>
-                    api
-                      .deleteSeed(s.name)
-                      .then(() => {
+            renderItem={(s) => {
+              const trusted = isTrustedSeedSource(s.source, bySourceTrust);
+              return (
+                <div className="density-row flex items-center gap-2 border-b border-line px-3 py-2">
+                  {s.status === "pending" ? (
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 shrink-0 accent-accent"
+                      checked={selectedSeeds.has(s.name)}
+                      onChange={() =>
                         setSelectedSeeds((prev) => {
-                          if (!prev.has(s.name)) return prev;
                           const next = new Set(prev);
-                          next.delete(s.name);
+                          if (next.has(s.name)) next.delete(s.name);
+                          else next.add(s.name);
                           return next;
-                        });
-                        invalidateSeedsAndBlacklist();
-                      })
-                      .catch((e) =>
-                        setActionError(
-                          e instanceof Error ? e.message : "Delete failed",
-                        ),
-                      )
-                  }
-                  label={<Trash2 size={14} />}
-                  confirmLabel="DEL?"
-                  className="btn btn-ghost !min-h-0 p-2 text-danger"
-                  ariaLabel={`Delete seed ${s.name}`}
-                  confirmAriaLabel={`Confirm deleting seed ${s.name}`}
-                />
-              </div>
-            )}
+                        })
+                      }
+                      aria-label={`Select seed ${s.name}`}
+                    />
+                  ) : (
+                    <span className="w-4 shrink-0" aria-hidden />
+                  )}
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() => setPreviewArtist(s.name)}
+                    aria-label={`Preview ${s.name}`}
+                    title="Preview remote 30s audio clips before fetching"
+                  >
+                    <span className="block truncate text-sm text-heading hover:text-accent">
+                      {s.name}
+                    </span>
+                    <span className="font-num block text-[11px] uppercase text-ink-dim">
+                      {s.category} · {s.status}
+                      {s.source ? ` · ${s.source}` : ""}
+                    </span>
+                  </button>
+                  <span
+                    className="pill shrink-0 font-mono text-[9px] uppercase"
+                    style={{
+                      color: trusted ? "var(--color-ok)" : "var(--color-warn)",
+                      borderColor: "var(--color-line)",
+                    }}
+                  >
+                    {trusted ? "TRUSTED" : "SNOWBALL"}
+                  </span>
+                  {!trusted ? (
+                    <button
+                      type="button"
+                      className="btn btn-accent !min-h-0 shrink-0 px-2 py-1 font-mono text-[9px]"
+                      aria-label={`Promote ${s.name}`}
+                      title="Promote seed to trusted user source"
+                      disabled={promoteSeedsMutation.isPending}
+                      onClick={() => promoteSeedsMutation.mutate([s.name])}
+                    >
+                      PROMOTE
+                    </button>
+                  ) : null}
+                  <ConfirmActionButton
+                    onConfirm={() =>
+                      api
+                        .deleteSeed(s.name)
+                        .then(() => {
+                          setSelectedSeeds((prev) => {
+                            if (!prev.has(s.name)) return prev;
+                            const next = new Set(prev);
+                            next.delete(s.name);
+                            return next;
+                          });
+                          invalidateSeedsAndBlacklist();
+                        })
+                        .catch((e) =>
+                          setActionError(
+                            e instanceof Error ? e.message : "Delete failed",
+                          ),
+                        )
+                    }
+                    label={<Trash2 size={14} />}
+                    confirmLabel="DEL?"
+                    className="btn btn-ghost !min-h-0 p-2 text-danger"
+                    ariaLabel={`Delete seed ${s.name}`}
+                    confirmAriaLabel={`Confirm deleting seed ${s.name}`}
+                  />
+                </div>
+              );
+            }}
           />
         )}
+        {seeds && totalSeedPages > 1 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
+            <span>
+              Page {seedPage} / {totalSeedPages}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="btn !min-h-0 px-2.5 py-1"
+                disabled={seedPage <= 1 || seedsQuery.isFetching}
+                onClick={() => setSeedPage((p) => Math.max(1, p - 1))}
+              >
+                ‹ Prev
+              </button>
+              <button
+                type="button"
+                className="btn !min-h-0 px-2.5 py-1"
+                disabled={seedPage >= totalSeedPages || seedsQuery.isFetching}
+                onClick={() => setSeedPage((p) => Math.min(totalSeedPages, p + 1))}
+              >
+                Next ›
+              </button>
+            </div>
+          </div>
+        ) : null}
       </section>
 
       <section className="panel self-start">
@@ -2025,26 +2390,87 @@ function HardwarePanel() {
   );
 }
 
+const STAGING_PAGE_SIZE = 50;
+const STAGING_REASONS = [
+  "broad_electronic_untrusted",
+  "missing_year_untrusted",
+  "missing_genre_untrusted",
+  "broad_electronic_allowlist",
+] as const;
+
 function StagingReview() {
   const qc = useQueryClient();
+  const currentTrackId = usePlayerStore((s) => s.current?.id ?? null);
+  const playerPlaying = usePlayerStore((s) => s.playing);
+  const playTrack = usePlayerStore((s) => s.play);
+  const togglePlay = usePlayerStore((s) => s.toggle);
+
+  const [artistFilter, setArtistFilter] = useState("");
+  const [reasonFilter, setReasonFilter] = useState("");
+  const [stagingPage, setStagingPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const { debounced: debouncedArtist } = useDebouncedValue(artistFilter.trim(), 250);
+  const { debounced: debouncedReason } = useDebouncedValue(reasonFilter.trim(), 250);
+
   const stagingQuery = useQuery({
-    queryKey: ["staging"],
-    queryFn: ({ signal }) => api.stagingList({ limit: 100 }, { signal }),
+    queryKey: ["staging", debouncedArtist, debouncedReason, stagingPage],
+    queryFn: async ({ signal }) => {
+      const offset = (stagingPage - 1) * STAGING_PAGE_SIZE;
+      const res = await api.stagingList(
+        {
+          artist_query: debouncedArtist || undefined,
+          reason: debouncedReason || undefined,
+          limit: STAGING_PAGE_SIZE,
+          offset,
+        },
+        { signal },
+      );
+      if (stagingPage > 1 && res.total > 0 && res.items.length === 0) {
+        const clamped = clampPage(stagingPage, res.total, STAGING_PAGE_SIZE);
+        if (clamped !== stagingPage) {
+          setStagingPage(clamped);
+          return api.stagingList(
+            {
+              artist_query: debouncedArtist || undefined,
+              reason: debouncedReason || undefined,
+              limit: STAGING_PAGE_SIZE,
+              offset: (clamped - 1) * STAGING_PAGE_SIZE,
+            },
+            { signal },
+          );
+        }
+      }
+      return res;
+    },
+    placeholderData: keepPreviousData,
   });
 
+  const invalidateAfterDecision = (includeBlacklist: boolean) => {
+    void qc.invalidateQueries({ queryKey: ["staging"] });
+    void qc.invalidateQueries({ queryKey: ["artists"] });
+    void qc.invalidateQueries({ queryKey: ["tracks"] });
+    void qc.invalidateQueries({ queryKey: ["seeds"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard"] });
+    if (includeBlacklist) {
+      void qc.invalidateQueries({ queryKey: ["blacklist"] });
+    }
+  };
+
   const approveMutation = useMutation({
-    mutationFn: (trackId: string) =>
-      api.stagingApprove({ track_ids: [trackId], promote_seed: true }),
+    mutationFn: (trackIds: string[]) =>
+      api.stagingApprove({ track_ids: trackIds, promote_seed: true }),
     onMutate: () => setActionError(null),
-    onSuccess: (res) => {
+    onSuccess: (res, trackIds) => {
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const id of trackIds) next.delete(id);
+        return next;
+      });
       toast.success(`Approved ${res.approved} track(s) into catalog.`);
-      void qc.invalidateQueries({ queryKey: ["staging"] });
-      void qc.invalidateQueries({ queryKey: ["artists"] });
-      void qc.invalidateQueries({ queryKey: ["tracks"] });
-      void qc.invalidateQueries({ queryKey: ["seeds"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard"] });
+      invalidateAfterDecision(false);
     },
     onError: (err: unknown) => {
       if (err instanceof Error) setActionError(err.message);
@@ -2053,25 +2479,29 @@ function StagingReview() {
 
   const dismissMutation = useMutation({
     mutationFn: ({
-      trackId,
+      trackIds,
       blacklistArtist,
     }: {
-      trackId: string;
+      trackIds: string[];
       blacklistArtist: boolean;
     }) =>
       api.stagingDismiss({
-        track_ids: [trackId],
+        track_ids: trackIds,
         blacklist_artist: blacklistArtist,
         reason: "staging review dismiss",
       }),
     onMutate: () => setActionError(null),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const id of vars.trackIds) next.delete(id);
+        return next;
+      });
       toast.success(
         `Dismissed ${res.dismissed} track(s) · ${res.blacklisted} blacklisted.`,
       );
-      void qc.invalidateQueries({ queryKey: ["staging"] });
-      void qc.invalidateQueries({ queryKey: ["blacklist"] });
-      void qc.invalidateQueries({ queryKey: ["seeds"] });
+      invalidateAfterDecision(true);
     },
     onError: (err: unknown) => {
       if (err instanceof Error) setActionError(err.message);
@@ -2080,6 +2510,13 @@ function StagingReview() {
 
   const busy = approveMutation.isPending || dismissMutation.isPending;
   const data = stagingQuery.data ?? null;
+  const items = useMemo(() => data?.items ?? [], [data?.items]);
+  const queueTracks = useMemo(() => items.map((item) => item.track), [items]);
+  const pageIds = useMemo(() => items.map((item) => item.track.id), [items]);
+  const allPageSelected =
+    pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+  const totalPages = Math.max(1, Math.ceil((data?.total ?? 0) / STAGING_PAGE_SIZE));
+
   const error =
     actionError ??
     (stagingQuery.isError && stagingQuery.error instanceof Error
@@ -2089,6 +2526,101 @@ function StagingReview() {
   return (
     <div className="panel">
       <PanelHead title={`STAGING REVIEW QUEUE (${data?.total ?? 0})`} />
+      <div className="flex flex-col gap-2 border-b border-line p-3">
+        <div className="flex flex-wrap gap-2">
+          <div className="input-icon-wrap min-w-[180px] flex-1">
+            <Search size={13} aria-hidden />
+            <input
+              className="input !min-h-9 py-1.5 text-xs"
+              placeholder="Filter artist or title…"
+              value={artistFilter}
+              onChange={(e) => {
+                setArtistFilter(e.target.value);
+                setStagingPage(1);
+              }}
+              aria-label="Filter staged by artist or title"
+            />
+          </div>
+          <input
+            className="input !min-h-9 min-w-[190px] py-1.5 text-xs sm:!w-64"
+            placeholder="Filter reason…"
+            list="staging-reason-options"
+            value={reasonFilter}
+            onChange={(e) => {
+              setReasonFilter(e.target.value);
+              setStagingPage(1);
+            }}
+            aria-label="Filter staged by reason"
+          />
+          <datalist id="staging-reason-options">
+            {STAGING_REASONS.map((reason) => (
+              <option key={reason} value={reason} />
+            ))}
+          </datalist>
+        </div>
+        {pageIds.length > 0 || selectedIds.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {pageIds.length > 0 ? (
+              <button
+                type="button"
+                className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                onClick={() =>
+                  setSelectedIds((prev) => {
+                    const next = new Set(prev);
+                    if (allPageSelected) {
+                      for (const id of pageIds) next.delete(id);
+                    } else {
+                      for (const id of pageIds) next.add(id);
+                    }
+                    return next;
+                  })
+                }
+              >
+                {allPageSelected ? <CheckSquare size={12} /> : <Square size={12} />}{" "}
+                {allPageSelected ? "CLEAR PAGE" : "SELECT PAGE"}
+              </button>
+            ) : null}
+            {selectedIds.size > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-accent !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                  disabled={busy}
+                  onClick={() => approveMutation.mutate([...selectedIds])}
+                >
+                  APPROVE SELECTED ({selectedIds.size})
+                </button>
+                <button
+                  type="button"
+                  className="btn !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                  disabled={busy}
+                  onClick={() =>
+                    dismissMutation.mutate({
+                      trackIds: [...selectedIds],
+                      blacklistArtist: false,
+                    })
+                  }
+                >
+                  DISMISS SELECTED ({selectedIds.size})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                  disabled={busy}
+                  onClick={() =>
+                    dismissMutation.mutate({
+                      trackIds: [...selectedIds],
+                      blacklistArtist: true,
+                    })
+                  }
+                >
+                  DISMISS &amp; BLOCK SELECTED ({selectedIds.size})
+                </button>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
       {error ? (
         <ErrorState
           message={error}
@@ -2100,51 +2632,125 @@ function StagingReview() {
       ) : null}
       {!data ? (
         <Loading />
-      ) : data.items.length === 0 ? (
+      ) : items.length === 0 ? (
         <p className="p-4 text-sm text-ink-dim">
           No staged untrusted tracks awaiting review.
         </p>
       ) : (
         <ul className="divide-y divide-line">
-          {data.items.map((item) => (
-            <li
-              key={item.track.id}
-              className="density-row flex flex-wrap items-center gap-3 px-3 py-2.5"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-heading">
-                  {item.track.artist} — {item.track.title}
-                </p>
-                <p className="font-mono text-[10px] uppercase text-ink-dim">
-                  {item.track.genre ?? "Unknown genre"} · {item.reason}
-                  {item.seed_name ? ` · seed: ${item.seed_name}` : ""}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn btn-accent !min-h-0 px-2.5 py-1 font-mono text-[10px]"
-                disabled={busy}
-                onClick={() => approveMutation.mutate(item.track.id)}
+          {items.map((item) => {
+            const hasAudio = Boolean(item.track.preview_url || item.track.local_path);
+            const isPlaying = currentTrackId === item.track.id && playerPlaying;
+            return (
+              <li
+                key={item.track.id}
+                className="density-row flex flex-wrap items-center gap-2.5 px-3 py-2.5"
               >
-                APPROVE
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger !min-h-0 px-2.5 py-1 font-mono text-[10px]"
-                disabled={busy}
-                onClick={() =>
-                  dismissMutation.mutate({
-                    trackId: item.track.id,
-                    blacklistArtist: true,
-                  })
-                }
-              >
-                DISMISS &amp; BLOCK
-              </button>
-            </li>
-          ))}
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 shrink-0 accent-accent"
+                  checked={selectedIds.has(item.track.id)}
+                  onChange={() =>
+                    setSelectedIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(item.track.id)) next.delete(item.track.id);
+                      else next.add(item.track.id);
+                      return next;
+                    })
+                  }
+                  aria-label={`Select ${item.track.title}`}
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost !min-h-0 shrink-0 p-1.5"
+                  disabled={!hasAudio}
+                  aria-label={
+                    isPlaying ? `Pause ${item.track.title}` : `Play ${item.track.title}`
+                  }
+                  title={hasAudio ? "Preview 30s audio clip" : "No audio preview available"}
+                  onClick={() => {
+                    if (currentTrackId === item.track.id) {
+                      togglePlay();
+                    } else {
+                      playTrack(item.track, queueTracks);
+                    }
+                  }}
+                >
+                  {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                </button>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-heading">
+                    {item.track.artist} — {item.track.title}
+                  </p>
+                  <p className="font-mono text-[10px] uppercase text-ink-dim">
+                    {item.track.genre ?? "Unknown genre"} · {item.reason}
+                    {item.seed_name ? ` · seed: ${item.seed_name}` : ""}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-accent !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                  disabled={busy}
+                  onClick={() => approveMutation.mutate([item.track.id])}
+                >
+                  APPROVE
+                </button>
+                <button
+                  type="button"
+                  className="btn !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                  disabled={busy}
+                  onClick={() =>
+                    dismissMutation.mutate({
+                      trackIds: [item.track.id],
+                      blacklistArtist: false,
+                    })
+                  }
+                >
+                  DISMISS
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                  disabled={busy}
+                  onClick={() =>
+                    dismissMutation.mutate({
+                      trackIds: [item.track.id],
+                      blacklistArtist: true,
+                    })
+                  }
+                >
+                  DISMISS &amp; BLOCK
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
+      {data && totalPages > 1 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2 font-mono text-[10px] text-ink-dim">
+          <span>
+            Page {stagingPage} / {totalPages}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              className="btn !min-h-0 px-2.5 py-1"
+              disabled={stagingPage <= 1 || stagingQuery.isFetching}
+              onClick={() => setStagingPage((p) => Math.max(1, p - 1))}
+            >
+              ‹ Prev
+            </button>
+            <button
+              type="button"
+              className="btn !min-h-0 px-2.5 py-1"
+              disabled={stagingPage >= totalPages || stagingQuery.isFetching}
+              onClick={() => setStagingPage((p) => Math.min(totalPages, p + 1))}
+            >
+              Next ›
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -2274,6 +2880,14 @@ export function LibraryView() {
       return nextParams;
     });
   };
+  const stagingCountQuery = useQuery({
+    queryKey: ["staging", "count"],
+    queryFn: ({ signal }) => api.stagingList({ limit: 1 }, { signal }),
+  });
+  const stagingCount =
+    typeof stagingCountQuery.data?.total === "number"
+      ? stagingCountQuery.data.total
+      : 0;
   const [cleanupFilters, setCleanupFilters] = useState<ArtistCleanupInitialFilters>({});
   const TABS: { id: SubTab; label: string }[] = [
     { id: "artists", label: "ARTISTS HUB" },
@@ -2299,6 +2913,7 @@ export function LibraryView() {
               type="button"
               role="tab"
               aria-selected={sub === t.id}
+              aria-label={t.id === "staging" ? t.label : undefined}
               data-libmode={t.id}
               onClick={() => setSub(t.id)}
               className="btn shrink-0"
@@ -2314,6 +2929,14 @@ export function LibraryView() {
               }
             >
               {t.label}
+              {t.id === "staging" && stagingCount > 0 ? (
+                <span
+                  aria-hidden="true"
+                  className="ml-1.5 rounded-pill border border-accent/40 bg-accent/15 px-1.5 py-0.5 font-num text-[10px] leading-none text-accent"
+                >
+                  {fmtCount(stagingCount)}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>

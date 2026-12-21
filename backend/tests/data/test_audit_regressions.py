@@ -593,6 +593,9 @@ async def test_colab_identity_v1_lifecycle_mirror_and_discovery_on_rejection(
                 )
 
         class _DiscoveryStub:
+            async def list_related_artists(self, artist_name: str, limit: int = 10):
+                return (SeedArtist("Related DJ", 0.8, "electronic"),)
+
             async def discover(self, **kwargs):
                 return [SeedArtist("Related DJ", 0.8, "electronic")]
 

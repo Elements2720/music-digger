@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import socket
 import threading
 import time
@@ -1232,6 +1233,231 @@ async def test_taste_pipeline_console_and_dogfood_ui_e2e() -> None:
     finally:
         server.should_exit = True
         await serve_task
+
+
+@pytest.mark.asyncio
+async def test_pipeline_stage2_snowball_liverun_seeds_and_staging_e2e(
+    tmp_path: Path,
+) -> None:
+    """E2E: Stage 2 honest trusted vs snowball flow, LiveRunBar summary/CTAs, SeedsBlacklist triage, and StagingReview preview/dismiss."""
+    from types import SimpleNamespace
+
+    from data.datasources.local.lancedb_client import LanceDBClient
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
+    from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
+    from data.repositories.seed_repository import SQLiteSeedRepository
+    from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
+    from data.repositories.track_repository import HybridTrackRepository
+    from domain.entities.track import SeedArtist, Track
+    from domain.use_cases.manage_catalog import ManageCatalog
+
+    dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    async_playwright = pytest.importorskip("playwright.async_api").async_playwright
+
+    sqlite = SQLiteClient(tmp_path / "pipeline_fix_e2e.db")
+    vectors = LanceDBClient(tmp_path / "lancedb_e2e", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+
+    try:
+        bl_repo = SQLiteBlacklistRepository(sqlite)
+        seed_repo = SQLiteSeedRepository(sqlite, blacklist=bl_repo)
+        liked_repo = SQLiteLikedArtistRepository(sqlite)
+        staged_repo = SQLiteStagedReviewRepository(sqlite)
+        run_repo = SQLiteCleanupRunRepository(sqlite)
+        track_repo = HybridTrackRepository(sqlite, vectors, blacklist=bl_repo)
+        manage = ManageCatalog(
+            track_repository=track_repo,
+            seed_repository=seed_repo,
+            blacklist_repository=bl_repo,
+            liked_artist_repository=liked_repo,
+            cleanup_run_repository=run_repo,
+            staged_review_repository=staged_repo,
+        )
+
+        # 0 trusted pending seeds, 2 untrusted pending snowball seeds, 1 malformed pending seed, 1 fetched trusted seed
+        await seed_repo.upsert_many(
+            [
+                SeedArtist("Fetched Trusted", 0.95, "electronic", status="fetched", source="liked-artist"),
+                SeedArtist("Snowball One", 0.30, "electronic", status="pending", source="itunes-snowball"),
+                SeedArtist("Snowball Two", 0.25, "electronic", status="pending", source="itunes-snowball"),
+                SeedArtist("Bad (Seed", 0.10, "electronic", status="pending", source="deezer-graph"),
+            ]
+        )
+        # Note: Bad (Seed is deezer-graph (trusted pending); to test 0 trusted pending -> switch it to itunes-snowball!
+        await sqlite.execute(
+            "UPDATE seed_artists SET source = 'itunes-snowball' WHERE name = ?",
+            ("Bad (Seed",),
+        )
+
+        wav_uri = _silent_wav_data_uri()
+        await staged_repo.stage_tracks(
+            [
+                (
+                    Track(
+                        id="itunes:stg-e2e-1",
+                        title="Stage Preview Cut",
+                        artist="Staging Artist",
+                        genre="Dance",
+                        release_year=2024,
+                        source="itunes",
+                        preview_url=wav_uri,
+                    ),
+                    "broad_electronic_untrusted",
+                    "Snowball One",
+                )
+            ]
+        )
+
+        fetch_calls: list[dict[str, object]] = []
+
+        class _FakeFetchCatalogMetadata:
+            async def execute(self, **kwargs: object) -> object:
+                fetch_calls.append(dict(kwargs))
+                await asyncio.sleep(0.05)
+                return SimpleNamespace(
+                    artists_processed=2,
+                    artists_failed=0,
+                    artists_skipped=0,
+                    tracks_found=10,
+                    tracks_saved=4,
+                    tracks_staged=1,
+                    tracks_indexed=0,
+                    rate_limited=False,
+                )
+
+        container = make_container(tracks=[])
+        container.track_repository = track_repo
+        container.seed_repository = seed_repo
+        container.blacklist_repository = bl_repo
+        container.liked_artist_repository = liked_repo
+        container.staged_review_repository = staged_repo
+        container.cleanup_run_repository = run_repo
+        container.manage_catalog = manage
+        container.fetch_catalog_metadata = _FakeFetchCatalogMetadata()
+
+        port = _free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        app = create_app(
+            container=container,
+            policy=resolve_local_api_policy(serve_port=port),
+        )
+        server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        )
+        serve_task = asyncio.create_task(server.serve())
+        shot_dir = REPOSITORY_ROOT / "tmp" / "sdd-pipeline-fix" / "screenshots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for _ in range(60):
+                if server.started:
+                    break
+                await asyncio.sleep(0.05)
+            assert server.started
+
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                context = await browser.new_context(viewport={"width": 1440, "height": 900})
+                page = await context.new_page()
+
+                # 1. Stage 2 honest trusted vs snowball flow + LiveRunBar summary/CTAs
+                await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+                await page.get_by_role("tab", name="2. FETCH TRACKS").click()
+                await page.get_by_test_id("fetch-empty-guidance").wait_for(
+                    state="visible", timeout=10_000
+                )
+                assert await page.get_by_text(re.compile(r"0\s+trusted pending seeds ready", re.I)).count() >= 1
+                assert await page.get_by_text(re.compile(r"3\s+untrusted snowball seeds hidden", re.I)).count() >= 1
+                fetch_btn = page.get_by_role("button", name="FETCH PENDING TRACKS")
+                assert await fetch_btn.is_disabled() is True
+
+                await page.get_by_role("button", name="Include snowball seeds").click()
+                await page.get_by_test_id("fetch-empty-guidance").wait_for(
+                    state="hidden", timeout=10_000
+                )
+                assert await page.get_by_text(re.compile(r"3\s+untrusted snowball seeds included", re.I)).count() >= 1
+                assert await fetch_btn.is_disabled() is False
+
+                await fetch_btn.click()
+                summary = page.get_by_test_id("live-run-summary")
+                await summary.wait_for(state="visible", timeout=15_000)
+                await summary.get_by_text("4 saved", exact=True).wait_for(timeout=10_000)
+                await summary.get_by_text("1 staged", exact=True).wait_for(timeout=10_000)
+                assert await summary.get_by_role("link", name="Review 1 staged track").count() == 1
+                assert await summary.get_by_role("button", name="Go to Stage 3").count() == 1
+                assert len(fetch_calls) == 1
+                assert fetch_calls[0]["trusted_seeds_only"] is False
+                await page.screenshot(
+                    path=str(shot_dir / "pipeline_stage2_snowball_and_summary_1440.png")
+                )
+
+                # 2. SeedsBlacklist: breakdown, PROMOTE, dry-run PURGE MALFORMED, PURGE SNOWBALL
+                await page.goto(f"{base_url}/library?tab=seeds", wait_until="domcontentloaded")
+                breakdown = page.get_by_test_id("seed-source-breakdown")
+                await breakdown.wait_for(state="visible", timeout=10_000)
+                await breakdown.get_by_text("0 TRUSTED", exact=True).wait_for(timeout=10_000)
+                await breakdown.get_by_text("3 SNOWBALL", exact=True).wait_for(timeout=10_000)
+                await page.screenshot(
+                    path=str(shot_dir / "seeds_blacklist_triage_1440.png")
+                )
+
+                await page.get_by_role("button", name="Promote Snowball One").click()
+                await breakdown.get_by_text("1 TRUSTED", exact=True).wait_for(timeout=10_000)
+                await breakdown.get_by_text("2 SNOWBALL", exact=True).wait_for(timeout=10_000)
+                promoted_seed = await seed_repo.get_by_name("Snowball One")
+                assert promoted_seed is not None and promoted_seed.source == "user"
+
+                await page.get_by_role("button", name="PURGE MALFORMED").click()
+                confirm_malformed = page.get_by_role("button", name="CONFIRM (1)?")
+                await confirm_malformed.wait_for(state="visible", timeout=10_000)
+                await confirm_malformed.click()
+                await breakdown.get_by_text("1 SNOWBALL", exact=True).wait_for(timeout=10_000)
+                assert await seed_repo.get_by_name("Bad (Seed") is None
+
+                await page.get_by_role("button", name="PURGE SNOWBALL").click()
+                await page.get_by_role("button", name="CONFIRM?").click()
+                await breakdown.get_by_text("0 SNOWBALL", exact=True).wait_for(timeout=10_000)
+                assert await seed_repo.get_by_name("Snowball Two") is None
+
+                # 3. StagingReview: aria-label intact with hidden badge, audio preview play, DISMISS without block
+                staging_tab = page.get_by_role("tab", name="STAGING REVIEW")
+                await staging_tab.wait_for(state="visible", timeout=10_000)
+                badge_text = await staging_tab.locator('[aria-hidden="true"]').text_content()
+                assert badge_text is not None and badge_text.strip() == "1"
+                await staging_tab.click()
+                await page.get_by_text("Staging Artist — Stage Preview Cut").wait_for(
+                    state="visible", timeout=10_000
+                )
+                await page.screenshot(
+                    path=str(shot_dir / "staging_review_triage_1440.png")
+                )
+
+                await page.get_by_role("button", name="Play Stage Preview Cut").click()
+                await page.wait_for_function(
+                    "() => { const a = document.querySelector('audio'); return Boolean(a && a.src && a.src.startsWith('data:audio/wav;base64,')); }",
+                    timeout=10_000,
+                )
+
+                await page.get_by_role("button", name="DISMISS", exact=True).click()
+                await page.get_by_text("Dismissed 1 track(s) · 0 blacklisted.").wait_for(
+                    timeout=10_000
+                )
+                assert await staged_repo.count() == 0
+                assert await bl_repo.is_artist_blocked("staging artist") is False
+
+                await context.close()
+                await browser.close()
+        finally:
+            server.should_exit = True
+            await serve_task
+    finally:
+        await vectors.close()
+        await sqlite.close()
 
 
 

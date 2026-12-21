@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, test } from "vitest";
 import { useJobsStore } from "../src/stores/jobsStore.ts";
+import { usePlayerStore } from "../src/stores/playerStore.ts";
 import { useSettingsStore } from "../src/stores/settingsStore.ts";
 import { LibraryView } from "../src/views/Library.tsx";
 
@@ -811,4 +812,425 @@ test("ArtistModal removes duplicate '+ ' in FETCH MORE and shows paginated total
     selectPendingBtn.querySelector("svg.lucide-square"),
     "SELECT PENDING should show Square icon when 0 pending seeds are selected",
   );
+});
+
+test("ArtistModal FETCH MORE omits minYear even when summary.year_min is set", async () => {
+  const startedJobs: Array<{ kind: string; params: Record<string, unknown> }> = [];
+  const origStart = useJobsStore.getState().start;
+  useJobsStore.setState({
+    start: async (kind, params) => {
+      startedJobs.push({ kind, params });
+    },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/genres") {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/artists") {
+      return new Response(
+        JSON.stringify({
+          artists: [
+            {
+              artist: "Anyma",
+              track_count: 2,
+              embedded_count: 2,
+              genres: ["Melodic Techno"],
+              sources: ["itunes"],
+              sample_track_id: "t-1",
+              sample_track_title: "Genesys",
+              year_min: 2021,
+              year_max: 2024,
+              taste_match_percent: 90,
+              scored_track_count: 2,
+              sample_preview_url: null,
+              artwork_url: null,
+              is_liked: false,
+            },
+          ],
+          total: 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname.endsWith("/tracks")) {
+      return new Response(JSON.stringify({ tracks: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ scores: {} }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const user = userEvent.setup();
+    renderLibrary("/library");
+    await user.click(await screen.findByRole("button", { name: "Open Anyma" }));
+    const dialog = await screen.findByRole("dialog", { name: "Artist Anyma" });
+    await user.click(within(dialog).getByRole("button", { name: /FETCH MORE/i }));
+    await waitFor(() => {
+      assert.equal(startedJobs.length, 1);
+      assert.equal(startedJobs[0].kind, "fetch-artist");
+      assert.deepEqual(startedJobs[0].params.artists, ["Anyma"]);
+      assert.equal(
+        "min_year" in startedJobs[0].params,
+        false,
+        `ArtistModal FETCH MORE must omit min_year, got: ${JSON.stringify(startedJobs[0].params)}`,
+      );
+    });
+  } finally {
+    useJobsStore.setState({ start: origStart });
+  }
+});
+
+test("SeedsBlacklist renders source breakdown, filters, pagination, TRUSTED/SNOWBALL pills, promote, dry-run purge malformed, and purge snowball", async () => {
+  const seedQueries: URL[] = [];
+  const promotePayloads: Array<Record<string, unknown>> = [];
+  const purgePayloads: Array<Record<string, unknown>> = [];
+  const malformedCalls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/seeds" && req.method === "GET") {
+      seedQueries.push(u);
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      const pageSeeds =
+        offset === 0
+          ? [
+              {
+                name: "Solomun",
+                category: "electronic",
+                status: "pending",
+                source: "liked-artist",
+                priority_score: 0.95,
+                external_id: "1",
+              },
+              {
+                name: "Snowball Act",
+                category: "electronic",
+                status: "pending",
+                source: "itunes-snowball",
+                priority_score: 0.25,
+                external_id: null,
+              },
+            ]
+          : [
+              {
+                name: "Page Two Seed",
+                category: "electronic",
+                status: "pending",
+                source: "itunes-snowball",
+                priority_score: 0.1,
+                external_id: null,
+              },
+            ];
+      return new Response(
+        JSON.stringify({
+          seeds: pageSeeds,
+          total: 101,
+          breakdown: {
+            total: 105,
+            pending: 101,
+            trusted_pending: 1,
+            untrusted_pending: 100,
+            fetched: 1,
+            failed: 0,
+            review_only: 2,
+            filtered_empty: 1,
+            by_source: [
+              {
+                source: "liked-artist",
+                total: 2,
+                pending: 1,
+                fetched: 1,
+                failed: 0,
+                trusted: true,
+              },
+              {
+                source: "itunes-snowball",
+                total: 100,
+                pending: 100,
+                fetched: 0,
+                failed: 0,
+                trusted: false,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/api/catalog/seeds/promote" && req.method === "POST") {
+      const body = (await req.json()) as Record<string, unknown>;
+      promotePayloads.push(body);
+      return new Response(JSON.stringify({ promoted: (body.names as string[]).length }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/seeds/purge" && req.method === "POST") {
+      const body = (await req.json()) as Record<string, unknown>;
+      purgePayloads.push(body);
+      return new Response(JSON.stringify({ purged: 5 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/seeds/purge-malformed" && req.method === "POST") {
+      malformedCalls.push(u.searchParams.get("dry_run") ?? "");
+      return new Response(
+        JSON.stringify({
+          scanned: 101,
+          removed_seeds: 7,
+          purged: u.searchParams.get("dry_run") === "true" ? 0 : 7,
+          sample_names: ["Bad (Act"],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/api/catalog/blacklist") {
+      return new Response(JSON.stringify({ entries: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ items: [], total: 0 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderLibrary("/library?tab=seeds");
+
+  await screen.findByText("Snowball Act");
+
+  // Source breakdown strip shows trusted vs snowball and review_only / filtered_empty counts
+  const breakdown = screen.getByTestId("seed-source-breakdown");
+  assert.ok(within(breakdown).getByText(/1\s+TRUSTED/i));
+  assert.ok(within(breakdown).getByText(/100\s+SNOWBALL/i));
+  assert.ok(within(breakdown).getByText(/2\s+REVIEW ONLY/i));
+  assert.ok(within(breakdown).getByText(/1\s+FILTERED EMPTY/i));
+
+  // Per-row TRUSTED / SNOWBALL pills
+  const solomunRow = screen.getByRole("button", { name: "Preview Solomun" }).closest('[role="listitem"]') as HTMLElement;
+  const snowballRow = screen.getByRole("button", { name: "Preview Snowball Act" }).closest('[role="listitem"]') as HTMLElement;
+  assert.ok(within(solomunRow).getByText("TRUSTED"));
+  assert.ok(within(snowballRow).getByText("SNOWBALL"));
+
+  // Per-row PROMOTE calls POST /api/catalog/seeds/promote
+  await user.click(within(snowballRow).getByRole("button", { name: "Promote Snowball Act" }));
+  await waitFor(() => {
+    assert.equal(promotePayloads.length, 1);
+    assert.deepEqual(promotePayloads[0], { names: ["Snowball Act"], reset_to_pending: false });
+  });
+
+  // Batch PROMOTE SELECTED
+  await user.click(screen.getByRole("button", { name: "SELECT PENDING" }));
+  await user.click(screen.getByRole("button", { name: /PROMOTE SELECTED \(2\)/i }));
+  await waitFor(() => {
+    assert.equal(promotePayloads.length, 2);
+    assert.deepEqual(promotePayloads[1], {
+      names: ["Solomun", "Snowball Act"],
+      reset_to_pending: false,
+    });
+  });
+
+  // PURGE MALFORMED runs dry-run first, shows count, then confirms
+  await user.click(screen.getByRole("button", { name: "PURGE MALFORMED" }));
+  await screen.findByRole("button", { name: /CONFIRM \(7\)\?/i });
+  assert.deepEqual(malformedCalls, ["true"]);
+  await user.click(screen.getByRole("button", { name: /CONFIRM \(7\)\?/i }));
+  await waitFor(() => assert.deepEqual(malformedCalls, ["true", "false"]));
+
+  // PURGE SNOWBALL sends source=itunes-snowball, status=pending
+  await user.click(screen.getByRole("button", { name: "PURGE SNOWBALL" }));
+  await user.click(screen.getByRole("button", { name: "CONFIRM?" }));
+  await waitFor(() => {
+    assert.deepEqual(purgePayloads[0], { source: "itunes-snowball", status: "pending" });
+  });
+
+  // PURGE GENERAL keeps accessible name and explicitly passes status=pending & labels pending
+  const purgeGeneral = screen.getByRole("button", { name: "PURGE GENERAL" });
+  assert.ok(purgeGeneral.textContent?.toUpperCase().includes("PENDING"));
+  await user.click(purgeGeneral);
+  await user.click(screen.getByRole("button", { name: "CONFIRM?" }));
+  await waitFor(() => {
+    assert.deepEqual(purgePayloads[1], { category: "general", status: "pending" });
+  });
+
+  // Source dropdown filter + review_only / filtered_empty status pills
+  await user.selectOptions(screen.getByLabelText("Filter seeds by source"), "itunes-snowball");
+  await waitFor(() => {
+    assert.equal(seedQueries.at(-1)?.searchParams.get("source"), "itunes-snowball");
+  });
+  await user.click(screen.getByRole("button", { name: "REVIEW ONLY" }));
+  await waitFor(() => {
+    assert.equal(seedQueries.at(-1)?.searchParams.get("status"), "review_only");
+  });
+  await user.click(screen.getByRole("button", { name: "FILTERED EMPTY" }));
+  await waitFor(() => {
+    assert.equal(seedQueries.at(-1)?.searchParams.get("status"), "filtered_empty");
+  });
+
+  // Pagination Next › passes offset=100
+  await user.click(screen.getByRole("button", { name: "ALL STATUS" }));
+  await user.click(screen.getByRole("button", { name: "Next ›" }));
+  await screen.findByText("Page Two Seed");
+  assert.equal(seedQueries.at(-1)?.searchParams.get("offset"), "100");
+  assert.equal(seedQueries.at(-1)?.searchParams.get("limit"), "100");
+});
+
+test("StagingReview preserves aria-label with hidden count badge, supports preview play, dismiss without block, filters, pagination, and bulk actions", async () => {
+  const stagingQueries: URL[] = [];
+  const approvePayloads: Array<Record<string, unknown>> = [];
+  const dismissPayloads: Array<Record<string, unknown>> = [];
+  const playedIds: string[] = [];
+  const origPlay = usePlayerStore.getState().play;
+  usePlayerStore.setState({
+    play: (track) => {
+      playedIds.push(track.id);
+    },
+  });
+
+  const makeStagedItem = (id: string, artist: string, title: string, reason = "broad_electronic_untrusted") => ({
+    track: {
+      id,
+      title,
+      artist,
+      album: null,
+      genre: "Dance",
+      duration_seconds: 210,
+      bpm: null,
+      key: null,
+      release_year: 2024,
+      preview_url: `https://example.com/${id}.m4a`,
+      artwork_url: null,
+      store_url: null,
+      source: "itunes",
+      local_path: null,
+      has_local_file: false,
+      is_heard: false,
+      is_liked: false,
+      is_embedded: false,
+      embed_source: null,
+    },
+    reason,
+    seed_name: artist,
+    created_at: "2026-12-21T00:00:00Z",
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/staging" && req.method === "GET") {
+      stagingQueries.push(u);
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      const items =
+        offset === 0
+          ? [
+              makeStagedItem("stg-1", "Alpha DJ", "Club Cut"),
+              makeStagedItem("stg-2", "Beta DJ", "Deep Cut", "missing_year_untrusted"),
+            ]
+          : [makeStagedItem("stg-51", "Page Two DJ", "Afterhours Cut")];
+      return new Response(JSON.stringify({ total: 51, items }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/staging/approve" && req.method === "POST") {
+      const body = (await req.json()) as Record<string, unknown>;
+      approvePayloads.push(body);
+      return new Response(JSON.stringify({ approved: (body.track_ids as string[]).length }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/staging/dismiss" && req.method === "POST") {
+      const body = (await req.json()) as Record<string, unknown>;
+      dismissPayloads.push(body);
+      return new Response(
+        JSON.stringify({
+          dismissed: (body.track_ids as string[]).length,
+          blacklisted: body.blacklist_artist ? 1 : 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ artists: [], total: 0, genres: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const user = userEvent.setup();
+    renderLibrary("/library?tab=staging");
+
+    // Exact accessible name preserved while numeric badge is aria-hidden="true"
+    const stagingTab = screen.getByRole("tab", { name: "STAGING REVIEW" });
+    assert.equal(stagingTab.getAttribute("aria-label"), "STAGING REVIEW");
+    await waitFor(() => {
+      const hiddenBadge = stagingTab.querySelector('[aria-hidden="true"]');
+      assert.ok(hiddenBadge && hiddenBadge.textContent?.trim() === "51");
+    });
+
+    await screen.findByText(/Alpha DJ — Club Cut/i);
+
+    // 30s audio preview button calls playerStore.play()
+    await user.click(screen.getByRole("button", { name: "Play Club Cut" }));
+    assert.deepEqual(playedIds, ["stg-1"]);
+
+    // DISMISS (blacklist_artist: false) alongside DISMISS & BLOCK
+    const alphaRow = screen.getByText(/Alpha DJ — Club Cut/i).closest("li") as HTMLElement;
+    await user.click(within(alphaRow).getByRole("button", { name: "DISMISS" }));
+    await waitFor(() => {
+      assert.equal(dismissPayloads.length, 1);
+      assert.deepEqual(dismissPayloads[0].track_ids, ["stg-1"]);
+      assert.equal(dismissPayloads[0].blacklist_artist, false);
+    });
+
+    // Bulk approve & dismiss
+    await user.click(screen.getByRole("checkbox", { name: "Select Club Cut" }));
+    await user.click(screen.getByRole("checkbox", { name: "Select Deep Cut" }));
+    await user.click(screen.getByRole("button", { name: /APPROVE SELECTED \(2\)/i }));
+    await waitFor(() => {
+      assert.equal(approvePayloads.length, 1);
+      assert.deepEqual(approvePayloads[0].track_ids, ["stg-1", "stg-2"]);
+    });
+
+    await user.click(screen.getByRole("checkbox", { name: "Select Club Cut" }));
+    await user.click(screen.getByRole("button", { name: /DISMISS SELECTED \(1\)/i }));
+    await waitFor(() => {
+      assert.equal(dismissPayloads.length, 2);
+      assert.deepEqual(dismissPayloads[1].track_ids, ["stg-1"]);
+      assert.equal(dismissPayloads[1].blacklist_artist, false);
+    });
+
+    // Reason & artist filters
+    await user.type(screen.getByLabelText("Filter staged by artist or title"), "Alpha");
+    await user.type(screen.getByLabelText("Filter staged by reason"), "missing_year_untrusted");
+    await waitFor(() => {
+      const latest = stagingQueries.at(-1);
+      assert.equal(latest?.searchParams.get("artist_query"), "Alpha");
+      assert.equal(latest?.searchParams.get("reason"), "missing_year_untrusted");
+    });
+
+    // Pagination Next › passes offset=50
+    await user.click(screen.getByRole("button", { name: "Next ›" }));
+    await screen.findByText(/Page Two DJ — Afterhours Cut/i);
+    assert.equal(stagingQueries.at(-1)?.searchParams.get("offset"), "50");
+    assert.equal(stagingQueries.at(-1)?.searchParams.get("limit"), "50");
+  } finally {
+    usePlayerStore.setState({ play: origPlay });
+  }
 });
