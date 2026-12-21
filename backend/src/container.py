@@ -586,6 +586,7 @@ class Container:
             feature_extractor=feature_extractor,
             audio_embedder=clap_embedder,
             liked_artist_repository=liked_artist_repository,
+            blacklist_repository=blacklist_repository,
             cpu_workers=settings.cpu_workers,
             decode_workers=settings.preview_concurrency,
             queue_maxsize=settings.index_queue_maxsize,

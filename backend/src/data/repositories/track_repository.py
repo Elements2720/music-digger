@@ -103,7 +103,7 @@ ON CONFLICT(id) DO UPDATE SET
     bpm = COALESCE(excluded.bpm, NULLIF(tracks.bpm, '')),
     camelot_key = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded = MAX(tracks.is_embedded, excluded.is_embedded),
-    embed_source = COALESCE(excluded.embed_source, tracks.embed_source),
+    embed_source = CASE WHEN tracks.embed_source = 'local_core' AND excluded.embed_source = 'preview' THEN 'local_core' ELSE COALESCE(excluded.embed_source, tracks.embed_source) END,
     is_heard = MAX(tracks.is_heard, excluded.is_heard),
     source = excluded.source,
     external_id = excluded.external_id,
@@ -129,7 +129,7 @@ ON CONFLICT(id) DO UPDATE SET
     bpm          = COALESCE(excluded.bpm, NULLIF(tracks.bpm, '')),
     camelot_key  = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded  = MAX(tracks.is_embedded, excluded.is_embedded),
-    embed_source = COALESCE(excluded.embed_source, tracks.embed_source),
+    embed_source = CASE WHEN tracks.embed_source = 'local_core' AND excluded.embed_source = 'preview' THEN 'local_core' ELSE COALESCE(excluded.embed_source, tracks.embed_source) END,
     is_heard     = MAX(tracks.is_heard, excluded.is_heard),
     updated_at   = CURRENT_TIMESTAMP
 """
@@ -379,7 +379,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         """
                         UPDATE tracks
                         SET is_embedded = 1,
-                            embed_source = COALESCE(?, embed_source),
+                            embed_source = CASE WHEN embed_source = 'local_core' AND ? = 'preview' THEN 'local_core' ELSE COALESCE(?, embed_source) END,
                             bpm = COALESCE(?, NULLIF(bpm, '')),
                             camelot_key = COALESCE(?, NULLIF(TRIM(camelot_key), '')),
                             genre = ?,
@@ -388,6 +388,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         WHERE id = ?
                         """,
                         (
+                            final_row.get("embed_source"),
                             final_row.get("embed_source"),
                             final_row["bpm"],
                             final_row["camelot_key"],
@@ -650,6 +651,25 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         # only invalidate local taste cache without triggering vectors.refresh().
         self._invalidate_taste_cache()
 
+    async def clear_local_path(self, track_id: str) -> bool:
+        """Clear a stale ``local_path`` for a non-local track, returning True if updated."""
+        cleaned_id = track_id.strip()
+        if not cleaned_id:
+            return False
+        async with self._sqlite.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE tracks
+                SET local_path = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND source != 'local' AND local_path IS NOT NULL
+                """,
+                (cleaned_id,),
+            )
+            changed = int(cursor.rowcount or 0) > 0
+        if changed:
+            self._invalidate_taste_cache()
+        return changed
+
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
         row = await self._sqlite.fetchone(
             """
@@ -890,6 +910,43 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if limit > 0:
             merged = merged[:limit]
         return merged
+
+    async def resolve_local_only_index_ids(
+        self, max_failures: int = 3
+    ) -> Sequence[str]:
+        """Return local-only (no preview URL) track IDs eligible for indexing."""
+        rows = await self._sqlite.fetchall(
+            f"""
+            SELECT id FROM tracks
+            WHERE (preview_url IS NULL OR TRIM(preview_url) = '')
+              AND local_path IS NOT NULL
+              AND TRIM(local_path) != ''
+              AND index_failures < ?
+              AND {_NOT_BLACKLISTED_SQL}
+            ORDER BY created_at, id
+            """,
+            (max_failures,),
+        )
+        return tuple(str(row["id"]) for row in rows)
+
+    async def get_index_failure_counts(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, int]:
+        """Return ``{track_id: index_failures}`` for tracks in ``track_ids``."""
+        unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
+        if not unique_ids:
+            return {}
+        counts: dict[str, int] = {}
+        for start in range(0, len(unique_ids), 900):
+            chunk = unique_ids[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id, index_failures FROM tracks WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows:
+                counts[str(row["id"])] = int(row["index_failures"] or 0)
+        return counts
 
     async def resolve_index_candidate_ids(
         self,
@@ -1510,9 +1567,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         await self._sqlite.execute(
             """
             UPDATE tracks
-            SET is_embedded = 0, embed_source = NULL, bpm = NULL, camelot_key = NULL,
-                index_failures = 0, updated_at = CURRENT_TIMESTAMP
-            WHERE is_embedded = 1 OR embed_source IS NOT NULL
+            SET is_embedded = 0,
+                embed_source = NULL,
+                bpm = CASE WHEN source = 'local' THEN bpm ELSE NULL END,
+                camelot_key = CASE WHEN source = 'local' THEN camelot_key ELSE NULL END,
+                index_failures = 0,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE is_embedded = 1 OR embed_source IS NOT NULL OR index_failures != 0
             """
         )
         self._invalidate_taste_cache()

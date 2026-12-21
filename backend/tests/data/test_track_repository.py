@@ -4547,3 +4547,274 @@ async def test_liked_track_weight_rejects_non_finite(
         await repository.get_artist_taste_scores_for_artists(
             ["DJ A"], liked_track_weight=bad_weight
         )
+
+
+async def test_local_core_protected_from_preview_downgrade_on_all_three_sql_paths(
+    repository: HybridTrackRepository,
+) -> None:
+    """All 3 SQL write paths protect embed_source='local_core' from downgrade to 'preview'."""
+    # Seed embedded local_core track (itunes-owned)
+    base = _track(
+        "itunes:guard1",
+        title="Guard Track",
+        artist="Guard Artist",
+        local_path="/music/guard.flac",
+        embedding=_embedding(0.25),
+        embed_source="local_core",
+        bpm=BPM(126.0),
+        key=CamelotKey("8A"),
+    )
+    await repository.upsert_many([base])
+
+    # 1. _UPSERT_SQL (metadata-only preview write)
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:guard1",
+                title="Guard Track",
+                artist="Guard Artist",
+                local_path="/music/guard.flac",
+                embedding=None,
+                embed_source="preview",
+            )
+        ]
+    )
+    row = await repository._sqlite.fetchone(
+        "SELECT embed_source FROM tracks WHERE id = 'itunes:guard1'"
+    )
+    assert row is not None and row["embed_source"] == "local_core"
+
+    # 2. _LOCAL_UPSERT_SQL (local metadata-only match against owned_by_itunes)
+    await repository.upsert_many(
+        [
+            Track(
+                id="local:guard1_dup",
+                title="Guard Track",
+                artist="Guard Artist",
+                source="local",
+                local_path="/music/guard.flac",
+                duration_seconds=240.0,
+                embedding=None,
+                embed_source="preview",
+            )
+        ]
+    )
+    row = await repository._sqlite.fetchone(
+        "SELECT embed_source FROM tracks WHERE id = 'itunes:guard1'"
+    )
+    assert row is not None and row["embed_source"] == "local_core"
+
+    # 3. _commit_vectors_atomically (embedded preview re-index over local_core)
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:guard1",
+                title="Guard Track",
+                artist="Guard Artist",
+                local_path="/music/guard.flac",
+                embedding=_embedding(0.75),
+                embed_source="preview",
+                bpm=BPM(128.0),
+                key=CamelotKey("9A"),
+            )
+        ]
+    )
+    row = await repository._sqlite.fetchone(
+        "SELECT embed_source, is_embedded FROM tracks WHERE id = 'itunes:guard1'"
+    )
+    assert row is not None
+    assert row["is_embedded"] == 1
+    assert row["embed_source"] == "local_core"
+
+
+async def test_clear_local_path_only_clears_non_local_tracks(
+    repository: HybridTrackRepository,
+) -> None:
+    """clear_local_path clears downloaded local_path on itunes rows and refuses source='local'."""
+    itunes_dl = _track(
+        "itunes:dl1",
+        title="Downloaded",
+        artist="Artist DL",
+        local_path="/downloads/dl1.m4a",
+    )
+    itunes_no_path = _track(
+        "itunes:np1",
+        title="No Path",
+        artist="Artist NP",
+        local_path=None,
+    )
+    local_owned = Track(
+        id="local:own1",
+        title="Owned",
+        artist="Artist Local",
+        source="local",
+        local_path="/music/own1.flac",
+        duration_seconds=300.0,
+    )
+    await repository.upsert_many([itunes_dl, itunes_no_path, local_owned])
+
+    assert await repository.clear_local_path("itunes:dl1") is True
+    assert await repository.clear_local_path("itunes:dl1") is False  # already NULL
+    assert await repository.clear_local_path("itunes:np1") is False
+    assert await repository.clear_local_path("local:own1") is False
+    assert await repository.clear_local_path("missing:id") is False
+
+    dl_after = await repository.get_metadata_by_id("itunes:dl1")
+    local_after = await repository.get_metadata_by_id("local:own1")
+    assert dl_after is not None and dl_after.local_path is None
+    assert local_after is not None and local_after.local_path == "/music/own1.flac"
+
+
+async def test_resolve_local_only_index_ids_respects_failures_and_blacklist(
+    repository: HybridTrackRepository,
+) -> None:
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from domain.entities.track import BlacklistEntry
+
+    bl = SQLiteBlacklistRepository(repository._sqlite)
+    await bl.add(
+        BlacklistEntry(
+            id=None,
+            kind="artist",
+            normalized_key="blocked artist",
+            display_name="Blocked Artist",
+        )
+    )
+    await repository.upsert_many(
+        [
+            # Eligible: no preview_url, has local_path
+            Track(
+                id="local:ok1",
+                title="Local OK",
+                artist="Clean Artist",
+                source="local",
+                preview_url=None,
+                local_path="/m/ok1.flac",
+                duration_seconds=200.0,
+                embedding=_embedding(0.1),
+                embed_source="local_core",
+            ),
+            # Eligible: blank preview_url, has local_path
+            Track(
+                id="itunes:blank_prev",
+                title="Blank Prev",
+                artist="Clean Artist",
+                source="itunes",
+                preview_url=None,
+                local_path="/m/blank.m4a",
+            ),
+            # Excluded: has preview_url (belongs in preview pass)
+            _track(
+                "itunes:has_prev",
+                title="Has Prev",
+                artist="Clean Artist",
+                local_path="/m/has_prev.m4a",
+            ),
+            # Excluded: exhausted failures
+            Track(
+                id="local:failed3",
+                title="Failed 3",
+                artist="Clean Artist",
+                source="local",
+                preview_url=None,
+                local_path="/m/failed3.flac",
+                duration_seconds=200.0,
+            ),
+            # Excluded: no local_path
+            Track(
+                id="itunes:no_local",
+                title="No Local",
+                artist="Clean Artist",
+                source="itunes",
+                preview_url=None,
+                local_path=None,
+            ),
+        ]
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET preview_url = '   ' WHERE id = 'itunes:blank_prev'"
+    )
+    for _ in range(3):
+        await repository.mark_index_failed("local:failed3")
+    await repository._sqlite.execute(
+        "INSERT INTO tracks (id, title, artist, normalized_key, source, preview_url, local_path, index_failures) "
+        "VALUES ('local:bl1', 'Blocked', 'Blocked Artist', 'blocked artist|blocked', 'local', NULL, '/m/bl1.flac', 0)"
+    )
+
+    ids = await repository.resolve_local_only_index_ids(max_failures=3)
+    assert set(ids) == {"local:ok1", "itunes:blank_prev"}
+    assert await repository.get_index_failure_counts(
+        ["local:failed3", "local:ok1"]
+    ) == {"local:failed3": 3, "local:ok1": 0}
+
+
+async def test_reset_embeddings_preserves_local_bpm_key_and_resets_all_failures(
+    repository: HybridTrackRepository,
+) -> None:
+    itunes_emb = _track(
+        "itunes:rst1",
+        title="iTunes Emb",
+        artist="Artist I",
+        embedding=_embedding(0.1),
+        embed_source="preview",
+        bpm=BPM(124.0),
+        key=CamelotKey("7A"),
+    )
+    itunes_failed_unemb = _track(
+        "itunes:rst_fail",
+        title="iTunes Failed",
+        artist="Artist I",
+        embedding=None,
+    )
+    local_emb = Track(
+        id="local:rst1",
+        title="Local Emb",
+        artist="Artist L",
+        source="local",
+        local_path="/m/rst1.flac",
+        duration_seconds=300.0,
+        embedding=_embedding(0.3),
+        embed_source="local_core",
+        bpm=BPM(130.0),
+        key=CamelotKey("10A"),
+    )
+    await repository.upsert_many([itunes_emb, itunes_failed_unemb, local_emb])
+    for _ in range(3):
+        await repository.mark_index_failed("itunes:rst_fail")
+        await repository.mark_index_failed("local:rst1")
+
+    cleared = await repository.reset_embeddings()
+    assert cleared == 2
+
+    i_row = await repository._sqlite.fetchone(
+        "SELECT is_embedded, embed_source, bpm, camelot_key, index_failures FROM tracks WHERE id = 'itunes:rst1'"
+    )
+    f_row = await repository._sqlite.fetchone(
+        "SELECT is_embedded, embed_source, index_failures FROM tracks WHERE id = 'itunes:rst_fail'"
+    )
+    l_row = await repository._sqlite.fetchone(
+        "SELECT is_embedded, embed_source, bpm, camelot_key, index_failures FROM tracks WHERE id = 'local:rst1'"
+    )
+    assert i_row is not None
+    assert (i_row["is_embedded"], i_row["embed_source"], i_row["bpm"], i_row["camelot_key"], i_row["index_failures"]) == (
+        0,
+        None,
+        None,
+        None,
+        0,
+    )
+    assert f_row is not None
+    assert (f_row["is_embedded"], f_row["embed_source"], f_row["index_failures"]) == (
+        0,
+        None,
+        0,
+    )
+    assert l_row is not None
+    assert (l_row["is_embedded"], l_row["embed_source"], l_row["bpm"], l_row["camelot_key"], l_row["index_failures"]) == (
+        0,
+        None,
+        130.0,
+        "10A",
+        0,
+    )
+

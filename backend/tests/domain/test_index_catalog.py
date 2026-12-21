@@ -1712,7 +1712,7 @@ async def test_index_catalog_reraises_cancelled_error_in_finally_and_cleans_exec
     monkeypatch.setattr(index_mod, "ThreadPoolExecutor", SlowShutdownPool)
 
     uc_cancel_finally = IndexCatalog(
-        track_repository=FakeTrackRepository([]),
+        track_repository=FakeTrackRepository([make_track(1)]),
         audio_decoder=FakeDecoder(),
         feature_extractor=FakeExtractor(),
         audio_embedder=FakeEmbedder(),
@@ -1931,4 +1931,280 @@ async def test_local_first_decode_fallback_no_fallback_on_upgrade_and_queue_caps
     res_e = await uc_e.execute()
     assert res_e.processed == 1
     assert repo_e.upsert_batches[0][0].embed_source == "preview"
+
+
+async def test_local_upgrade_self_heals_missing_downloaded_file_only() -> None:
+    from domain.errors import AudioDecodeError, AudioFileMissingError
+
+    class MissingAndCorruptDecoder(FakeDecoder):
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            if "missing" in str(path):
+                raise AudioFileMissingError(f"audio file not found: {path}")
+            raise AudioDecodeError(f"corrupt media: {path}")
+
+    class TrackingRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.cleared_paths: list[str] = []
+
+        async def clear_local_path(self, track_id: str) -> bool:
+            self.cleared_paths.append(track_id)
+            t = self._tracks.get(track_id)
+            if t is not None and t.source != "local" and t.local_path is not None:
+                self._tracks[track_id] = replace(t, local_path=None)
+                return True
+            return False
+
+        async def resolve_index_candidate_ids(self, **kwargs: Any) -> tuple[str, ...]:
+            if kwargs.get("local_upgrade_only"):
+                return tuple(
+                    t.id for t in self._tracks.values() if t.local_path
+                )
+            return await super().resolve_index_candidate_ids(**kwargs)
+
+    dl_missing = Track(
+        id="itunes:dl_missing",
+        title="Gone Download",
+        artist="Artist A",
+        source="itunes",
+        preview_url="https://example.test/gone.m4a",
+        local_path="/downloads/missing.m4a",
+        duration_seconds=200.0,
+    )
+    local_missing = Track(
+        id="local:own_missing",
+        title="Gone Local",
+        artist="Artist B",
+        source="local",
+        preview_url=None,
+        local_path="/music/missing.flac",
+        duration_seconds=200.0,
+    )
+    dl_corrupt = Track(
+        id="itunes:dl_corrupt",
+        title="Corrupt Download",
+        artist="Artist C",
+        source="itunes",
+        preview_url="https://example.test/corrupt.m4a",
+        local_path="/downloads/corrupt.m4a",
+        duration_seconds=200.0,
+    )
+    repo = TrackingRepo([dl_missing, local_missing, dl_corrupt])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=MissingAndCorruptDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    res = await uc.execute(local_upgrade_only=True, reindex=False)
+
+    assert res.processed == 0
+    assert res.failed == 3
+    assert repo.cleared_paths == ["itunes:dl_missing"]
+    assert repo.failures.get("itunes:dl_missing", 0) == 0
+    assert repo.failures["local:own_missing"] == 1
+    assert repo.failures["itunes:dl_corrupt"] == 1
+
+
+async def test_global_reindex_yields_local_only_tracks_in_second_pass() -> None:
+    class SegFakeDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.segments: list[str] = []
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.segments.append(str(path))
+            return AudioBuffer(pcm_bytes=bytes(24), sample_rate=sample_rate)
+
+    class TwoPassRepo(FakeTrackRepository):
+        async def resolve_local_only_index_ids(
+            self, max_failures: int = 3
+        ) -> Sequence[str]:
+            return tuple(
+                t.id
+                for t in self._tracks.values()
+                if not t.preview_url
+                and t.local_path
+                and self.failures.get(t.id, 0) < max_failures
+            )
+
+    prev_track = make_track(1)
+    local_only = Track(
+        id="local:only1",
+        title="Local Only",
+        artist="Artist L",
+        source="local",
+        preview_url=None,
+        local_path="/m/only1.flac",
+        duration_seconds=180.0,
+    )
+    repo = TwoPassRepo([prev_track, local_only])
+    decoder = SegFakeDecoder()
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    res = await uc.execute(reindex=True, limit=0)
+
+    assert res.processed == 2
+    assert decoder.decoded_urls == ["https://example.test/preview-1.m4a"]
+    assert len(decoder.segments) >= 1
+    persisted = {t.id: t for batch in repo.upsert_batches for t in batch}
+    assert persisted["local:only1"].embed_source == "local_core"
+
+
+async def test_explicit_track_ids_enforces_blacklist_and_max_failures_unless_retry_failed() -> None:
+    from domain.interfaces.repositories import IBlacklistRepository
+
+    class FakeBlacklist(IBlacklistRepository):
+        async def add(self, entry: Any) -> Any:
+            return entry
+
+        async def remove(self, entry_id: int) -> bool:
+            return False
+
+        async def list_all(
+            self,
+            kind: str | None = None,
+            *,
+            limit: int = 100,
+            offset: int = 0,
+        ) -> Sequence[Any]:
+            return ()
+
+        async def count(self, kind: str | None = None) -> int:
+            return 2
+
+        async def is_artist_blocked(self, normalized_artist: str) -> bool:
+            return normalized_artist == "blocked artist"
+
+        async def is_track_blocked(self, normalized_track_key: str) -> bool:
+            return normalized_track_key == "artist ok|blocked title"
+
+        async def get_blocked_artist_keys(self) -> frozenset[str]:
+            return frozenset({"blocked artist"})
+
+        async def get_blocked_track_keys(self) -> frozenset[str]:
+            return frozenset({"artist ok|blocked title"})
+
+    class FailureAwareRepo(FakeTrackRepository):
+        async def get_index_failure_counts(
+            self, track_ids: Sequence[str]
+        ) -> dict[str, int]:
+            return {tid: self.failures.get(tid, 0) for tid in track_ids if tid in self._tracks}
+
+    t_ok = Track(
+        id="t:ok",
+        title="Good Title",
+        artist="Artist Ok",
+        source="itunes",
+        preview_url="https://example.test/ok.m4a",
+    )
+    t_bl_artist = Track(
+        id="t:bl_artist",
+        title="Any",
+        artist="Blocked Artist",
+        source="itunes",
+        preview_url="https://example.test/bla.m4a",
+    )
+    t_bl_track = Track(
+        id="t:bl_track",
+        title="Blocked Title",
+        artist="Artist Ok",
+        source="itunes",
+        preview_url="https://example.test/blt.m4a",
+    )
+    t_failed = Track(
+        id="t:failed",
+        title="Failed Title",
+        artist="Artist Ok",
+        source="itunes",
+        preview_url="https://example.test/fail.m4a",
+    )
+    repo = FailureAwareRepo([t_ok, t_bl_artist, t_bl_track, t_failed])
+    repo.failures["t:failed"] = 3
+
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        blacklist_repository=FakeBlacklist(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    res_strict = await uc.execute(
+        track_ids=["t:ok", "t:bl_artist", "t:bl_track", "t:failed"],
+        max_failures=3,
+        retry_failed=False,
+    )
+    assert res_strict.processed == 1
+    assert {t.id for b in repo.upsert_batches for t in b} == {"t:ok"}
+
+    repo.upsert_batches.clear()
+    res_retry = await uc.execute(
+        track_ids=["t:failed"],
+        max_failures=3,
+        retry_failed=True,
+    )
+    assert res_retry.processed == 1
+    assert {t.id for b in repo.upsert_batches for t in b} == {"t:failed"}
+
+
+async def test_skips_executor_creation_when_zero_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import domain.use_cases.index_catalog as ic_mod
+
+    created: list[str] = []
+
+    class BoomProcessPool:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            created.append("process")
+            raise AssertionError("ProcessPoolExecutor must not be created for 0 candidates")
+
+    class BoomThreadPool:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            created.append("thread")
+            raise AssertionError("ThreadPoolExecutor must not be created for 0 candidates")
+
+    monkeypatch.setattr(ic_mod, "ProcessPoolExecutor", BoomProcessPool)
+    monkeypatch.setattr(ic_mod, "ThreadPoolExecutor", BoomThreadPool)
+
+    repo = FakeTrackRepository([])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=None,
+    )
+
+    res_empty = await uc.execute()
+    res_explicit_empty = await uc.execute(track_ids=[])
+
+    assert res_empty.processed == 0
+    assert res_explicit_empty.processed == 0
+    assert created == []
+
 

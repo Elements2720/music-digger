@@ -22,10 +22,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
+from .._validation import normalize_artist_key, normalize_track_key
 from ..audio_sampling import EmbedSource, decode_local_core_audio
 from ..entities.track import AudioBuffer, Track
 from ..errors import (
     AudioDecodeError,
+    AudioFileMissingError,
     FFmpegNotFoundError,
     IndexRunAbortedError,
     PreviewDownloadError,
@@ -33,7 +35,11 @@ from ..errors import (
 )
 from ..genres import track_passes_backlog_gate
 from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
-from ..interfaces.repositories import ILikedArtistRepository, ITrackRepository
+from ..interfaces.repositories import (
+    IBlacklistRepository,
+    ILikedArtistRepository,
+    ITrackRepository,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -114,6 +120,8 @@ class _CandidateSource:
         reindex: bool,
         track_ids: Sequence[str] | None,
         local_upgrade_only: bool = False,
+        blacklist_repository: IBlacklistRepository | None = None,
+        retry_failed: bool = False,
         min_year: int | None = None,
         allowed_genres: Sequence[str] = (),
         electronic_only: bool = False,
@@ -126,6 +134,8 @@ class _CandidateSource:
         self._reindex = reindex
         self._local_upgrade_only = local_upgrade_only
         self._track_ids = track_ids
+        self._blacklist_repository = blacklist_repository
+        self._retry_failed = retry_failed
         self._min_year = min_year
         self._allowed_genres = tuple(allowed_genres)
         self._electronic_only = electronic_only
@@ -148,6 +158,15 @@ class _CandidateSource:
             unique_ids = list(dict.fromkeys(tid for tid in self._track_ids if tid))
             if not unique_ids:
                 return
+            blocked_artists: frozenset[str] = frozenset()
+            blocked_tracks: frozenset[str] = frozenset()
+            if not self._retry_failed and self._blacklist_repository is not None:
+                blocked_artists = (
+                    await self._blacklist_repository.get_blocked_artist_keys()
+                )
+                blocked_tracks = (
+                    await self._blacklist_repository.get_blocked_track_keys()
+                )
             emitted = 0
             chunk_size = 500
             for start in range(0, len(unique_ids), chunk_size):
@@ -161,10 +180,30 @@ class _CandidateSource:
                     id_chunk = [tid for tid in id_chunk if tid not in embedded]
                 if not id_chunk:
                     continue
+                if not self._retry_failed:
+                    failure_counts = await self._repository.get_index_failure_counts(
+                        id_chunk
+                    )
+                    if failure_counts:
+                        id_chunk = [
+                            tid
+                            for tid in id_chunk
+                            if failure_counts.get(tid, 0) < self._max_failures
+                        ]
+                if not id_chunk:
+                    continue
                 fetched = await self._repository.get_many(id_chunk)
                 for track in fetched:
                     if stop_check():
                         return
+                    if not self._retry_failed and (blocked_artists or blocked_tracks):
+                        if normalize_artist_key(track.artist) in blocked_artists:
+                            continue
+                        if (
+                            normalize_track_key(track.artist, track.title)
+                            in blocked_tracks
+                        ):
+                            continue
                     if self._local_upgrade_only:
                         if not track.local_path:
                             continue
@@ -228,7 +267,45 @@ class _CandidateSource:
                 if self._limit > 0 and scheduled >= self._limit:
                     return
             if cursor is None:
-                return
+                break
+
+        if (
+            self._reindex
+            and not self._local_upgrade_only
+            and not stop_check()
+            and (self._limit == 0 or scheduled < self._limit)
+        ):
+            local_only_ids = await self._repository.resolve_local_only_index_ids(
+                max_failures=self._max_failures
+            )
+            chunk_size = 500
+            for start in range(0, len(local_only_ids), chunk_size):
+                if stop_check():
+                    return
+                if self._limit > 0 and scheduled >= self._limit:
+                    return
+                id_chunk = local_only_ids[start : start + chunk_size]
+                if not id_chunk:
+                    continue
+                fetched = await self._repository.get_many(id_chunk)
+                for track in fetched:
+                    if stop_check():
+                        return
+                    if not track.local_path:
+                        continue
+                    if has_backlog_gate and not track_passes_backlog_gate(
+                        track.genre,
+                        track.release_year,
+                        min_year=self._min_year,
+                        allowed_genres=self._allowed_genres,
+                        electronic_only=self._electronic_only,
+                        allow_missing_genre=self._allow_missing_genre,
+                    ):
+                        continue
+                    await emit(track)
+                    scheduled += 1
+                    if self._limit > 0 and scheduled >= self._limit:
+                        return
 
 
 def _drain_queue_nowait(queue: asyncio.Queue[object]) -> None:
@@ -313,6 +390,7 @@ class IndexCatalog:
         feature_extractor: IFeatureExtractor,
         audio_embedder: IAudioEmbedder,
         liked_artist_repository: ILikedArtistRepository | None = None,
+        blacklist_repository: IBlacklistRepository | None = None,
         cpu_executor: Executor | None = None,
         cpu_workers: int = _DEFAULT_CPU_WORKERS,
         decode_workers: int = _DEFAULT_DECODE_WORKERS,
@@ -338,6 +416,7 @@ class IndexCatalog:
         self._feature_extractor = feature_extractor
         self._audio_embedder = audio_embedder
         self._liked_artist_repository = liked_artist_repository
+        self._blacklist_repository = blacklist_repository
         self._cpu_executor = cpu_executor
         self._cpu_workers = cpu_workers
         self._decode_workers = decode_workers
@@ -370,6 +449,7 @@ class IndexCatalog:
         limit: int = 500,
         batch_size: int = 16,
         max_failures: int = 3,
+        retry_failed: bool = False,
         reindex: bool = False,
         local_upgrade_only: bool = False,
         track_ids: Sequence[str] | None = None,
@@ -490,6 +570,16 @@ class IndexCatalog:
             counters.failed += 1
             notify()
 
+        async def clear_stale_local_path(track_id: str) -> None:
+            if stop_event.is_set():
+                return
+            try:
+                await self._track_repository.clear_local_path(track_id)
+            except Exception:
+                LOGGER.warning("clear_local_path raised for %s", track_id, exc_info=True)
+            counters.failed += 1
+            notify()
+
         def abort_run(reason: str, cause: BaseException) -> NoReturn:
             nonlocal abort_reason, abort_cause
             if abort_reason is None:
@@ -545,6 +635,8 @@ class IndexCatalog:
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
             track_ids=effective_track_ids,
+            blacklist_repository=self._blacklist_repository,
+            retry_failed=retry_failed,
             min_year=min_year,
             allowed_genres=allowed_genres or (),
             electronic_only=electronic_only,
@@ -566,6 +658,7 @@ class IndexCatalog:
                 del item
                 assert isinstance(track, Track)
                 tid = track.id
+                track_source = track.source
                 embed_buf: AudioBuffer | None = None
                 feat_buf: AudioBuffer | None = None
                 embed_source: EmbedSource = "preview"
@@ -589,6 +682,21 @@ class IndexCatalog:
                             abort_run(
                                 f"Preview decode infrastructure failure: {exc}", exc
                             )
+                        if (
+                            local_upgrade_only
+                            and isinstance(exc, AudioFileMissingError)
+                            and track_source != "local"
+                        ):
+                            LOGGER.warning(
+                                "Downloaded local file missing for %s (%s); clearing stale local_path",
+                                tid,
+                                exc,
+                            )
+                            del track
+                            await clear_stale_local_path(tid)
+                            embed_buf = None
+                            feat_buf = None
+                            break
                         if self._classify(exc, stage="decode") == "track":
                             LOGGER.warning("Audio decode failed for %s: %s", tid, exc)
                             del track
@@ -631,7 +739,16 @@ class IndexCatalog:
                 for _ in range(self._cpu_workers):
                     await decode_queue.put(_SENTINEL)
 
-        async def cpu_worker(pool: Executor) -> None:
+        def ensure_cpu_executor() -> Executor:
+            nonlocal executor
+            if executor is None:
+                executor_kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
+                if self._worker_initializer is not None:
+                    executor_kwargs["initializer"] = self._worker_initializer
+                executor = ProcessPoolExecutor(**executor_kwargs)
+            return executor
+
+        async def cpu_worker() -> None:
             while not stop_event.is_set():
                 item = await decode_queue.get()
                 if item is _SENTINEL:
@@ -640,13 +757,16 @@ class IndexCatalog:
                 del item
                 tid = track.id
                 features = None
+                pool = ensure_cpu_executor()
                 for attempt in range(2):
                     if stop_event.is_set():
                         del track, embed_buf, feat_buf
                         return
                     try:
                         features = await loop.run_in_executor(
-                            pool, self._feature_extractor.extract, feat_buf
+                            pool,
+                            self._feature_extractor.extract,
+                            feat_buf,
                         )
                         break
                     except asyncio.CancelledError:
@@ -700,9 +820,9 @@ class IndexCatalog:
                 await embed_queue.put((enriched, embed_buf, embed_source))
                 del enriched, embed_buf
 
-        async def run_cpu_stage(pool: Executor) -> None:
+        async def run_cpu_stage() -> None:
             workers = [
-                asyncio.create_task(cpu_worker(pool), name=f"index-cpu-{i}")
+                asyncio.create_task(cpu_worker(), name=f"index-cpu-{i}")
                 for i in range(self._cpu_workers)
             ]
             try:
@@ -769,7 +889,7 @@ class IndexCatalog:
                 await record_failure(track.id)
 
         async def run_embed_persist_stage() -> None:
-            nonlocal active_persist_task
+            nonlocal active_persist_task, embed_executor
             while not stop_event.is_set():
                 batch, saw_sentinel = await collect_batch()
                 if not batch:
@@ -780,7 +900,10 @@ class IndexCatalog:
                 embed_sources = [item[2] for item in batch]
                 batch.clear()
 
-                assert embed_executor is not None
+                if embed_executor is None:
+                    embed_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="index-embed"
+                    )
                 t_emb0 = clock()
                 embed_future = embed_executor.submit(
                     _embed_and_release, self._audio_embedder, payload_box
@@ -851,22 +974,20 @@ class IndexCatalog:
         cancelled = False
 
         try:
-            if owns_executor:
-                executor_kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
-                if self._worker_initializer is not None:
-                    executor_kwargs["initializer"] = self._worker_initializer
-                executor = ProcessPoolExecutor(**executor_kwargs)
-            assert executor is not None
-            embed_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="index-embed"
-            )
-            feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
-            decode_task = asyncio.create_task(run_decode_stage(), name="index-decode-stage")
-            cpu_task = asyncio.create_task(run_cpu_stage(executor), name="index-cpu-stage")
-            embed_stage_task = asyncio.create_task(
-                run_embed_persist_stage(), name="index-embed-persist"
-            )
-            await asyncio.gather(feeder_task, decode_task, cpu_task, embed_stage_task)
+            if effective_track_ids is not None and len(effective_track_ids) == 0:
+                pass
+            else:
+                feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
+                decode_task = asyncio.create_task(
+                    run_decode_stage(), name="index-decode-stage"
+                )
+                cpu_task = asyncio.create_task(run_cpu_stage(), name="index-cpu-stage")
+                embed_stage_task = asyncio.create_task(
+                    run_embed_persist_stage(), name="index-embed-persist"
+                )
+                await asyncio.gather(
+                    feeder_task, decode_task, cpu_task, embed_stage_task
+                )
         except _PipelineAbortError:
             stop_event.set()
         except asyncio.CancelledError:

@@ -32,6 +32,7 @@ from domain.value_objects.audio_features import TimeRange
 
 from ..errors import (
     AudioDecodeError,
+    AudioFileMissingError,
     FFmpegNotFoundError,
     PreviewDownloadError,
     PreviewTransientError,
@@ -412,6 +413,8 @@ class FFmpegAudioDecoder(IAudioDecoder):
                             break
         except AudioDecodeError:
             raise
+        except FileNotFoundError as exc:
+            raise AudioFileMissingError(f"audio file not found: {path}") from exc
         except (av.FFmpegError, EOFError, ValueError, OSError) as exc:
             raise AudioDecodeError(f"PyAV failed to decode segment {path}: {exc}") from exc
 

@@ -150,6 +150,13 @@ class ITrackReadStore(ABC):
         tracks = await self.get_many(track_ids)
         return frozenset(t.id for t in tracks if t.embedding is not None)
 
+    async def get_index_failure_counts(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, int]:
+        """Return ``{track_id: index_failures}`` for tracks in ``track_ids``."""
+        del track_ids
+        return {}
+
     async def get_embedded_local_paths(self, paths: Collection[str]) -> frozenset[str]:
         """Return the subset of ``paths`` that already belong to embedded tracks."""
         return frozenset()

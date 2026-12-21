@@ -526,3 +526,36 @@ async def test_decode_url_forwards_preview_timeout_to_http_client() -> None:
     )
     await decoder.decode_url("https://example.test/timeout.m4a")
     assert captured_timeouts == [7.5]
+
+
+async def test_decode_segment_raises_audio_file_missing_error_for_missing_path(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    from pathlib import Path
+
+    from domain.errors import AudioDecodeError, AudioFileMissingError
+
+    decoder = FFmpegAudioDecoder()
+    missing = Path(tmp_path) / "definitely-does-not-exist.m4a"
+
+    with pytest.raises(AudioFileMissingError) as exc_info:
+        await decoder.decode_segment(missing, TimeRange(0.0, 5.0))
+    assert isinstance(exc_info.value, AudioDecodeError)
+
+
+async def test_decode_segment_raises_plain_audio_decode_error_for_corrupt_file(
+    tmp_path,
+) -> None:  # type: ignore[no-untyped-def]
+    from pathlib import Path
+
+    from domain.errors import AudioDecodeError, AudioFileMissingError
+
+    corrupt = Path(tmp_path) / "corrupt.m4a"
+    corrupt.write_bytes(b"not a valid media container at all")
+
+    decoder = FFmpegAudioDecoder()
+
+    with pytest.raises(AudioDecodeError) as exc_info:
+        await decoder.decode_segment(corrupt, TimeRange(0.0, 5.0))
+    assert not isinstance(exc_info.value, AudioFileMissingError)
+
