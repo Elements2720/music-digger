@@ -40,6 +40,10 @@ async def test_stats_reports_seed_track_and_set_counts(
     body = response.json()
     assert body["seeds"]["total"] == 7
     assert body["seeds"]["pending"] == 3
+    assert body["seeds"]["trusted_pending"] == 2
+    assert body["seeds"]["untrusted_pending"] == 1
+    assert body["seeds"]["review_only"] == 0
+    assert body["seeds"]["filtered_empty"] == 0
     assert body["tracks"] == {"total": 3, "embedded": 2}
     assert body["sets"]["total"] == 1
 
@@ -399,8 +403,15 @@ async def test_seeds_endpoints(client: httpx.AsyncClient) -> None:
     assert len(body["seeds"]) == 7
     assert body["breakdown"]["total"] == 7
     assert body["breakdown"]["pending"] == 3
+    assert body["breakdown"]["trusted_pending"] == 2
+    assert body["breakdown"]["untrusted_pending"] == 1
+    assert body["breakdown"]["review_only"] == 0
+    assert body["breakdown"]["filtered_empty"] == 0
     assert body["breakdown"]["failed"] == 1
     assert len(body["breakdown"]["by_source"]) >= 3
+    by_src = {item["source"]: item for item in body["breakdown"]["by_source"]}
+    assert by_src["deezer"]["trusted"] is True
+    assert by_src["itunes"]["trusted"] is False
 
     # 2. Filter by status
     pending_res = await client.get("/api/catalog/seeds", params={"status": "pending"})
@@ -2541,6 +2552,8 @@ async def test_task_2c_multipart_pilot_sse_discovery_taste_mmr_and_complete_open
         assert prev_res.status_code == 200
         assert prev_res.json()["artist"] == "Anyma"
         assert prev_res.json()["tracks"][0]["preview_url"]
+        assert "seed_source" in prev_res.json()
+        assert prev_res.json()["is_trusted"] is True
         assert lock_ops == []
 
         # POST /api/catalog/liked-artists/discover-related (no write lock when save_as_pending_seeds=False; lock when True)
@@ -2841,6 +2854,61 @@ async def test_export_planned_set_m3u8_sanitizes_reserved_and_overlong_filenames
         assert ascii_long == f"{'A' * 200}.m3u8"
         assert utf8_long == f"{'A' * 200}.m3u8"
         assert is_valid_filename(ascii_long, platform="universal")
+
+
+async def test_promote_seeds_endpoint_validates_locks_and_promotes() -> None:
+    from domain.entities.track import SeedArtist
+
+    container = make_container()
+    lock_ops: list[str] = []
+
+    class _SpyLock:
+        def acquire(self, op: str, **_kwargs: Any) -> Any:
+            class _Ctx:
+                async def __aenter__(self_inner) -> None:
+                    lock_ops.append(op)
+
+                async def __aexit__(self_inner, *exc: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    container.catalog_write_lock = _SpyLock()
+    container.seed_repository.seeds.append(
+        SeedArtist("Snow DJ", 0.5, "electronic", status="failed", source="itunes-snowball")
+    )
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        bad = await client.post("/api/catalog/seeds/promote", json={"names": []})
+        assert bad.status_code == 422
+
+        res = await client.post(
+            "/api/catalog/seeds/promote",
+            json={"names": ["Snow DJ"], "reset_to_pending": True},
+        )
+        assert res.status_code == 200
+        assert res.json() == {"promoted": 1}
+        assert lock_ops == ["seeds_promote"]
+        promoted = await container.seed_repository.get_by_name("Snow DJ")
+        assert promoted is not None
+        assert promoted.source == "user"
+        assert promoted.status == "pending"
+
+
+async def test_openapi_exposes_job_memory_and_heartbeat_and_seed_promote() -> None:
+    app = create_app(container=object())
+    schema = app.openapi()
+    assert "/api/catalog/seeds/promote" in schema["paths"]
+    assert "memory" in schema["components"]["schemas"]["JobSnapshotDTO"]["properties"]
+    from presentation.api.schemas import JobEventDTO
+
+    event_schema = JobEventDTO.model_json_schema()
+    assert "heartbeat" in event_schema["properties"]["type"]["enum"]
+    assert "ts" in event_schema["properties"]
+
 
 
 

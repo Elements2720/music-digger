@@ -78,23 +78,31 @@ def stats() -> None:
         async with Container() as container:
             assert container.seed_repository is not None
             assert container.track_repository is not None
-            pending = await container.seed_repository.count_by_status("pending")
-            fetched = await container.seed_repository.count_by_status("fetched")
-            failed = await container.seed_repository.count_by_status("failed")
-            total_seeds = await container.seed_repository.count()
-            electronic = await container.seed_repository.count_by_category("electronic")
-            general = await container.seed_repository.count_by_category("general")
+            seed_counts = await container.seed_repository.get_dashboard_counts()
             analytics = await container.track_repository.get_catalog_analytics()
 
             table = Table(title="DigDeeper Local stats")
             table.add_column("Metric")
             table.add_column("Value", justify="right")
-            table.add_row("Seeds total", str(total_seeds))
-            table.add_row("Seeds pending", str(pending))
-            table.add_row("Seeds fetched", str(fetched))
-            table.add_row("Seeds failed", str(failed))
-            table.add_row("Seeds electronic", str(electronic))
-            table.add_row("Seeds general", str(general))
+            table.add_row("Seeds total", str(seed_counts["total"]))
+            table.add_row("Seeds pending", str(seed_counts["pending"]))
+            table.add_row(
+                "Seeds trusted pending", str(seed_counts.get("trusted_pending", 0))
+            )
+            table.add_row(
+                "Seeds snowball/untrusted pending",
+                str(seed_counts.get("untrusted_pending", 0)),
+            )
+            table.add_row("Seeds fetched", str(seed_counts["fetched"]))
+            table.add_row("Seeds failed", str(seed_counts["failed"]))
+            if seed_counts.get("review_only", 0) > 0:
+                table.add_row("Seeds review_only", str(seed_counts["review_only"]))
+            if seed_counts.get("filtered_empty", 0) > 0:
+                table.add_row(
+                    "Seeds filtered_empty", str(seed_counts["filtered_empty"])
+                )
+            table.add_row("Seeds electronic", str(seed_counts["electronic"]))
+            table.add_row("Seeds general", str(seed_counts["general"]))
             table.add_row("Tracks total", str(analytics.total_tracks))
             table.add_row("Tracks embedded", str(analytics.total_embedded))
             table.add_row("Total artists", str(analytics.total_artists))

@@ -84,6 +84,21 @@ def index(
         "--electronic-only/--all-genres",
         help="Restrict preview indexing to electronic/club genres (default: all genres).",
     ),
+    min_year: int | None = typer.Option(
+        None,
+        "--min-year",
+        help="Only index tracks released in or after this year.",
+    ),
+    allow_missing_genre: bool = typer.Option(
+        True,
+        "--allow-missing-genre/--no-allow-missing-genre",
+        help="Include tracks with missing genre metadata (default: include).",
+    ),
+    allowed_genres: str | None = typer.Option(
+        None,
+        "--allowed-genres",
+        help="Comma-separated genre tokens to allow during indexing.",
+    ),
     artists: str | None = typer.Option(
         None,
         "--artists",
@@ -141,6 +156,11 @@ def index(
 
     base_settings = Settings.from_env()
     settings = base_settings.replace(**overrides) if overrides else base_settings
+    parsed_allowed_genres = (
+        tuple(dict.fromkeys(p.strip() for p in allowed_genres.split(",") if p.strip()))
+        if allowed_genres
+        else None
+    )
     parsed_artists = (
         tuple(dict.fromkeys(p.strip() for p in artists.split(",") if p.strip()))
         if artists
@@ -164,10 +184,11 @@ def index(
             max_failures_val = 10**9 if retry_failed else 3
             if parsed_track_ids:
                 total_estimate = len(parsed_track_ids)
-            elif parsed_artists or liked_only or upgrade_local:
+            elif parsed_artists or liked_only or upgrade_local or reindex:
                 liked_keys = (
                     await container.liked_artist_repository.get_liked_keys()
-                    if getattr(container, "liked_artist_repository", None) is not None
+                    if (liked_only or prioritize_liked)
+                    and getattr(container, "liked_artist_repository", None) is not None
                     else frozenset()
                 )
                 preview = await container.track_repository.preview_index_queue(
@@ -179,16 +200,19 @@ def index(
                     liked_only=liked_only,
                     prioritize_liked=prioritize_liked,
                     liked_artist_keys=liked_keys,
+                    min_year=min_year,
+                    allowed_genres=parsed_allowed_genres,
                     electronic_only=electronic_only,
+                    allow_missing_genre=allow_missing_genre,
                 )
                 total_estimate = preview.total_tracks
-            elif reindex:
-                # Re-embedding touches every catalog track with a preview.
-                total_estimate = await container.track_repository.count()
             else:
                 total_estimate = await container.track_repository.count_indexable_pending(
                     max_failures=max_failures_val,
+                    min_year=min_year,
+                    allowed_genres=parsed_allowed_genres,
                     electronic_only=electronic_only,
+                    allow_missing_genre=allow_missing_genre,
                 )
             total = min(total_estimate, limit) if limit else total_estimate
             # Warm the ffmpeg/torch caches so per-tick probes stay cheap.
@@ -250,7 +274,10 @@ def index(
                             # times they have failed before (transient-bug recovery).
                             max_failures=10**9 if retry_failed else 3,
                             reindex=reindex,
+                            min_year=min_year,
+                            allowed_genres=parsed_allowed_genres,
                             electronic_only=electronic_only,
+                            allow_missing_genre=allow_missing_genre,
                             progress=on_progress,
                             **selective_kwargs,
                         )
@@ -620,8 +647,23 @@ def seed_itunes(
         "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
+    strict_review_broad_electronic: bool = typer.Option(
+        True,
+        "--strict-review-broad-electronic/--no-strict-review-broad-electronic",
+        help="Route broad Electronic/Dance tracks to Staging Review instead of auto-saving.",
+    ),
+    allowed_genres: str | None = typer.Option(
+        None,
+        "--allowed-genres",
+        help="Comma-separated genre tokens to allow.",
+    ),
 ) -> None:
     """Crawl underground techno terms, labels, and compilations on iTunes."""
+    parsed_allowed_genres = (
+        tuple(dict.fromkeys(p.strip() for p in allowed_genres.split(",") if p.strip()))
+        if allowed_genres
+        else None
+    )
 
     async def run() -> None:
         async with Container() as container:
@@ -667,6 +709,8 @@ def seed_itunes(
                         save_tracks=save_tracks,
                         min_year=min_year,
                         electronic_only=electronic_only,
+                        allowed_genres=parsed_allowed_genres,
+                        strict_review_broad_electronic=strict_review_broad_electronic,
                         progress=on_progress,
                     )
 
@@ -677,7 +721,10 @@ def seed_itunes(
             table.add_row("Terms failed", str(result.terms_failed))
             table.add_row("Tracks found", str(result.tracks_found))
             table.add_row("Tracks saved", str(result.tracks_saved))
+            table.add_row("Tracks staged", str(getattr(result, "tracks_staged", 0)))
             table.add_row("Artists discovered", str(result.artists_discovered))
+            if getattr(result, "rate_limited", False):
+                table.add_row("Rate limited", "Yes (remaining terms skipped)")
             console.print(table)
 
     _run(run())
@@ -702,6 +749,21 @@ def fetch_metadata(
         "--retry-failed",
         help="Retry seeds marked failed by an earlier run.",
     ),
+    retry_filtered: bool = typer.Option(
+        False,
+        "--retry-filtered",
+        help="Retry seeds marked review_only or filtered_empty.",
+    ),
+    include_untrusted: bool = typer.Option(
+        False,
+        "--include-untrusted",
+        help="Include untrusted snowball pending seeds.",
+    ),
+    auto_index: bool = typer.Option(
+        False,
+        "--auto-index",
+        help="Automatically index audio previews for newly fetched tracks.",
+    ),
     min_year: int | None = typer.Option(
         None,
         "--min-year",
@@ -712,8 +774,23 @@ def fetch_metadata(
         "--electronic-only/--all-genres",
         help="Only keep tracks matching electronic genre tokens.",
     ),
+    strict_review_broad_electronic: bool = typer.Option(
+        True,
+        "--strict-review-broad-electronic/--no-strict-review-broad-electronic",
+        help="Route broad Electronic/Dance tracks to Staging Review instead of auto-saving.",
+    ),
+    allowed_genres: str | None = typer.Option(
+        None,
+        "--allowed-genres",
+        help="Comma-separated genre tokens to allow.",
+    ),
 ) -> None:
     """Fetch iTunes metadata for the highest-priority pending seeds."""
+    parsed_allowed_genres = (
+        tuple(dict.fromkeys(p.strip() for p in allowed_genres.split(",") if p.strip()))
+        if allowed_genres
+        else None
+    )
 
     async def run() -> None:
         async with Container() as container:
@@ -742,8 +819,13 @@ def fetch_metadata(
                         artists_limit=artists_limit,
                         tracks_per_artist=tracks_per_artist,
                         retry_failed=retry_failed,
+                        retry_filtered=retry_filtered,
+                        trusted_seeds_only=not include_untrusted,
+                        auto_index=auto_index,
                         min_year=min_year,
                         electronic_only=electronic_only,
+                        allowed_genres=parsed_allowed_genres,
+                        strict_review_broad_electronic=strict_review_broad_electronic,
                         progress=on_progress,
                     )
                 progress.update(task, completed=result.artists_processed)
@@ -753,8 +835,13 @@ def fetch_metadata(
             table.add_column("Value", justify="right")
             table.add_row("Artists processed", str(result.artists_processed))
             table.add_row("Artists failed", str(result.artists_failed))
+            table.add_row("Artists skipped", str(getattr(result, "artists_skipped", 0)))
             table.add_row("Tracks found", str(result.tracks_found))
             table.add_row("Tracks saved", str(result.tracks_saved))
+            table.add_row("Tracks staged", str(getattr(result, "tracks_staged", 0)))
+            tracks_indexed = int(getattr(result, "tracks_indexed", 0))
+            if auto_index or tracks_indexed > 0:
+                table.add_row("Tracks indexed", str(tracks_indexed))
             if result.rate_limited:
                 table.add_row("Rate limited", "Yes (remaining seeds left pending)")
             console.print(table)

@@ -279,3 +279,190 @@ def test_dig_index_track_ids_option_forwards_and_validates(
     assert bad_res.exit_code != 0
     assert "--track-ids" in bad_res.output
 
+
+def test_dig_stats_and_seed_crawl_and_fetch_cli_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import presentation.cli.commands as cmds_mod
+
+    fake = make_container()
+    fake.seed_repository.seeds.append(
+        SeedArtist("Review DJ", 0.5, "electronic", status="review_only", source="itunes-snowball")
+    )
+    fake.seed_repository.seeds.append(
+        SeedArtist("Empty DJ", 0.5, "electronic", status="filtered_empty", source="deezer")
+    )
+    dashboard_calls = 0
+    orig_counts = fake.seed_repository.get_dashboard_counts
+
+    async def _spy_counts() -> dict[str, int]:
+        nonlocal dashboard_calls
+        dashboard_calls += 1
+        return await orig_counts()
+
+    fake.seed_repository.get_dashboard_counts = _spy_counts
+
+    class _ContainerWrapper:
+        def __init__(self, settings: Any = None) -> None:
+            del settings
+
+        async def __aenter__(self) -> Any:
+            return fake
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(cmds_mod, "Container", _ContainerWrapper)
+    _patch_cli_container(monkeypatch, fake)
+
+    runner = CliRunner()
+    stats_res = runner.invoke(cli_app, ["stats"])
+    assert stats_res.exit_code == 0, stats_res.output
+    assert dashboard_calls == 1
+    assert "trusted pending" in stats_res.output.lower()
+    assert "snowball" in stats_res.output.lower()
+    assert "review_only" in stats_res.output
+    assert "filtered_empty" in stats_res.output
+
+    # dig seed-crawl prints New pending and Already known
+    async def _seed_exec(**kwargs: Any) -> Any:
+        del kwargs
+        return SimpleNamespace(
+            discovered=10,
+            llm_generated=0,
+            written=10,
+            electronic_total=20,
+            general_total=5,
+            new_pending=4,
+            already_known=6,
+        )
+
+    fake.build_seed_list.execute = _seed_exec
+    sc_res = runner.invoke(cli_app, ["seed-crawl", "--electronic-limit", "10", "--general-limit", "0"])
+    assert sc_res.exit_code == 0, sc_res.output
+    assert "New pending" in sc_res.output and "4" in sc_res.output
+    assert "Already known" in sc_res.output and "6" in sc_res.output
+
+    # dig fetch-metadata new flags & output rows
+    fm_calls: list[dict[str, Any]] = []
+
+    async def _fm_exec(**kwargs: Any) -> Any:
+        fm_calls.append(kwargs)
+        return SimpleNamespace(
+            artists_processed=2,
+            artists_failed=0,
+            artists_skipped=1,
+            tracks_found=15,
+            tracks_saved=8,
+            tracks_staged=3,
+            tracks_indexed=5,
+            rate_limited=True,
+        )
+
+    fake.fetch_catalog_metadata.execute = _fm_exec
+    fm_res = runner.invoke(
+        cli_app,
+        [
+            "fetch-metadata",
+            "--include-untrusted",
+            "--retry-filtered",
+            "--auto-index",
+            "--no-strict-review-broad-electronic",
+            "--allowed-genres",
+            "Techno, House",
+        ],
+    )
+    assert fm_res.exit_code == 0, fm_res.output
+    assert fm_calls[-1]["trusted_seeds_only"] is False
+    assert fm_calls[-1]["retry_filtered"] is True
+    assert fm_calls[-1]["auto_index"] is True
+    assert fm_calls[-1]["strict_review_broad_electronic"] is False
+    assert fm_calls[-1]["allowed_genres"] == ("Techno", "House")
+    assert "Tracks staged" in fm_res.output
+    assert "Artists skipped" in fm_res.output
+    assert "Tracks indexed" in fm_res.output
+    assert "Rate limited" in fm_res.output
+
+    # dig seed-itunes new flags & output rows
+    si_calls: list[dict[str, Any]] = []
+
+    async def _si_exec(**kwargs: Any) -> Any:
+        si_calls.append(kwargs)
+        return SimpleNamespace(
+            terms_processed=1,
+            terms_failed=0,
+            tracks_found=10,
+            tracks_saved=4,
+            tracks_staged=2,
+            artists_discovered=3,
+            rate_limited=True,
+        )
+
+    fake.crawl_itunes_seeds.execute = _si_exec
+    si_res = runner.invoke(
+        cli_app,
+        [
+            "seed-itunes",
+            "--terms",
+            "techno",
+            "--no-strict-review-broad-electronic",
+            "--allowed-genres",
+            "Techno, Minimal",
+        ],
+    )
+    assert si_res.exit_code == 0, si_res.output
+    assert si_calls[-1]["strict_review_broad_electronic"] is False
+    assert si_calls[-1]["allowed_genres"] == ("Techno", "Minimal")
+    assert "Tracks staged" in si_res.output
+    assert "Rate limited" in si_res.output
+
+    # dig index new flags & global --reindex preview_index_queue
+    idx_preview_calls: list[dict[str, Any]] = []
+    idx_exec_calls: list[dict[str, Any]] = []
+    orig_preview = fake.track_repository.preview_index_queue
+
+    async def _spy_prev(**kwargs: Any) -> Any:
+        idx_preview_calls.append(kwargs)
+        return await orig_preview(**kwargs)
+
+    async def _idx_exec(**kwargs: Any) -> Any:
+        idx_exec_calls.append(kwargs)
+        return SimpleNamespace(
+            processed=0,
+            failed=0,
+            embedded_total=0,
+            tracks_per_minute=0.0,
+            elapsed_seconds=0.1,
+            cold_start_seconds=0.0,
+            input_wait_seconds=0.0,
+            embed_call_seconds=0.0,
+            persist_seconds=0.0,
+            effective_cpu_workers=6,
+            effective_decode_workers=16,
+            oom_retries=0,
+            cpu_fallbacks=0,
+        )
+
+    fake.track_repository.preview_index_queue = _spy_prev
+    fake.index_catalog.execute = _idx_exec
+    idx_res = runner.invoke(
+        cli_app,
+        [
+            "index",
+            "--reindex",
+            "--min-year",
+            "2020",
+            "--no-allow-missing-genre",
+            "--allowed-genres",
+            "Techno, House",
+        ],
+    )
+    assert idx_res.exit_code == 0, idx_res.output
+    assert idx_preview_calls[-1]["reindex"] is True
+    assert idx_preview_calls[-1]["min_year"] == 2020
+    assert idx_preview_calls[-1]["allow_missing_genre"] is False
+    assert idx_preview_calls[-1]["allowed_genres"] == ("Techno", "House")
+    assert idx_exec_calls[-1]["min_year"] == 2020
+    assert idx_exec_calls[-1]["allow_missing_genre"] is False
+    assert idx_exec_calls[-1]["allowed_genres"] == ("Techno", "House")
+

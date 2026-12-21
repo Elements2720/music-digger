@@ -101,6 +101,8 @@ async def test_seed_crawl_job_streams_progress_and_finishes() -> None:
         "written": 15,
         "electronic_total": 100,
         "general_total": 40,
+        "new_pending": 0,
+        "already_known": 0,
     }
     assert manager.active is False
 
@@ -368,6 +370,8 @@ async def test_seed_llm_job_reports_seed_counts() -> None:
         "written": 15,
         "electronic_total": 100,
         "general_total": 40,
+        "new_pending": 0,
+        "already_known": 0,
     }
 
 
@@ -444,7 +448,9 @@ async def test_seed_itunes_job_streams_progress_and_finishes() -> None:
         "terms_failed": 0,
         "tracks_found": 20,
         "tracks_saved": 16,
+        "tracks_staged": 0,
         "artists_discovered": 8,
+        "rate_limited": False,
     }
 
 
@@ -537,8 +543,10 @@ async def test_fetch_artist_job_validates_and_executes() -> None:
     assert snapshot["status"] == "done"
     assert snapshot["result"] == {
         "artists_processed": 1,
+        "artists_failed": 0,
         "tracks_found": 10,
         "tracks_saved": 8,
+        "tracks_staged": 0,
         "tracks_indexed": 8,
         "related_seeds_found": 5,
     }
@@ -1216,7 +1224,10 @@ async def test_job_schemas_bounds_comma_safe_lists_ssrf_unc_selective_scope_and_
         hb_stream = hb_mgr.stream(FakeRequest())
         _ = await hb_stream.__anext__()  # state
         hb_frame = await hb_stream.__anext__()
-        assert hb_frame == ": heartbeat\n\n"
+        hb_event = parse_frame(hb_frame)
+        assert hb_event is not None
+        assert hb_event["type"] == "heartbeat"
+        assert isinstance(hb_event["ts"], (int, float))
         assert "data: null" not in hb_frame
         hb_mgr.close_streams()
         with pytest.raises(StopAsyncIteration):
@@ -1424,6 +1435,288 @@ async def test_download_tracks_job_auto_reindex_false_skips_and_errors_nonfatal(
     assert snap2["status"] == "done"
     assert len(reindex_calls) == 1
     assert "GPU unavailable" in snap2["result"]["reindex_error"]
+
+
+async def test_task_5_job_manager_finalization_memory_eta_and_broadcast() -> None:
+    import time
+    from types import SimpleNamespace
+
+    import presentation.api.job_manager as jm_mod
+    from domain.use_cases.build_seed_list import BuildSeedListResult
+    from domain.use_cases.crawl_itunes_seeds import CrawlITunesResult
+    from domain.use_cases.fetch_artist_tracks import (
+        FetchArtistProgress,
+        FetchArtistResult,
+    )
+    from domain.use_cases.fetch_catalog_metadata import FetchMetadataResult
+
+    assert jm_mod._HEARTBEAT_SECONDS == 10.0
+
+    # 1. start() broadcasts state event immediately; memory hydrated on snapshot and terminal event; eta_seconds computed
+    container = make_container()
+    manager = make_manager(container)
+    sub_stream = manager.stream(FakeRequest())
+    assert parse_frame(await sub_stream.__anext__()) == {"type": "state", "job": None}
+
+    await manager.start("seed-llm", {"genre": "Techno", "count": 20})
+    events = [parse_frame(frame) async for frame in sub_stream]
+    events = [ev for ev in events if ev is not None]
+    assert events[0]["type"] == "state"
+    assert events[0]["job"]["kind"] == "seed-llm"
+    progress_ev = [ev for ev in events if ev["type"] == "progress"]
+    assert len(progress_ev) >= 2
+    assert progress_ev[0]["job"]["total"] == 20
+    assert progress_ev[0]["job"]["processed"] == 0
+    assert progress_ev[-1]["job"]["processed"] == 5
+    done_ev = events[-1]
+    assert done_ev["type"] == "done"
+    assert done_ev["job"]["memory"]["vram_total_mb"] == 6144
+    assert done_ev["job"]["message"]
+    snap = manager.snapshot()
+    assert snap is not None and snap["memory"]["vram_total_mb"] == 6144
+
+    # Rolling eta_seconds inside _progress()
+    manager._started_monotonic = time.monotonic() - 5.0
+    manager._progress(
+        manager._job,
+        stage="indexing",
+        processed=2,
+        total=10,
+        message="working",
+    )
+    assert manager._job.telemetry is not None
+    assert manager._job.telemetry["eta_seconds"] > 0.0
+    manager._progress(
+        manager._job,
+        stage="indexing",
+        processed=2,
+        total=10,
+        message="custom",
+        telemetry={"eta_seconds": 42.5},
+    )
+    assert manager._job.telemetry["eta_seconds"] == 42.5
+
+    # 2. _run_seed_crawl reports new_pending/already_known and clear message
+    class _DetailedSeedBuilder:
+        def __init__(self, new_pending: int, already_known: int) -> None:
+            self._new_pending = new_pending
+            self._already_known = already_known
+
+        async def execute(self, **kwargs: Any) -> BuildSeedListResult:
+            del kwargs
+            return BuildSeedListResult(
+                discovered=self._new_pending + self._already_known,
+                llm_generated=0,
+                written=self._new_pending + self._already_known,
+                electronic_total=10,
+                general_total=0,
+                new_pending=self._new_pending,
+                already_known=self._already_known,
+            )
+
+    c_crawl = make_container()
+    c_crawl.build_seed_list = _DetailedSeedBuilder(new_pending=0, already_known=12)
+    m_crawl = make_manager(c_crawl)
+    await m_crawl.start("seed-crawl", {"electronic_limit": 12, "general_limit": 0})
+    await m_crawl.wait()
+    sc_snap = m_crawl.snapshot()
+    assert sc_snap is not None
+    assert sc_snap["result"]["new_pending"] == 0
+    assert sc_snap["result"]["already_known"] == 12
+    assert "0 new pending" in sc_snap["message"]
+    assert "12" in sc_snap["message"]
+
+    # 3. _run_fetch_metadata: tracks_staged, processed/failed/total, explicit index_progress, messages
+    fm_seen_kwargs: list[dict[str, Any]] = []
+    fm_seen_messages: list[str] = []
+
+    class _DetailedFetchMeta:
+        def __init__(self, result: FetchMetadataResult) -> None:
+            self._result = result
+
+        async def execute(self, **kwargs: Any) -> FetchMetadataResult:
+            fm_seen_kwargs.append(kwargs)
+            if kwargs.get("progress") is not None and self._result.artists_processed > 0:
+                kwargs["progress"](SimpleNamespace(name="Real Artist"), 1, 1)
+            if kwargs.get("index_progress") is not None:
+                kwargs["index_progress"](SimpleNamespace(processed=2, failed=0))
+            return self._result
+
+    c_fm = make_container()
+    c_fm.fetch_catalog_metadata = _DetailedFetchMeta(
+        FetchMetadataResult(
+            artists_processed=3,
+            artists_failed=1,
+            artists_skipped=0,
+            tracks_found=20,
+            tracks_saved=5,
+            tracks_staged=2,
+            tracks_indexed=2,
+            rate_limited=False,
+        )
+    )
+    m_fm = make_manager(c_fm)
+    fm_stream = m_fm.stream(FakeRequest())
+    await fm_stream.__anext__()
+    await m_fm.start("fetch-metadata", {"artists_limit": 10, "auto_index": True})
+    async for frame in fm_stream:
+        ev = parse_frame(frame)
+        if ev and ev["type"] == "progress":
+            fm_seen_messages.append(ev["job"]["message"])
+    fm_snap = m_fm.snapshot()
+    assert fm_snap is not None
+    assert callable(fm_seen_kwargs[-1].get("index_progress"))
+    assert all("Real Artist" not in msg or "Indexing audio" not in msg for msg in fm_seen_messages)
+    assert fm_snap["processed"] == 3
+    assert fm_snap["failed"] == 1
+    assert fm_snap["total"] == 4
+    assert fm_snap["result"]["tracks_staged"] == 2
+    assert "5 saved" in fm_snap["message"] and "2 staged" in fm_snap["message"]
+
+    c_fm_empty = make_container()
+    c_fm_empty.fetch_catalog_metadata = _DetailedFetchMeta(
+        FetchMetadataResult(0, 0, 0, 0, 0, tracks_staged=0, rate_limited=False)
+    )
+    m_fm_empty = make_manager(c_fm_empty)
+    await m_fm_empty.start("fetch-metadata", {"artists_limit": 10})
+    await m_fm_empty.wait()
+    assert "No eligible pending seeds" in (m_fm_empty.snapshot() or {})["message"]
+
+    # 4. _run_seed_itunes: tracks_staged, rate_limited, stage='rate-limited', processed=terms_processed
+    class _RateLimitedItunesCrawler:
+        async def execute(self, **kwargs: Any) -> CrawlITunesResult:
+            del kwargs
+            return CrawlITunesResult(
+                terms_processed=1,
+                terms_failed=0,
+                tracks_found=20,
+                tracks_saved=10,
+                artists_discovered=5,
+                tracks_staged=4,
+                rate_limited=True,
+            )
+
+    c_si = make_container()
+    c_si.crawl_itunes_seeds = _RateLimitedItunesCrawler()
+    m_si = make_manager(c_si)
+    await m_si.start("seed-itunes", {"terms": ["techno", "drumcode"]})
+    await m_si.wait()
+    si_snap = m_si.snapshot()
+    assert si_snap is not None
+    assert si_snap["stage"] == "rate-limited"
+    assert si_snap["processed"] == 1
+    assert si_snap["result"]["tracks_staged"] == 4
+    assert si_snap["result"]["rate_limited"] is True
+    assert si_snap["message"]
+
+    # 5. _run_fetch_artist: partial failure doesn't abort batch, no premature done stage, tracks_staged & artists_failed
+    class _PartialFetchArtist:
+        async def execute(self, artist_name: str, **kwargs: Any) -> FetchArtistResult:
+            progress = kwargs.get("progress")
+            if progress is not None:
+                progress(FetchArtistProgress("done", artist_name, 1, 1, "inner done"))
+            if artist_name == "Broken":
+                raise RuntimeError("iTunes boom")
+            return FetchArtistResult(
+                artist=artist_name,
+                tracks_found=6,
+                tracks_saved=4,
+                tracks_indexed=0,
+                related_seeds_found=0,
+                tracks_staged=2,
+            )
+
+    c_fa = make_container()
+    c_fa.fetch_artist_tracks = _PartialFetchArtist()
+    m_fa = make_manager(c_fa)
+    fa_stream = m_fa.stream(FakeRequest())
+    await fa_stream.__anext__()
+    await m_fa.start("fetch-artist", {"artists": ["Broken", "Good DJ"], "auto_index": False})
+    fa_progress_stages: list[str] = []
+    async for frame in fa_stream:
+        ev = parse_frame(frame)
+        if ev and ev["type"] == "progress":
+            fa_progress_stages.append(ev["job"]["stage"])
+    fa_snap = m_fa.snapshot()
+    assert fa_snap is not None
+    assert "done" not in fa_progress_stages
+    assert fa_snap["status"] == "done"
+    assert fa_snap["stage"] == "done"
+    assert fa_snap["processed"] == 2
+    assert fa_snap["failed"] == 1
+    assert fa_snap["result"]["artists_processed"] == 1
+    assert fa_snap["result"]["artists_failed"] == 1
+    assert fa_snap["result"]["tracks_staged"] == 2
+    assert fa_snap["message"]
+
+    # 6. _run_index: blacklist_repository, retry_failed, preview_index_queue on global reindex, worker/batch result keys
+    idx_factory_calls: list[dict[str, Any]] = []
+    idx_exec_calls: list[dict[str, Any]] = []
+    preview_calls: list[dict[str, Any]] = []
+
+    class _SpyIdx(FakeIndexCatalog):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            idx_factory_calls.append(kwargs)
+
+        async def execute(self, **kwargs: Any) -> Any:
+            idx_exec_calls.append(kwargs)
+            return SimpleNamespace(
+                processed=2,
+                failed=0,
+                embedded_total=2,
+                elapsed_seconds=1.0,
+                tracks_per_minute=120.0,
+                cold_start_seconds=0.1,
+                input_wait_seconds=0.1,
+                embed_call_seconds=0.5,
+                persist_seconds=0.1,
+                effective_cpu_workers=8,
+                effective_decode_workers=24,
+                window_batch_sizes=(24, 32),
+                oom_retries=0,
+                cpu_fallbacks=0,
+            )
+
+    c_idx = make_container()
+    orig_preview = c_idx.track_repository.preview_index_queue
+
+    async def _spy_prev(**kwargs: Any) -> Any:
+        preview_calls.append(kwargs)
+        return await orig_preview(**kwargs)
+
+    c_idx.track_repository.preview_index_queue = _spy_prev
+    m_idx = make_manager(c_idx, index_factory=_SpyIdx)
+    await m_idx.start("index", {"limit": 10, "turbo": True, "reindex": True, "retry_failed": True})
+    await m_idx.wait()
+    idx_snap = m_idx.snapshot()
+    assert idx_snap is not None
+    assert preview_calls and preview_calls[-1]["reindex"] is True
+    assert idx_factory_calls[-1].get("blacklist_repository") is c_idx.blacklist_repository
+    assert idx_exec_calls[-1]["retry_failed"] is True
+    assert idx_snap["result"]["effective_cpu_workers"] == 8
+    assert idx_snap["result"]["effective_decode_workers"] == 24
+    assert idx_snap["result"]["window_batch_sizes"] == [24, 32]
+    assert idx_snap["stage"] == "done"
+    assert "Indexed 2" in idx_snap["message"]
+
+    # 7. _run_download_tracks sets stage="done" and message directly (preserving progress events)
+    c_dl = make_container()
+    m_dl = make_manager(c_dl)
+    dl_stream = m_dl.stream(FakeRequest())
+    await dl_stream.__anext__()
+    await m_dl.start("download-tracks", {"track_ids": ["itunes:1", "itunes:2"]})
+    dl_progress = []
+    async for frame in dl_stream:
+        ev = parse_frame(frame)
+        if ev and ev["type"] == "progress":
+            dl_progress.append(ev)
+    assert dl_progress[-1]["job"]["stage"] == "re-indexing local audio"
+    dl_snap = m_dl.snapshot()
+    assert dl_snap is not None
+    assert dl_snap["stage"] == "done"
+    assert "2 re-indexed" in dl_snap["message"]
+
 
 
 

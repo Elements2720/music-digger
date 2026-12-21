@@ -541,6 +541,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/seeds/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote Seeds
+         * @description Promote selected seeds to trusted user source.
+         */
+        post: operations["promote_seeds_api_catalog_seeds_promote_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/seeds/purge": {
         parameters: {
             query?: never;
@@ -1409,12 +1429,19 @@ export interface components {
             existing_track_count: number;
             /** Is Liked */
             is_liked: boolean;
+            /**
+             * Is Trusted
+             * @default true
+             */
+            is_trusted: boolean;
             /** Rejected Count */
             rejected_count: number;
             /** Related Artists */
             related_artists: string[];
             /** Review Count */
             review_count: number;
+            /** Seed Source */
+            seed_source?: string | null;
             /** Seed Status */
             seed_status?: string | null;
             /** Tracks */
@@ -2342,10 +2369,15 @@ export interface components {
              */
             tracks_per_minute: number | null;
             /**
+             * Ts
+             * @default null
+             */
+            ts: number | null;
+            /**
              * Type
              * @enum {string}
              */
-            type: "state" | "progress" | "done" | "error" | "cancelled";
+            type: "state" | "progress" | "done" | "error" | "cancelled" | "heartbeat";
         };
         /**
          * JobRequest
@@ -2372,6 +2404,10 @@ export interface components {
             finished_at?: number | null;
             /** Kind */
             kind: string;
+            /** Memory */
+            memory?: {
+                [key: string]: unknown;
+            } | null;
             /** Message */
             message: string;
             /** Params */
@@ -2706,10 +2742,30 @@ export interface components {
             failed: number;
             /** Fetched */
             fetched: number;
+            /**
+             * Filtered Empty
+             * @default 0
+             */
+            filtered_empty: number;
             /** Pending */
             pending: number;
+            /**
+             * Review Only
+             * @default 0
+             */
+            review_only: number;
             /** Total */
             total: number;
+            /**
+             * Trusted Pending
+             * @default 0
+             */
+            trusted_pending: number;
+            /**
+             * Untrusted Pending
+             * @default 0
+             */
+            untrusted_pending: number;
         };
         /** SeedCountsDTO */
         SeedCountsDTO: {
@@ -2719,12 +2775,32 @@ export interface components {
             failed: number;
             /** Fetched */
             fetched: number;
+            /**
+             * Filtered Empty
+             * @default 0
+             */
+            filtered_empty: number;
             /** General */
             general: number;
             /** Pending */
             pending: number;
+            /**
+             * Review Only
+             * @default 0
+             */
+            review_only: number;
             /** Total */
             total: number;
+            /**
+             * Trusted Pending
+             * @default 0
+             */
+            trusted_pending: number;
+            /**
+             * Untrusted Pending
+             * @default 0
+             */
+            untrusted_pending: number;
         };
         /** SeedDTO */
         SeedDTO: {
@@ -2747,6 +2823,24 @@ export interface components {
             deleted: boolean;
             /** Name */
             name: string;
+        };
+        /**
+         * SeedPromoteRequest
+         * @description Request to promote selected seeds to trusted user source.
+         */
+        SeedPromoteRequest: {
+            /** Names */
+            names: string[];
+            /**
+             * Reset To Pending
+             * @default false
+             */
+            reset_to_pending: boolean;
+        };
+        /** SeedPromoteResponse */
+        SeedPromoteResponse: {
+            /** Promoted */
+            promoted: number;
         };
         /**
          * SeedPurgeRequest
@@ -2782,6 +2876,11 @@ export interface components {
             source: string;
             /** Total */
             total: number;
+            /**
+             * Trusted
+             * @default false
+             */
+            trusted: boolean;
         };
         /** SeedsResponse */
         SeedsResponse: {
@@ -4063,6 +4162,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SeedsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    promote_seeds_api_catalog_seeds_promote_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeedPromoteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedPromoteResponse"];
                 };
             };
             /** @description Validation Error */

@@ -76,6 +76,13 @@ class SeedPurgeRequest(BaseModel):
     exclude_sources: list[str] = Field(default_factory=list)
 
 
+class SeedPromoteRequest(BaseModel):
+    """Request to promote selected seeds to trusted user source."""
+
+    names: list[str] = Field(..., min_length=1, max_length=500)
+    reset_to_pending: bool = False
+
+
 class BlacklistCreateRequest(BaseModel):
     """Payload to add an artist or track to the blacklist."""
 
@@ -349,6 +356,10 @@ class SeedCountsDTO(BaseModel):
     failed: int
     electronic: int
     general: int
+    trusted_pending: int = 0
+    untrusted_pending: int = 0
+    review_only: int = 0
+    filtered_empty: int = 0
 
 
 class TrackCountsDTO(BaseModel):
@@ -610,6 +621,7 @@ class SeedSourceStatDTO(BaseModel):
     pending: int
     fetched: int
     failed: int
+    trusted: bool = False
 
 
 class SeedBreakdownDTO(BaseModel):
@@ -618,6 +630,10 @@ class SeedBreakdownDTO(BaseModel):
     fetched: int
     failed: int
     by_source: list[SeedSourceStatDTO]
+    trusted_pending: int = 0
+    untrusted_pending: int = 0
+    review_only: int = 0
+    filtered_empty: int = 0
 
 
 class SeedsResponse(BaseModel):
@@ -633,6 +649,10 @@ class SeedDeleteResponse(BaseModel):
 
 class SeedPurgeResponse(BaseModel):
     purged: int
+
+
+class SeedPromoteResponse(BaseModel):
+    promoted: int
 
 
 class PurgeMalformedSeedsResponse(BaseModel):
@@ -725,6 +745,8 @@ class ArtistLivePreviewResponse(BaseModel):
     is_liked: bool
     seed_status: str | None = None
     artwork_url: str | None = None
+    seed_source: str | None = None
+    is_trusted: bool = True
 
 
 class RelatedArtistCandidateDTO(BaseModel):
@@ -886,6 +908,7 @@ class JobSnapshotDTO(BaseModel):
     result: dict[str, Any] | None = None
     error: str | None = None
     telemetry: dict[str, Any] | None = None
+    memory: dict[str, Any] | None = None
 
 
 class JobStartResponse(BaseModel):
@@ -902,7 +925,8 @@ class JobCancelResponse(BaseModel):
 
 
 class JobEventDTO(BaseModel):
-    type: Literal["state", "progress", "done", "error", "cancelled"]
+    type: Literal["state", "progress", "done", "error", "cancelled", "heartbeat"]
+    ts: float | None = None
     job: JobSnapshotDTO | None = None
     speed: float | None = None
     memory: dict[str, Any] | None = None
@@ -1205,6 +1229,8 @@ def artist_live_preview_payload(preview: Any) -> dict[str, Any]:
         "is_liked": preview.is_liked,
         "seed_status": preview.seed_status,
         "artwork_url": preview.artwork_url,
+        "seed_source": getattr(preview, "seed_source", None),
+        "is_trusted": bool(getattr(preview, "is_trusted", True)),
     }
 
 
@@ -1302,6 +1328,7 @@ def seed_source_stat_payload(stat: Any) -> dict[str, Any]:
         "pending": stat.pending,
         "fetched": stat.fetched,
         "failed": stat.failed,
+        "trusted": bool(getattr(stat, "trusted", False)),
     }
 
 
@@ -1311,6 +1338,10 @@ def seed_breakdown_payload(breakdown: Any) -> dict[str, Any]:
         "pending": breakdown.pending,
         "fetched": breakdown.fetched,
         "failed": breakdown.failed,
+        "trusted_pending": int(getattr(breakdown, "trusted_pending", 0)),
+        "untrusted_pending": int(getattr(breakdown, "untrusted_pending", 0)),
+        "review_only": int(getattr(breakdown, "review_only", 0)),
+        "filtered_empty": int(getattr(breakdown, "filtered_empty", 0)),
         "by_source": [seed_source_stat_payload(s) for s in breakdown.by_source],
     }
 

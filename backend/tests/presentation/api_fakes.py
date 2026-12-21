@@ -129,6 +129,13 @@ class FakeTrackRepository(ITrackRepository):
         if track is not None:
             self.tracks[track_id] = track.with_local_path(cleaned)
 
+    async def clear_local_path(self, track_id: str) -> bool:
+        track = self.tracks.get(track_id)
+        if track is None or track.source == "local" or not track.local_path:
+            return False
+        self.tracks[track_id] = replace(track, local_path=None)
+        return True
+
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
         return None
 
@@ -1058,14 +1065,57 @@ class FakeSeedRepository:
         return sum(1 for s in self.seeds if s.category == category)
 
     async def get_dashboard_counts(self) -> dict[str, int]:
+        from domain.genres import is_trusted_seed_source
+
+        pending_seeds = [s for s in self.seeds if s.status == "pending"]
+        trusted_pending = sum(
+            1 for s in pending_seeds if is_trusted_seed_source(s.source)
+        )
+        untrusted_pending = len(pending_seeds) - trusted_pending
         return {
             "total": await self.count(),
-            "pending": await self.count_by_status("pending"),
+            "pending": len(pending_seeds),
+            "trusted_pending": trusted_pending,
+            "untrusted_pending": untrusted_pending,
             "fetched": await self.count_by_status("fetched"),
             "failed": await self.count_by_status("failed"),
+            "review_only": await self.count_by_status("review_only"),
+            "filtered_empty": await self.count_by_status("filtered_empty"),
             "electronic": await self.count_by_category("electronic"),
             "general": await self.count_by_category("general"),
         }
+
+    async def promote_seeds(
+        self,
+        names: Sequence[str],
+        *,
+        reset_status_to_pending: bool = False,
+    ) -> int:
+        from domain.normalization import normalize_artist_key
+
+        targets = {
+            normalize_artist_key(n)
+            for n in names
+            if isinstance(n, str) and n.strip()
+        }
+        if not targets:
+            return 0
+        promoted = 0
+        updated: list[SeedArtist] = []
+        for s in self.seeds:
+            if normalize_artist_key(s.name) in targets:
+                updated.append(
+                    replace(
+                        s,
+                        source="user",
+                        status="pending" if reset_status_to_pending else s.status,
+                    )
+                )
+                promoted += 1
+            else:
+                updated.append(s)
+        self.seeds = updated
+        return promoted
 
     async def list_by_source(
         self, source: str, limit: int = 100
@@ -1091,6 +1141,22 @@ class FakeSeedRepository:
             if normalize_artist_key(s.name) == needle:
                 return s
         return None
+
+    async def get_by_names(self, names: Sequence[str]) -> dict[str, SeedArtist]:
+        from domain.normalization import normalize_artist_key
+
+        found: dict[str, SeedArtist] = {}
+        for name in names:
+            clean = name.strip() if isinstance(name, str) else ""
+            if not clean:
+                continue
+            key = normalize_artist_key(clean)
+            if not key or key in found:
+                continue
+            seed = await self.get_by_name(clean)
+            if seed is not None:
+                found[key] = seed
+        return found
 
     async def purge_malformed_seeds(self, *, status: str | None = "pending") -> int:
         report = await self.purge_malformed_seeds_report(
@@ -1156,10 +1222,19 @@ class FakeSeedRepository:
         return tuple(matches[offset : offset + limit]), len(matches)
 
     async def get_breakdown(self) -> SeedBreakdown:
+        from domain.genres import is_trusted_seed_source
+
         total = len(self.seeds)
-        pending = sum(1 for s in self.seeds if s.status == "pending")
+        pending_seeds = [s for s in self.seeds if s.status == "pending"]
+        pending = len(pending_seeds)
+        trusted_pending = sum(
+            1 for s in pending_seeds if is_trusted_seed_source(s.source)
+        )
+        untrusted_pending = pending - trusted_pending
         fetched = sum(1 for s in self.seeds if s.status == "fetched")
         failed = sum(1 for s in self.seeds if s.status == "failed")
+        review_only = sum(1 for s in self.seeds if s.status == "review_only")
+        filtered_empty = sum(1 for s in self.seeds if s.status == "filtered_empty")
         sources = sorted({s.source or "unknown" for s in self.seeds})
         by_source = tuple(
             SeedSourceStat(
@@ -1180,6 +1255,7 @@ class FakeSeedRepository:
                     for s in self.seeds
                     if (s.source or "unknown") == src and s.status == "failed"
                 ),
+                trusted=is_trusted_seed_source(src),
             )
             for src in sources
         )
@@ -1189,6 +1265,10 @@ class FakeSeedRepository:
             fetched=fetched,
             failed=failed,
             by_source=by_source,
+            trusted_pending=trusted_pending,
+            untrusted_pending=untrusted_pending,
+            review_only=review_only,
+            filtered_empty=filtered_empty,
         )
 
     async def purge_seeds(

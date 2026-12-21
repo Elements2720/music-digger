@@ -49,6 +49,8 @@ def _print_seed_result(result: Any) -> None:
     table.add_row("Discovered", str(result.discovered))
     table.add_row("LLM generated", str(result.llm_generated))
     table.add_row("Rows written", str(result.written))
+    table.add_row("New pending", str(getattr(result, "new_pending", 0)))
+    table.add_row("Already known", str(getattr(result, "already_known", 0)))
     table.add_row("Electronic total", str(result.electronic_total))
     table.add_row("General total", str(result.general_total))
     console.print(table)

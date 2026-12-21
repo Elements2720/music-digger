@@ -30,7 +30,7 @@ from .schemas import set_summary_payload
 LOGGER = logging.getLogger(__name__)
 
 _QUEUE_MAXSIZE = 256
-_HEARTBEAT_SECONDS = 15.0
+_HEARTBEAT_SECONDS = 10.0
 _MEMORY_REFRESH_SECONDS = 2.0
 _UNLIMITED = 10**9
 _TURBO_WINDOW_BATCH_SIZE: str | int = "auto"
@@ -84,6 +84,7 @@ class JobState:
     result: dict[str, Any] | None = None
     error: str | None = None
     telemetry: dict[str, Any] | None = None
+    memory: dict[str, Any] | None = None
     _final_emitted: bool = field(default=False, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
@@ -101,6 +102,7 @@ class JobState:
             "result": self.result,
             "error": self.error,
             "telemetry": self.telemetry,
+            "memory": self.memory,
         }
 
 
@@ -136,7 +138,13 @@ class JobManager:
         return self._task is not None and not self._task.done()
 
     def snapshot(self) -> dict[str, Any] | None:
-        return self._job.snapshot() if self._job is not None else None
+        if self._job is None:
+            return None
+        if self._cached_memory is not None and (
+            self._job.status == "running" or self._job.memory is None
+        ):
+            self._job.memory = self._cached_memory
+        return self._job.snapshot()
 
     # --------------------------------------------------------------- control
 
@@ -160,6 +168,7 @@ class JobManager:
         self._cancel_sent = False
         self._started_monotonic = time.monotonic()
         self._task = asyncio.create_task(self._run(job, config), name=f"dig-job:{kind}")
+        self._emit({"type": "state", "job": job.snapshot()})
         LOGGER.info("job %s started with %s", kind, config)
         return job.snapshot()
 
@@ -334,7 +343,9 @@ class JobManager:
                 except TimeoutError:
                     if self._shutdown_event.is_set():
                         break
-                    yield ServerSentEvent(comment="heartbeat")
+                    yield ServerSentEvent(
+                        data={"type": "heartbeat", "ts": time.time()}
+                    )
                     continue
 
                 if item is _STREAM_CLOSE or self._shutdown_event.is_set():
@@ -367,7 +378,7 @@ class JobManager:
             container = self._get_container()
             if container is None:
                 raise RuntimeError("the service container is not ready yet")
-            await self._prime_memory(container)
+            await self._prime_memory(container, job=job)
             runner = getattr(self, f"_run_{job.kind.replace('-', '_')}")
             write_lock = getattr(container, "catalog_write_lock", None)
             if write_lock is not None:
@@ -409,10 +420,10 @@ class JobManager:
 
         if scoped_track_ids:
             estimate = len(scoped_track_ids)
-        elif scoped_artists or liked_only or local_upgrade_only:
+        elif scoped_artists or liked_only or local_upgrade_only or config["reindex"]:
             liked_keys = (
                 await liked_repo.get_liked_keys()
-                if liked_repo is not None
+                if liked_repo is not None and (liked_only or prioritize_liked)
                 else frozenset()
             )
             if hasattr(repository, "preview_index_queue"):
@@ -431,7 +442,9 @@ class JobManager:
                     allow_missing_genre=config.get("allow_missing_genre", True),
                 )
                 estimate = preview_q.total_tracks
-            elif hasattr(repository, "resolve_index_candidate_ids"):
+            elif (
+                scoped_artists or liked_only or local_upgrade_only
+            ) and hasattr(repository, "resolve_index_candidate_ids"):
                 cand_ids = await repository.resolve_index_candidate_ids(
                     limit=limit,
                     max_failures=max_failures,
@@ -447,12 +460,12 @@ class JobManager:
                     allow_missing_genre=config.get("allow_missing_genre", True),
                 )
                 estimate = len(cand_ids)
+            elif config["reindex"]:
+                estimate = await repository.count()
             else:
                 estimate = await repository.count_indexable_pending(
                     max_failures=max_failures
                 )
-        elif config["reindex"]:
-            estimate = await repository.count()
         else:
             try:
                 estimate = await repository.count_indexable_pending(
@@ -519,17 +532,27 @@ class JobManager:
                     "decode_workers": eff_concurrency or default_concurrency,
                     "queue_maxsize": eff_queue,
                 }
-                if liked_repo is not None:
+                blacklist_repo = getattr(container, "blacklist_repository", None)
+                if liked_repo is not None or blacklist_repo is not None:
                     try:
                         sig = inspect.signature(self._index_factory)
-                        accepts_liked = "liked_artist_repository" in sig.parameters or any(
+                        has_var_kw = any(
                             p.kind == inspect.Parameter.VAR_KEYWORD
                             for p in sig.parameters.values()
                         )
+                        accepts_liked = (
+                            has_var_kw or "liked_artist_repository" in sig.parameters
+                        )
+                        accepts_blacklist = (
+                            has_var_kw or "blacklist_repository" in sig.parameters
+                        )
                     except (TypeError, ValueError):
                         accepts_liked = True
-                    if accepts_liked:
+                        accepts_blacklist = True
+                    if liked_repo is not None and accepts_liked:
                         factory_kwargs["liked_artist_repository"] = liked_repo
+                    if blacklist_repo is not None and accepts_blacklist:
+                        factory_kwargs["blacklist_repository"] = blacklist_repo
                 worker_init = getattr(container, "worker_initializer", None) or getattr(
                     container.index_catalog, "_worker_initializer", None
                 )
@@ -573,6 +596,7 @@ class JobManager:
                 "limit": limit,
                 "batch_size": eff_track_batch,
                 "max_failures": max_failures,
+                "retry_failed": bool(config["retry_failed"]),
                 "reindex": config["reindex"],
                 "min_year": config.get("min_year"),
                 "allowed_genres": config.get("allowed_genres"),
@@ -622,7 +646,22 @@ class JobManager:
                 ),
                 "oom_retries": int(getattr(result, "oom_retries", 0)),
                 "cpu_fallbacks": int(getattr(result, "cpu_fallbacks", 0)),
+                "effective_cpu_workers": int(
+                    getattr(result, "effective_cpu_workers", 0)
+                ),
+                "effective_decode_workers": int(
+                    getattr(result, "effective_decode_workers", 0)
+                ),
+                "window_batch_sizes": list(
+                    getattr(result, "window_batch_sizes", ())
+                ),
             }
+            job.stage = "done"
+            job.message = (
+                f"Indexed {result.processed} track(s)"
+                + (f", {result.failed} failed" if result.failed else "")
+                + f" ({tpm_total:.1f} tracks/min)."
+            )
         finally:
             if scoped_window:
                 embedder.batch_size = default_window_batch
@@ -666,18 +705,55 @@ class JobManager:
             use_liked_seeds=config.get("use_liked_seeds", False),
         )
         job.result = _seed_result(result)
+        new_pending = job.result["new_pending"]
+        already_known = job.result["already_known"]
+        job.stage = "done"
+        if new_pending > 0:
+            job.message = (
+                f"Added {new_pending} new pending seeds "
+                f"({already_known} already known)."
+            )
+        elif already_known > 0 or result.discovered > 0:
+            job.message = (
+                f"0 new pending seeds — all {already_known or result.discovered} "
+                f"discovered artists were already known."
+            )
+        else:
+            job.message = "0 new pending seeds discovered."
 
     async def _run_seed_llm(
         self, job: JobState, container: Any, config: dict[str, Any]
     ) -> None:
-        job.stage = "asking the LLM"
-        job.message = f"{config['count']} artists for {', '.join(config['genres'])}"
+        job.total = config["count"]
+        self._progress(
+            job,
+            stage="asking the LLM",
+            processed=0,
+            total=config["count"],
+            message=f"{config['count']} artists for {', '.join(config['genres'])}",
+            memory=self._memory(container),
+        )
         result = await container.build_seed_list.execute(
             use_deezer=False,
             llm_genres=tuple(config["genres"]),
             llm_count=config["count"],
         )
         job.result = _seed_result(result)
+        final_msg = (
+            f"LLM generated {result.llm_generated} artist(s): "
+            f"{job.result['new_pending']} new pending "
+            f"({job.result['already_known']} already known, {result.written} written)."
+        )
+        self._progress(
+            job,
+            stage="asking the LLM",
+            processed=result.llm_generated,
+            total=max(config["count"], result.llm_generated),
+            message=final_msg,
+            memory=self._memory(container),
+        )
+        job.stage = "done"
+        job.message = final_msg
 
     async def _run_seed_itunes(
         self, job: JobState, container: Any, config: dict[str, Any]
@@ -708,13 +784,32 @@ class JobManager:
             ),
             progress=on_progress,
         )
+        tracks_staged = int(getattr(result, "tracks_staged", 0))
+        rate_limited = bool(getattr(result, "rate_limited", False))
+        job.processed = result.terms_processed
         job.result = {
             "terms_processed": result.terms_processed,
             "terms_failed": result.terms_failed,
             "tracks_found": result.tracks_found,
             "tracks_saved": result.tracks_saved,
+            "tracks_staged": tracks_staged,
             "artists_discovered": result.artists_discovered,
+            "rate_limited": rate_limited,
         }
+        if rate_limited:
+            job.stage = "rate-limited"
+            job.message = (
+                f"Rate-limited after {result.terms_processed} term(s): "
+                f"{result.tracks_saved} saved, {tracks_staged} staged, "
+                f"{result.artists_discovered} artists discovered."
+            )
+        else:
+            job.stage = "done"
+            job.message = (
+                f"Crawled {result.terms_processed} term(s): "
+                f"{result.tracks_found} found, {result.tracks_saved} saved, "
+                f"{tracks_staged} staged, {result.artists_discovered} artists discovered."
+            )
 
     async def _run_fetch_metadata(
         self, job: JobState, container: Any, config: dict[str, Any]
@@ -738,6 +833,17 @@ class JobManager:
                 memory=self._memory(container),
             )
 
+        def on_index_progress(p: Any) -> None:
+            self._progress(
+                job,
+                stage="indexing",
+                processed=job.processed,
+                failed=job.failed,
+                total=job.total,
+                message=f"Indexing audio ({p.processed} indexed, {p.failed} failed)...",
+                memory=self._memory(container),
+            )
+
         exec_kwargs: dict[str, Any] = {
             "artists_limit": config["artists_limit"],
             "tracks_per_artist": config["tracks_per_artist"],
@@ -756,20 +862,46 @@ class JobManager:
             exec_kwargs["seed_names"] = tuple(seed_names)
         if auto_index:
             exec_kwargs["auto_index"] = True
+            exec_kwargs["index_progress"] = on_index_progress
 
         result = await container.fetch_catalog_metadata.execute(**exec_kwargs)
+        tracks_staged = int(getattr(result, "tracks_staged", 0))
+        tracks_indexed = int(getattr(result, "tracks_indexed", 0))
+        rate_limited = bool(getattr(result, "rate_limited", False))
+        job.processed = result.artists_processed
+        job.failed = result.artists_failed
+        job.total = result.artists_processed + result.artists_failed
         job.result = {
             "artists_processed": result.artists_processed,
             "artists_failed": result.artists_failed,
             "artists_skipped": result.artists_skipped,
             "tracks_found": result.tracks_found,
             "tracks_saved": result.tracks_saved,
-            "tracks_indexed": int(getattr(result, "tracks_indexed", 0)),
-            "rate_limited": bool(getattr(result, "rate_limited", False)),
+            "tracks_staged": tracks_staged,
+            "tracks_indexed": tracks_indexed,
+            "rate_limited": rate_limited,
         }
-        if getattr(result, "rate_limited", False):
+        if rate_limited:
             job.stage = "rate-limited"
-            job.message = "Rate-limited by provider; remaining seeds left pending"
+            job.message = (
+                f"Rate-limited by provider after {result.artists_processed} artist(s): "
+                f"{result.tracks_saved} saved, {tracks_staged} staged; "
+                "remaining seeds left pending."
+            )
+        elif result.artists_processed == 0 and result.artists_failed == 0:
+            job.stage = "done"
+            job.message = (
+                "No eligible pending seeds matched current filters "
+                "(enable 'Include snowball seeds' or add seeds in Stage 1)."
+            )
+        else:
+            job.stage = "done"
+            indexed_suffix = f", {tracks_indexed} indexed" if tracks_indexed > 0 else ""
+            job.message = (
+                f"Fetched {result.artists_processed} artist(s): "
+                f"{result.tracks_found} found, {result.tracks_saved} saved, "
+                f"{tracks_staged} staged{indexed_suffix}."
+            )
 
     async def _run_fetch_artist(
         self, job: JobState, container: Any, config: dict[str, Any]
@@ -792,8 +924,11 @@ class JobManager:
 
         total_found = 0
         total_saved = 0
+        total_staged = 0
         total_indexed = 0
         total_related = 0
+        artists_processed = 0
+        artists_failed = 0
 
         use_case = container.fetch_artist_tracks
         for idx, artist in enumerate(artists, start=1):
@@ -801,6 +936,7 @@ class JobManager:
                 job,
                 stage="fetching",
                 processed=job.processed,
+                failed=job.failed,
                 total=job.total,
                 message=f"Fetching tracks for {artist} ({idx}/{len(artists)})...",
                 memory=self._memory(container),
@@ -809,44 +945,70 @@ class JobManager:
             def on_progress(p: Any) -> None:
                 elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
                 speed = round(job.processed / elapsed, 1) if job.processed > 0 else None
+                out_stage = "fetching" if p.stage == "done" else p.stage
                 self._progress(
                     job,
-                    stage=p.stage,
+                    stage=out_stage,
                     processed=job.processed,
+                    failed=job.failed,
                     total=job.total,
                     message=f"[{p.artist}] {p.message}",
                     speed=speed,
                     memory=self._memory(container),
                 )
 
-            res = await use_case.execute(
-                artist,
-                tracks_limit=config["tracks_per_artist"],
-                auto_index=config["auto_index"],
-                discover_related=config["discover_related"],
-                related_limit=config["related_limit"],
-                min_year=config.get("min_year"),
-                electronic_only=config.get("electronic_only", True),
-                allowed_genres=config.get("allowed_genres"),
-                strict_review_broad_electronic=config.get(
-                    "strict_review_broad_electronic", True
-                ),
-                progress=on_progress,
-            )
-            total_found += res.tracks_found
-            total_saved += res.tracks_saved
-            total_indexed += res.tracks_indexed
-            total_related += res.related_seeds_found
-            job.processed += 1
+            try:
+                res = await use_case.execute(
+                    artist,
+                    tracks_limit=config["tracks_per_artist"],
+                    auto_index=config["auto_index"],
+                    discover_related=config["discover_related"],
+                    related_limit=config["related_limit"],
+                    min_year=config.get("min_year"),
+                    electronic_only=config.get("electronic_only", True),
+                    allowed_genres=config.get("allowed_genres"),
+                    strict_review_broad_electronic=config.get(
+                        "strict_review_broad_electronic", True
+                    ),
+                    progress=on_progress,
+                )
+                total_found += res.tracks_found
+                total_saved += res.tracks_saved
+                total_staged += int(getattr(res, "tracks_staged", 0))
+                total_indexed += res.tracks_indexed
+                total_related += res.related_seeds_found
+                artists_processed += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                artists_failed += 1
+                job.failed = artists_failed
+                LOGGER.warning("job fetch-artist failed for %s: %s", artist, exc)
+                self._progress(
+                    job,
+                    stage="fetching",
+                    processed=job.processed,
+                    failed=artists_failed,
+                    total=job.total,
+                    message=f"[{artist}] Failed: {_format_single_line_error(exc)}",
+                    memory=self._memory(container),
+                )
+            finally:
+                job.processed += 1
 
         job.stage = "done"
+        failed_suffix = f" ({artists_failed} failed)" if artists_failed else ""
         job.message = (
-            f"Completed: saved {total_saved} tracks, indexed {total_indexed} audio files."
+            f"Completed {artists_processed}/{len(artists)} artist(s): "
+            f"{total_saved} saved, {total_staged} staged, {total_indexed} indexed"
+            f"{failed_suffix}."
         )
         job.result = {
-            "artists_processed": len(artists),
+            "artists_processed": artists_processed,
+            "artists_failed": artists_failed,
             "tracks_found": total_found,
             "tracks_saved": total_saved,
+            "tracks_staged": total_staged,
             "tracks_indexed": total_indexed,
             "related_seeds_found": total_related,
         }
@@ -1064,10 +1226,20 @@ class JobManager:
                 )
                 job.result["reindex_error"] = _format_single_line_error(exc)
 
+        job.stage = "done"
         if outcome == "partial":
-            job.message = (
+            base_msg = (
                 f"Downloaded {result.downloaded}/{result.total} ({result.failed} failed)"
             )
+        else:
+            base_msg = f"Downloaded {result.downloaded}/{result.total} track(s)"
+            if result.skipped:
+                base_msg += f" ({result.skipped} skipped)"
+        if "reindexed" in job.result:
+            base_msg += f", {job.result['reindexed']} re-indexed"
+        elif "reindex_error" in job.result:
+            base_msg += " (re-index failed)"
+        job.message = base_msg + "."
 
     async def _run_import_colab(
         self, job: JobState, container: Any, config: dict[str, Any]
@@ -1265,16 +1437,38 @@ class JobManager:
         if total is not None:
             job.total = total
         job.message = message
-        if telemetry is not None:
+        eff_memory = memory if memory is not None else self._cached_memory
+        if eff_memory is not None:
+            job.memory = eff_memory
+        eff_total = total if total is not None else job.total
+        eta_seconds: float | None = None
+        if (
+            (telemetry is None or telemetry.get("eta_seconds") is None)
+            and self._started_monotonic > 0.0
+            and processed > 0
+            and eff_total is not None
+            and eff_total > processed
+        ):
+            elapsed = time.monotonic() - self._started_monotonic
+            if elapsed >= 2.0:
+                eta_seconds = round(elapsed * (eff_total - processed) / processed, 1)
+        eff_telemetry: dict[str, Any] | None
+        if eta_seconds is not None:
+            eff_telemetry = {**(telemetry if telemetry is not None else (job.telemetry or {})), "eta_seconds": eta_seconds}
+            job.telemetry = eff_telemetry
+        elif telemetry is not None:
+            eff_telemetry = telemetry
             job.telemetry = telemetry
+        else:
+            eff_telemetry = None
         payload: dict[str, Any] = {
             "type": "progress",
             "job": job.snapshot(),
             "speed": speed,
-            "memory": memory,
+            "memory": memory if memory is not None else job.memory,
         }
-        if telemetry:
-            payload.update(telemetry)
+        if eff_telemetry:
+            payload.update(eff_telemetry)
         self._emit(payload)
 
     @staticmethod
@@ -1294,15 +1488,23 @@ class JobManager:
             "ram_total_mb": info.ram_total_mb,
         }
 
-    async def _prime_memory(self, container: Any) -> None:
+    async def _prime_memory(
+        self, container: Any, *, job: JobState | None = None
+    ) -> None:
         if getattr(container, "hardware_probe", None) is None:
             self._cached_memory = None
+            target = job if job is not None else self._job
+            if target is not None and self._job is target and target.status == "running":
+                target.memory = None
             return
         with contextlib.suppress(Exception):
             self._cached_memory = await asyncio.to_thread(
                 self._probe_memory_sync, container
             )
             self._memory_refresh_at = time.monotonic()
+            target = job if job is not None else self._job
+            if target is not None and self._job is target and target.status == "running":
+                target.memory = self._cached_memory
 
     def _memory(self, container: Any) -> dict[str, Any] | None:
         if getattr(container, "hardware_probe", None) is None:
@@ -1334,6 +1536,8 @@ class JobManager:
         if job._final_emitted:
             return
         job._final_emitted = True
+        if self._cached_memory is not None:
+            job.memory = self._cached_memory
         event_type = {
             "done": "done",
             "error": "error",
@@ -1367,6 +1571,8 @@ def _seed_result(result: Any) -> dict[str, int]:
         "written": result.written,
         "electronic_total": result.electronic_total,
         "general_total": result.general_total,
+        "new_pending": int(getattr(result, "new_pending", 0)),
+        "already_known": int(getattr(result, "already_known", 0)),
     }
 
 

@@ -78,6 +78,8 @@ from ..schemas import (
     ResetEmbeddingsResponse,
     SearchTracksResponse,
     SeedDeleteResponse,
+    SeedPromoteRequest,
+    SeedPromoteResponse,
     SeedPurgeRequest,
     SeedPurgeResponse,
     SeedsResponse,
@@ -149,15 +151,9 @@ async def stats(container: Any = Depends(get_container)) -> dict[str, Any]:
     """Seed, track, and DJ-set counts (the CLI ``dig stats``)."""
     seeds = container.seed_repository
     tracks = container.track_repository
+    seed_counts = await seeds.get_dashboard_counts()
     return {
-        "seeds": {
-            "total": await seeds.count(),
-            "pending": await seeds.count_by_status("pending"),
-            "fetched": await seeds.count_by_status("fetched"),
-            "failed": await seeds.count_by_status("failed"),
-            "electronic": await seeds.count_by_category("electronic"),
-            "general": await seeds.count_by_category("general"),
-        },
+        "seeds": seed_counts,
         "tracks": {
             "total": await tracks.count(),
             "embedded": await tracks.count_embedded(),
@@ -1310,6 +1306,20 @@ async def list_seeds(
         "total": total,
         "breakdown": seed_breakdown_payload(breakdown),
     }
+
+
+@router.post("/catalog/seeds/promote", response_model=SeedPromoteResponse)
+async def promote_seeds(
+    payload: SeedPromoteRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Promote selected seeds to trusted user source."""
+    async with acquire_catalog_write_lock(container, "seeds_promote"):
+        promoted = await container.seed_repository.promote_seeds(
+            payload.names,
+            reset_status_to_pending=payload.reset_to_pending,
+        )
+    return {"promoted": promoted}
 
 
 @router.post("/catalog/seeds/purge", response_model=SeedPurgeResponse)
