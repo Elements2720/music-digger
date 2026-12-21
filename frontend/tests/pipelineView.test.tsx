@@ -719,3 +719,94 @@ test("LiveRunBar resets manual details expand state across runs and import-colab
   });
   await screen.findByTestId("pilot-import-report");
 });
+
+test("LiveRunBar renders always-visible summary metrics and next-step CTAs above collapsed <details> when done", async () => {
+  const user = userEvent.setup();
+  installMockFetch({
+    currentJob: {
+      active: false,
+      job: {
+        kind: "seed-itunes",
+        status: "done",
+        stage: "done",
+        processed: 2,
+        total: 2,
+        failed: 0,
+        message: "Processed 2 term(s): 12 saved, 4 staged, 7 artists discovered.",
+        params: {},
+        started_at: 500,
+        finished_at: 510,
+        result: {
+          terms_processed: 2,
+          tracks_saved: 12,
+          tracks_staged: 4,
+          artists_discovered: 7,
+          rate_limited: false,
+        },
+        error: null,
+      },
+    },
+  });
+  renderPipeline();
+
+  const bar = await screen.findByTestId("live-run-bar");
+  const details = within(bar).getByTestId("live-run-details") as HTMLDetailsElement;
+  assert.equal(details.open, false, "<details> must stay collapsed on non-error done runs");
+
+  const summary = within(bar).getByTestId("live-run-summary");
+  // Summary strip MUST precede <details> in DOM order
+  assert.ok(
+    summary.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING,
+    "Result summary strip must render ABOVE <details>",
+  );
+
+  // Key counts visible without expanding <details>
+  assert.match(summary.textContent ?? "", /12 saved/i);
+  assert.match(summary.textContent ?? "", /4 staged/i);
+
+  const stagingLink = within(summary).getByRole("link", {
+    name: /Review 4 staged tracks/i,
+  });
+  assert.equal(stagingLink.getAttribute("href"), "/library?tab=staging");
+
+  const manageSeedsLink = within(summary).getByRole("link", {
+    name: /Manage Seeds/i,
+  });
+  assert.equal(manageSeedsLink.getAttribute("href"), "/library?tab=seeds");
+
+  // Stage CTA switches funnel tab directly
+  const goStage2Btn = within(summary).getByRole("button", {
+    name: /Go to Stage 2/i,
+  });
+  await user.click(goStage2Btn);
+  await screen.findByRole("link", { name: /Manage \/ purge seeds/i });
+});
+
+test("LiveRunBar renders seed-crawl 0 new pending summary and Go to Stage 2 CTA", async () => {
+  installMockFetch({
+    currentJob: {
+      active: false,
+      job: {
+        kind: "seed-crawl",
+        status: "done",
+        stage: "done",
+        processed: 100,
+        total: 100,
+        failed: 0,
+        message: "0 new pending seeds — all 100 discovered artists were already known.",
+        params: {},
+        started_at: 600,
+        finished_at: 605,
+        result: { new_pending: 0, already_known: 100, discovered: 100 },
+        error: null,
+      },
+    },
+  });
+  renderPipeline();
+
+  const summary = await screen.findByTestId("live-run-summary");
+  assert.match(summary.textContent ?? "", /0 new pending/i);
+  assert.match(summary.textContent ?? "", /100 already known/i);
+  assert.ok(within(summary).getByRole("button", { name: /Go to Stage 2/i }));
+  assert.ok(within(summary).getByRole("link", { name: /Manage Seeds/i }));
+});

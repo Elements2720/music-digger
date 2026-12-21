@@ -109,6 +109,7 @@ export type SeedsResponse = {
   breakdown: SeedBreakdown;
 };
 export type PurgeMalformedSeedsResponse = Schemas["PurgeMalformedSeedsResponse"];
+export type SeedPromoteResponse = Schemas["SeedPromoteResponse"];
 
 export type LikedArtist = RequiredNullables<Schemas["LikedArtistDTO"]>;
 export type LikedArtistsResponse = {
@@ -298,6 +299,10 @@ export type JobEvent =
       job: JobSnapshot;
       result?: null;
       message?: string | null;
+    }
+  | {
+      type: "heartbeat";
+      ts?: number | null;
     };
 
 // -------------------------------------------------------------- Colab pilot

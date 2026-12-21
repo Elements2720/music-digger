@@ -15,7 +15,7 @@ import { patchTrackInQueryCache, setActiveQueryClient } from "./lib/queryClient"
 import { useCrateStore } from "./stores/crateStore";
 import { useDigTrailStore } from "./stores/digTrailStore";
 import { useDownloadActivityStore } from "./stores/downloadActivityStore";
-import { useJobsStore } from "./stores/jobsStore";
+import { makeJobStartKey, useJobsStore } from "./stores/jobsStore";
 import { useLikesStore } from "./stores/likesStore";
 import { usePlayerStore } from "./stores/playerStore";
 import { useSettingsStore } from "./stores/settingsStore";
@@ -187,6 +187,8 @@ const CATALOG_DONE_JOB_KINDS = new Set([
   "seed-crawl",
   "seed-llm",
   "seed-itunes",
+  "analyze-set",
+  "download-tracks",
 ]);
 
 const CATALOG_INVALIDATION_KEYS = [
@@ -200,6 +202,13 @@ const CATALOG_INVALIDATION_KEYS = [
   ["index-queue-preview"],
   ["liked-tracks"],
   ["seeds"],
+  ["staging"],
+  ["genres"],
+  ["similar-artists"],
+  ["artist-live-preview"],
+  ["discover-related"],
+  ["sets"],
+  ["blacklist"],
   ["dig"],
   ["taste-ranking"],
   ["vibe-search"],
@@ -218,6 +227,8 @@ const JOB_DONE_TOASTS: Record<string, string> = {
   "seed-crawl": "Seed crawl complete.",
   "seed-llm": "LLM seed expansion complete.",
   "seed-itunes": "iTunes seed expansion complete.",
+  "analyze-set": "DJ set analysis complete.",
+  "download-tracks": "Track downloads complete.",
 };
 
 function extractTargetedTrackIds(job: JobSnapshot): string[] {
@@ -229,9 +240,23 @@ function extractTargetedTrackIds(job: JobSnapshot): string[] {
 function formatCatalogJobToast(
   job: JobSnapshot,
   targetedIds: readonly string[],
-): { level: "error" | "success"; text: string } | null {
+): { level: "error" | "success" | "warning"; text: string } | null {
   const isTargetedIndex = job.kind === "index" && targetedIds.length > 0;
   if (job.status === "done") {
+    if (job.kind === "download-tracks" && job.result?.outcome === "partial") {
+      const downloaded =
+        typeof job.result.downloaded === "number"
+          ? job.result.downloaded
+          : job.processed;
+      const failedCount =
+        typeof job.result.failed === "number" ? job.result.failed : job.failed;
+      return {
+        level: "warning",
+        text:
+          job.message?.trim() ||
+          `Downloaded ${downloaded} track(s) (${failedCount} failed).`,
+      };
+    }
     if (isTargetedIndex) {
       if (job.processed === 0 && job.failed > 0) {
         return {
@@ -301,12 +326,14 @@ export function App() {
   const connect = useJobsStore((s) => s.connect);
   const refreshJobs = useJobsStore((s) => s.refresh);
   const job = useJobsStore((s) => s.job);
+  const lastStartedJobKey = useJobsStore((s) => s.lastStartedJobKey);
   const collapsed = useShellStore((s) => s.collapsed);
   const accentTheme = useSettingsStore((s) => s.accentTheme);
   const ambientGlow = useSettingsStore((s) => s.ambientGlow);
   const rowDensity = useSettingsStore((s) => s.rowDensity);
   const lastTerminalJobKeyRef = useRef<string | null>(null);
   const sawRunningJobKindRef = useRef<string | null>(null);
+  const sawRunningJobKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     setActiveQueryClient(qc);
@@ -314,8 +341,10 @@ export function App() {
 
   useEffect(() => {
     if (!job) return;
+    const startKey = makeJobStartKey(job);
     if (job.status === "running") {
       sawRunningJobKindRef.current = job.kind;
+      sawRunningJobKeyRef.current = startKey;
       return;
     }
 
@@ -327,6 +356,7 @@ export function App() {
     if (!isDownloadTerminal && !isCatalogTerminal) {
       if (sawRunningJobKindRef.current === job.kind) {
         sawRunningJobKindRef.current = null;
+        sawRunningJobKeyRef.current = null;
       }
       return;
     }
@@ -335,8 +365,12 @@ export function App() {
     if (lastTerminalJobKeyRef.current === key) return;
     lastTerminalJobKeyRef.current = key;
 
-    const wasObservedRunning = sawRunningJobKindRef.current === job.kind;
+    const wasObservedRunning =
+      sawRunningJobKeyRef.current === startKey ||
+      lastStartedJobKey === startKey ||
+      sawRunningJobKindRef.current === job.kind;
     sawRunningJobKindRef.current = null;
+    sawRunningJobKeyRef.current = null;
 
     for (const queryKey of CATALOG_INVALIDATION_KEYS) {
       void qc.invalidateQueries({ queryKey: [...queryKey] });
@@ -350,6 +384,8 @@ export function App() {
       if (toastPayload !== null) {
         if (toastPayload.level === "error") {
           toast.error(toastPayload.text);
+        } else if (toastPayload.level === "warning") {
+          toast.warning(toastPayload.text);
         } else {
           toast.success(toastPayload.text);
         }
@@ -401,7 +437,7 @@ export function App() {
         usePlayerStore.setState({ current: nextCurrent, queue: nextQueue });
       })().catch(() => undefined);
     }
-  }, [job, qc]);
+  }, [job, lastStartedJobKey, qc]);
 
   useEffect(() => {
     const root = document.documentElement;

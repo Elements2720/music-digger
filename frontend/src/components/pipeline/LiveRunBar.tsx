@@ -1,7 +1,9 @@
-import { ChevronRight, Square, X } from "lucide-react";
+import { ArrowRight, ChevronRight, Square, X } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import type { JobSnapshot } from "../../types/apiTypes";
 import { deriveDownloadOutcome } from "../../views/downloadResultState";
+import type { PipelineStage } from "../../views/pipelineParams";
 import { VirtualList } from "../VirtualList";
 
 function memoryLabel(value: number | null | undefined): string {
@@ -30,6 +32,90 @@ function formatValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function readCount(
+  result: Record<string, unknown> | null | undefined,
+  key: string,
+): number | null {
+  if (!result) return null;
+  const val = result[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+interface SummaryCta {
+  key: string;
+  label: string;
+  to?: string;
+  stage?: PipelineStage;
+}
+
+function buildPostRunSummary(job: JobSnapshot): {
+  metrics: string[];
+  ctas: SummaryCta[];
+} {
+  if (job.status !== "done") {
+    return { metrics: [], ctas: [] };
+  }
+  const r = job.result;
+  const metrics: string[] = [];
+  const ctas: SummaryCta[] = [];
+
+  const newPending = readCount(r, "new_pending");
+  const alreadyKnown = readCount(r, "already_known");
+  const tracksSaved = readCount(r, "tracks_saved");
+  const tracksStaged = readCount(r, "tracks_staged");
+  const tracksIndexed = readCount(r, "tracks_indexed");
+  const artistsProcessed = readCount(r, "artists_processed");
+  const artistsFailed = readCount(r, "artists_failed");
+  const imported = readCount(r, "imported");
+  const downloaded = readCount(r, "downloaded");
+  const rateLimited = r?.rate_limited === true;
+
+  if (newPending !== null) metrics.push(`${newPending} new pending`);
+  if (alreadyKnown !== null && (alreadyKnown > 0 || newPending === 0)) {
+    metrics.push(`${alreadyKnown} already known`);
+  }
+  if (artistsProcessed !== null) metrics.push(`${artistsProcessed} artists`);
+  if (artistsFailed !== null && artistsFailed > 0) {
+    metrics.push(`${artistsFailed} artists failed`);
+  }
+  if (tracksSaved !== null) metrics.push(`${tracksSaved} saved`);
+  if (tracksStaged !== null && tracksStaged > 0) {
+    metrics.push(`${tracksStaged} staged`);
+  }
+  if (tracksIndexed !== null && tracksIndexed > 0) {
+    metrics.push(`${tracksIndexed} indexed`);
+  }
+  if (imported !== null) metrics.push(`${imported} imported`);
+  if (downloaded !== null) metrics.push(`${downloaded} downloaded`);
+  if (rateLimited) metrics.push("Rate limited");
+
+  if (tracksStaged !== null && tracksStaged > 0) {
+    ctas.push({
+      key: "staging",
+      label: `Review ${tracksStaged} staged track${tracksStaged === 1 ? "" : "s"}`,
+      to: "/library?tab=staging",
+    });
+  }
+
+  if (job.kind === "seed-crawl" || job.kind === "seed-llm") {
+    ctas.push({ key: "stage-2", label: "Go to Stage 2", stage: "fetch" });
+    ctas.push({ key: "seeds", label: "Manage Seeds", to: "/library?tab=seeds" });
+  } else if (job.kind === "seed-itunes") {
+    if ((tracksSaved ?? 0) > 0) {
+      ctas.push({ key: "stage-3", label: "Go to Stage 3", stage: "index" });
+    }
+    ctas.push({ key: "stage-2", label: "Go to Stage 2", stage: "fetch" });
+    ctas.push({ key: "seeds", label: "Manage Seeds", to: "/library?tab=seeds" });
+  } else if (job.kind === "fetch-metadata" || job.kind === "fetch-artist") {
+    ctas.push({ key: "stage-3", label: "Go to Stage 3", stage: "index" });
+    if ((artistsProcessed ?? 0) === 0 || ((tracksSaved ?? 0) === 0 && (tracksStaged ?? 0) === 0)) {
+      ctas.push({ key: "seeds", label: "Manage Seeds", to: "/library?tab=seeds" });
+    }
+  }
+
+  return { metrics, ctas };
+}
+
 export function LiveRunBar({
   job,
   active,
@@ -43,6 +129,7 @@ export function LiveRunBar({
   logLines,
   onCancel,
   onDismiss,
+  onSelectStage,
 }: {
   job: JobSnapshot | null;
   active: boolean;
@@ -56,6 +143,7 @@ export function LiveRunBar({
   logLines: readonly string[];
   onCancel: () => void | Promise<void>;
   onDismiss?: () => void;
+  onSelectStage?: (stage: PipelineStage) => void;
 }) {
   const detailsKey = `${job?.kind ?? ""}:${job?.started_at ?? ""}:${job?.status === "error" ? (job.finished_at ?? "") : ""}`;
   const isError = job?.status === "error";
@@ -67,6 +155,10 @@ export function LiveRunBar({
     detailsOverride?.key === detailsKey ? detailsOverride.open : isError;
 
   const downloadOutcome = useMemo(() => deriveDownloadOutcome(job), [job]);
+  const postRunSummary = useMemo(
+    () => (job ? buildPostRunSummary(job) : { metrics: [], ctas: [] }),
+    [job],
+  );
   if (!job) return null;
 
   const progressPct = job.total
@@ -165,6 +257,58 @@ export function LiveRunBar({
             <span className="min-w-0 truncate text-ink-faint">{job.message}</span>
           ) : null}
         </div>
+
+        {job.status === "done" &&
+        (postRunSummary.metrics.length > 0 || postRunSummary.ctas.length > 0) ? (
+          <div
+            data-testid="live-run-summary"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-console border border-line bg-panel-2/40 px-3 py-2"
+          >
+            {postRunSummary.metrics.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-num text-[11px] text-heading">
+                {postRunSummary.metrics.map((metric) => (
+                  <span
+                    key={metric}
+                    className={`pill font-mono text-[10px] ${
+                      metric === "Rate limited" || metric.includes("failed")
+                        ? "text-warn"
+                        : "text-heading"
+                    }`}
+                  >
+                    {metric}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
+            {postRunSummary.ctas.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {postRunSummary.ctas.map((cta) =>
+                  cta.to ? (
+                    <Link
+                      key={cta.key}
+                      to={cta.to}
+                      className="btn btn-ghost min-h-8 px-2.5 font-mono text-[10px]"
+                    >
+                      {cta.label}
+                      <ArrowRight size={12} aria-hidden="true" />
+                    </Link>
+                  ) : cta.stage && onSelectStage ? (
+                    <button
+                      key={cta.key}
+                      type="button"
+                      className="btn min-h-8 px-2.5 font-mono text-[10px]"
+                      onClick={() => onSelectStage(cta.stage!)}
+                    >
+                      {cta.label}
+                      <ArrowRight size={12} aria-hidden="true" />
+                    </button>
+                  ) : null,
+                )}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <details
           open={detailsOpen}

@@ -451,6 +451,7 @@ export function PipelineView() {
         logLines={logLines}
         onCancel={cancel}
         onDismiss={() => setDismissedRunKey(currentRunKey)}
+        onSelectStage={setStage}
       />
 
       <PipelineFunnelTabs

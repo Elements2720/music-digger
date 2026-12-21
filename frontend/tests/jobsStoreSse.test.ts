@@ -150,3 +150,183 @@ test("jobsStore recovers and reconnects SSE stream when onError(true) reports cl
     disconnect();
   }
 });
+
+test("heartbeat updates lastSseAt without logging and prevents polling storm while SSE stream is open", () => {
+  let onEventCb!: (event: JobEvent) => void;
+  let currentJobCalls = 0;
+
+  api.currentJob = async () => {
+    currentJobCalls += 1;
+    return {
+      job: makeSnapshot({ status: "running", memory: { vram_free_mb: 4096, ram_free_mb: 8192 } }),
+      active: true,
+    };
+  };
+  api.streamJobs = (onEvent) => {
+    onEventCb = onEvent;
+    return () => {};
+  };
+
+  const disconnect = useJobsStore.getState().connect();
+  try {
+    onEventCb({
+      type: "state",
+      job: makeSnapshot({ status: "running", message: "Started" }),
+    });
+    const logsBeforeHeartbeat = [...useJobsStore.getState().logLines];
+
+    // Send heartbeat every 10s for 30s -> must NOT log or trigger polling
+    for (let i = 0; i < 3; i += 1) {
+      vi.advanceTimersByTime(10_000);
+      onEventCb({ type: "heartbeat", ts: Date.now() / 1000 } as JobEvent);
+    }
+
+    assert.equal(
+      currentJobCalls,
+      0,
+      "healthy SSE stream with 10s heartbeats must never poll GET /api/jobs/current",
+    );
+    assert.deepEqual(
+      useJobsStore.getState().logLines,
+      logsBeforeHeartbeat,
+      "heartbeat events must not append console log lines",
+    );
+
+    // Now stop sending heartbeats for >= 15s -> stall fallback MUST poll
+    vi.advanceTimersByTime(16_000);
+    assert.ok(
+      currentJobCalls >= 1,
+      "stale SSE stream (>=15s without frame) must fall back to GET /api/jobs/current",
+    );
+  } finally {
+    disconnect();
+  }
+});
+
+test("formatJobLog never emits blank 'DONE: ' when message is empty string", () => {
+  let onEventCb!: (event: JobEvent) => void;
+  api.streamJobs = (onEvent) => {
+    onEventCb = onEvent;
+    return () => {};
+  };
+
+  const disconnect = useJobsStore.getState().connect();
+  try {
+    onEventCb({
+      type: "done",
+      job: makeSnapshot({
+        kind: "fetch-metadata",
+        status: "done",
+        message: "",
+        result: { artists_processed: 3, tracks_saved: 5, tracks_staged: 2 },
+        finished_at: 1700000050,
+      }),
+      message: "",
+      result: { artists_processed: 3, tracks_saved: 5, tracks_staged: 2 },
+    });
+
+    const lastLine = useJobsStore.getState().logLines.at(-1) ?? "";
+    assert.match(lastLine, /DONE:\s+\S+/);
+    assert.equal(/DONE:\s*$/.test(lastLine), false);
+    assert.match(lastLine, /5/);
+
+    // Also test empty result fallback
+    useJobsStore.setState({ logLines: [] });
+    const disconnect2 = useJobsStore.getState().connect();
+    try {
+      onEventCb({
+        type: "done",
+        job: makeSnapshot({
+          kind: "index",
+          status: "done",
+          message: "",
+          result: null,
+          finished_at: 1700000060,
+        }),
+        message: "",
+        result: null,
+      });
+      const fallbackLine = useJobsStore.getState().logLines.at(-1) ?? "";
+      assert.match(fallbackLine, /DONE:\s+\S+/);
+      assert.equal(/DONE:\s*$/.test(fallbackLine), false);
+    } finally {
+      disconnect2();
+    }
+  } finally {
+    disconnect();
+  }
+});
+
+test("refresh() closes stream when inactive, hydrates/resets memory, appends terminal log, and resets speed", async () => {
+  let closedCount = 0;
+  api.streamJobs = () => () => {
+    closedCount += 1;
+  };
+
+  const disconnect = useJobsStore.getState().connect();
+  try {
+    useJobsStore.setState({
+      active: true,
+      speed: 2.5,
+      memory: { vram_free_mb: 1024, ram_free_mb: 2048 },
+      job: makeSnapshot({ kind: "index", status: "running", started_at: 1700000000 }),
+      logLines: ["[12:00:00] [index] Embedding · 5/20"],
+    });
+
+    // Running refresh hydrates memory from res.job.memory
+    api.currentJob = async () => ({
+      active: true,
+      job: makeSnapshot({
+        kind: "index",
+        status: "running",
+        started_at: 1700000000,
+        memory: { vram_free_mb: 4096, ram_free_mb: 9000 },
+      } as Partial<JobSnapshot>),
+    });
+    await useJobsStore.getState().refresh();
+    assert.deepEqual(useJobsStore.getState().memory, {
+      vram_free_mb: 4096,
+      ram_free_mb: 9000,
+    });
+    assert.equal(useJobsStore.getState().speed, 2.5);
+
+    // Terminal refresh closes stream, resets memory when null, resets speed, appends DONE log
+    api.currentJob = async () => ({
+      active: false,
+      job: makeSnapshot({
+        kind: "index",
+        status: "done",
+        message: "Indexed 20 tracks",
+        started_at: 1700000000,
+        finished_at: 1700000020,
+        memory: null,
+      } as Partial<JobSnapshot>),
+    });
+    await useJobsStore.getState().refresh();
+
+    assert.equal(closedCount, 1, "refresh() must close active stream when !res.active");
+    assert.equal(useJobsStore.getState().active, false);
+    assert.equal(useJobsStore.getState().speed, null);
+    assert.equal(useJobsStore.getState().memory, null);
+    const lastLine = useJobsStore.getState().logLines.at(-1) ?? "";
+    assert.match(lastLine, /DONE: Indexed 20 tracks/);
+  } finally {
+    disconnect();
+  }
+});
+
+test("start() records lastStartedJobKey so fast jobs completing in one tick remain identifiable", async () => {
+  api.streamJobs = () => () => {};
+  api.startJob = async (kind, params) => ({
+    job: makeSnapshot({
+      kind,
+      status: "running",
+      started_at: 1700000999,
+      params,
+    }),
+  });
+
+  await useJobsStore.getState().start("seed-crawl", { electronic_limit: 10 });
+  const state = useJobsStore.getState() as unknown as { lastStartedJobKey?: string | null };
+  assert.equal(state.lastStartedJobKey, "seed-crawl:1700000999");
+});

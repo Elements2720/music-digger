@@ -50,6 +50,7 @@ import type {
   PurgeMalformedSeedsResponse,
   ResetEmbeddingsResponse,
   SearchTracksResponse,
+  SeedPromoteResponse,
   SeedPurgeBody,
   SeedsResponse,
   SetDetailResponse,
@@ -580,6 +581,17 @@ export const api = {
     return unwrap(
       openapiClient.POST("/api/catalog/seeds/purge", {
         body: payload as Schemas["SeedPurgeRequest"],
+      }),
+    );
+  },
+
+  promoteSeeds(
+    names: string[],
+    resetToPending = false,
+  ): Promise<SeedPromoteResponse> {
+    return unwrap(
+      openapiClient.POST("/api/catalog/seeds/promote", {
+        body: { names, reset_to_pending: resetToPending },
       }),
     );
   },

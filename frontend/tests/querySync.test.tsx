@@ -3,7 +3,8 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
+import { toast } from "sonner";
 import { App } from "../src/App.tsx";
 import * as clientModule from "../src/api/client.ts";
 import { SeedCard } from "../src/components/SeedCard.tsx";
@@ -386,4 +387,225 @@ test("downloadActivityStore forwards autoReindex setting to /download query para
   const t2 = makeTrack("ar-2", { title: "Auto Reindex True" });
   await useDownloadActivityStore.getState().enqueue(t2);
   assert.ok(seenUrls[1]?.includes("auto_reindex=true"), `expected auto_reindex=true in ${seenUrls[1]}`);
+});
+
+test("terminal analyze-set and download-tracks jobs invalidate extended catalog keys and show partial warning toast", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  const invalidatedKeys: string[] = [];
+  const origInvalidate = qc.invalidateQueries.bind(qc);
+  qc.invalidateQueries = ((filters?: { queryKey?: unknown[] }) => {
+    if (Array.isArray(filters?.queryKey) && filters.queryKey[0]) {
+      invalidatedKeys.push(String(filters.queryKey[0]));
+    }
+    return origInvalidate(filters);
+  }) as typeof qc.invalidateQueries;
+
+  const warningSpy = vi.spyOn(toast, "warning");
+  const errorSpy = vi.spyOn(toast, "error");
+  const origConnect = useJobsStore.getState().connect;
+  const origRefresh = useJobsStore.getState().refresh;
+  useJobsStore.setState({
+    connect: () => () => {},
+    refresh: async () => {},
+    job: null,
+    active: false,
+    logLines: [],
+    error: null,
+  });
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  const requiredExtendedKeys = [
+    "staging",
+    "genres",
+    "similar-artists",
+    "artist-live-preview",
+    "discover-related",
+    "sets",
+    "blacklist",
+  ];
+
+  try {
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/settings"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // 1. analyze-set running -> done invalidates all extended keys
+    invalidatedKeys.length = 0;
+    act(() => {
+      useJobsStore.setState({
+        job: {
+          kind: "analyze-set",
+          status: "running",
+          started_at: 300,
+          finished_at: null,
+          processed: 0,
+          total: 1,
+          failed: 0,
+          stage: "Segmenting",
+          message: "",
+          params: {},
+          result: null,
+          error: null,
+        },
+        active: true,
+      });
+    });
+    act(() => {
+      useJobsStore.setState({
+        job: {
+          kind: "analyze-set",
+          status: "done",
+          started_at: 300,
+          finished_at: 310,
+          processed: 1,
+          total: 1,
+          failed: 0,
+          stage: "done",
+          message: "Analyzed set",
+          params: {},
+          result: null,
+          error: null,
+        },
+        active: false,
+      });
+    });
+    await waitFor(() => {
+      for (const k of requiredExtendedKeys) {
+        assert.ok(
+          invalidatedKeys.includes(k),
+          `expected analyze-set completion to invalidate [${k}], got: ${invalidatedKeys.join(", ")}`,
+        );
+      }
+    });
+
+    // 2. download-tracks partial outcome shows warning toast (not error toast)
+    warningSpy.mockClear();
+    errorSpy.mockClear();
+    act(() => {
+      useJobsStore.setState({
+        job: {
+          kind: "download-tracks",
+          status: "running",
+          started_at: 400,
+          finished_at: null,
+          processed: 1,
+          total: 3,
+          failed: 0,
+          stage: "Downloading",
+          message: "",
+          params: {},
+          result: null,
+          error: null,
+        },
+        active: true,
+      });
+    });
+    act(() => {
+      useJobsStore.setState({
+        job: {
+          kind: "download-tracks",
+          status: "done",
+          started_at: 400,
+          finished_at: 420,
+          processed: 3,
+          total: 3,
+          failed: 1,
+          stage: "done",
+          message: "Downloaded 2 of 3 tracks (1 failed).",
+          params: {},
+          result: { outcome: "partial", total: 3, downloaded: 2, failed: 1 },
+          error: null,
+        },
+        active: false,
+      });
+    });
+    await waitFor(() => {
+      assert.equal(warningSpy.mock.calls.length, 1, "partial download-tracks must call toast.warning");
+      assert.equal(errorSpy.mock.calls.length, 0, "partial download-tracks must not call toast.error");
+      assert.match(String(warningSpy.mock.calls[0]?.[0] ?? ""), /2/);
+    });
+  } finally {
+    warningSpy.mockRestore();
+    errorSpy.mockRestore();
+    cleanup();
+    useJobsStore.setState({ connect: origConnect, refresh: origRefresh, job: null, active: false });
+  }
+});
+
+test("fast job completing in one tick still shows completion toast when lastStartedJobKey matches", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  const successSpy = vi.spyOn(toast, "success");
+  const origConnect = useJobsStore.getState().connect;
+  const origRefresh = useJobsStore.getState().refresh;
+  useJobsStore.setState({
+    connect: () => () => {},
+    refresh: async () => {},
+    job: null,
+    active: false,
+    logLines: [],
+    error: null,
+  });
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  try {
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/settings"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Simulate start() recording lastStartedJobKey, then React only observing terminal `done`
+    act(() => {
+      useJobsStore.setState({
+        lastStartedJobKey: "seed-crawl:777",
+        job: {
+          kind: "seed-crawl",
+          status: "done",
+          started_at: 777,
+          finished_at: 777.062,
+          processed: 10,
+          total: 10,
+          failed: 0,
+          stage: "done",
+          message: "Added 10 new pending seeds (0 already known).",
+          params: {},
+          result: { new_pending: 10, already_known: 0 },
+          error: null,
+        },
+        active: false,
+      } as Partial<ReturnType<typeof useJobsStore.getState>>);
+    });
+
+    await waitFor(() => {
+      assert.equal(
+        successSpy.mock.calls.length,
+        1,
+        "fast job matching lastStartedJobKey must still fire completion toast",
+      );
+    });
+  } finally {
+    successSpy.mockRestore();
+    cleanup();
+    useJobsStore.setState({ connect: origConnect, refresh: origRefresh, job: null, active: false });
+  }
 });

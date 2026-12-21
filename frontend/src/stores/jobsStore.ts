@@ -5,6 +5,7 @@ import type { JobEvent, JobSnapshot } from "../types/apiTypes";
 interface JobsState {
   job: JobSnapshot | null;
   active: boolean;
+  lastStartedJobKey: string | null;
   logLines: string[];
   error: string | null;
   speed: number | null;
@@ -23,11 +24,22 @@ interface JobsState {
   connect: () => () => void;
 }
 
+const SSE_STALL_TIMEOUT_MS = 15_000;
+const FALLBACK_POLL_INTERVAL_MS = 1_000;
+
 let closeStream: (() => void) | null = null;
 let fallbackPollTimer: number | null = null;
 let reconnectTimer: number | null = null;
 let subscriberCount = 0;
 let lastSseAt = 0;
+let streamState: "closed" | "open" = "closed";
+let disconnectGen = 0;
+
+export function makeJobStartKey(
+  job: Pick<JobSnapshot, "kind" | "started_at">,
+): string {
+  return `${job.kind}:${job.started_at ?? ""}`;
+}
 
 function readOptionalNumber(
   obj: Record<string, unknown> | null | undefined,
@@ -47,6 +59,17 @@ function readOptionalString(
   return typeof val === "string" && val.length > 0 ? val : null;
 }
 
+function normalizeMemory(raw: unknown): Record<string, number | null> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length === 0) return null;
+  const out: Record<string, number | null> = {};
+  for (const [k, v] of entries) {
+    out[k] = typeof v === "number" && Number.isFinite(v) ? v : null;
+  }
+  return out;
+}
+
 function telemetrySliceFromSnapshot(job: JobSnapshot | null) {
   const t = job?.telemetry ?? null;
   return {
@@ -60,7 +83,25 @@ function telemetrySliceFromSnapshot(job: JobSnapshot | null) {
   };
 }
 
+function formatResultFallback(
+  result: Record<string, unknown> | null | undefined,
+): string {
+  if (!result) return "";
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(result)) {
+    if (k === "errors" || k === "outcome" || v == null) continue;
+    if (typeof v === "number" || typeof v === "boolean" || typeof v === "string") {
+      const text = typeof v === "string" ? v.trim() : String(v);
+      if (!text) continue;
+      parts.push(`${k.replace(/_/g, " ")}: ${text}`);
+    }
+    if (parts.length >= 6) break;
+  }
+  return parts.join(", ");
+}
+
 function formatJobLog(event: JobEvent): string | null {
+  if (event.type === "heartbeat") return null;
   const stamp = new Date().toLocaleTimeString("en-GB", { hour12: false });
   const j = event.job;
   if (!j) return null;
@@ -81,7 +122,16 @@ function formatJobLog(event: JobEvent): string | null {
       .join(" · ");
     return `[${stamp}] [${j.kind}] ${detail}`;
   }
-  const msg = event.message ?? j.error ?? j.message ?? event.type.toUpperCase();
+  const msg =
+    event.message?.trim() ||
+    j.error?.trim() ||
+    j.message?.trim() ||
+    formatResultFallback(event.result ?? j.result) ||
+    (event.type === "done"
+      ? "Completed"
+      : event.type === "cancelled"
+        ? "Cancelled"
+        : event.type.toUpperCase());
   return `[${stamp}] [${j.kind}] ${event.type.toUpperCase()}: ${msg}`;
 }
 
@@ -103,6 +153,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
 
   const closeActiveStream = () => {
     clearReconnectTimer();
+    streamState = "closed";
     if (closeStream !== null) {
       const closer = closeStream;
       closeStream = null;
@@ -125,18 +176,24 @@ export const useJobsStore = create<JobsState>()((set, get) => {
         stopFallbackPoll();
         return;
       }
-      if (Date.now() - lastSseAt >= 1200) {
+      if (streamState !== "open" || Date.now() - lastSseAt >= SSE_STALL_TIMEOUT_MS) {
         void state.refresh();
       }
-    }, 1000);
+    }, FALLBACK_POLL_INTERVAL_MS);
   };
 
   const openStream = () => {
     if (closeStream !== null) return;
     clearReconnectTimer();
+    streamState = "open";
+    lastSseAt = Date.now();
     closeStream = api.streamJobs(
       (event: JobEvent) => {
         lastSseAt = Date.now();
+        streamState = "open";
+        if (event.type === "heartbeat") {
+          return;
+        }
         const nextLog = appendLog(get().logLines, formatJobLog(event));
         if (event.type === "progress") {
           const snap = telemetrySliceFromSnapshot(event.job);
@@ -151,7 +208,10 @@ export const useJobsStore = create<JobsState>()((set, get) => {
             inputWaitSeconds: event.input_wait_seconds ?? snap.inputWaitSeconds,
             embedCallSeconds: event.embed_call_seconds ?? snap.embedCallSeconds,
             persistSeconds: event.persist_seconds ?? snap.persistSeconds,
-            memory: event.memory ?? get().memory,
+            memory:
+              event.memory !== undefined
+                ? normalizeMemory(event.memory)
+                : (normalizeMemory(event.job?.memory) ?? get().memory),
             error: null,
             logLines: nextLog,
           });
@@ -165,6 +225,12 @@ export const useJobsStore = create<JobsState>()((set, get) => {
             job: event.job,
             active: isRunning,
             ...telemetrySliceFromSnapshot(event.job),
+            memory:
+              event.job?.memory !== undefined
+                ? normalizeMemory(event.job.memory)
+                : isRunning
+                  ? get().memory
+                  : null,
             error: event.job?.error ?? null,
             logLines: nextLog,
           });
@@ -186,6 +252,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
             tracksPerMinute: null,
             etaSeconds: event.type === "done" ? 0 : null,
             diskWriteMibPerS: null,
+            memory: normalizeMemory(event.job?.memory) ?? get().memory,
             logLines: nextLog,
           });
         } else if (event.type === "error") {
@@ -198,12 +265,14 @@ export const useJobsStore = create<JobsState>()((set, get) => {
             tracksPerMinute: null,
             etaSeconds: null,
             diskWriteMibPerS: null,
-            error: event.message ?? event.job?.error ?? "Job failed",
+            memory: normalizeMemory(event.job?.memory) ?? get().memory,
+            error: event.message?.trim() || event.job?.error?.trim() || "Job failed",
             logLines: nextLog,
           });
         }
       },
       (closed?: boolean) => {
+        streamState = "closed";
         if (closed) {
           closeActiveStream();
           if (get().active) {
@@ -229,6 +298,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
   return {
     job: null,
     active: false,
+    lastStartedJobKey: null,
     logLines: [],
     error: null,
     speed: null,
@@ -242,20 +312,68 @@ export const useJobsStore = create<JobsState>()((set, get) => {
     memory: null,
 
     refresh: async () => {
+      const gen = disconnectGen;
       try {
         const res = await api.currentJob();
+        if (gen !== disconnectGen) return;
+        const prev = get();
         const isRunning = res.active;
+        const nextStatus = res.job?.status;
+        const isTerminal =
+          nextStatus === "done" ||
+          nextStatus === "error" ||
+          nextStatus === "cancelled";
+        const sameJob =
+          prev.job !== null &&
+          res.job !== null &&
+          prev.job.kind === res.job.kind &&
+          prev.job.started_at === res.job.started_at;
+        const transitionedToTerminal =
+          res.job !== null &&
+          isTerminal &&
+          (prev.active ||
+            prev.job?.status === "running" ||
+            (sameJob && prev.job?.status !== nextStatus));
+        const nextLogLines =
+          transitionedToTerminal && res.job
+            ? appendLog(
+                prev.logLines,
+                formatJobLog(
+                  nextStatus === "cancelled"
+                    ? {
+                        type: "cancelled",
+                        job: res.job,
+                        message: res.job.error ?? res.job.message,
+                        result: null,
+                      }
+                    : {
+                        type: nextStatus,
+                        job: res.job,
+                        message: res.job.error ?? res.job.message,
+                        result: res.job.result,
+                      },
+                ),
+              )
+            : prev.logLines;
+        const nextSpeed = isRunning
+          ? (readOptionalNumber(res.job?.telemetry ?? null, "speed") ??
+            (sameJob ? prev.speed : null))
+          : null;
         set({
           job: res.job,
           active: isRunning,
           ...telemetrySliceFromSnapshot(res.job),
+          speed: nextSpeed,
+          memory: normalizeMemory(res.job?.memory),
           error: res.job?.error ?? null,
+          logLines: nextLogLines,
         });
         if (isRunning) {
           openStream();
           ensureFallbackPoll();
         } else {
           stopFallbackPoll();
+          closeActiveStream();
         }
       } catch {
         /* backend offline — dashboard shows the offline dot already */
@@ -268,6 +386,12 @@ export const useJobsStore = create<JobsState>()((set, get) => {
         job,
         active: isRunning,
         ...telemetrySliceFromSnapshot(job),
+        memory:
+          job?.memory !== undefined
+            ? normalizeMemory(job.memory)
+            : isRunning
+              ? get().memory
+              : null,
         error: job?.error ?? null,
       });
       if (isRunning) {
@@ -280,6 +404,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
     start: async (kind, params) => {
       const res = await api.startJob(kind, params);
       set({
+        lastStartedJobKey: makeJobStartKey(res.job),
         logLines: [],
         error: null,
         speed: null,
@@ -306,6 +431,7 @@ export const useJobsStore = create<JobsState>()((set, get) => {
       return () => {
         subscriberCount = Math.max(0, subscriberCount - 1);
         if (subscriberCount === 0) {
+          disconnectGen += 1;
           stopFallbackPoll();
           closeActiveStream();
         }
