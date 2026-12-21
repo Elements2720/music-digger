@@ -59,6 +59,26 @@ function invalidateLikedQueries(): void {
   const qc = getActiveQueryClient();
   void qc.invalidateQueries({ queryKey: ["liked-tracks"] });
   void qc.invalidateQueries({ queryKey: ["taste-ranking"] });
+  void qc.invalidateQueries({ queryKey: ["artists"] });
+  void qc.invalidateQueries({ queryKey: ["dashboard"] });
+  void qc.invalidateQueries({ queryKey: ["catalog-analytics"] });
+}
+
+function readStoredLikedState(id: string): boolean | undefined {
+  const player = usePlayerStore.getState();
+  if (player.current?.id === id && typeof player.current.is_liked === "boolean") {
+    return player.current.is_liked;
+  }
+  const queued = player.queue.find((t) => t.id === id);
+  if (queued && typeof queued.is_liked === "boolean") return queued.is_liked;
+
+  const crateMatch = useCrateStore.getState().tracks.find((t) => t.id === id);
+  if (crateMatch && typeof crateMatch.is_liked === "boolean") return crateMatch.is_liked;
+
+  const seedMatch = useDigTrailStore.getState().seeds.find((t) => t.id === id);
+  if (seedMatch && typeof seedMatch.is_liked === "boolean") return seedMatch.is_liked;
+
+  return undefined;
 }
 
 /** Optimistic/session heard & liked overrides layered over DTO flags. */
@@ -218,6 +238,7 @@ export const useLikesStore = create<LikesState>()((set, get) => ({
 
   toggleLiked: async (id, next) => {
     const prevOverride = get().likedOverrides.get(id);
+    const prevEffective = prevOverride ?? readStoredLikedState(id) ?? !next;
     set((state) => {
       const likedOverrides = new Map(state.likedOverrides);
       const likedPendingIds = new Set(state.likedPendingIds);
@@ -252,7 +273,7 @@ export const useLikesStore = create<LikesState>()((set, get) => ({
           error: err instanceof Error ? err.message : "Could not update liked state",
         };
       });
-      syncLikedAcrossStoresAndCache(id, prevOverride ?? !next);
+      syncLikedAcrossStoresAndCache(id, prevEffective);
       return false;
     }
   },
@@ -347,7 +368,6 @@ export const useLikesStore = create<LikesState>()((set, get) => ({
           const prevOv = prevOverrides.get(id);
           if (prevOv === undefined) likedOverrides.delete(id);
           else likedOverrides.set(id, prevOv);
-          syncLikedAcrossStoresAndCache(id, prevEffective.get(id) ?? !next);
         }
         return {
           likedOverrides,
@@ -357,6 +377,9 @@ export const useLikesStore = create<LikesState>()((set, get) => ({
             : "Some tracks failed to update liked state",
         };
       });
+      for (const id of skipped_ids) {
+        syncLikedAcrossStoresAndCache(id, prevEffective.get(id) ?? !next);
+      }
     }
 
     if (updated_ids.length > 0) {

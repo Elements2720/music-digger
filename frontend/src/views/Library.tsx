@@ -2150,8 +2150,26 @@ function LikedTracksPanel() {
 
   const query = useQuery({
     queryKey: ["liked-tracks", page],
-    queryFn: ({ signal }) =>
-      api.likedTracks({ limit: LIKED_TRACKS_PAGE_SIZE, offset }, { signal }),
+    queryFn: async ({ signal }) => {
+      const res = await api.likedTracks(
+        { limit: LIKED_TRACKS_PAGE_SIZE, offset },
+        { signal },
+      );
+      if (page > 1 && res.total > 0 && res.tracks.length === 0) {
+        const clamped = clampPage(page, res.total, LIKED_TRACKS_PAGE_SIZE);
+        if (clamped !== page) {
+          setPage(clamped);
+          return api.likedTracks(
+            {
+              limit: LIKED_TRACKS_PAGE_SIZE,
+              offset: (clamped - 1) * LIKED_TRACKS_PAGE_SIZE,
+            },
+            { signal },
+          );
+        }
+      }
+      return res;
+    },
     placeholderData: keepPreviousData,
   });
 
@@ -2243,9 +2261,11 @@ export function LibraryView() {
   const [searchParams, setSearchParams] = useSearchParams();
   const sub = resolveSubTab(searchParams.get("tab"));
   const setSub = (next: SubTab) => {
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.set("tab", next);
-    setSearchParams(nextParams);
+    setSearchParams((prev) => {
+      const nextParams = new URLSearchParams(prev);
+      nextParams.set("tab", next);
+      return nextParams;
+    });
   };
   const [cleanupFilters, setCleanupFilters] = useState<ArtistCleanupInitialFilters>({});
   const TABS: { id: SubTab; label: string }[] = [

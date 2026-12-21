@@ -570,7 +570,7 @@ test("multi-select context menu shows disabled 'Re-index selected' when no targe
   assert.equal(within(menu).queryByRole("menuitem", { name: /Re-index all 0 selected/i }), null);
 });
 
-test("TrackRow displays read-only crimson Heart icon when liked without adding exterior button, and mirrors LOCAL HD on desktop + mobile", () => {
+test("TrackRow displays read-only crimson Heart icon when liked without adding exterior button, and mirrors LOCAL HD on desktop + mobile", async () => {
   const localHdLiked = makeTrack("hd-1", {
     title: "Core Sample Cut",
     has_local_file: true,
@@ -595,6 +595,14 @@ test("TrackRow displays read-only crimson Heart icon when liked without adding e
     embed_source: "preview",
     is_liked: false,
   });
+  const localUnindexed = makeTrack("unidx-1", {
+    title: "Unindexed Local",
+    has_local_file: true,
+    local_path: "D:/Music/unindexed.flac",
+    is_embedded: false,
+    embed_source: null,
+    is_liked: false,
+  });
 
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   setActiveQueryClient(qc);
@@ -606,22 +614,38 @@ test("TrackRow displays read-only crimson Heart icon when liked without adding e
           <TrackRow track={localHdLiked} />
           <TrackRow track={localLegacy} />
           <TrackRow track={localPreview} />
+          <TrackRow track={localUnindexed} />
         </MemoryRouter>
       </AppTooltipProvider>
     </QueryClientProvider>,
   );
 
-  // Read-only Heart badge renders for liked track with NO clickable like button
-  const heart = screen.getByLabelText("Liked track");
-  assert.ok(heart);
-  assert.equal(heart.closest("button[aria-label*='Like']"), null);
+  // Read-only Heart icon (aria-hidden) + sr-only "(liked)" text inside title button with NO clickable like button
+  const srLiked = screen.getByText("(liked)");
+  assert.ok(srLiked.classList.contains("sr-only"));
+  const heartSvg = srLiked.parentElement?.querySelector("svg[aria-hidden='true']");
+  assert.ok(heartSvg);
   assert.equal(screen.queryByRole("button", { name: /Like Core Sample Cut/i }), null);
   assert.equal(screen.queryByRole("button", { name: /Unlike Core Sample Cut/i }), null);
 
   // Both desktop LocalBadge and < md mobile inline badge render LOCAL HD for local_core
-  assert.equal(screen.getAllByText("LOCAL HD").length, 2);
-  // Both desktop and < md mobile render LOCAL for local_segment and preview (2 tracks * 2 badges = 4)
-  assert.equal(screen.getAllByText("LOCAL").length, 4);
+  const hdBadges = screen.getAllByText("LOCAL HD");
+  assert.equal(hdBadges.length, 2);
+  // Desktop + mobile render LOCAL for local_segment, preview, and null embed_source (3 * 2 = 6)
+  assert.equal(screen.getAllByText("LOCAL").length, 6);
+  // Distinct tooltip for unindexed local vs preview
+  assert.ok(
+    screen.getAllByTitle("Local audio not yet indexed — index for LOCAL HD").length >= 1,
+  );
+  assert.ok(
+    screen.getAllByTitle("Embedded from preview audio — re-index local file for LOCAL HD").length >= 1,
+  );
+
+  // Context menu also shows LOCAL HD for local_core downloaded track
+  const hdRow = screen.getByText("Core Sample Cut").closest(".density-row") as HTMLElement;
+  fireEvent.contextMenu(hdRow, { clientX: 50, clientY: 50 });
+  const menu = await screen.findByRole("menu");
+  assert.ok(within(menu).getByText("LOCAL HD"));
 });
 
 test("TrackContextMenu and TrackSelectionBar expose Like track / Unlike track single & batch controls", async () => {

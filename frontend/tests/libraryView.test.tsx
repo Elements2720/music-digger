@@ -593,3 +593,69 @@ test("LibraryView derives active tab from URL ?tab= param and writes tab clicks 
   );
   assert.ok(screen.getByTestId("loc-search").textContent?.includes("tab=artists"));
 });
+
+test("LikedTracksPanel clamps out-of-range page back to Page 1 when unliking sole track on Page 2", async () => {
+  let likedTracks = Array.from({ length: 101 }, (_, idx) => ({
+    id: `liked-${idx + 1}`,
+    title: `Liked Track ${String(idx + 1).padStart(3, "0")}`,
+    artist: "Artist L",
+    album: null,
+    genre: "Techno",
+    duration_seconds: 300,
+    bpm: 130,
+    key: "8A",
+    release_year: 2024,
+    preview_url: `https://example.com/${idx + 1}.m4a`,
+    artwork_url: null,
+    store_url: null,
+    source: "local",
+    local_path: null,
+    has_local_file: false,
+    is_heard: false,
+    is_liked: true,
+    is_embedded: true,
+    embed_source: "preview" as const,
+  }));
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/liked-tracks" && req.method === "GET") {
+      const limit = Number(u.searchParams.get("limit") ?? "100");
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      return new Response(
+        JSON.stringify({
+          tracks: likedTracks.slice(offset, offset + limit),
+          total: likedTracks.length,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname.endsWith("/like") && req.method === "PUT") {
+      const parts = u.pathname.split("/");
+      const id = decodeURIComponent(parts[parts.length - 2]);
+      likedTracks = likedTracks.filter((t) => t.id !== id);
+      return new Response(JSON.stringify({ track_id: id, is_liked: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderLibrary("/library?tab=liked-tracks");
+
+  await screen.findByText("Liked Track 001");
+  await user.click(screen.getByRole("button", { name: "Next ›" }));
+  await screen.findByText("Liked Track 101");
+
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Liked Track 101" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: /Unlike track/i }));
+
+  // Must clamp back to Page 1 instead of stranding on NO LIKED TRACKS
+  await screen.findByText("Liked Track 001");
+  assert.equal(Boolean(screen.queryByText(/NO LIKED TRACKS/i)), false);
+});

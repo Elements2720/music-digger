@@ -206,6 +206,9 @@ test("toggleLiked applies optimistic update, syncs stores/cache, invalidates lik
   assert.equal(useLikesStore.getState().likedOverrides.get("lk-1"), true);
   assert.ok(invalidated.includes("liked-tracks"));
   assert.ok(invalidated.includes("taste-ranking"));
+  assert.ok(invalidated.includes("artists"));
+  assert.ok(invalidated.includes("dashboard"));
+  assert.ok(invalidated.includes("catalog-analytics"));
 });
 
 test("toggleLiked rolls back override and synced stores on request failure", async () => {
@@ -231,6 +234,24 @@ test("toggleLiked rolls back override and synced stores on request failure", asy
   assert.equal(useCrateStore.getState().tracks[0]?.is_liked, false);
   assert.equal(qc.getQueryData<{ tracks: Track[] }>(["tracks", "list"])?.tracks[0]?.is_liked, false);
   assert.ok(useLikesStore.getState().error);
+});
+
+test("toggleLiked rollback preserves prior stored liked state when redundant like fails", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  const alreadyLiked = makeTrack("lk-redundant", { is_liked: true });
+  usePlayerStore.setState({ current: alreadyLiked, queue: [alreadyLiked] });
+
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: "Boom" }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  const ok = await useLikesStore.getState().toggleLiked("lk-redundant", true);
+  assert.equal(ok, false);
+  assert.equal(usePlayerStore.getState().current?.is_liked, true);
 });
 
 test("bulkLiked updates tracks sequentially, skips already-matching items, and rolls back failed items", async () => {

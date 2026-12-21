@@ -261,7 +261,10 @@ function localBadgeTooltip(embedSource?: Track["embed_source"]): string {
   if (embedSource === "local_segment") {
     return "Embedded from legacy 30s local segment — re-index for LOCAL HD";
   }
-  return "Embedded from preview audio — re-index local file for LOCAL HD";
+  if (embedSource === "preview") {
+    return "Embedded from preview audio — re-index local file for LOCAL HD";
+  }
+  return "Local audio not yet indexed — index for LOCAL HD";
 }
 
 export function LocalBadge({
@@ -572,11 +575,12 @@ export function TrackRow({
               <Heart
                 size={11}
                 fill="currentColor"
-                aria-label="Liked track"
+                aria-hidden="true"
                 className="mr-1.5 inline-block shrink-0 align-[-1px] text-accent"
               />
             ) : null}
             {track.title}
+            {isLiked ? <span className="sr-only"> (liked)</span> : null}
           </p>
           <p className="line-clamp-3 break-words text-xs leading-snug text-ink-dim sm:line-clamp-2">
             {track.artist}
