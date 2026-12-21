@@ -1,0 +1,991 @@
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  Download,
+  Play,
+  Upload,
+} from "lucide-react";
+import { useState } from "react";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { fmtCount } from "../../lib/format";
+import type {
+  IndexQueuePreviewResponse,
+  JobSnapshot,
+  PilotExportSummary,
+  PilotImportResponse,
+  PilotStatusResponse,
+} from "../../types/apiTypes";
+import { derivePilotProgressDisplay } from "../../views/pilotImportState";
+import {
+  COLAB_NOTEBOOK_PATH,
+  type IndexMode,
+  type IndexPreset,
+  deriveIndexPreset,
+  formatHardwareSummary,
+} from "../../views/pipelineParams";
+import { ConfirmActionButton, PanelHead } from "../ui";
+
+function formatEta(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const mins = Math.round(total / 60);
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+const LIMIT_PILLS: Array<{ label: string; value: number }> = [
+  { label: "All", value: 0 },
+  { label: "200", value: 200 },
+  { label: "500", value: 500 },
+];
+
+export function IndexAudioStage({
+  mode,
+  onModeChange,
+  values,
+  dirtyKeys,
+  onUpdateField,
+  onSelectPreset,
+  onGoToFetchStage,
+  onSubmitIndex,
+  active,
+  starting,
+  job,
+  pendingSeeds,
+  localUpgradePending,
+  indexPreview,
+  indexPreviewFetching,
+  indexPreviewError,
+  pilotStatus,
+  pilotExports,
+  pilotLimitInput,
+  pilotBatchSizeInput,
+  pilotBusy,
+  pilotError,
+  pilotExportMsg,
+  pilotImportReport,
+  pilotWriteInFlight,
+  isDigestRecoveryError,
+  showRecoveryPrompt,
+  matchedResultsFile,
+  tracksPerMinute,
+  etaSeconds,
+  diskWriteMibPerS,
+  diskWriteLabel,
+  discardPending,
+  onPilotLimitChange,
+  onPilotLimitBlur,
+  onPilotBatchSizeChange,
+  onPilotBatchSizeBlur,
+  onPilotExport,
+  onTriggerImportFile,
+  onTriggerReselectResults,
+  onTriggerVerifyUpload,
+  onCancelVerifyPrompt,
+  onDiscardExport,
+}: {
+  mode: IndexMode;
+  onModeChange: (next: IndexMode) => void;
+  values: Record<string, string | number | boolean>;
+  dirtyKeys: ReadonlySet<string>;
+  onUpdateField: (key: string, nextValue: string | number | boolean) => void;
+  onSelectPreset: (preset: IndexPreset) => void;
+  onGoToFetchStage: () => void;
+  onSubmitIndex: () => void | Promise<void>;
+  active: boolean;
+  starting: boolean;
+  job: JobSnapshot | null;
+  pendingSeeds: number;
+  localUpgradePending: number;
+  indexPreview: IndexQueuePreviewResponse | undefined;
+  indexPreviewFetching: boolean;
+  indexPreviewError: unknown;
+  pilotStatus: PilotStatusResponse | null;
+  pilotExports: readonly PilotExportSummary[];
+  pilotLimitInput: string;
+  pilotBatchSizeInput: string;
+  pilotBusy: "export" | "import" | null;
+  pilotError: string | null;
+  pilotExportMsg: string | null;
+  pilotImportReport: PilotImportResponse | null;
+  pilotWriteInFlight: boolean;
+  isDigestRecoveryError: boolean;
+  showRecoveryPrompt: boolean;
+  matchedResultsFile: File | null;
+  tracksPerMinute: number | null;
+  etaSeconds: number | null;
+  diskWriteMibPerS: number | null;
+  diskWriteLabel: string | null;
+  discardPending: boolean;
+  onPilotLimitChange: (next: string) => void;
+  onPilotLimitBlur: () => void;
+  onPilotBatchSizeChange: (next: string) => void;
+  onPilotBatchSizeBlur: () => void;
+  onPilotExport: () => void | Promise<void>;
+  onTriggerImportFile: () => void;
+  onTriggerReselectResults: () => void;
+  onTriggerVerifyUpload: () => void;
+  onCancelVerifyPrompt: () => void;
+  onDiscardExport: (exportId: string) => void;
+}) {
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  const activePreset = deriveIndexPreset(values);
+  const turboEnabled = Boolean(values.turbo);
+  const electronicOnly = Boolean(values.electronic_only);
+  const numericLimit =
+    String(values.limit ?? "0").trim() === ""
+      ? 0
+      : Math.max(0, Number(values.limit) || 0);
+
+  const isPreviewError = indexPreviewError != null;
+  const isZeroPending =
+    !indexPreviewFetching &&
+    !isPreviewError &&
+    indexPreview?.total_tracks === 0;
+
+  const hardwareSummary = formatHardwareSummary(values, dirtyKeys);
+  const eligiblePending = pilotStatus?.eligible_pending ?? null;
+  const colabExportDisabled =
+    pilotBusy !== null || eligiblePending === 0;
+
+  const protectedExports = pilotExports.filter(
+    (e) =>
+      e.status === "active" ||
+      e.status === "partial" ||
+      e.status === "legacy_unattributed",
+  );
+
+  const handleCopyNotebookPath = async () => {
+    try {
+      await copyTextToClipboard(COLAB_NOTEBOOK_PATH);
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1800);
+    } catch {
+      setCopiedPath(false);
+    }
+  };
+
+  return (
+    <section className="panel" aria-label="Index audio embeddings">
+      <PanelHead
+        title="INDEX AUDIO"
+        right={
+          <div
+            className="seg"
+            role="group"
+            aria-label="Compute backend mode"
+          >
+            <button
+              type="button"
+              className="min-h-11 sm:min-h-8"
+              aria-pressed={mode === "local"}
+              onClick={() => onModeChange("local")}
+            >
+              Local PC (GPU)
+            </button>
+            <button
+              type="button"
+              className="min-h-11 sm:min-h-8"
+              aria-pressed={mode === "colab"}
+              onClick={() => onModeChange("colab")}
+            >
+              Google Colab (T4)
+            </button>
+          </div>
+        }
+      />
+
+      {mode === "local" ? (
+        <div className="flex flex-col gap-4 p-4">
+          <div className="flex flex-col gap-2">
+            <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+              Scope Preset
+            </span>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className={`btn min-h-11 px-3 font-mono text-[10px] ${
+                  activePreset === "liked-first" ? "pill-active" : ""
+                }`}
+                aria-pressed={activePreset === "liked-first"}
+                onClick={() => onSelectPreset("liked-first")}
+              >
+                Liked First
+              </button>
+              <button
+                type="button"
+                className={`btn min-h-11 px-3 font-mono text-[10px] ${
+                  activePreset === "liked-only" ? "pill-active" : ""
+                }`}
+                aria-pressed={activePreset === "liked-only"}
+                onClick={() => onSelectPreset("liked-only")}
+              >
+                Liked Only
+              </button>
+              <button
+                type="button"
+                className={`btn min-h-11 px-3 font-mono text-[10px] ${
+                  activePreset === "upgrade-local"
+                    ? "pill-active"
+                    : localUpgradePending > 0
+                      ? "btn-accent"
+                      : ""
+                }`}
+                aria-pressed={activePreset === "upgrade-local"}
+                onClick={() => onSelectPreset("upgrade-local")}
+              >
+                Upgrade Local Audio ({fmtCount(localUpgradePending)})
+              </button>
+              <button
+                type="button"
+                className={`btn min-h-11 px-3 font-mono text-[10px] ${
+                  activePreset === "all-pending" ? "pill-active" : ""
+                }`}
+                aria-pressed={activePreset === "all-pending"}
+                onClick={() => onSelectPreset("all-pending")}
+              >
+                All Pending
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="pipeline-index-artists"
+                className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim"
+              >
+                Target Artists (optional, comma-separated)
+              </label>
+              <input
+                id="pipeline-index-artists"
+                type="text"
+                className="input min-h-11 text-xs"
+                placeholder="Solomun, Anyma…"
+                value={String(values.artists ?? "")}
+                onChange={(e) => onUpdateField("artists", e.target.value)}
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim">
+                Limit
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {LIMIT_PILLS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className={`btn min-h-11 px-3 font-num text-[10px] ${
+                      numericLimit === p.value ? "pill-active" : ""
+                    }`}
+                    aria-pressed={numericLimit === p.value}
+                    onClick={() => onUpdateField("limit", p.value)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+                <label className="sr-only" htmlFor="pipeline-index-limit">
+                  Custom index limit
+                </label>
+                <input
+                  id="pipeline-index-limit"
+                  type="number"
+                  min={0}
+                  className="input min-h-11 w-24 text-xs"
+                  value={String(values.limit ?? "0")}
+                  onChange={(e) => onUpdateField("limit", e.target.value)}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div
+            className="rounded-console border border-line bg-panel-2/60 p-3"
+            data-testid="index-queue-preview"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="eyebrow !text-[9px]">INDEX QUEUE PREVIEW</span>
+              {indexPreviewFetching ? (
+                <span className="font-mono text-[9px] uppercase text-ink-faint">
+                  checking…
+                </span>
+              ) : null}
+            </div>
+
+            {indexPreview ? (
+              <>
+                <p className="font-num mt-1 text-xs text-heading">
+                  Will index {fmtCount(indexPreview.total_tracks)} tracks across{" "}
+                  {fmtCount(indexPreview.total_artists)} artists
+                </p>
+                {indexPreview.artists.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {indexPreview.artists.slice(0, 8).map((a) => (
+                      <span key={a.artist} className="pill font-num text-ink-dim">
+                        {a.artist} ({a.track_count})
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                {isZeroPending ? (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-line pt-2.5 text-xs text-ink-dim">
+                    <span>Nothing pending for this scope.</span>
+                    {pendingSeeds > 0 ? (
+                      <button
+                        type="button"
+                        className="btn min-h-11 px-3 font-mono text-[10px] sm:min-h-8"
+                        onClick={onGoToFetchStage}
+                      >
+                        Fetch Tracks
+                      </button>
+                    ) : null}
+                    {localUpgradePending > 0 && activePreset !== "upgrade-local" ? (
+                      <button
+                        type="button"
+                        className="btn btn-accent min-h-11 px-3 font-mono text-[10px] sm:min-h-8"
+                        onClick={() => onSelectPreset("upgrade-local")}
+                      >
+                        Upgrade Local Audio ({fmtCount(localUpgradePending)})
+                      </button>
+                    ) : null}
+                    {pendingSeeds === 0 &&
+                    (localUpgradePending === 0 || activePreset === "upgrade-local") ? (
+                      <span className="text-ink-faint">
+                        Enable Re-index already-embedded inside Hardware &amp; Filters.
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
+            ) : isPreviewError ? (
+              <p className="mt-1 text-xs text-danger">
+                {indexPreviewError instanceof Error
+                  ? indexPreviewError.message
+                  : "Could not preview index queue"}
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-ink-faint">
+                Calculating pending track scope…
+              </p>
+            )}
+          </div>
+
+          <details className="group rounded-console border border-line bg-panel-2/40">
+            <summary className="flex min-h-11 cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim transition-colors hover:text-heading [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center gap-2">
+                <ChevronRight
+                  size={14}
+                  aria-hidden="true"
+                  className="shrink-0 transition-transform duration-150 group-open:rotate-90"
+                />
+                <span>Hardware &amp; Filters</span>
+              </span>
+              <span className="font-num text-[10px] tracking-[0.06em] normal-case text-ink-faint">
+                {hardwareSummary}
+              </span>
+            </summary>
+
+            <div className="flex flex-col gap-4 border-t border-line p-3.5">
+              <div className="flex flex-col gap-2">
+                <label className="flex min-h-11 cursor-pointer items-center gap-2.5 self-start font-mono text-[10px] uppercase tracking-[0.1em] text-heading">
+                  <input
+                    type="checkbox"
+                    checked={turboEnabled}
+                    aria-describedby={turboEnabled ? "pipeline-turbo-note" : undefined}
+                    onChange={(e) => onUpdateField("turbo", e.target.checked)}
+                    className="h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>TURBO MODE — 8 workers · Auto windows · Batch 32 · 24 downloads</span>
+                </label>
+                {turboEnabled ? (
+                  <p
+                    id="pipeline-turbo-note"
+                    className="pl-6 text-xs text-accent"
+                  >
+                    Managed by Turbo unless manually edited.
+                  </p>
+                ) : null}
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="flex flex-col gap-1">
+                    <label
+                      htmlFor="pipeline-track-batch"
+                      className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
+                    >
+                      Track batch size
+                    </label>
+                    <input
+                      id="pipeline-track-batch"
+                      type="number"
+                      min={1}
+                      className="input min-h-11 text-xs"
+                      value={String(values.track_batch_size ?? "16")}
+                      onChange={(e) =>
+                        onUpdateField("track_batch_size", e.target.value)
+                      }
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label
+                      htmlFor="pipeline-clap-batch"
+                      className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
+                    >
+                      CLAP window batch
+                    </label>
+                    <input
+                      id="pipeline-clap-batch"
+                      type="text"
+                      placeholder="auto or positive int"
+                      className="input min-h-11 text-xs"
+                      value={String(values.batch_size ?? "auto")}
+                      onChange={(e) => onUpdateField("batch_size", e.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label
+                      htmlFor="pipeline-cpu-workers"
+                      className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
+                    >
+                      CPU workers
+                    </label>
+                    <input
+                      id="pipeline-cpu-workers"
+                      type="number"
+                      min={1}
+                      className="input min-h-11 text-xs"
+                      value={String(values.cpu_workers ?? "6")}
+                      onChange={(e) => onUpdateField("cpu_workers", e.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label
+                      htmlFor="pipeline-dl-concurrency"
+                      className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
+                    >
+                      Download concurrency
+                    </label>
+                    <input
+                      id="pipeline-dl-concurrency"
+                      type="number"
+                      min={1}
+                      className="input min-h-11 text-xs"
+                      value={String(values.download_concurrency ?? "16")}
+                      onChange={(e) =>
+                        onUpdateField("download_concurrency", e.target.value)
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 border-t border-line pt-3 sm:grid-cols-2">
+                <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(values.reindex)}
+                    onChange={(e) => onUpdateField("reindex", e.target.checked)}
+                    className="h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>Re-index already-embedded</span>
+                </label>
+
+                <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(values.retry_failed)}
+                    onChange={(e) => onUpdateField("retry_failed", e.target.checked)}
+                    className="h-4 w-4 shrink-0 accent-accent"
+                  />
+                  <span>Retry previously failed</span>
+                </label>
+
+                <div className="flex flex-col gap-1 sm:max-w-[200px]">
+                  <label
+                    htmlFor="pipeline-min-year"
+                    className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
+                  >
+                    Minimum release year
+                  </label>
+                  <input
+                    id="pipeline-min-year"
+                    type="number"
+                    min={1900}
+                    max={2100}
+                    className="input min-h-11 text-xs"
+                    value={String(values.min_year ?? "")}
+                    onChange={(e) => onUpdateField("min_year", e.target.value)}
+                  />
+                </div>
+
+                <div className="flex flex-col justify-center">
+                  <label className="flex min-h-11 cursor-pointer items-center gap-2 font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim">
+                    <input
+                      type="checkbox"
+                      checked={electronicOnly}
+                      onChange={(e) =>
+                        onUpdateField("electronic_only", e.target.checked)
+                      }
+                      className="h-4 w-4 shrink-0 accent-accent"
+                    />
+                    <span>Electronic only</span>
+                  </label>
+
+                  <label
+                    className={`flex min-h-11 items-center gap-2 pl-6 font-mono text-[10px] uppercase tracking-[0.08em] ${
+                      electronicOnly
+                        ? "cursor-pointer text-ink-dim"
+                        : "cursor-not-allowed text-ink-faint opacity-60"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={!electronicOnly}
+                      checked={
+                        electronicOnly
+                          ? Boolean(values.allow_missing_genre ?? true)
+                          : true
+                      }
+                      onChange={(e) =>
+                        onUpdateField("allow_missing_genre", e.target.checked)
+                      }
+                      className="h-4 w-4 shrink-0 accent-accent"
+                    />
+                    <span>Allow missing genre</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              className="btn btn-primary min-h-11 px-4 font-mono text-[10px]"
+              onClick={() => void onSubmitIndex()}
+              disabled={active || starting || isZeroPending}
+            >
+              <Play size={13} aria-hidden="true" />
+              {starting ? "STARTING…" : "START INDEXING"}
+            </button>
+            {active && job ? (
+              <span className="font-mono text-[10px] uppercase text-ink-faint">
+                {job.kind} is running — cancel it to launch another
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4 p-4">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            <div className="flex flex-col gap-3 rounded-console border border-line bg-panel-2/40 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="eyebrow">STEP 1 — EXPORT BUNDLE</span>
+                <span className="font-num text-[10px] text-ink-faint">
+                  {pilotStatus ? fmtCount(pilotStatus.eligible_pending) : "—"} pending
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {["T4", "3h", "4 decoders", "Auto GPU"].map((badge) => (
+                  <span key={badge} className="pill !text-[9px] text-ink-dim">
+                    {badge}
+                  </span>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="pilot-max-tracks"
+                    className="font-mono text-[9px] uppercase tracking-[0.1em] text-ink-dim"
+                  >
+                    Max Tracks
+                  </label>
+                  <input
+                    id="pilot-max-tracks"
+                    type="number"
+                    className="input min-h-11 text-xs"
+                    min={1}
+                    max={50000}
+                    value={pilotLimitInput}
+                    onChange={(e) => onPilotLimitChange(e.target.value)}
+                    onBlur={onPilotLimitBlur}
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="pilot-batch-size"
+                    className="font-mono text-[9px] uppercase tracking-[0.1em] text-ink-dim"
+                  >
+                    Batch Size
+                  </label>
+                  <input
+                    id="pilot-batch-size"
+                    type="number"
+                    className="input min-h-11 text-xs"
+                    min={10}
+                    max={5000}
+                    value={pilotBatchSizeInput}
+                    onChange={(e) => onPilotBatchSizeChange(e.target.value)}
+                    onBlur={onPilotBatchSizeBlur}
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary min-h-11 w-full font-mono text-[10px]"
+                onClick={() => void onPilotExport()}
+                disabled={colabExportDisabled}
+                data-testid="pilot-export-btn"
+              >
+                <Download size={13} aria-hidden="true" />
+                {pilotBusy === "export" ? "EXPORTING…" : "EXPORT FOR COLAB"}
+              </button>
+              {eligiblePending === 0 ? (
+                <p className="text-xs text-ink-faint">
+                  All eligible tracks are already embedded.
+                </p>
+              ) : null}
+            </div>
+
+            <div className="flex flex-col gap-3 rounded-console border border-line bg-panel-2/40 p-3.5">
+              <span className="eyebrow">STEP 2 — RUN NOTEBOOK IN COLAB</span>
+              <p className="text-xs leading-relaxed text-ink-dim">
+                Open the notebook on a T4 runtime, upload your exported ZIP in Step 4, and download the finished results bundle.
+              </p>
+              <div className="flex items-center justify-between gap-2 rounded border border-line bg-black/30 px-2.5 py-2">
+                <code className="min-w-0 break-all font-mono text-[11px] text-heading">
+                  {COLAB_NOTEBOOK_PATH}
+                </code>
+                <button
+                  type="button"
+                  className="btn min-h-11 min-w-11 shrink-0 px-2 sm:min-h-8 sm:min-w-8"
+                  onClick={() => void handleCopyNotebookPath()}
+                  aria-label="Copy notebook path"
+                >
+                  {copiedPath ? (
+                    <Check size={14} aria-hidden="true" />
+                  ) : (
+                    <Copy size={14} aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+              <p className="text-[11px] text-ink-faint">
+                Audio previews never download to your local PC.
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-3 rounded-console border border-line bg-panel-2/40 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="eyebrow">STEP 3 — IMPORT RESULTS</span>
+                <span className="font-num text-[10px] text-ink-faint">
+                  {pilotStatus ? fmtCount(pilotStatus.embedded_tracks) : "—"} embedded
+                </span>
+              </div>
+              <p className="text-xs leading-relaxed text-ink-dim">
+                Select the results ZIP/JSON downloaded from Colab. Existing LOCAL HD embeddings are never downgraded.
+              </p>
+              <button
+                type="button"
+                className="btn min-h-11 w-full font-mono text-[10px]"
+                onClick={onTriggerImportFile}
+                disabled={pilotBusy !== null || active}
+                data-testid="pilot-import-btn"
+              >
+                <Upload size={13} aria-hidden="true" />
+                {pilotBusy === "import" ? "IMPORTING…" : "IMPORT COLAB RESULTS"}
+              </button>
+            </div>
+          </div>
+
+          {protectedExports.length > 0 ? (
+            <div className="rounded-console border border-line bg-black/20 p-3">
+              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                Protected Active / Partial Colab Exports
+              </p>
+              <ul className="divide-y divide-line">
+                {protectedExports.map((exp) => (
+                  <li
+                    key={exp.export_id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-xs"
+                  >
+                    <span className="font-mono text-[11px] text-heading">
+                      {exp.export_id.slice(0, 12)}… · {exp.status} ({exp.resolved_tracks}/
+                      {exp.total_selected} resolved, {exp.pending_tracks} pending)
+                    </span>
+                    <ConfirmActionButton
+                      onConfirm={() => onDiscardExport(exp.export_id)}
+                      label="DISCARD"
+                      confirmLabel="CONFIRM DISCARD?"
+                      className="btn min-h-11 px-2.5 py-1 font-mono text-[10px] text-danger sm:min-h-8"
+                      disabled={discardPending}
+                      ariaLabel={`Discard Colab export ${exp.export_id.slice(0, 12)}`}
+                      confirmAriaLabel={`Confirm discarding Colab export ${exp.export_id.slice(0, 12)}`}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {pilotError && !(showRecoveryPrompt && isDigestRecoveryError) ? (
+            <p className="text-xs text-danger" data-testid="pilot-error">
+              {pilotError}
+            </p>
+          ) : null}
+
+          {showRecoveryPrompt ? (
+            <div
+              className="flex flex-col gap-2 rounded-console border border-line bg-fill/40 p-3 text-xs"
+              data-testid="pilot-verify-prompt"
+            >
+              {pilotError ? (
+                <p className="text-xs text-danger" data-testid="pilot-error">
+                  {pilotError}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                {matchedResultsFile ? (
+                  <span className="text-ink-dim">
+                    Pending file:{" "}
+                    <strong className="text-heading">{matchedResultsFile.name}</strong>{" "}
+                    (no tracks written). Select the original upload ZIP to verify its manifest digest before importing:
+                  </span>
+                ) : (
+                  <span className="text-ink-dim">
+                    Verification required for{" "}
+                    <strong className="text-heading">
+                      {String(job?.params?.filename ?? "results bundle")}
+                    </strong>{" "}
+                    (no tracks written). Reselect the results file and select the original upload ZIP to retry:
+                  </span>
+                )}
+                {!matchedResultsFile ? (
+                  <button
+                    type="button"
+                    className="btn min-h-11 py-1.5 font-mono text-[10px] sm:min-h-8"
+                    onClick={onTriggerReselectResults}
+                    disabled={pilotWriteInFlight}
+                    data-testid="pilot-reselect-results-btn"
+                  >
+                    <Upload size={12} aria-hidden="true" /> RESELECT RESULTS FILE
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-primary min-h-11 py-1.5 font-mono text-[10px] sm:min-h-8"
+                  onClick={onTriggerVerifyUpload}
+                  disabled={pilotWriteInFlight || !matchedResultsFile}
+                  data-testid="pilot-verify-upload-btn"
+                >
+                  <Upload size={12} aria-hidden="true" /> SELECT ORIGINAL UPLOAD ZIP &amp; VERIFY
+                </button>
+                <button
+                  type="button"
+                  className="btn min-h-11 py-1.5 font-mono text-[10px] sm:min-h-8"
+                  onClick={onCancelVerifyPrompt}
+                  disabled={pilotWriteInFlight}
+                  data-testid="pilot-verify-cancel-btn"
+                >
+                  STOP WITHOUT WRITING
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {pilotExportMsg ? (
+            <p className="text-xs text-accent" data-testid="pilot-export-msg">
+              {pilotExportMsg}
+            </p>
+          ) : null}
+
+          {job?.kind === "import-colab"
+            ? (() => {
+                const d = derivePilotProgressDisplay(job);
+                return (
+                  <div
+                    className="rounded-console border border-line bg-fill/30 p-3"
+                    data-testid="pilot-import-progress"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className="font-medium text-heading"
+                        data-testid="pilot-import-stage"
+                      >
+                        {d.titleText}
+                      </span>
+                      <span
+                        className="font-num font-semibold text-heading"
+                        data-testid="pilot-import-pct"
+                      >
+                        {d.pctText}
+                      </span>
+                    </div>
+
+                    {d.isChecking ? (
+                      <div
+                        role="progressbar"
+                        aria-label="Checking Colab results"
+                        className="mt-2 h-2 w-full overflow-hidden rounded bg-fill"
+                      >
+                        <div className="h-full w-1/3 animate-pulse rounded bg-accent/70" />
+                      </div>
+                    ) : (
+                      <div
+                        role="progressbar"
+                        aria-label="Importing Colab results"
+                        aria-valuemin={0}
+                        aria-valuemax={d.ariaMax}
+                        aria-valuenow={d.ariaNow}
+                        className="mt-2 h-2 w-full overflow-hidden rounded bg-fill"
+                      >
+                        <div
+                          className="h-full rounded bg-accent transition-all"
+                          style={{ width: `${d.pct}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {d.isChecking ? (
+                      <p className="mt-2 text-xs text-ink-dim">
+                        Validating manifest digest, features, and embeddings before saving…
+                      </p>
+                    ) : (
+                      <div className="mt-2 flex flex-col gap-1 text-xs text-ink-dim">
+                        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                          <span
+                            className="font-num text-heading"
+                            data-testid="pilot-import-counts"
+                          >
+                            {d.countsText}
+                          </span>
+                          <span className="font-num" data-testid="pilot-import-rate">
+                            {d.isSaving
+                              ? tracksPerMinute != null
+                                ? `${Math.round(tracksPerMinute).toLocaleString()} tracks/min`
+                                : "—"
+                              : job.stage}
+                          </span>
+                          <span className="font-num" data-testid="pilot-import-eta">
+                            {d.isSaving
+                              ? `ETA ${formatEta(etaSeconds)}`
+                              : d.isDone && d.alreadyIndexedOnly
+                                ? "No new tracks to save"
+                                : null}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                          <span className="font-num" data-testid="pilot-import-disk">
+                            {diskWriteLabel ?? "Disk writes"}:{" "}
+                            {d.isSaving && diskWriteMibPerS != null
+                              ? `${diskWriteMibPerS.toFixed(1)} MiB/s`
+                              : "—"}
+                          </span>
+                          <span
+                            className="font-num"
+                            data-testid="pilot-import-already-indexed"
+                          >
+                            Already indexed: {d.alreadyIndexed.toLocaleString()}
+                          </span>
+                          {d.skippedLocally > 0 ? (
+                            <span
+                              className="font-num"
+                              data-testid="pilot-import-skipped-locally"
+                            >
+                              Skipped locally: {d.skippedLocally.toLocaleString()}
+                            </span>
+                          ) : null}
+                          {d.remoteFailures > 0 ? (
+                            <span
+                              className="font-num"
+                              data-testid="pilot-import-remote-failures"
+                            >
+                              Remote failures: {d.remoteFailures.toLocaleString()}
+                            </span>
+                          ) : null}
+                          {d.skippedTimeLimit > 0 ? (
+                            <span
+                              className="font-num"
+                              data-testid="pilot-import-skipped-time"
+                            >
+                              Skipped (time limit): {d.skippedTimeLimit.toLocaleString()}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
+            : null}
+
+          {pilotImportReport ? (
+            <dl
+              className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-line pt-3 sm:grid-cols-4 lg:grid-cols-8"
+              data-testid="pilot-import-report"
+            >
+              <div>
+                <dt className="eyebrow !text-[8px]">IMPORTED</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.imported.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">FAILED</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.failed.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">SKIPPED (TIME LIMIT)</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.skipped_time_limit.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">SKIPPED LOCALLY</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {(pilotImportReport.skipped_locally ?? 0).toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">DUPLICATES SKIPPED</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.duplicates_skipped.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">LEFT FROM THIS EXPORT</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.export_remaining != null
+                    ? pilotImportReport.export_total != null
+                      ? `${pilotImportReport.export_remaining.toLocaleString()} / ${pilotImportReport.export_total.toLocaleString()}`
+                      : pilotImportReport.export_remaining.toLocaleString()
+                    : "—"}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">CATALOG PENDING</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.remaining.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt className="eyebrow !text-[8px]">TRANSFER / 1K</dt>
+                <dd className="font-num mt-0.5 text-sm font-semibold text-heading">
+                  {pilotImportReport.transfer_mb_per_1k_imported != null
+                    ? `${pilotImportReport.transfer_mb_per_1k_imported.toFixed(2)} MiB`
+                    : `${(pilotImportReport.total_transfer_bytes / (1024 * 1024)).toFixed(2)} MiB total`}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,3 +1,5 @@
+import type { IndexQueuePreviewPayload } from "../types/apiTypes";
+
 /** Param forms mirror job_manager.py validators cleanly without duplicating spec logic. */
 export interface FieldSpec {
   key: string;
@@ -94,6 +96,12 @@ export const JOBS: JobSpec[] = [
       { key: "min_year", label: "MINIMUM RELEASE YEAR", type: "number", default_: "", min: 1900, max: 2100 },
       { key: "electronic_only", label: "ELECTRONIC ONLY", type: "checkbox", default_: false },
       { key: "allow_missing_genre", label: "ALLOW MISSING GENRE", type: "checkbox", default_: true },
+      {
+        key: "local_upgrade_only",
+        label: "UPGRADE LOCAL AUDIO ONLY",
+        type: "checkbox",
+        default_: false,
+      },
     ],
   },
   {
@@ -392,4 +400,114 @@ export function buildArtistFetchJobParams(opts: {
     payload.min_year = opts.minYear;
   }
   return payload;
+}
+
+export type PipelineStage = "add" | "fetch" | "index";
+export type IndexMode = "local" | "colab";
+export type IndexPreset = "liked-first" | "liked-only" | "upgrade-local" | "all-pending";
+
+export const COLAB_NOTEBOOK_PATH = "notebooks/digdeeper_colab_index_pilot.ipynb";
+
+export function deriveIndexPreset(
+  values: Record<string, string | number | boolean>,
+): IndexPreset {
+  if (Boolean(values.local_upgrade_only)) return "upgrade-local";
+  if (Boolean(values.liked_only)) return "liked-only";
+  if (Boolean(values.prioritize_liked)) return "liked-first";
+  return "all-pending";
+}
+
+export function applyIndexPreset(
+  values: Record<string, string | number | boolean>,
+  preset: IndexPreset,
+): Record<string, string | number | boolean> {
+  if (preset === "liked-first") {
+    return {
+      ...values,
+      prioritize_liked: true,
+      liked_only: false,
+      local_upgrade_only: false,
+    };
+  }
+  if (preset === "liked-only") {
+    return {
+      ...values,
+      prioritize_liked: false,
+      liked_only: true,
+      local_upgrade_only: false,
+    };
+  }
+  if (preset === "upgrade-local") {
+    return {
+      ...values,
+      prioritize_liked: false,
+      liked_only: false,
+      local_upgrade_only: true,
+      limit: 0,
+    };
+  }
+  return {
+    ...values,
+    prioritize_liked: false,
+    liked_only: false,
+    local_upgrade_only: false,
+  };
+}
+
+export function formatHardwareSummary(
+  values: Record<string, string | number | boolean>,
+  dirtyKeys: ReadonlySet<string> = new Set(),
+): string {
+  if (Boolean(values.turbo)) {
+    let hasOverride = false;
+    for (const key of TURBO_MANAGED_KEYS) {
+      if (dirtyKeys.has(key)) {
+        hasOverride = true;
+        break;
+      }
+    }
+    return hasOverride ? "TURBO · Custom" : "TURBO";
+  }
+  const rawBatch = String(values.batch_size ?? "auto").trim();
+  const gpuLabel =
+    rawBatch === "" || rawBatch.toLowerCase() === "auto"
+      ? "Auto GPU"
+      : `GPU ${rawBatch}`;
+  const cpuWorkers = String(values.cpu_workers ?? "6").trim() || "6";
+  const trackBatchSize = String(values.track_batch_size ?? "16").trim() || "16";
+  return `${gpuLabel} · ${cpuWorkers} CPU · Batch ${trackBatchSize}`;
+}
+
+export function buildIndexPreviewPayload(
+  values: Record<string, string | number | boolean>,
+): IndexQueuePreviewPayload {
+  const rawLimit = String(values.limit ?? "0").trim();
+  const parsedLimit = rawLimit === "" ? 0 : Math.max(0, Number(rawLimit) || 0);
+  const rawMinYear = String(values.min_year ?? "").trim();
+  const parsedMinYear =
+    rawMinYear && Number.isFinite(Number(rawMinYear))
+      ? Number(rawMinYear)
+      : undefined;
+  const rawArtists = String(values.artists ?? "").trim();
+  const artists = rawArtists
+    ? rawArtists
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean)
+    : [];
+  const electronicOnly = Boolean(values.electronic_only);
+  return {
+    limit: parsedLimit,
+    retry_failed: Boolean(values.retry_failed),
+    reindex: Boolean(values.reindex),
+    artists,
+    liked_only: Boolean(values.liked_only),
+    prioritize_liked: Boolean(values.prioritize_liked),
+    local_upgrade_only: Boolean(values.local_upgrade_only),
+    min_year: parsedMinYear,
+    electronic_only: electronicOnly,
+    allow_missing_genre: electronicOnly
+      ? Boolean(values.allow_missing_genre ?? true)
+      : true,
+  };
 }

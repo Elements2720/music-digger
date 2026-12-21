@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
   JOBS,
+  applyIndexPreset,
   buildArtistFetchJobParams,
+  buildIndexPreviewPayload,
   buildJobParams,
   defaultValuesForSpec,
+  deriveIndexPreset,
+  formatHardwareSummary,
 } from "../src/views/pipelineParams.ts";
 
 const indexSpec = JOBS.find((j) => j.kind === "index")!;
@@ -100,4 +104,84 @@ test("fetch-metadata supports auto_index and analyze-set omits dead HTTP cookie 
   const fieldKeys = analyzeSetSpec.fields.map((f) => f.key);
   assert.equal(fieldKeys.includes("cookies_file"), false);
   assert.equal(fieldKeys.includes("cookies_from_browser"), false);
+});
+
+test("4 mutually-exclusive index presets update prioritize_liked, liked_only, local_upgrade_only, and limit", () => {
+  const base = { ...defaultValuesForSpec(indexSpec), limit: 200 };
+
+  const likedFirst = applyIndexPreset(base, "liked-first");
+  assert.equal(likedFirst.prioritize_liked, true);
+  assert.equal(likedFirst.liked_only, false);
+  assert.equal(likedFirst.local_upgrade_only, false);
+  assert.equal(likedFirst.limit, 200);
+  assert.equal(deriveIndexPreset(likedFirst), "liked-first");
+
+  const likedOnly = applyIndexPreset(likedFirst, "liked-only");
+  assert.equal(likedOnly.prioritize_liked, false);
+  assert.equal(likedOnly.liked_only, true);
+  assert.equal(likedOnly.local_upgrade_only, false);
+  assert.equal(deriveIndexPreset(likedOnly), "liked-only");
+
+  const upgradeLocal = applyIndexPreset(likedOnly, "upgrade-local");
+  assert.equal(upgradeLocal.prioritize_liked, false);
+  assert.equal(upgradeLocal.liked_only, false);
+  assert.equal(upgradeLocal.local_upgrade_only, true);
+  assert.equal(upgradeLocal.limit, 0);
+  assert.equal(deriveIndexPreset(upgradeLocal), "upgrade-local");
+
+  const allPending = applyIndexPreset(upgradeLocal, "all-pending");
+  assert.equal(allPending.prioritize_liked, false);
+  assert.equal(allPending.liked_only, false);
+  assert.equal(allPending.local_upgrade_only, false);
+  assert.equal(deriveIndexPreset(allPending), "all-pending");
+});
+
+test("formatHardwareSummary renders concise summary vs TURBO", () => {
+  const defaults = defaultValuesForSpec(indexSpec);
+  assert.equal(formatHardwareSummary(defaults), "Auto GPU · 6 CPU · Batch 16");
+  assert.equal(
+    formatHardwareSummary({
+      ...defaults,
+      batch_size: "64",
+      cpu_workers: 8,
+      track_batch_size: 32,
+    }),
+    "GPU 64 · 8 CPU · Batch 32",
+  );
+  assert.equal(formatHardwareSummary({ ...defaults, turbo: true }), "TURBO");
+  assert.equal(
+    formatHardwareSummary(
+      { ...defaults, turbo: true, cpu_workers: 10 },
+      new Set(["turbo", "cpu_workers"]),
+    ),
+    "TURBO · Custom",
+  );
+});
+
+test("index serializes local_upgrade_only and preview payload coerces allow_missing_genre when electronic_only is false", () => {
+  const upgraded = applyIndexPreset(defaultValuesForSpec(indexSpec), "upgrade-local");
+  const params = buildJobParams(
+    indexSpec,
+    upgraded,
+    new Set(["local_upgrade_only", "limit"]),
+  );
+  assert.equal(params.local_upgrade_only, true);
+  assert.equal(params.limit, 0);
+
+  const preview = buildIndexPreviewPayload({
+    ...upgraded,
+    electronic_only: false,
+    allow_missing_genre: false,
+  });
+  assert.equal(preview.local_upgrade_only, true);
+  assert.equal(preview.electronic_only, false);
+  assert.equal(preview.allow_missing_genre, true);
+
+  const electronicPreview = buildIndexPreviewPayload({
+    ...upgraded,
+    electronic_only: true,
+    allow_missing_genre: false,
+  });
+  assert.equal(electronicPreview.electronic_only, true);
+  assert.equal(electronicPreview.allow_missing_genre, false);
 });
