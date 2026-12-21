@@ -270,22 +270,26 @@ export function PlayerDock() {
 
         {/* right — harmony + level + crate */}
         <div className="flex min-w-0 items-center justify-end gap-3 border-l border-line pl-4">
-          <div className="text-right">
-            <p className="eyebrow !text-[8px]">Tempo</p>
-            <p className="readout text-[15px] leading-none">
-              {current ? fmtBpm(current.bpm) : "--"}
-              <span className="ml-1 font-mono text-[8px] tracking-[0.1em] text-ink-faint">
-                BPM
-              </span>
-            </p>
-          </div>
-          <div className="text-right">
-            <p className="eyebrow !text-[8px]">Key</p>
-            {current?.key ? (
-              <KeyPill k={current.key} className="mt-0.5" />
-            ) : (
-              <span className="font-mono text-[11px] text-ink-faint">--</span>
-            )}
+          <div className="flex items-start gap-3">
+            <div className="text-right">
+              <p className="eyebrow !text-[8px]">Tempo</p>
+              <p className="readout mt-0.5 text-[15px] leading-none">
+                {current ? fmtBpm(current.bpm) : "--"}
+                <span className="ml-1 font-mono text-[8px] tracking-[0.1em] text-ink-faint">
+                  BPM
+                </span>
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="eyebrow !text-[8px]">Key</p>
+              {current?.key ? (
+                <KeyPill k={current.key} className="mt-0.5" />
+              ) : (
+                <span className="mt-0.5 inline-block font-mono text-[11px] leading-none text-ink-faint">
+                  --
+                </span>
+              )}
+            </div>
           </div>
           <span className="h-8 w-px bg-line" aria-hidden />
           <div className="flex items-center gap-1.5">

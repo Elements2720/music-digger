@@ -521,7 +521,7 @@ export function DigView() {
       <div
         role="tablist"
         aria-label="Dig modes"
-        className="no-scrollbar flex flex-nowrap items-center gap-4 overflow-x-auto border-b border-line"
+        className="no-scrollbar flex flex-nowrap items-center gap-4 overflow-x-auto border-b border-line pr-4 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] sm:pr-0 sm:[mask-image:none]"
         data-testid="dig-modes"
       >
         {MODES.map((m) => (
@@ -645,7 +645,7 @@ export function DigView() {
                   aria-label="BPM tolerance"
                 />
               </label>
-              <label className="filter-field min-w-[120px] flex-1 font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
+              <label className="filter-field min-w-[130px] flex-[1_1_130px] font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
                 GENRE
                 <input
                   className="input !min-h-0 !h-10 py-1.5 text-xs"
@@ -680,7 +680,7 @@ export function DigView() {
               <label className="filter-field font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
                 {digResult && !referenceHasKey ? "SORT · SEED HAS NO KEY" : "SORT"}
                 <select
-                  className="input !min-h-0 !h-10 !w-auto py-1.5 text-xs"
+                  className="input !min-h-0 !h-10 w-full py-1.5 text-xs sm:!w-auto sm:max-w-[220px]"
                   value={digSort}
                   onChange={(e) => setDigSort(sanitizeDigSort(e.target.value))}
                   aria-label="Result order"
@@ -797,7 +797,7 @@ export function DigView() {
                 aria-pressed={newArtistsOnly}
                 onClick={() => setNewArtistsOnly((v) => !v)}
                 className={`btn !min-h-9 px-2.5 py-1 font-mono text-[10px] ${
-                  newArtistsOnly ? "btn-accent" : "btn-ghost"
+                  newArtistsOnly ? "btn-accent" : "bg-panel-2/60"
                 }`}
                 title="Exclude already-liked artists to surface pure new discoveries"
               >
@@ -808,7 +808,7 @@ export function DigView() {
                 aria-pressed={diverseMix}
                 onClick={() => setDiverseMix((v) => !v)}
                 className={`btn !min-h-9 px-2.5 py-1 font-mono text-[10px] ${
-                  diverseMix ? "btn-accent" : "btn-ghost"
+                  diverseMix ? "btn-accent" : "bg-panel-2/60"
                 }`}
                 title="Apply Maximal Marginal Relevance (MMR) diversity across taste clusters"
               >
@@ -829,11 +829,11 @@ export function DigView() {
                   {profile?.bpmMin ?? "—"}–{profile?.bpmMax ?? "—"} BPM
                 </span>
               ) : null}
-              <label className="flex min-h-11 items-center gap-2 rounded-pill border border-line bg-white/[0.03] px-3">
+              <label className="flex min-h-11 items-center gap-2 rounded-pill border border-line bg-white/[0.03] px-3 sm:min-h-9">
                 <span className="eyebrow !text-[9px]">Profile</span>
                 <select
                   aria-label="Taste profile"
-                  className="h-9 rounded-pill border-0 bg-transparent pr-5 text-[12px] text-heading outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+                  className="h-9 rounded-pill border-0 bg-transparent pr-5 text-[12px] text-heading outline-none focus-visible:ring-2 focus-visible:ring-accent/70 sm:h-8"
                   value={profile?.id ?? ""}
                   onChange={(event) => {
                     const nextId = event.target.value;
@@ -1096,7 +1096,7 @@ export function DigView() {
                   aria-label="BPM maximum"
                 />
               </label>
-              <label className="filter-field min-w-[120px] flex-1 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+              <label className="filter-field min-w-[130px] flex-[1_1_130px] font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 GENRE
                 <input
                   className="input"

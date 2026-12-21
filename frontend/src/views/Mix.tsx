@@ -439,21 +439,25 @@ export function MixView() {
                 </Link>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3 border-b border-line pb-2">
-                <div role="tablist" aria-label="Set detail views" className="flex gap-4">
-                  {VIEW_TABS.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={view === t.id}
-                      onClick={() => setView(t.id)}
-                      className="tab !min-h-11"
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
+              <div
+                role="tablist"
+                aria-label="Set detail views"
+                className="flex flex-nowrap gap-4 overflow-x-auto border-b border-line"
+              >
+                {VIEW_TABS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={view === t.id}
+                    onClick={() => setView(t.id)}
+                    className="tab shrink-0 !min-h-11 whitespace-nowrap"
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 pb-1">
                 <label className="flex items-center gap-2 font-mono text-[10px] uppercase text-ink-dim">
                   BPM ±
                   <input
@@ -510,40 +514,48 @@ export function MixView() {
                     <div className="divide-y divide-line">
                       {detail.passages.map((p, i) => (
                         <div key={i} className="flex flex-col gap-2 px-3 py-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-num text-xs text-ink-faint">
+                          <div className="flex flex-wrap items-center gap-2 sm:grid sm:grid-cols-[96px_74px_68px_minmax(0,1fr)_auto] sm:items-center sm:gap-2">
+                            <span className="font-num whitespace-nowrap text-xs text-ink-faint">
                               {fmtClock(p.start_seconds)} – {fmtClock(p.end_seconds)}
                             </span>
                             {p.bpm != null ? (
-                              <span className="font-num text-xs text-heading">
+                              <span className="font-num whitespace-nowrap text-xs text-heading">
                                 {fmtBpm(p.bpm)} BPM
                               </span>
-                            ) : null}
-                            <KeyPill k={p.key} />
+                            ) : (
+                              <span className="hidden font-num text-xs text-ink-faint sm:inline">
+                                —
+                              </span>
+                            )}
+                            <KeyPill k={p.key} className="justify-center" />
                             {p.exact_id_title ? (
                               <span className="min-w-0 break-words text-sm text-heading">
                                 {p.exact_id_artist ? `${p.exact_id_artist} — ` : ""}
                                 {p.exact_id_title}
                               </span>
                             ) : (
-                              <span className="text-sm italic text-ink-faint">unidentified</span>
-                            )}
-                            {p.exact_id_source ? (
-                              <span className="pill font-mono text-[9px] lowercase text-ink-dim">
-                                {p.exact_id_source}
+                              <span className="min-w-0 text-sm italic text-ink-faint">
+                                unidentified
                               </span>
-                            ) : null}
-                            {p.matches.length > 0 ? (
-                              <button
-                                type="button"
-                                className="inline-flex min-h-7 items-center rounded-[4px] border border-line/70 px-2 py-0.5 font-mono text-[10px] text-ink-dim transition-colors hover:border-accent/60 hover:text-accent"
-                                aria-expanded={openMatches.has(i)}
-                                onClick={() => togglePassageMatches(i)}
-                              >
-                                {openMatches.has(i) ? "▾" : "▸"} {p.matches.length} closest
-                                matches
-                              </button>
-                            ) : null}
+                            )}
+                            <div className="flex items-center justify-end gap-2">
+                              {p.exact_id_source ? (
+                                <span className="pill font-mono text-[9px] lowercase text-ink-dim">
+                                  {p.exact_id_source}
+                                </span>
+                              ) : null}
+                              {p.matches.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="inline-flex min-h-7 items-center whitespace-nowrap rounded-[4px] border border-line/70 px-2 py-0.5 font-mono text-[10px] text-ink-dim transition-colors hover:border-accent/60 hover:text-accent"
+                                  aria-expanded={openMatches.has(i)}
+                                  onClick={() => togglePassageMatches(i)}
+                                >
+                                  {openMatches.has(i) ? "▾" : "▸"} {p.matches.length} closest
+                                  matches
+                                </button>
+                              ) : null}
+                            </div>
                           </div>
                           {openMatches.has(i)
                             ? p.matches.map((m) => (

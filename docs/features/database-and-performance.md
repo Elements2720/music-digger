@@ -4,9 +4,9 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
 
 ## Key Files
 
-- SQLite client & `FTS5` schema: [sqlite_client.py](../../backend/src/data/datasources/local/sqlite_client.py) (`SCHEMA_USER_VERSION = 3`)
+- SQLite client & `FTS5` schema: [sqlite_client.py](../../backend/src/data/datasources/local/sqlite_client.py) (`SCHEMA_USER_VERSION = 4`)
 - LanceDB client: [lancedb_client.py](../../backend/src/data/datasources/local/lancedb_client.py)
-- Repository caching, `FTS5` search & taste queries: [track_repository.py](../../backend/src/data/repositories/track_repository.py), [track_analytics_queries.py](../../backend/src/data/repositories/track_analytics_queries.py)
+- Repository caching, `FTS5` search, liked tracks & taste queries: [track_repository.py](../../backend/src/data/repositories/track_repository.py), [track_analytics_queries.py](../../backend/src/data/repositories/track_analytics_queries.py), [liked_track_repository.py](../../backend/src/data/repositories/liked_track_repository.py)
 - Cross-process write lock: [write_lock.py](../../backend/src/data/repositories/write_lock.py) (`CrossProcessCatalogWriteLock`)
 - App startup/shutdown & `Settings(BaseSettings)`: [app.py](../../backend/src/presentation/api/app.py), [container.py](../../backend/src/container.py)
 - Frontend React Query & virtualization: [queryClient.ts](../../frontend/src/lib/queryClient.ts), [VirtualList.tsx](../../frontend/src/components/VirtualList.tsx), [Dashboard.tsx](../../frontend/src/views/Dashboard.tsx), [Library.tsx](../../frontend/src/views/Library.tsx)
@@ -21,14 +21,15 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
   - Supports `initialize_schema=False` and `read_only=True` (`uri=True`) for non-mutating inspection commands (`dig repair-features`).
 - **Explicit `BEGIN IMMEDIATE` Transactions**:
   - `SQLiteClient.transaction()` issues `BEGIN IMMEDIATE` whenever `not connection.in_transaction` so concurrent writers acquire the write lock upfront without mid-transaction `SQLITE_BUSY` deadlocks, and suppresses/logs secondary rollback exceptions in `except BaseException:` so root errors and `CancelledError`s are never masked.
-- **Ordered `PRAGMA user_version` (`1..3`) Migrations**:
+- **Ordered `PRAGMA user_version` (`1..4`) Migrations**:
   - Replaces fragile DDL substring checks with ordered, idempotent `PRAGMA user_version` steps (committing pending DML before toggling `PRAGMA foreign_keys`):
     - **Version `1`**: Ensures additive legacy columns/tables (`cleanup_runs`, `staged_review_tracks`, `colab_exports`, `cache_revisions` triggers).
     - **Version `2`**: Re-normalizes any pre-existing Nordic/Latin ligature keys (`[øØłŁæÆœŒđĐðÐþÞßẞ]`) across `tracks.normalized_key`, `blacklist.normalized_key`, `liked_artists.normalized_key`, and `seed_artists.name_normalized` (merging/resolving `UNIQUE` collisions safely so live `storage/app.db` rows match `domain/_validation.py` ligature folding) and installs the `AFTER UPDATE` revision trigger on `liked_artists`.
     - **Version `3`**: Provisions the external-content **SQLite `FTS5`** virtual table `tracks_fts` (`CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(title, artist, content='tracks', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2')`), populates it via `INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')`, and maintains `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE OF title, artist` triggers.
+    - **Version `4`**: Adds `tracks.embed_source` (`'preview' | 'local_core' | 'local_segment'`, guarded via `PRAGMA table_info(tracks)` at top of `_migrate()` so legacy `v0` DBs also upgrade cleanly while fresh DBs keep the `CHECK` constraint), backfills `'local_segment'` (for `source='local'`) vs `'preview'` (others), creates `idx_tracks_local_upgrade`, creates `liked_tracks` (`ON DELETE CASCADE` on `tracks.id`) + `idx_liked_tracks_created`, and installs `trg_liked_tracks_rev_{ins,upd,del}` triggers bumping `cache_revisions('liked_tracks')`.
 - **Syntax-Error-Proof `FTS5` Track Search (`HybridTrackRepository.search_tracks`)**:
   - Splits user search strings into alphanumeric word tokens wrapped as `'"' + tok.replace('"', '""') + '"*'` so punctuation (`-`, `&`, `/`, `:`, `"`) never raises `fts5: syntax error`, and applies an escaped `LIKE ... ESCAPE '\'` filter/fallback whenever a query contains literal `%` or `_` wildcards (or zero alphanumeric tokens). `IN (...)` clauses are chunked by `900` parameters across cleanup/analytics queries, and `blacklist`/`seed`/`staged_review` `LIKE` filters escape `\` / `%` / `_`.
-- **Additive B-Tree Indexes**: `idx_tracks_artist`, `idx_tracks_artist_art`, `idx_tracks_embedded_recent`, `idx_tracks_embedded_updated`, `idx_tracks_camelot_nonempty`, `idx_tracks_genre_nonempty`, `idx_tracks_unembedded_queue`, `idx_tracks_reindex_queue`.
+- **Additive B-Tree Indexes**: `idx_tracks_artist`, `idx_tracks_artist_art`, `idx_tracks_embedded_recent`, `idx_tracks_embedded_updated`, `idx_tracks_camelot_nonempty`, `idx_tracks_genre_nonempty`, `idx_tracks_unembedded_queue`, `idx_tracks_reindex_queue`, `idx_tracks_local_upgrade`, `idx_liked_tracks_created`.
 
 ## 2. LanceDB Storage, `NaN`/`Inf` Guards & Deferred Index Maintenance
 
@@ -51,7 +52,8 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
 
 - `_taste_scores_cache` (`get_artist_taste_scores`), `_taste_scores_with_counts_cache` (`get_artist_taste_scores_with_counts`), and `_taste_profile_cache` (`_get_or_compute_taste_clusters`) at `maxsize=64, ttl=300.0`; `_analytics_cache` (`get_catalog_analytics`) and `_genres_cache` (`get_top_genres`) at `maxsize=4, ttl=300.0`. `list_artists_summary` queries SQLite directly and consumes the cached artist taste scores.
 - **Cross-Process Revision Sync & `_cache_epoch` Guard**:
-  - SQLite triggers maintain `cache_revisions` scopes `'catalog'`, `'blacklist'`, and `'liked_artists'` (read by `HybridTrackRepository`, `SQLiteBlacklistRepository`, and `SQLiteLikedArtistRepository.get_liked_keys()`).
+  - SQLite triggers maintain `cache_revisions` scopes `'catalog'`, `'blacklist'`, `'liked_artists'`, and `'liked_tracks'` (read by `HybridTrackRepository`, `SQLiteBlacklistRepository`, `SQLiteLikedArtistRepository.get_liked_keys()`, and `SQLiteLikedTrackRepository.get_liked_ids()`). Taste caches include `liked_track_ids` and `float(liked_track_weight)` in cache keys; LanceDB refreshes only when `scope='catalog'` changes.
+  - Lock-free `PUT /api/catalog/tracks/{track_id}/like` writes to SQLite WAL without acquiring `catalog_write_lock` (catching `sqlite3.IntegrityError` FK races as `404`), so users can like/unlike tracks during active jobs.
   - Cache reads capture `_cache_epoch` *after* `_sync_catalog_revision()` and skip populating the `TTLCache` if `_cache_epoch` advanced during computation.
   - **Self-Write Revision Adoption**: Both `_write_heard_flag` (`set_heard`/`mark_heard`) and `upsert_many` adopt the revision delta produced by their own SQLite transaction when no concurrent writer intervened, avoiding unnecessary cache flushes or `LanceDBClient.refresh()` calls.
 - **Optimized Artist & Blacklist SQL**:

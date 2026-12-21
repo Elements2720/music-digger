@@ -16,6 +16,7 @@ import {
   Search,
   ShieldOff,
   Sparkles,
+  Square,
   Trash2,
   X,
   Zap,
@@ -300,7 +301,7 @@ function ArtistModal({
                 onClick={() => void fetchMore()}
                 disabled={fetchState === "busy"}
               >
-                <Plus size={12} /> {fetchState === "busy" ? "FETCHING…" : "+ FETCH MORE"}
+                <Plus size={12} /> {fetchState === "busy" ? "FETCHING…" : "FETCH MORE"}
               </button>
               <Link
                 to={`/dig?mode=foryou&artist=${encodeURIComponent(summary.artist)}`}
@@ -332,8 +333,10 @@ function ArtistModal({
                 aria-label="Filter artist tracks"
               />
             </div>
-            <span className="font-num text-[10px] text-ink-faint">
-              {visible.length} / {tracks.length}
+            <span className="font-num whitespace-nowrap text-[10px] text-ink-faint">
+              {effectiveTrackCount > tracks.length
+                ? `${visible.length} / ${tracks.length} (${fmtCount(effectiveTrackCount)} total)`
+                : `${visible.length} / ${tracks.length}`}
             </span>
             <button
               type="button"
@@ -413,7 +416,7 @@ function ArtistModal({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  className="btn btn-ghost !min-h-0 px-2 py-1"
+                  className="btn !min-h-0 px-2 py-1"
                   disabled={modalPage <= 1 || tracksQuery.isFetching}
                   onClick={() => setModalPage((p) => Math.max(1, p - 1))}
                 >
@@ -421,7 +424,7 @@ function ArtistModal({
                 </button>
                 <button
                   type="button"
-                  className="btn btn-ghost !min-h-0 px-2 py-1"
+                  className="btn !min-h-0 px-2 py-1"
                   disabled={modalPage >= totalArtistPages || tracksQuery.isFetching}
                   onClick={() =>
                     setModalPage((p) => Math.min(totalArtistPages, p + 1))
@@ -848,7 +851,7 @@ function ArtistsHub({
             <option value="artist_asc">NAME A–Z</option>
           </select>
           <select
-            className="input col-span-2 w-full sm:col-span-1 sm:!w-auto sm:max-w-[180px]"
+            className="input col-span-2 w-full sm:col-span-1 sm:!w-auto sm:max-w-[215px]"
             value={tasteMode}
             onChange={(e) => {
               setTasteMode(e.target.value as "both" | "local" | "liked");
@@ -1207,9 +1210,10 @@ function ArtistsHub({
                         {a.genres.slice(0, 2).map((g) => (
                           <span
                             key={g}
-                            className="pill max-w-[74px] truncate font-num uppercase text-ink-dim"
+                            className="pill max-w-[82px] overflow-hidden font-num uppercase text-ink-dim"
+                            title={g}
                           >
-                            {g}
+                            <span className="truncate">{g}</span>
                           </span>
                         ))}
                         {a.genres.length > 2 ? (
@@ -1318,7 +1322,7 @@ function ArtistsHub({
                     </button>
                     <button
                       type="button"
-                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      className="btn !min-h-0 px-2 py-1 font-mono text-[10px]"
                       onClick={() => goToPage(range.page - 1)}
                       disabled={isNavBusy || range.page <= 1}
                     >
@@ -1348,7 +1352,7 @@ function ArtistsHub({
                     )}
                     <button
                       type="button"
-                      className="btn btn-ghost !min-h-0 px-2 py-1 font-mono text-[10px]"
+                      className="btn !min-h-0 px-2 py-1 font-mono text-[10px]"
                       onClick={() => goToPage(range.page + 1)}
                       disabled={isNavBusy || range.page >= range.totalPages}
                     >
@@ -1573,7 +1577,7 @@ function SeedsBlacklist() {
                 }
                 label="PURGE FAILED"
                 confirmLabel="CONFIRM?"
-                className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
+                className="btn !min-h-0 py-1 font-mono text-[10px]"
               />
               <ConfirmActionButton
                 onConfirm={() =>
@@ -1584,9 +1588,10 @@ function SeedsBlacklist() {
                       setActionError(e instanceof Error ? e.message : "Purge failed"),
                     )
                 }
-                label="PURGE MALFORMED )["
+                label="PURGE MALFORMED"
                 confirmLabel="CONFIRM?"
-                className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
+                title="Remove malformed seed names containing stray ) or [ brackets"
+                className="btn !min-h-0 py-1 font-mono text-[10px]"
               />
               <ConfirmActionButton
                 onConfirm={() =>
@@ -1599,7 +1604,7 @@ function SeedsBlacklist() {
                 }
                 label="PURGE GENERAL"
                 confirmLabel="CONFIRM?"
-                className="btn btn-ghost !min-h-0 py-1 font-mono text-[10px]"
+                className="btn !min-h-0 py-1 font-mono text-[10px]"
               />
               <ConfirmActionButton
                 onConfirm={() =>
@@ -1690,7 +1695,7 @@ function SeedsBlacklist() {
                     })
                   }
                 >
-                  <CheckSquare size={12} />{" "}
+                  {allPendingSelected ? <CheckSquare size={12} /> : <Square size={12} />}{" "}
                   {allPendingSelected ? "CLEAR PENDING" : "SELECT PENDING"}
                 </button>
               ) : null}
@@ -1753,7 +1758,9 @@ function SeedsBlacklist() {
                     }
                     aria-label={`Select seed ${s.name}`}
                   />
-                ) : null}
+                ) : (
+                  <span className="w-4 shrink-0" aria-hidden />
+                )}
                 <button
                   type="button"
                   className="min-w-0 flex-1 text-left"
@@ -2234,7 +2241,7 @@ function LikedTracksPanel() {
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  className="btn btn-ghost !min-h-0 px-2.5 py-1"
+                  className="btn !min-h-0 px-2.5 py-1"
                   disabled={page <= 1}
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
                 >
@@ -2242,7 +2249,7 @@ function LikedTracksPanel() {
                 </button>
                 <button
                   type="button"
-                  className="btn btn-ghost !min-h-0 px-2.5 py-1"
+                  className="btn !min-h-0 px-2.5 py-1"
                   disabled={page >= totalPages}
                   onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                 >
@@ -2284,7 +2291,7 @@ export function LibraryView() {
         <div
           role="tablist"
           aria-label="Library sections"
-          className="lib-tabs -mx-1 max-w-full px-1 py-1"
+          className="lib-tabs -mx-1 max-w-full px-1 py-1 pr-4 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] sm:pr-1 sm:[mask-image:none]"
         >
           {TABS.map((t) => (
             <button

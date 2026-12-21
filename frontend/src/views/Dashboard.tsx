@@ -254,8 +254,10 @@ function BpmHistogram({
   buckets: { label: string; track_count: number }[];
   loading?: boolean;
 }) {
-  const max = buckets.length
-    ? Math.max(...buckets.map((b) => b.track_count))
+  const numericBuckets = buckets.filter((b) => bpmLabelToRange(b.label) !== null);
+  const nonNumericBuckets = buckets.filter((b) => bpmLabelToRange(b.label) === null);
+  const max = numericBuckets.length
+    ? Math.max(...numericBuckets.map((b) => b.track_count))
     : 0;
   return (
     <section className="panel overflow-hidden" aria-label="BPM histogram">
@@ -266,7 +268,7 @@ function BpmHistogram({
             {loading
               ? "loading…"
               : buckets.length
-                ? `${buckets.length} buckets`
+                ? `${numericBuckets.length} buckets`
                 : "no data"}
           </span>
         }
@@ -289,20 +291,26 @@ function BpmHistogram({
       ) : (
         <div className="px-3 pb-3 pt-4">
           <div className="flex h-[132px] items-end gap-1.5">
-            {buckets.map((b) => {
-              const range = bpmLabelToRange(b.label);
+            {numericBuckets.map((b) => {
+              const range = bpmLabelToRange(b.label)!;
               const qs = new URLSearchParams({ mode: "vibe" });
-              if (range?.min != null) qs.set("bpm_min", String(range.min));
-              if (range?.max != null) qs.set("bpm_max", String(range.max));
-              const to = range ? `/dig?${qs.toString()}` : null;
-              const height = Math.max(
-                6,
-                Math.round((b.track_count / max) * 92),
-              );
-              const bar = (
-                <>
+              if (range.min != null) qs.set("bpm_min", String(range.min));
+              if (range.max != null) qs.set("bpm_max", String(range.max));
+              const to = `/dig?${qs.toString()}`;
+              const height =
+                b.track_count > 0 && max > 0
+                  ? Math.max(2, Math.round((b.track_count / max) * 92))
+                  : 0;
+              return (
+                <Link
+                  key={b.label}
+                  to={to}
+                  className="bar-hit flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1"
+                  title={`Filter catalog to ${b.label} BPM`}
+                  aria-label={`Dig ${b.label} BPM, ${fmtCount(b.track_count)} tracks`}
+                >
                   <span className="bar-count font-num text-[9px] leading-none text-ink-faint">
-                    {b.track_count}
+                    {fmtCount(b.track_count)}
                   </span>
                   <span
                     className="bar-fill w-full shrink-0 rounded-t-[3px]"
@@ -315,34 +323,23 @@ function BpmHistogram({
                   <span className="font-num w-full truncate text-center text-[8px] leading-none text-ink-faint sm:text-[9px]">
                     {b.label}
                   </span>
-                </>
-              );
-              const classes =
-                "bar-hit flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1";
-              return to ? (
-                <Link
-                  key={b.label}
-                  to={to}
-                  className={classes}
-                  title={`Filter catalog to ${b.label} BPM`}
-                  aria-label={`Dig ${b.label} BPM, ${b.track_count} tracks`}
-                >
-                  {bar}
                 </Link>
-              ) : (
-                <div
-                  key={b.label}
-                  className={classes}
-                  title={`${b.label}: ${b.track_count}`}
-                >
-                  {bar}
-                </div>
               );
             })}
           </div>
-          <div className="mt-2 flex items-center justify-between border-t border-line pt-2 font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2 font-mono text-[8px] uppercase tracking-[0.12em] text-ink-faint">
             <span>0 BPM</span>
-            <span>Click a bar to dig that window</span>
+            <span className="flex flex-wrap items-center justify-center gap-2">
+              <span>Click a bar to dig that window</span>
+              {nonNumericBuckets.map((b) => (
+                <span
+                  key={b.label}
+                  className="pill font-num normal-case tracking-normal text-ink-dim"
+                >
+                  {b.label}: {fmtCount(b.track_count)}
+                </span>
+              ))}
+            </span>
             <span>200 BPM</span>
           </div>
         </div>
@@ -525,7 +522,10 @@ type Kpi = {
 };
 
 function pct(part: number, whole: number): string {
-  return whole > 0 ? `${Math.round((part / whole) * 100)}%` : "0%";
+  if (whole <= 0) return "0%";
+  if (part >= whole) return "100%";
+  const raw = Math.round((part / whole) * 100);
+  return `${raw >= 100 ? 99 : raw}%`;
 }
 
 const KPIS: Kpi[] = [
@@ -666,7 +666,7 @@ export function DashboardView() {
             </h1>
             <p className="font-num mt-0.5 text-[11px] text-ink-dim">
               {fmtCount(totalTracks)} tracks · {fmtCount(stats.tracks.embedded)} indexed ·{" "}
-              {fmtCount(stats.sets.total)} sets · Seven workspaces
+              {fmtCount(stats.sets.total)} {stats.sets.total === 1 ? "set" : "sets"} · Seven workspaces
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

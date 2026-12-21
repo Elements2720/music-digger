@@ -544,7 +544,6 @@ select:focus-visible,
 }
 .bar-fill {
   display: block;
-  min-height: 4px;
 }
 .bar-hit:hover > .bar-fill {
   background: var(--color-accent);
@@ -580,12 +579,15 @@ select:focus-visible,
   padding-left: 34px;
 }
 
-/* stacked filter fields (BPM MIN/MAX, SOURCE, …): aligned labels above inputs */
+/* stacked filter fields (BPM MIN/MAX, SOURCE, …): aligned labels above inputs.
+   Wrapped in @layer components so Tailwind min-w-* utilities override min-width: 0. */
+@layer components {
 .filter-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
 }
 
 /* selects: consistent height, single-line options, custom arrow */

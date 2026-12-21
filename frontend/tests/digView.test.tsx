@@ -272,3 +272,46 @@ test("DigView clears selected tracks when submitting a new Vibe/Filter search in
     assert.equal(screen.queryByText("1 SELECTED"), null);
   });
 });
+
+test("DigView styles inactive FOR YOU toggles with btn bg-panel-2/60 (no btn-ghost) and gives GENRE inputs min-w-[130px]", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/taste-ranking")) {
+      return new Response(
+        JSON.stringify({ matches: [], total: 0, mode: "both" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=foryou");
+
+  const newArtistsBtn = await screen.findByRole("button", { name: /NEW ARTISTS ONLY/i });
+  const diverseBtn = screen.getByRole("button", { name: /DIVERSE MIX/i });
+
+  for (const btn of [newArtistsBtn, diverseBtn]) {
+    assert.equal(btn.getAttribute("aria-pressed"), "false");
+    assert.ok(btn.classList.contains("btn"), "inactive toggle should keep .btn");
+    assert.ok(
+      btn.classList.contains("bg-panel-2/60"),
+      `expected bg-panel-2/60 on ${btn.textContent}, got: ${btn.className}`,
+    );
+    assert.equal(
+      btn.classList.contains("btn-ghost"),
+      false,
+      `inactive toggle ${btn.textContent} must not use btn-ghost`,
+    );
+  }
+
+  await user.click(screen.getByRole("tab", { name: /MATCH A TRACK/i }));
+  const matchGenreLabel = screen.getByLabelText("Genre filter").closest("label");
+  assert.ok(matchGenreLabel?.className.includes("min-w-[130px]"));
+  assert.ok(matchGenreLabel?.className.includes("flex-[1_1_130px]"));
+
+  await user.click(screen.getByRole("tab", { name: /VIBE & CATALOG/i }));
+  const vibeGenreLabel = screen.getByLabelText("Vibe genre filter").closest("label");
+  assert.ok(vibeGenreLabel?.className.includes("min-w-[130px]"));
+  assert.ok(vibeGenreLabel?.className.includes("flex-[1_1_130px]"));
+});

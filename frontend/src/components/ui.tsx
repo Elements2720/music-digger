@@ -147,7 +147,7 @@ export function Artwork({
         height={size}
         loading="lazy"
         onError={() => setFailedSrc(track.artwork_url ?? null)}
-        className={`shrink-0 rounded-[3px] object-cover ${className}`}
+        className={`shrink-0 rounded-[3px] bg-panel-2 object-cover ${className}`}
         style={fluid ? undefined : { width: size, height: size }}
       />
     );

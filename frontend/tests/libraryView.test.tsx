@@ -659,3 +659,156 @@ test("LikedTracksPanel clamps out-of-range page back to Page 1 when unliking sol
   await screen.findByText("Liked Track 001");
   assert.equal(Boolean(screen.queryByText(/NO LIKED TRACKS/i)), false);
 });
+
+test("ArtistModal removes duplicate '+ ' in FETCH MORE and shows paginated total; SeedsBlacklist uses PURGE MALFORMED tooltip and Square icon", async () => {
+  const modalTracks = Array.from({ length: 100 }, (_, idx) => ({
+    id: `m-${idx + 1}`,
+    title: `Modal Track ${idx + 1}`,
+    artist: "Paginated Artist",
+    album: null,
+    genre: "Techno",
+    duration_seconds: 300,
+    bpm: 132,
+    key: "8A",
+    release_year: 2024,
+    preview_url: null,
+    artwork_url: null,
+    store_url: null,
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+    is_heard: false,
+    is_liked: false,
+    is_embedded: true,
+    embed_source: "preview" as const,
+  }));
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/genres") {
+      return new Response(JSON.stringify({ genres: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/artists") {
+      return new Response(
+        JSON.stringify({
+          artists: [
+            {
+              artist: "Paginated Artist",
+              track_count: 142,
+              embedded_count: 142,
+              genres: ["Electronic"],
+              sources: ["itunes"],
+              sample_track_id: "m-1",
+              sample_track_title: "Modal Track 1",
+              year_min: 2020,
+              year_max: 2024,
+              taste_match_percent: 88,
+              scored_track_count: 142,
+              sample_preview_url: null,
+              artwork_url: null,
+              is_liked: false,
+            },
+          ],
+          total: 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname.endsWith("/tracks")) {
+      return new Response(JSON.stringify({ tracks: modalTracks }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/seeds") {
+      return new Response(
+        JSON.stringify({
+          seeds: [
+            {
+              name: "Seed Alpha",
+              category: "electronic",
+              status: "pending",
+              source: "deezer",
+              priority_score: 0.9,
+              external_id: "1",
+            },
+            {
+              name: "Seed Fetched",
+              category: "electronic",
+              status: "fetched",
+              source: "deezer",
+              priority_score: 0.8,
+              external_id: "2",
+            },
+          ],
+          total: 2,
+          breakdown: { total: 2, pending: 1, fetched: 1, failed: 0, by_source: [] },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/api/catalog/blacklist") {
+      return new Response(JSON.stringify({ entries: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderLibrary("/library");
+
+  await screen.findByText("Paginated Artist");
+  // Pagination Next/Prev in ArtistsHub should not use btn-ghost
+  const hubNext = screen.getByRole("button", { name: "Next ›" });
+  const hubPrev = screen.getByRole("button", { name: "‹ Prev" });
+  assert.equal(hubNext.classList.contains("btn-ghost"), false);
+  assert.equal(hubPrev.classList.contains("btn-ghost"), false);
+
+  await user.click(screen.getByRole("button", { name: "Open Paginated Artist" }));
+  const dialog = await screen.findByRole("dialog", { name: "Artist Paginated Artist" });
+  await within(dialog).findByText("Modal Track 1");
+
+  const fetchMoreBtn = within(dialog).getByRole("button", { name: /FETCH MORE/i });
+  assert.equal(
+    fetchMoreBtn.textContent?.includes("+ FETCH MORE"),
+    false,
+    `FETCH MORE button must not duplicate '+ ', got: ${fetchMoreBtn.textContent}`,
+  );
+  // Paginated count shows total when summary.track_count > tracks.length
+  assert.ok(
+    within(dialog).getByText(/100\s*\/\s*100.*142\s+total/i),
+    "ArtistModal should display paginated total when summary.track_count > loaded tracks",
+  );
+  await user.click(within(dialog).getByRole("button", { name: "Close artist details" }));
+
+  await user.click(screen.getByRole("tab", { name: "SEEDS & BLACKLIST" }));
+  await screen.findByText("Seed Alpha");
+
+  const purgeMalformed = screen.getByRole("button", { name: "PURGE MALFORMED" });
+  assert.ok(
+    purgeMalformed.getAttribute("title")?.toLowerCase().includes("bracket"),
+    `PURGE MALFORMED should explain brackets in title tooltip, got: ${purgeMalformed.getAttribute("title")}`,
+  );
+  assert.equal(purgeMalformed.classList.contains("btn-ghost"), false);
+  assert.equal(
+    screen.getByRole("button", { name: "PURGE FAILED" }).classList.contains("btn-ghost"),
+    false,
+  );
+  assert.equal(
+    screen.getByRole("button", { name: "PURGE GENERAL" }).classList.contains("btn-ghost"),
+    false,
+  );
+
+  // When 0 pending seeds are selected, SELECT PENDING renders Square icon (lucide-square), not CheckSquare
+  const selectPendingBtn = screen.getByRole("button", { name: "SELECT PENDING" });
+  assert.ok(
+    selectPendingBtn.querySelector("svg.lucide-square"),
+    "SELECT PENDING should show Square icon when 0 pending seeds are selected",
+  );
+});

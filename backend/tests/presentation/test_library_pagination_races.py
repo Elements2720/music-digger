@@ -1074,3 +1074,152 @@ async def test_desktop_right_click_context_menu_copy_and_targeted_index_e2e() ->
         await serve_task
 
 
+@pytest.mark.asyncio
+async def test_taste_pipeline_console_and_dogfood_ui_e2e() -> None:
+    """Verify Pillar 5 /dig GENRE vs MIN YEAR non-overlap, 3-Stage /pipeline Console, and Taste LIKED TRACKS UX."""
+    dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    async_playwright = pytest.importorskip("playwright.async_api").async_playwright
+
+    tracks = [
+        make_track(
+            "local:hd-1",
+            title="Peak Roller",
+            artist="Anyma",
+            source="local",
+            local_path="D:/Music/peak-roller.flac",
+            embed_source="local_core",
+            embedding=(1.0, 0.0),
+        ),
+        make_track(
+            "itunes:cat-1",
+            title="Afterglow",
+            artist="Solomun",
+            source="itunes",
+            embedding=(0.95, 0.31),
+        ),
+    ]
+    container = make_container(tracks=tracks)
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    app = create_app(
+        container=container,
+        policy=resolve_local_api_policy(serve_port=port),
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    shot_dir = REPOSITORY_ROOT / "tmp" / "sdd-taste-pipeline" / "screenshots"
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    def _rects_overlap(a: dict[str, float], b: dict[str, float]) -> bool:
+        return not (
+            a["x"] + a["width"] <= b["x"] + 0.5
+            or b["x"] + b["width"] <= a["x"] + 0.5
+            or a["y"] + a["height"] <= b["y"] + 0.5
+            or b["y"] + b["height"] <= a["y"] + 0.5
+        )
+
+    try:
+        for _ in range(60):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        assert server.started
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+
+            # --- Desktop 1440x900 ---
+            desktop_ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+            page = await desktop_ctx.new_page()
+
+            # 1. /dig MATCH A TRACK: GENRE width >= 100px & zero overlap with MIN YEAR
+            await page.goto(f"{base_url}/dig?mode=match", wait_until="domcontentloaded")
+            genre_input = page.get_by_label("Genre filter")
+            min_year_input = page.get_by_label("Minimum year")
+            await genre_input.wait_for(state="visible", timeout=15_000)
+            genre_box = await genre_input.bounding_box()
+            min_year_box = await min_year_input.bounding_box()
+            assert genre_box is not None and min_year_box is not None
+            assert genre_box["width"] >= 100.0, f"GENRE width too small: {genre_box}"
+            assert genre_box["x"] + genre_box["width"] <= min_year_box["x"] + 0.5, (
+                f"GENRE overlaps MIN YEAR on desktop: genre={genre_box}, min_year={min_year_box}"
+            )
+            await page.screenshot(path=str(shot_dir / "dig_match_desktop_1440.png"))
+
+            # 2. /pipeline 3-Stage Console on desktop
+            await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+            await page.get_by_role("tab", name="1. ADD MUSIC").wait_for(state="visible", timeout=15_000)
+            await page.get_by_role("tab", name="2. FETCH TRACKS").wait_for(state="visible", timeout=15_000)
+            await page.get_by_role("tab", name="3. INDEX AUDIO").wait_for(state="visible", timeout=15_000)
+            assert await page.get_by_test_id("live-run-bar").count() == 0
+            overflow_desktop = await page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth + 1"
+            )
+            assert overflow_desktop is False
+            await page.screenshot(path=str(shot_dir / "pipeline_desktop_1440.png"))
+
+            # 3. Taste UX: right-click Like track -> appears in /library?tab=liked-tracks
+            await page.goto(f"{base_url}/library", wait_until="domcontentloaded")
+            await page.get_by_role("button", name="Open Anyma").click()
+            dialog = page.get_by_role("dialog")
+            peak_row = dialog.locator(".density-row", has_text="Peak Roller")
+            await peak_row.wait_for(state="visible", timeout=15_000)
+            await peak_row.click(button="right")
+            menu = page.get_by_role("menu")
+            await menu.wait_for(state="visible", timeout=10_000)
+            await menu.get_by_role("menuitem", name="Like track").click()
+            await menu.wait_for(state="hidden", timeout=10_000)
+            await page.goto(f"{base_url}/library?tab=liked-tracks", wait_until="domcontentloaded")
+            await page.get_by_text("Peak Roller").wait_for(state="visible", timeout=15_000)
+            await page.screenshot(path=str(shot_dir / "liked_tracks_desktop_1440.png"))
+            await desktop_ctx.close()
+
+            # --- Mobile 390x844 ---
+            mobile_ctx = await browser.new_context(
+                viewport={"width": 390, "height": 844},
+                is_mobile=True,
+                has_touch=True,
+                device_scale_factor=2,
+            )
+            m_page = await mobile_ctx.new_page()
+
+            # 1. /dig MATCH A TRACK mobile non-overlap & zero horizontal overflow
+            await m_page.goto(f"{base_url}/dig?mode=match", wait_until="domcontentloaded")
+            m_genre = m_page.get_by_label("Genre filter")
+            m_min_year = m_page.get_by_label("Minimum year")
+            await m_genre.wait_for(state="visible", timeout=15_000)
+            mg_box = await m_genre.bounding_box()
+            my_box = await m_min_year.bounding_box()
+            assert mg_box is not None and my_box is not None
+            assert not _rects_overlap(mg_box, my_box), (
+                f"GENRE overlaps MIN YEAR on mobile: genre={mg_box}, min_year={my_box}"
+            )
+            dig_mobile_overflow = await m_page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth + 1"
+            )
+            assert dig_mobile_overflow is False
+            await m_page.screenshot(path=str(shot_dir / "dig_match_mobile_390.png"))
+
+            # 2. /pipeline 3-Stage Console mobile zero overflow & idle LiveRunBar hidden
+            await m_page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+            await m_page.get_by_role("tab", name="3. INDEX AUDIO").wait_for(state="visible", timeout=15_000)
+            assert await m_page.get_by_test_id("live-run-bar").count() == 0
+            pipe_mobile_overflow = await m_page.evaluate(
+                "() => document.documentElement.scrollWidth > window.innerWidth + 1"
+            )
+            assert pipe_mobile_overflow is False
+            await m_page.screenshot(path=str(shot_dir / "pipeline_mobile_390.png"))
+
+            await mobile_ctx.close()
+            await browser.close()
+    finally:
+        server.should_exit = True
+        await serve_task
+
+
+
