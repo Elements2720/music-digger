@@ -1460,4 +1460,380 @@ async def test_pipeline_stage2_snowball_liverun_seeds_and_staging_e2e(
         await sqlite.close()
 
 
+@pytest.mark.asyncio
+async def test_pipeline_index_queue_triage_e2e(tmp_path: Path) -> None:
+    """E2E: Stage 3 Index Queue Preview inline triage across desktop (1440x900) and mobile (390x844)."""
+    from data.datasources.local.lancedb_client import LanceDBClient
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.repositories.blacklist_repository import SQLiteBlacklistRepository
+    from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
+    from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
+    from data.repositories.seed_repository import SQLiteSeedRepository
+    from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
+    from data.repositories.track_repository import HybridTrackRepository
+    from domain.entities.track import Track
+    from domain.normalization import normalize_artist_key, normalize_track_key
+    from domain.use_cases.manage_catalog import ManageCatalog
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    async_playwright = pytest.importorskip("playwright.async_api").async_playwright
+
+    sqlite = SQLiteClient(tmp_path / "queue_triage_e2e.db")
+    vectors = LanceDBClient(tmp_path / "lancedb_triage_e2e", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+
+    try:
+        bl_repo = SQLiteBlacklistRepository(sqlite)
+        seed_repo = SQLiteSeedRepository(sqlite, blacklist=bl_repo)
+        liked_repo = SQLiteLikedArtistRepository(sqlite)
+        staged_repo = SQLiteStagedReviewRepository(sqlite)
+        run_repo = SQLiteCleanupRunRepository(sqlite)
+        track_repo = HybridTrackRepository(sqlite, vectors, blacklist=bl_repo)
+        manage = ManageCatalog(
+            track_repository=track_repo,
+            seed_repository=seed_repo,
+            blacklist_repository=bl_repo,
+            liked_artist_repository=liked_repo,
+            cleanup_run_repository=run_repo,
+            staged_review_repository=staged_repo,
+        )
+
+        wav_uri = _silent_wav_data_uri()
+        emb = EmbeddingVector(values=(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), dimension=8)
+
+        await track_repo.upsert_many(
+            [
+                # Artist with both queued (4) and already-embedded (1) tracks
+                Track(
+                    id="itunes:eh-q1",
+                    title="Alpha Failed Cut",
+                    artist="Embedded Hero",
+                    genre="Melodic House & Techno",
+                    release_year=2024,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:eh-q2",
+                    title="Midnight Warehouse Acid Odyssey (Extended Peak-Time Rework)",
+                    artist="Embedded Hero",
+                    genre="Techno",
+                    release_year=2025,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:eh-q3",
+                    title="Gamma Remove Cut",
+                    artist="Embedded Hero",
+                    genre="Electronic",
+                    release_year=2023,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:eh-q4",
+                    title="Delta Block Cut",
+                    artist="Embedded Hero",
+                    genre="House",
+                    release_year=2022,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:eh-e1",
+                    title="Already Indexed Anthem",
+                    artist="Embedded Hero",
+                    genre="Techno",
+                    release_year=2021,
+                    source="itunes",
+                    preview_url=wav_uri,
+                    embedding=emb,
+                ),
+                # Artist with "/" in name to prove live Uvicorn %2F decoding
+                Track(
+                    id="itunes:acdc-q1",
+                    title="Highway Voltage",
+                    artist="AC/DC",
+                    genre="Rock",
+                    release_year=1980,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:acdc-q2",
+                    title="Thunder Echoes",
+                    artist="AC/DC",
+                    genre="Rock",
+                    release_year=1990,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                # Liked artist retained for mobile 390x844 inspection (long genre/title + failure + embedded)
+                Track(
+                    id="itunes:la-q1",
+                    title="Echoes Through The Underground Warehouse (Extended Club Mix)",
+                    artist="Liked Artist",
+                    genre="Progressive Melodic House",
+                    release_year=2024,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:la-q2",
+                    title="Velvet Pulse",
+                    artist="Liked Artist",
+                    genre="Deep House",
+                    release_year=2023,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:la-e1",
+                    title="Liked Indexed Cut",
+                    artist="Liked Artist",
+                    genre="Deep House",
+                    release_year=2022,
+                    source="itunes",
+                    preview_url=wav_uri,
+                    embedding=emb,
+                ),
+                # Liked artist used to verify block_withheld warning toast on desktop
+                Track(
+                    id="itunes:ld-q1",
+                    title="Dawn Signal",
+                    artist="Loved Duo",
+                    genre="Trance",
+                    release_year=2024,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+                Track(
+                    id="itunes:ld-q2",
+                    title="Horizon Drift",
+                    artist="Loved Duo",
+                    genre="Trance",
+                    release_year=2023,
+                    source="itunes",
+                    preview_url=wav_uri,
+                ),
+            ]
+        )
+        await track_repo.mark_index_failed("itunes:eh-q1")
+        await track_repo.mark_index_failed("itunes:la-q1")
+        await manage.like_artist("Liked Artist")
+        await manage.like_artist("Loved Duo")
+
+        container = make_container(tracks=[])
+        container.track_repository = track_repo
+        container.seed_repository = seed_repo
+        container.blacklist_repository = bl_repo
+        container.liked_artist_repository = liked_repo
+        container.staged_review_repository = staged_repo
+        container.cleanup_run_repository = run_repo
+        container.manage_catalog = manage
+
+        port = _free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        app = create_app(
+            container=container,
+            policy=resolve_local_api_policy(serve_port=port),
+        )
+        server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        )
+        serve_task = asyncio.create_task(server.serve())
+        shot_dir = REPOSITORY_ROOT / "tmp" / "sdd-queue-triage" / "screenshots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            for _ in range(60):
+                if server.started:
+                    break
+                await asyncio.sleep(0.05)
+            assert server.started
+
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+
+                # --- Desktop 1440x900 ---
+                desktop_ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+                page = await desktop_ctx.new_page()
+                await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+
+                preview = page.get_by_test_id("index-queue-preview")
+                await preview.get_by_text("Will index 10 tracks across 4 artists").wait_for(
+                    state="visible", timeout=15_000
+                )
+
+                # Click artist pill to expand inline triage
+                await preview.get_by_role("button", name="Embedded Hero (4)").click()
+                await preview.get_by_text("4 queued · 5 total · 1 embedded").wait_for(
+                    state="visible", timeout=10_000
+                )
+                await preview.get_by_text(
+                    "Artist also has 1 embedded tracks — Remove Artist deletes all 5 catalog tracks."
+                ).wait_for(state="visible", timeout=10_000)
+                await preview.get_by_text("1 fail", exact=True).wait_for(
+                    state="visible", timeout=10_000
+                )
+
+                # Remove 1 queued track
+                gamma_row = preview.locator("li", has_text="Gamma Remove Cut")
+                await gamma_row.get_by_role("button", name="REMOVE", exact=True).click()
+                await gamma_row.wait_for(state="hidden", timeout=10_000)
+                await preview.get_by_text("Will index 9 tracks across 4 artists").wait_for(
+                    state="visible", timeout=10_000
+                )
+
+                # Block 1 queued track
+                delta_row = preview.locator("li", has_text="Delta Block Cut")
+                await delta_row.get_by_role("button", name="BLOCK", exact=True).click()
+                await delta_row.wait_for(state="hidden", timeout=10_000)
+                await preview.get_by_text("Will index 8 tracks across 4 artists").wait_for(
+                    state="visible", timeout=10_000
+                )
+                await preview.get_by_text("2 queued · 3 total · 1 embedded").wait_for(
+                    state="visible", timeout=10_000
+                )
+                assert await track_repo.get_by_id("itunes:eh-q3") is None
+                assert await track_repo.get_by_id("itunes:eh-q4") is None
+                assert await bl_repo.is_track_blocked(
+                    normalize_track_key("Embedded Hero", "Delta Block Cut")
+                )
+
+                # Capture desktop screenshot while expanded with tracks, failure pill, embedded warning & controls visible
+                await preview.scroll_into_view_if_needed()
+                await page.evaluate(
+                    "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+                )
+                await page.screenshot(
+                    path=str(shot_dir / "index_queue_triage_desktop_1440.png"),
+                    full_page=False,
+                )
+
+                # Confirm REMOVE & BLACKLIST on embedded artist (wipes all remaining 3 catalog rows incl. embedded)
+                await preview.get_by_role("button", name="REMOVE & BLACKLIST").click()
+                confirm_emb = preview.get_by_role("button", name="CONFIRM BLACKLIST?")
+                await confirm_emb.wait_for(state="visible", timeout=10_000)
+                await confirm_emb.click()
+                await preview.get_by_text("Will index 6 tracks across 3 artists").wait_for(
+                    state="visible", timeout=10_000
+                )
+                assert await track_repo.get_by_id("itunes:eh-q1") is None
+                assert await track_repo.get_by_id("itunes:eh-q2") is None
+                assert await track_repo.get_by_id("itunes:eh-e1") is None
+                assert await bl_repo.is_artist_blocked(normalize_artist_key("Embedded Hero"))
+
+                # Select and delete "AC/DC" through live Uvicorn %2F decoding
+                await preview.get_by_role("button", name="AC/DC (2)").click()
+                await preview.get_by_text("Highway Voltage").wait_for(
+                    state="visible", timeout=10_000
+                )
+                async with page.expect_response(
+                    lambda res: (
+                        res.request.method == "DELETE"
+                        and "/api/catalog/artists/AC%2FDC" in res.url
+                    )
+                ) as acdc_resp_info:
+                    await preview.get_by_role("button", name="REMOVE & BLACKLIST").click()
+                    await preview.get_by_role("button", name="CONFIRM BLACKLIST?").click()
+                acdc_resp = await acdc_resp_info.value
+                assert acdc_resp.status == 200
+                acdc_json = await acdc_resp.json()
+                assert acdc_json["tracks_deleted"] == 2
+                assert acdc_json["blacklisted"] is True
+                assert acdc_json["block_withheld"] is False
+
+                await preview.get_by_text("Will index 4 tracks across 2 artists").wait_for(
+                    state="visible", timeout=10_000
+                )
+                assert await track_repo.get_by_id("itunes:acdc-q1") is None
+                assert await track_repo.get_by_id("itunes:acdc-q2") is None
+                assert await bl_repo.is_artist_blocked(normalize_artist_key("AC/DC"))
+
+                # Verify liked artist notice & block_withheld warning toast on "Loved Duo"
+                await preview.get_by_role("button", name=re.compile(r"Loved Duo.*\(2\)")).click()
+                await preview.get_by_text(
+                    "Liked artist — blacklist is withheld until unliked."
+                ).wait_for(state="visible", timeout=10_000)
+                await preview.get_by_role("button", name="REMOVE & BLACKLIST").click()
+                await preview.get_by_role("button", name="CONFIRM BLACKLIST?").click()
+                await page.get_by_text(
+                    re.compile(r"blacklist was withheld", re.I)
+                ).wait_for(state="visible", timeout=10_000)
+                await preview.get_by_text("Will index 2 tracks across 1 artists").wait_for(
+                    state="visible", timeout=10_000
+                )
+                assert await track_repo.get_by_id("itunes:ld-q1") is None
+                assert not await bl_repo.is_artist_blocked(normalize_artist_key("Loved Duo"))
+
+                await desktop_ctx.close()
+
+                # --- Mobile 390x844 ---
+                mobile_ctx = await browser.new_context(
+                    viewport={"width": 390, "height": 844},
+                    is_mobile=True,
+                    has_touch=True,
+                    device_scale_factor=2,
+                )
+                m_page = await mobile_ctx.new_page()
+                await m_page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+                m_preview = m_page.get_by_test_id("index-queue-preview")
+                await m_preview.get_by_text("Will index 2 tracks across 1 artists").wait_for(
+                    state="visible", timeout=15_000
+                )
+                await m_preview.get_by_role("button", name="INSPECT QUEUE").click()
+                await m_preview.get_by_text("2 queued · 3 total · 1 embedded").wait_for(
+                    state="visible", timeout=10_000
+                )
+                await m_preview.get_by_text(
+                    "Liked artist — blacklist is withheld until unliked."
+                ).wait_for(state="visible", timeout=10_000)
+                await m_preview.get_by_text("1 fail", exact=True).wait_for(
+                    state="visible", timeout=10_000
+                )
+                await m_preview.locator("h3", has_text="Liked Artist").scroll_into_view_if_needed()
+                await m_page.evaluate(
+                    "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+                )
+                # Scroll so the artist header sits just below the fixed mobile top bar (~60px)
+                await m_page.evaluate(
+                    """() => {
+                        const h = document.querySelector('[data-testid="index-queue-preview"] h3');
+                        if (h) {
+                            const top = h.getBoundingClientRect().top + window.scrollY - 88;
+                            window.scrollTo(0, Math.max(0, top));
+                        }
+                    }"""
+                )
+                await m_page.evaluate(
+                    "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+                )
+                scroll_metrics = await m_page.evaluate(
+                    "() => ({ scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth })"
+                )
+                assert scroll_metrics["scrollWidth"] <= scroll_metrics["innerWidth"], (
+                    f"Horizontal overflow on 390x844: {scroll_metrics}"
+                )
+                await m_page.screenshot(
+                    path=str(shot_dir / "index_queue_triage_mobile_390.png"),
+                    full_page=False,
+                )
+
+                await mobile_ctx.close()
+                await browser.close()
+        finally:
+            server.should_exit = True
+            await serve_task
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+
 

@@ -1,7 +1,7 @@
 # Index Queue Preview & Pre-Index Triage Design
 
 **Date:** 2026-12-26
-**Status:** Auditor-approved (Round 2 `APPROVED`) — pending user approval before implementation
+**Status:** Implemented (2026-12-26)
 **Branch (planned):** `feat/index-queue-triage`
 
 ---

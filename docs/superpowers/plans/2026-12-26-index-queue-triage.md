@@ -53,23 +53,23 @@
   - `ITrackAnalyticsStore.preview_index_queue(..., artist_offset: int = 0, artist_query: str | None = None)`
   - `ITrackAnalyticsStore.preview_index_queue_artist_tracks(*, artist: str, limit: int = 500, max_failures: int = 3, reindex: bool = False, local_upgrade_only: bool = False, artists: Sequence[str] = (), liked_only: bool = False, prioritize_liked: bool = False, liked_artist_keys: frozenset[str] = frozenset(), min_year: int | None = None, allowed_genres: Sequence[str] | None = None, electronic_only: bool = False, allow_missing_genre: bool = True, track_limit: int = 100, track_offset: int = 0) -> IndexQueueArtistTracksResult`
 
-- [ ] **Step 1: Write failing domain tests**
+- [x] **Step 1: Write failing domain tests**
   - In `backend/tests/domain/test_manage_catalog.py`, add:
     - `test_delete_tracks_dedups_deletes_and_reports_missing`
     - `test_delete_tracks_blacklist_dedups_normalized_keys`
     - `test_delete_tracks_aborts_all_or_nothing_on_colab_protected` (asserts `CleanupProtectedError` raised, `delete_by_ids` not called, blacklist untouched)
     - `test_delete_tracks_rejects_empty_ids` (`ValueError`)
   - Add entity validation tests for `IndexQueueArtistItem` negative counts, `IndexQueuePreviewResult.matched_artists` defaulting to `total_artists`, and `IndexQueueArtistTracksResult` immutability/validation.
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
   - Run: `uv run --no-sync --directory backend pytest tests/domain/test_manage_catalog.py -k "delete_tracks" -v`
   - Expected: FAIL (`AttributeError: 'ManageCatalog' object has no attribute 'delete_tracks'`).
-- [ ] **Step 3: Implement domain entities, exports, interface defaults, and `ManageCatalog.delete_tracks`**
+- [x] **Step 3: Implement domain entities, exports, interface defaults, and `ManageCatalog.delete_tracks`**
   - Keep strictly Python stdlib imports (relative intra-domain imports only).
   - In `ManageCatalog.delete_tracks`: check Colab outstanding IDs before any DB write; use `get_many` (not `get_by_id`); deduplicate `kind="track"` blacklist entries by `normalize_track_key(t.artist, t.title)`; call `delete_by_ids` once and `invalidate_all_caches()` once when any found track exists.
-- [ ] **Step 4: Run domain tests + purity + ruff**
+- [x] **Step 4: Run domain tests + purity + ruff**
   - Run: `uv run --no-sync --directory backend pytest tests/domain/test_domain_purity.py tests/domain/test_manage_catalog.py tests/domain/test_track_entities.py tests/domain/test_interfaces.py -q; uv run --no-sync --directory backend ruff check src tests scripts`
   - Expected: PASS (`44` purity, 0 Ruff errors).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git add backend/src/domain backend/tests/domain && git commit -m "feat(domain): add index queue artist tracks contract and bulk track deletion"`
 
 ---
@@ -87,23 +87,23 @@
   - Extended `TrackAnalyticsQueriesMixin.preview_index_queue(..., artist_offset: int = 0, artist_query: str | None = None) -> IndexQueuePreviewResult`
   - New `TrackAnalyticsQueriesMixin.preview_index_queue_artist_tracks(...) -> IndexQueueArtistTracksResult`
 
-- [ ] **Step 1: Write failing repository tests in `backend/tests/data/test_track_repository.py`**
+- [x] **Step 1: Write failing repository tests in `backend/tests/data/test_track_repository.py`**
   - `test_preview_index_queue_filters_by_normalized_query_and_paginates` (asserts `total_tracks` / `total_artists` remain full scope, `matched_artists` reflects search, `artist_offset` slices cleanly, diacritic/punctuation/compact query matches `beyonce` -> `Beyoncé` and both `acdc` and `ac dc` -> `AC/DC`, and `catalog_track_count`/`embedded_track_count`/`local_track_count` reflect DB rows accurately including embedded/local rows outside the unembedded queue and ignoring malformed rows lacking `'|'` in `normalized_key`).
   - `test_preview_index_queue_artist_tracks_respects_global_limit_and_parity` (verifies that when global `limit` cuts partway through an artist, returned `total` and `tracks` match `IndexQueueArtistItem.track_count` and `resolve_index_candidate_ids`).
   - `test_preview_index_queue_artist_tracks_local_upgrade_and_reindex_modes` (verifies `track_offset` / `track_limit`, `is_liked`, and catalog/embedded/local counts).
   - `test_preview_index_queue_artist_tracks_rejects_blank_artist_or_negative_offsets`.
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
   - Run: `uv run --no-sync --directory backend pytest tests/data/test_track_repository.py -k "preview_index_queue" -v`
   - Expected: FAIL (`TypeError: unexpected keyword argument 'artist_query'` / missing method).
-- [ ] **Step 3: Implement `_load_artist_catalog_stats`, extended `preview_index_queue`, and `preview_index_queue_artist_tracks`**
+- [x] **Step 3: Implement `_load_artist_catalog_stats`, extended `preview_index_queue`, and `preview_index_queue_artist_tracks`**
   - Use 900-item chunked SQLite aggregation on `substr(normalized_key, 1, instr(normalized_key, '|') - 1)` with `WHERE instr(normalized_key, '|') > 1` and reusing existing `_HAS_LOCAL_SQL`.
   - In `preview_index_queue`, filter `artist_query` against casefolded display name, `normalize_artist_key`, and space-stripped compact key (`q_compact in ak.replace(" ", "")`).
   - Call `_load_artist_catalog_stats` only for the sliced page keys in `preview_index_queue`, and only `[target_key]` in `preview_index_queue_artist_tracks`.
   - Use SQLite-only `await self.get_many(page_ids)` and preserve exact candidate order.
-- [ ] **Step 4: Run repository tests + ruff**
+- [x] **Step 4: Run repository tests + ruff**
   - Run: `uv run --no-sync --directory backend pytest tests/data/test_track_repository.py -k "preview_index_queue" -v; uv run --no-sync --directory backend ruff check src tests scripts`
   - Expected: PASS, 0 Ruff errors.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git add backend/src/data/repositories/track_analytics_queries.py backend/tests/data/test_track_repository.py && git commit -m "feat(data): add scoped index queue artist search, stats, and track breakdown"`
 
 ---
@@ -128,16 +128,16 @@
   - `DELETE /api/catalog/artists/{artist_name:path}` (returns `block_withheld: bool`)
   - Frontend `api.previewIndexQueueArtistTracks(payload, options)` and `api.bulkDeleteTracks(payload)`
 
-- [ ] **Step 1: Write failing API route tests in `backend/tests/presentation/test_api_routes.py`**
+- [x] **Step 1: Write failing API route tests in `backend/tests/presentation/test_api_routes.py`**
   - `test_index_preview_returns_matched_artists_and_catalog_stats`
   - `test_index_preview_artist_tracks_hydrates_heard_liked_and_failure_counts` (also tests `liked_only=True` loads `liked_artist_keys` from `liked_artist_repository`)
   - `test_bulk_delete_tracks_endpoint_success_and_validation` (`200`, `422` for empty list and `501` IDs)
   - `test_bulk_delete_tracks_returns_409_when_colab_protected`
   - `test_delete_artist_supports_slash_name_and_exposes_block_withheld` (tests `AC%2FDC` and liked artist returning `blacklisted=False, block_withheld=True`)
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
   - Run: `uv run --no-sync --directory backend pytest tests/presentation/test_api_routes.py -k "index_preview or bulk_delete_tracks or slash_name" -v`
   - Expected: FAIL (`404` / missing fields).
-- [ ] **Step 3: Implement Pydantic schemas, routes, fake repository updates, and regenerate OpenAPI + TS client**
+- [x] **Step 3: Implement Pydantic schemas, routes, fake repository updates, and regenerate OpenAPI + TS client**
   - Move `_v_artists` / `_v_genres` validators onto shared `_IndexQueueScopeFields` base class inherited by both `IndexQueuePreviewRequest` and `IndexQueueArtistTracksRequest`.
   - In `POST /api/catalog/index-preview/tracks`, load `liked_keys` via `container.liked_artist_repository.get_liked_keys()` (guarded by `getattr`), hydrate `heard`/`liked`, and populate `index_failure_counts` via `await container.track_repository.get_index_failure_counts([t.id for t in result.tracks])`.
   - Update `backend/tests/presentation/api_fakes.py:816-867` with the new kwargs, fields, and `preview_index_queue_artist_tracks`.
@@ -145,10 +145,10 @@
   - Upgrade `DELETE /catalog/artists/{artist_name:path}` and expose `"block_withheld"`.
   - Run `uv run --no-sync --directory backend python scripts/export_openapi.py -o tmp_openapi.json` (no `PYTHONPATH` needed), generate `frontend/src/api/schema.d.ts` via `npx --prefix frontend openapi-typescript`, then delete `tmp_openapi.json`.
   - Add typed helpers to `frontend/src/types/apiTypes.ts` and `frontend/src/api/client.ts`.
-- [ ] **Step 4: Run presentation tests + ruff + frontend typecheck**
+- [x] **Step 4: Run presentation tests + ruff + frontend typecheck**
   - Run: `uv run --no-sync --directory backend pytest tests/presentation/test_api_routes.py tests/presentation/test_api_taste_and_likes.py tests/presentation/test_cli_commands.py tests/presentation/test_job_manager.py -q; uv run --no-sync --directory backend ruff check src tests scripts; npm --prefix frontend run typecheck`
   - Expected: PASS, 0 errors.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git add backend/src/presentation backend/tests/presentation frontend/src/api frontend/src/types && git commit -m "feat(api): add index queue artist tracks, bulk track delete, and slash-safe artist delete"`
 
 ---
@@ -169,7 +169,7 @@
 - Consumes: `api.previewIndexQueue`, `api.previewIndexQueueArtistTracks`, `api.deleteTrack`, `api.bulkDeleteTracks`, `api.deleteArtist`, `usePlayerStore` (`play`, `removeTrack`, `removeByArtist`), `useCrateStore` (`remove`, `removeByArtist`), `ConfirmActionButton`, `useDebouncedValue`, `toast` from `sonner`.
 - Produces: `IndexQueuePreviewPanel` component rendered inside `IndexAudioStage` preserving `data-testid="index-queue-preview"`, `data-testid="index-preview-error"`, and exact summary text `Will index {N} tracks across {M} artists`.
 
-- [ ] **Step 1: Write failing Vitest tests in `frontend/tests/indexQueuePreviewPanel.test.tsx`**
+- [x] **Step 1: Write failing Vitest tests in `frontend/tests/indexQueuePreviewPanel.test.tsx`**
   - In fetch mocks, match `url.includes("/api/catalog/index-preview/tracks")` **before** `url.includes("/api/catalog/index-preview")`.
   - Renders compact default summary with clickable top-8 artist pills and `INSPECT QUEUE` toggle.
   - Expanding on default page 1 (`artistQuery === ""`, `artistOffset === 0`) reuses the parent `indexPreview` prop (zero duplicate `POST /api/catalog/index-preview` fetch!).
@@ -180,10 +180,10 @@
   - Multi-select checkboxes + `REMOVE SELECTED` / `BLOCK SELECTED` call `bulkDeleteTracks` once and clear selection.
   - Artist header shows embedded-track warning when `embedded_track_count > 0` and liked notice when `is_liked === true`; confirming `REMOVE & BLACKLIST` calls `removeByArtist` on `useCrateStore` and `usePlayerStore`, shows warning toast when `block_withheld: true`; HTTP `409` shows error toast without clearing selection.
   - Disables all row checkboxes and destructive buttons while `active === true`.
-- [ ] **Step 2: Run Vitest to verify RED**
+- [x] **Step 2: Run Vitest to verify RED**
   - Run: `npm --prefix frontend test -- indexQueuePreviewPanel`
   - Expected: FAIL (`IndexQueuePreviewPanel` not found).
-- [ ] **Step 3: Implement `IndexQueuePreviewPanel.tsx`, store helpers, `ConfirmActionButton` sizing guard, and wire into `IndexAudioStage.tsx` + `Pipeline.tsx`**
+- [x] **Step 3: Implement `IndexQueuePreviewPanel.tsx`, store helpers, `ConfirmActionButton` sizing guard, and wire into `IndexAudioStage.tsx` + `Pipeline.tsx`**
   - Keep compact view unchanged visually except artist pills become clickable buttons + `INSPECT QUEUE` / `HIDE QUEUE` button.
   - Reuse `ConfirmActionButton` (preserving caller height/font classes when armed so desktop buttons don't jump from `32px` to `44px`) and `useDebouncedValue` (200ms) for `artist_query`.
   - Wrap row & select-all checkboxes in `min-h-11 min-w-11 sm:min-h-8 sm:min-w-8 flex items-center justify-center` `<label>`s, put `min-w-0 break-words` on track title/artist containers, and keep `min-h-11 sm:min-h-8` on all buttons so `390×844` has zero horizontal overflow and `>= 44px` touch targets.
@@ -191,10 +191,10 @@
   - Nest the track list query under `["index-queue-preview", "artist-tracks", debouncedPreviewPayload, selectedArtist, trackOffset]` so `App.tsx`'s `CATALOG_INVALIDATION_KEYS` prefix (`["index-queue-preview"]`) automatically refreshes open track lists on terminal jobs.
   - Clear `selectedIds` whenever `scopeKey`, `selectedArtist`, or `trackOffset` changes; reset `artistOffset`/`trackOffset` on `scopeKey` change.
   - Pass `reason: "pre-index triage"` (space, not `+`).
-- [ ] **Step 4: Run Vitest, lint, typecheck, and build**
+- [x] **Step 4: Run Vitest, lint, typecheck, and build**
   - Run: `npm --prefix frontend run typecheck; npm --prefix frontend run lint; npm --prefix frontend test -- indexQueuePreviewPanel pipelineView; npm --prefix frontend run build`
   - Expected: PASS, 0 errors.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git add frontend/src/components/pipeline frontend/src/components/ui.tsx frontend/src/stores frontend/src/views/Pipeline.tsx frontend/tests/indexQueuePreviewPanel.test.tsx && git commit -m "feat(ui): add inline Index Queue Preview triage panel with track/artist remove and blacklist"`
 
 ---
@@ -207,11 +207,11 @@
 - Modify: `CODEBASE_CONTEXT.md` (add `POST /api/catalog/index-preview/tracks`, `POST /api/catalog/tracks/bulk-delete`, upgraded `DELETE /api/catalog/artists/{artist_name:path}`, `IndexQueuePreviewPanel`)
 - Modify: `docs/features/streaming-index-pipeline.md` & `docs/features/dj-workflow-and-frontend.md`
 
-- [ ] **Step 1: Add Playwright E2E test `test_pipeline_index_queue_triage_e2e` (`@pytest.mark.browser`)**
+- [x] **Step 1: Add Playwright E2E test `test_pipeline_index_queue_triage_e2e` (`@pytest.mark.browser`)**
   - Seed isolated temp SQLite DB with queued artists (including one artist with both queued + embedded tracks, one liked artist, and `"AC/DC"` containing `/`) and 2+ tracks per artist.
   - Desktop (`1440×900`): navigate to `/pipeline`, verify compact `Will index ...` summary, click artist pill to expand triage, inspect tracks, remove 1 track, block 1 track, confirm `REMOVE & BLACKLIST` warning on embedded artist, remove `"AC/DC"` through live Uvicorn `%2F` decoding, verify updated queue count & blacklist entry, capture screenshot `index_queue_triage_desktop_1440.png`.
   - Mobile (`390×844`): reopen triage, verify `document.documentElement.scrollWidth <= window.innerWidth` (no horizontal overflow) and capture `index_queue_triage_mobile_390.png`.
-- [ ] **Step 2: Run full Gate 4 verification across backend & frontend**
+- [x] **Step 2: Run full Gate 4 verification across backend & frontend**
   - `uv run --no-sync --directory backend pytest tests/domain/test_domain_purity.py -q`
   - `uv run --no-sync --directory backend pytest -m "not browser" -q`
   - `uv run --no-sync --directory backend ruff check src tests scripts`
@@ -220,6 +220,6 @@
   - `npm --prefix frontend test`
   - `npm --prefix frontend run build`
   - `uv run --no-sync --directory backend pytest -m browser -q`
-- [ ] **Step 3: Visually inspect both E2E screenshots (`read_file`) and fix any layout overlap or clipping**
-- [ ] **Step 4: Sync `docs/README.md`, `CODEBASE_CONTEXT.md`, `docs/features/streaming-index-pipeline.md`, and `docs/features/dj-workflow-and-frontend.md` with exact verified counts & contracts, check off all `- [x]` boxes in this plan, and commit**
+- [x] **Step 3: Visually inspect both E2E screenshots (`read_file`) and fix any layout overlap or clipping**
+- [x] **Step 4: Sync `docs/README.md`, `CODEBASE_CONTEXT.md`, `docs/features/streaming-index-pipeline.md`, and `docs/features/dj-workflow-and-frontend.md` with exact verified counts & contracts, check off all `- [x]` boxes in this plan, and commit**
   - `git add backend/tests/presentation/test_library_pagination_races.py docs CODEBASE_CONTEXT.md && git commit -m "test(e2e),docs: add Index Queue Triage E2E and sync documentation"`
