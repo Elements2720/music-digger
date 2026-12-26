@@ -12,6 +12,7 @@ interface CrateState {
   setOpen: (open: boolean) => void;
   add: (track: Track) => void;
   remove: (id: string) => void;
+  removeByArtist: (artistName: string) => void;
   move: (id: string, toIndex: number) => void;
   clear: () => void;
   replaceAll: (tracks: Track[], name?: string) => void;
@@ -33,6 +34,16 @@ export const useCrateStore = create<CrateState>()(
             : { tracks: [...s.tracks, track] },
         ),
       remove: (id) => set((s) => ({ tracks: s.tracks.filter((t) => t.id !== id) })),
+      removeByArtist: (artistName) => {
+        const key = artistName.trim().toLowerCase();
+        if (!key) return;
+        set((s) => {
+          const next = s.tracks.filter(
+            (t) => t.artist.trim().toLowerCase() !== key,
+          );
+          return next.length === s.tracks.length ? s : { tracks: next };
+        });
+      },
       move: (id, toIndex) =>
         set((s) => {
           const from = s.tracks.findIndex((t) => t.id === id);

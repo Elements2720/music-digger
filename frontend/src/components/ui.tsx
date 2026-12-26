@@ -70,6 +70,43 @@ export function ConsoleSlider({
   );
 }
 
+function isConflictingArmedClass(token: string): boolean {
+  const bare = token.startsWith("!") ? token.slice(1) : token;
+  if (
+    bare === "btn" ||
+    bare === "btn-primary" ||
+    bare === "btn-danger" ||
+    bare === "btn-ghost" ||
+    bare === "btn-accent"
+  ) {
+    return true;
+  }
+  const stripped = bare.replace(/^(?:hover|focus|focus-visible|active):/, "");
+  if (
+    /^text-(?:danger|ink(?:-dim|-faint)?|heading|accent(?:-ink)?|warn|info|ok|white|black|transparent)(?:\/.*)?$/.test(
+      stripped,
+    )
+  ) {
+    return true;
+  }
+  if (/^bg-/.test(stripped)) return true;
+  if (
+    /^border-(?:danger|line(?:-strong)?|accent(?:-dim)?|transparent|panel(?:-2)?|fill|white|black)(?:\/.*)?$/.test(
+      stripped,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function armedButtonClassName(className: string): string {
+  const kept = className
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0 && !isConflictingArmedClass(tok));
+  return ["btn", "btn-primary", ...kept].join(" ");
+}
+
 /** Two-step inline confirmation for destructive actions (resets automatically after 4s). */
 export function ConfirmActionButton({
   onConfirm,
@@ -116,7 +153,7 @@ export function ConfirmActionButton({
       disabled={disabled}
       title={isArmed ? "Click again to confirm" : title}
       aria-label={isArmed ? (confirmAriaLabel ?? confirmLabel) : ariaLabel}
-      className={isArmed ? "btn btn-primary" : className}
+      className={isArmed ? armedButtonClassName(className) : className}
     >
       {isArmed ? confirmLabel : label}
     </button>

@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { fmtCount } from "../../lib/format";
 import type {
+  IndexQueuePreviewPayload,
   IndexQueuePreviewResponse,
   JobSnapshot,
   PilotExportSummary,
@@ -26,6 +27,7 @@ import {
   formatHardwareSummary,
 } from "../../views/pipelineParams";
 import { ConfirmActionButton } from "../ui";
+import { IndexQueuePreviewPanel } from "./IndexQueuePreviewPanel";
 
 function formatEta(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
@@ -61,6 +63,7 @@ export function IndexAudioStage({
   indexPreview,
   indexPreviewFetching,
   indexPreviewError,
+  debouncedPreviewPayload,
   pilotStatus,
   pilotExports,
   pilotLimitInput,
@@ -105,6 +108,7 @@ export function IndexAudioStage({
   indexPreview: IndexQueuePreviewResponse | undefined;
   indexPreviewFetching: boolean;
   indexPreviewError: unknown;
+  debouncedPreviewPayload: IndexQueuePreviewPayload;
   pilotStatus: PilotStatusResponse | null;
   pilotExports: readonly PilotExportSummary[];
   pilotLimitInput: string;
@@ -329,78 +333,18 @@ export function IndexAudioStage({
             </div>
           </div>
 
-          <div
-            className="rounded-console border border-line bg-panel-2/60 p-3"
-            data-testid="index-queue-preview"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="eyebrow !text-[9px]">INDEX QUEUE PREVIEW</span>
-              {indexPreviewFetching ? (
-                <span className="font-mono text-[9px] uppercase text-ink-faint">
-                  checking…
-                </span>
-              ) : null}
-            </div>
-
-            {isPreviewError ? (
-              <p className="mt-1 text-xs text-danger" data-testid="index-preview-error">
-                {indexPreviewError instanceof Error
-                  ? indexPreviewError.message
-                  : "Could not preview index queue"}
-              </p>
-            ) : null}
-
-            {indexPreview ? (
-              <>
-                <p className="font-num mt-1 text-xs text-heading">
-                  Will index {fmtCount(indexPreview.total_tracks)} tracks across{" "}
-                  {fmtCount(indexPreview.total_artists)} artists
-                </p>
-                {indexPreview.artists.length > 0 ? (
-                  <div className="mt-2 flex flex-wrap gap-1">
-                    {indexPreview.artists.slice(0, 8).map((a) => (
-                      <span key={a.artist} className="pill font-num text-ink-dim">
-                        {a.artist} ({a.track_count})
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-                {isZeroPending ? (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-line pt-2.5 text-xs text-ink-dim">
-                    <span>Nothing pending for this scope.</span>
-                    {pendingSeeds > 0 ? (
-                      <button
-                        type="button"
-                        className="btn min-h-11 px-3 font-mono text-[10px] sm:min-h-8"
-                        onClick={onGoToFetchStage}
-                      >
-                        Fetch Tracks
-                      </button>
-                    ) : null}
-                    {localUpgradePending > 0 && activePreset !== "upgrade-local" ? (
-                      <button
-                        type="button"
-                        className="btn btn-accent min-h-11 px-3 font-mono text-[10px] sm:min-h-8"
-                        onClick={() => onSelectPreset("upgrade-local")}
-                      >
-                        Upgrade Local Audio ({fmtCount(localUpgradePending)})
-                      </button>
-                    ) : null}
-                    {pendingSeeds === 0 &&
-                    (localUpgradePending === 0 || activePreset === "upgrade-local") ? (
-                      <span className="text-ink-faint">
-                        Enable Re-index already-embedded inside Hardware &amp; Filters.
-                      </span>
-                    ) : null}
-                  </div>
-                ) : null}
-              </>
-            ) : !isPreviewError ? (
-              <p className="mt-1 text-xs text-ink-faint">
-                Calculating pending track scope…
-              </p>
-            ) : null}
-          </div>
+          <IndexQueuePreviewPanel
+            indexPreview={indexPreview}
+            indexPreviewFetching={indexPreviewFetching}
+            indexPreviewError={indexPreviewError}
+            debouncedPreviewPayload={debouncedPreviewPayload}
+            active={active}
+            activePreset={activePreset}
+            pendingSeeds={pendingSeeds}
+            localUpgradePending={localUpgradePending}
+            onGoToFetchStage={onGoToFetchStage}
+            onSelectPreset={onSelectPreset}
+          />
 
           <details className="group rounded-console border border-line bg-panel-2/40">
             <summary className="flex min-h-11 cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-dim transition-colors hover:text-heading [&::-webkit-details-marker]:hidden">

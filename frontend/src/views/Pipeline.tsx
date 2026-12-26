@@ -537,6 +537,7 @@ export function PipelineView() {
             indexPreview={indexPreviewQuery.data}
             indexPreviewFetching={indexPreviewQuery.isFetching}
             indexPreviewError={indexPreviewQuery.error}
+            debouncedPreviewPayload={debouncedIndexPreviewPayload}
             pilotStatus={pilotStatus}
             pilotExports={pilotExports}
             pilotLimitInput={pilotLimitInput}

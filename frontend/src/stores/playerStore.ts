@@ -24,6 +24,7 @@ interface PlayerState {
   toggle: () => void;
   stop: () => void;
   removeTrack: (id: string) => void;
+  removeByArtist: (artistName: string) => void;
   clearError: () => void;
   seek: (seconds: number) => void;
   nudge: (seconds: number) => void;
@@ -234,6 +235,17 @@ export const usePlayerStore = create<PlayerState>()(
           const { current, queue } = get();
           if (current?.id === id) get().stop();
           const nextQueue = queue.filter((t) => t.id !== id);
+          if (nextQueue.length !== queue.length) set({ queue: nextQueue });
+        },
+
+        removeByArtist: (artistName) => {
+          const key = artistName.trim().toLowerCase();
+          if (!key) return;
+          const { current, queue } = get();
+          if (current && current.artist.trim().toLowerCase() === key) get().stop();
+          const nextQueue = queue.filter(
+            (t) => t.artist.trim().toLowerCase() !== key,
+          );
           if (nextQueue.length !== queue.length) set({ queue: nextQueue });
         },
 
