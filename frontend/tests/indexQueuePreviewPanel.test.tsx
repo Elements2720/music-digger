@@ -628,6 +628,15 @@ describe("IndexQueuePreviewPanel", () => {
     await user.click(screen.getByRole("button", { name: /INSPECT QUEUE/i }));
     await screen.findByText("Page1 Track 0");
 
+    // Check REMOVE path (blacklist=false, reason=null) on page 1 before going to page 2
+    await user.click(screen.getAllByRole("button", { name: /^REMOVE$/i })[0]!);
+    await waitFor(() => {
+      assert.equal(recorder.deleteTrackCalls.length, 1);
+    });
+    assert.equal(recorder.deleteTrackCalls[0]?.trackId, "p1-0");
+    assert.equal(recorder.deleteTrackCalls[0]?.blacklist, "false");
+    assert.equal(recorder.deleteTrackCalls[0]?.reason, null);
+
     // Go to track page 2
     await user.click(screen.getByRole("button", { name: /^Next$/i }));
     await screen.findByText("Last Page2 Track");
@@ -636,11 +645,11 @@ describe("IndexQueuePreviewPanel", () => {
     await user.click(screen.getByRole("button", { name: /^BLOCK$/i }));
 
     await waitFor(() => {
-      assert.equal(recorder.deleteTrackCalls.length, 1);
+      assert.equal(recorder.deleteTrackCalls.length, 2);
     });
-    assert.equal(recorder.deleteTrackCalls[0]?.trackId, "p2-last");
-    assert.equal(recorder.deleteTrackCalls[0]?.blacklist, "true");
-    assert.equal(recorder.deleteTrackCalls[0]?.reason, "pre-index triage");
+    assert.equal(recorder.deleteTrackCalls[1]?.trackId, "p2-last");
+    assert.equal(recorder.deleteTrackCalls[1]?.blacklist, "true");
+    assert.equal(recorder.deleteTrackCalls[1]?.reason, "pre-index triage");
 
     // Store cleanup
     assert.equal(useCrateStore.getState().has("p2-last"), false);
@@ -905,5 +914,198 @@ describe("IndexQueuePreviewPanel", () => {
     assert.equal(screen.queryByRole("button", { name: /INSPECT QUEUE/i }), null);
     fireEvent.click(screen.getByRole("button", { name: /Fetch Tracks/i }));
     assert.equal(onGoToFetch.mock.calls.length, 1);
+  });
+
+  test("searching after selecting a non-first artist hides unmatched artist card", async () => {
+    const user = userEvent.setup();
+    installFetchMock({
+      onPreview: (body) =>
+        jsonResponse({
+          total_tracks: 5,
+          total_artists: 2,
+          matched_artists: body.artist_query === "zzzz" ? 0 : 2,
+          artists: [],
+        }),
+    });
+
+    renderPanel();
+    await user.click(screen.getByRole("button", { name: "Anyma (2)" }));
+    await screen.findByRole("heading", { name: "Anyma" });
+
+    const searchInput = screen.getByPlaceholderText("Filter queued artists…");
+    await user.type(searchInput, "zzzz");
+
+    await screen.findByText(/No queued artists match "zzzz"/i);
+    assert.equal(screen.queryByRole("heading", { name: "Anyma" }), null);
+  });
+
+  test("deleting last artist on page 1 does not re-select or refetch tracks, and deleting last artist on page 2 clamps artistOffset", async () => {
+    const user = userEvent.setup();
+    const recorder1 = installFetchMock();
+
+    renderPanel({
+      indexPreview: makePreview({
+        total_tracks: 2,
+        total_artists: 1,
+        matched_artists: 1,
+        artists: [
+          {
+            artist: "Solo",
+            track_count: 2,
+            is_liked: false,
+            catalog_track_count: 2,
+            embedded_track_count: 0,
+            local_track_count: 0,
+          },
+        ],
+      }),
+    });
+
+    await user.click(screen.getByRole("button", { name: /INSPECT QUEUE/i }));
+    await screen.findByRole("heading", { name: "Solo" });
+    const callsBeforeDelete = recorder1.artistTrackCalls.length;
+
+    await user.click(screen.getByRole("button", { name: "REMOVE ARTIST" }));
+    await user.click(screen.getByRole("button", { name: /CONFIRM REMOVE/i }));
+
+    await waitFor(() => {
+      assert.equal(recorder1.deleteArtistCalls.length, 1);
+    });
+    await waitFor(() => {
+      assert.equal(screen.queryByRole("heading", { name: "Solo" }) === null, true);
+    });
+    assert.equal(
+      recorder1.artistTrackCalls.length,
+      callsBeforeDelete,
+      "must NOT fire a doomed /index-preview/tracks POST for deleted sole artist",
+    );
+
+    cleanup();
+
+    // Now test deleting last artist on page 2 clamps artistOffset back to 0
+    const page1Artists = Array.from({ length: 50 }, (_, idx) => ({
+      artist: `Artist ${idx + 1}`,
+      track_count: 1,
+      is_liked: false,
+      catalog_track_count: 1,
+      embedded_track_count: 0,
+      local_track_count: 0,
+    }));
+    const recorder2 = installFetchMock({
+      onPreview: (body) => {
+        const offset = Number(body.artist_offset ?? 0);
+        return jsonResponse({
+          total_tracks: 51,
+          total_artists: 51,
+          matched_artists: 51,
+          artists:
+            offset >= 50
+              ? [
+                  {
+                    artist: "Artist 51",
+                    track_count: 1,
+                    is_liked: false,
+                    catalog_track_count: 1,
+                    embedded_track_count: 0,
+                    local_track_count: 0,
+                  },
+                ]
+              : page1Artists,
+        });
+      },
+    });
+
+    renderPanel({
+      indexPreview: makePreview({
+        total_tracks: 51,
+        total_artists: 51,
+        matched_artists: 51,
+        artists: page1Artists,
+      }),
+    });
+
+    await user.click(screen.getByRole("button", { name: /INSPECT QUEUE/i }));
+    await user.click(screen.getByRole("button", { name: /^Next$/i }));
+    await screen.findByRole("button", { name: "Artist 51 (1)" });
+
+    await user.click(screen.getByRole("button", { name: "Artist 51 (1)" }));
+    await screen.findByRole("heading", { name: "Artist 51" });
+    await user.click(screen.getByRole("button", { name: "REMOVE ARTIST" }));
+    await user.click(screen.getByRole("button", { name: /CONFIRM REMOVE/i }));
+
+    await waitFor(() => {
+      assert.equal(recorder2.deleteArtistCalls.length, 1);
+    });
+    await waitFor(() => {
+      assert.ok(screen.getByRole("button", { name: "Artist 1 (1)" }));
+      assert.equal(screen.queryByRole("button", { name: "Artist 51 (1)" }) === null, true);
+    });
+  });
+
+  test("switching artists while a delete is in flight does not clobber the newly selected artist", async () => {
+    const user = userEvent.setup();
+    let resolveDelete!: (r: Response) => void;
+
+    installFetchMock({
+      onArtistTracks: (body) => {
+        const artist = String(body.artist);
+        return jsonResponse({
+          artist,
+          total: 1,
+          tracks: [makeTrack({ id: artist === "Solomun" ? "s1" : "a1", artist, title: `${artist} Only` })],
+          index_failure_counts: {},
+          catalog_track_count: 1,
+          embedded_track_count: 0,
+          local_track_count: 0,
+          is_liked: false,
+        });
+      },
+      onDeleteTrack: () =>
+        new Promise<Response>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    });
+
+    renderPanel();
+    await user.click(screen.getByRole("button", { name: /INSPECT QUEUE/i }));
+    await screen.findByText("Solomun Only");
+
+    await user.click(screen.getByRole("button", { name: /^REMOVE$/i }));
+    // Switch to Anyma before Solomun's delete resolves
+    await user.click(screen.getByRole("button", { name: "Anyma (2)" }));
+    await screen.findByRole("heading", { name: "Anyma" });
+    await screen.findByText("Anyma Only");
+
+    // Resolve Solomun's delete (its sole track -> Solomun is emptied)
+    resolveDelete(jsonResponse({ success: true, track_id: "s1", blacklisted: false }));
+
+    await waitFor(() => {
+      assert.equal(screen.queryByRole("button", { name: /Solomun \(3\)/i }) === null, true);
+    });
+    // Newly selected Anyma must remain selected and undisturbed
+    assert.ok(screen.getByRole("heading", { name: "Anyma" }));
+    assert.ok(screen.getByText("Anyma Only"));
+  });
+
+  test("triageQuery and artistTracksQuery errors suppress empty-state copy", async () => {
+    const user = userEvent.setup();
+    installFetchMock({
+      onPreview: () => jsonResponse({ detail: "Artist search failed" }, 500),
+      onArtistTracks: () => jsonResponse({ detail: "Tracks query failed" }, 500),
+    });
+
+    renderPanel();
+    await user.click(screen.getByRole("button", { name: /INSPECT QUEUE/i }));
+
+    await screen.findByText(/Tracks query failed/i);
+    assert.equal(
+      screen.queryByText(/No queued tracks remain for this artist/i),
+      null,
+    );
+
+    const searchInput = screen.getByPlaceholderText("Filter queued artists…");
+    await user.type(searchInput, "fail");
+    await screen.findByText(/Artist search failed/i);
+    assert.equal(screen.queryByText(/No queued artists match/i), null);
   });
 });

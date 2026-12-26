@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Heart, Pause, Play, Search } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api } from "../../api/client";
 import { fmtCount } from "../../lib/format";
@@ -33,6 +33,10 @@ const TRIAGE_INVALIDATION_KEYS = [
   ["liked-tracks"],
 ] as const;
 
+function artistKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
 function clampOffset(offset: number, total: number, pageSize: number): number {
   if (total <= 0) return 0;
   const maxOffset = Math.floor((total - 1) / pageSize) * pageSize;
@@ -43,11 +47,22 @@ function pickNextArtist(
   artists: readonly IndexQueueArtistItem[],
   removedArtist: string,
 ): string | null {
-  const idx = artists.findIndex((a) => a.artist === removedArtist);
+  const removedKey = artistKey(removedArtist);
+  const idx = artists.findIndex((a) => artistKey(a.artist) === removedKey);
   if (idx >= 0) {
     return artists[idx + 1]?.artist ?? artists[idx - 1]?.artist ?? null;
   }
   return artists[0]?.artist ?? null;
+}
+
+interface MutationSnapshot {
+  scopeKey: string;
+  targetArtist: string;
+  artistTotal: number;
+  trackOffset: number;
+  artistOffset: number;
+  matchedArtists: number;
+  visibleArtists: readonly IndexQueueArtistItem[];
 }
 
 export interface IndexQueuePreviewPanelProps {
@@ -97,8 +112,30 @@ export function IndexQueuePreviewPanel({
   const artistOffset =
     artistOffsetState.scopeKey === scopeKey ? artistOffsetState.value : 0;
 
-  const setArtistOffset = (value: number) =>
-    setArtistOffsetState({ scopeKey, value: Math.max(0, value) });
+  const setArtistOffset = (value: number, targetScopeKey = scopeKey) =>
+    setArtistOffsetState({ scopeKey: targetScopeKey, value: Math.max(0, value) });
+
+  const [removedArtistsState, setRemovedArtistsState] = useState<{
+    scopeKey: string;
+    keys: ReadonlySet<string>;
+  }>({ scopeKey, keys: EMPTY_ID_SET });
+  const removedArtistKeys =
+    removedArtistsState.scopeKey === scopeKey
+      ? removedArtistsState.keys
+      : EMPTY_ID_SET;
+
+  const markArtistRemoved = (targetScopeKey: string, name: string) => {
+    const key = artistKey(name);
+    if (!key) return;
+    setRemovedArtistsState((prev) => {
+      const next =
+        prev.scopeKey === targetScopeKey
+          ? new Set(prev.keys)
+          : new Set<string>();
+      next.add(key);
+      return { scopeKey: targetScopeKey, keys: next };
+    });
+  };
 
   const [selectedArtistState, setSelectedArtistState] = useState<{
     scopeKey: string;
@@ -106,6 +143,7 @@ export function IndexQueuePreviewPanel({
   }>({ scopeKey, name: null });
 
   const trimmedArtistQuery = debouncedArtistQuery.trim();
+  const isSearchPending = artistQuery.trim() !== trimmedArtistQuery;
   const needsTriageFetch =
     expanded && (trimmedArtistQuery !== "" || artistOffset > 0);
 
@@ -135,26 +173,80 @@ export function IndexQueuePreviewPanel({
     () => artistListData?.artists ?? [],
     [artistListData],
   );
-  const matchedArtists =
-    artistListData?.matched_artists ?? artistListData?.total_artists ?? 0;
+  const filteredVisibleArtists = useMemo(
+    () =>
+      removedArtistKeys.size === 0
+        ? visibleArtists
+        : visibleArtists.filter((a) => !removedArtistKeys.has(artistKey(a.artist))),
+    [visibleArtists, removedArtistKeys],
+  );
+  const removedInCurrentView = visibleArtists.length - filteredVisibleArtists.length;
+  const matchedArtists = Math.max(
+    0,
+    (artistListData?.matched_artists ?? artistListData?.total_artists ?? 0) -
+      removedInCurrentView,
+  );
+
+  // Clamp stored artistOffset cleanly if an external invalidation shrinks the list.
+  const artistListSettled =
+    !needsTriageFetch ||
+    (!triageQuery.isFetching && triageQuery.data !== undefined);
+  const clampedArtistOffset = artistListData
+    ? clampOffset(artistOffset, matchedArtists, ARTIST_PAGE_SIZE)
+    : artistOffset;
+  if (
+    artistListSettled &&
+    artistListData &&
+    artistOffset > 0 &&
+    artistOffset >= matchedArtists &&
+    clampedArtistOffset !== artistOffset
+  ) {
+    setArtistOffsetState({ scopeKey, value: clampedArtistOffset });
+  }
 
   const selectedArtist = useMemo(() => {
     if (!expanded) return null;
-    if (selectedArtistState.scopeKey === scopeKey) {
-      if (selectedArtistState.name !== null) return selectedArtistState.name;
-      return visibleArtists[0]?.artist ?? null;
-    }
-    if (
-      selectedArtistState.name !== null &&
-      visibleArtists.some((a) => a.artist === selectedArtistState.name)
-    ) {
-      return selectedArtistState.name;
-    }
-    return visibleArtists[0]?.artist ?? null;
-  }, [expanded, scopeKey, selectedArtistState, visibleArtists]);
+    const candidate = selectedArtistState.name;
+    const candidateKey = candidate ? artistKey(candidate) : null;
+    const candidateRemoved =
+      candidateKey !== null && removedArtistKeys.has(candidateKey);
 
-  const setSelectedArtist = (name: string | null) =>
-    setSelectedArtistState({ scopeKey, name });
+    if (candidate !== null && !candidateRemoved) {
+      if (selectedArtistState.scopeKey === scopeKey) {
+        if (!artistListSettled || isSearchPending) {
+          return candidate;
+        }
+        if (
+          filteredVisibleArtists.some(
+            (a) => artistKey(a.artist) === candidateKey,
+          )
+        ) {
+          return candidate;
+        }
+        if (trimmedArtistQuery === "" && artistOffset > 0) {
+          return candidate;
+        }
+      } else if (
+        filteredVisibleArtists.some((a) => artistKey(a.artist) === candidateKey)
+      ) {
+        return candidate;
+      }
+    }
+    return filteredVisibleArtists[0]?.artist ?? null;
+  }, [
+    expanded,
+    scopeKey,
+    selectedArtistState,
+    removedArtistKeys,
+    artistListSettled,
+    isSearchPending,
+    filteredVisibleArtists,
+    trimmedArtistQuery,
+    artistOffset,
+  ]);
+
+  const setSelectedArtist = (name: string | null, targetScopeKey = scopeKey) =>
+    setSelectedArtistState({ scopeKey: targetScopeKey, name });
 
   const trackOffsetKey = `${scopeKey}\0${selectedArtist ?? ""}`;
   const [trackOffsetState, setTrackOffsetState] = useState<{
@@ -164,8 +256,8 @@ export function IndexQueuePreviewPanel({
   const trackOffset =
     trackOffsetState.key === trackOffsetKey ? trackOffsetState.value : 0;
 
-  const setTrackOffset = (value: number) =>
-    setTrackOffsetState({ key: trackOffsetKey, value: Math.max(0, value) });
+  const setTrackOffset = (value: number, targetKey = trackOffsetKey) =>
+    setTrackOffsetState({ key: targetKey, value: Math.max(0, value) });
 
   const selectionContextKey = `${scopeKey}\0${selectedArtist ?? ""}\0${trackOffset}`;
   const [selectionState, setSelectionState] = useState<{
@@ -175,8 +267,8 @@ export function IndexQueuePreviewPanel({
   const selectedIds: ReadonlySet<string> =
     selectionState.key === selectionContextKey ? selectionState.ids : EMPTY_ID_SET;
 
-  const clearSelection = () =>
-    setSelectionState({ key: selectionContextKey, ids: new Set() });
+  const clearSelection = (targetContextKey = selectionContextKey) =>
+    setSelectionState({ key: targetContextKey, ids: new Set() });
 
   const updateSelection = (updater: (prev: Set<string>) => Set<string>) =>
     setSelectionState((prev) => {
@@ -215,10 +307,10 @@ export function IndexQueuePreviewPanel({
 
   const selectedArtistMeta = useMemo(
     () =>
-      visibleArtists.find((a) => a.artist === selectedArtist) ??
+      filteredVisibleArtists.find((a) => a.artist === selectedArtist) ??
       indexPreview?.artists.find((a) => a.artist === selectedArtist) ??
       null,
-    [visibleArtists, indexPreview, selectedArtist],
+    [filteredVisibleArtists, indexPreview, selectedArtist],
   );
 
   const artistTotal = artistTracks?.total ?? selectedArtistMeta?.track_count ?? 0;
@@ -235,34 +327,135 @@ export function IndexQueuePreviewPanel({
   const artistIsLiked =
     artistTracks?.is_liked ?? selectedArtistMeta?.is_liked ?? false;
 
-  const invalidateAll = () => {
+  // Clamp stored trackOffset cleanly if an external invalidation shrinks this artist's queue.
+  const clampedTrackOffset = artistTracks
+    ? clampOffset(trackOffset, artistTotal, TRACK_PAGE_SIZE)
+    : trackOffset;
+  if (
+    !artistTracksQuery.isFetching &&
+    artistTracks !== undefined &&
+    trackOffset > 0 &&
+    trackOffset >= artistTotal &&
+    clampedTrackOffset !== trackOffset
+  ) {
+    setTrackOffsetState({ key: trackOffsetKey, value: clampedTrackOffset });
+  }
+
+  // Keep latest scope/artist/page refs so async mutation onSuccess callbacks never clobber new navigation.
+  const currentScopeKeyRef = useRef(scopeKey);
+  const currentSelectedArtistRef = useRef(selectedArtist);
+  const currentTrackOffsetRef = useRef(trackOffset);
+  useEffect(() => {
+    currentScopeKeyRef.current = scopeKey;
+    currentSelectedArtistRef.current = selectedArtist;
+    currentTrackOffsetRef.current = trackOffset;
+  }, [scopeKey, selectedArtist, trackOffset]);
+
+  const takeSnapshot = (targetArtist: string): MutationSnapshot => ({
+    scopeKey,
+    targetArtist,
+    artistTotal,
+    trackOffset: clampedTrackOffset,
+    artistOffset: clampedArtistOffset,
+    matchedArtists,
+    visibleArtists: filteredVisibleArtists,
+  });
+
+  const invalidateAll = (removedArtist?: string) => {
+    const removedKey = removedArtist ? artistKey(removedArtist) : null;
+    const isRemovedArtistTracksQuery = (q: { queryKey: readonly unknown[] }) =>
+      removedKey !== null &&
+      q.queryKey[0] === "index-queue-preview" &&
+      q.queryKey[1] === "artist-tracks" &&
+      typeof q.queryKey[3] === "string" &&
+      artistKey(q.queryKey[3]) === removedKey;
+
+    if (removedKey !== null) {
+      void qc.cancelQueries({ predicate: isRemovedArtistTracksQuery });
+      qc.removeQueries({ predicate: isRemovedArtistTracksQuery });
+    }
     for (const key of TRIAGE_INVALIDATION_KEYS) {
-      void qc.invalidateQueries({ queryKey: key });
+      if (removedKey !== null && key[0] === "index-queue-preview") {
+        void qc.invalidateQueries({
+          queryKey: key,
+          predicate: (q) => !isRemovedArtistTracksQuery(q),
+        });
+      } else {
+        void qc.invalidateQueries({ queryKey: key });
+      }
     }
   };
 
-  const advanceAfterArtistRemoved = (removedArtist: string) => {
-    clearSelection();
-    const nextMatched = Math.max(0, matchedArtists - 1);
+  const advanceAfterArtistRemoved = (snapshot: MutationSnapshot) => {
+    const nextMatched = Math.max(0, snapshot.matchedArtists - 1);
     const nextArtistOffset = clampOffset(
-      artistOffset,
+      snapshot.artistOffset,
       nextMatched,
       ARTIST_PAGE_SIZE,
     );
-    if (nextArtistOffset !== artistOffset) {
-      setArtistOffset(nextArtistOffset);
-      setSelectedArtist(null);
-    } else {
-      setSelectedArtist(pickNextArtist(visibleArtists, removedArtist));
+    const nextSelected =
+      nextArtistOffset !== snapshot.artistOffset
+        ? null
+        : pickNextArtist(snapshot.visibleArtists, snapshot.targetArtist);
+    if (nextArtistOffset !== snapshot.artistOffset) {
+      setArtistOffset(nextArtistOffset, snapshot.scopeKey);
     }
-    setTrackOffset(0);
+    setSelectedArtist(nextSelected, snapshot.scopeKey);
+    setTrackOffset(0, `${snapshot.scopeKey}\0${nextSelected ?? ""}`);
+    clearSelection(
+      `${snapshot.scopeKey}\0${snapshot.targetArtist}\0${snapshot.trackOffset}`,
+    );
+  };
+
+  const applyTrackMutationUiState = (
+    snapshot: MutationSnapshot,
+    deletedCount: number,
+    removedTrackId: string | null,
+  ): boolean => {
+    if (currentScopeKeyRef.current !== snapshot.scopeKey) return false;
+    const nextTotal = Math.max(0, snapshot.artistTotal - deletedCount);
+    const stillOnSameArtist =
+      artistKey(currentSelectedArtistRef.current ?? "") ===
+      artistKey(snapshot.targetArtist);
+
+    if (nextTotal === 0) {
+      markArtistRemoved(snapshot.scopeKey, snapshot.targetArtist);
+      if (stillOnSameArtist) {
+        advanceAfterArtistRemoved(snapshot);
+      }
+      return true;
+    }
+
+    if (!stillOnSameArtist) return false;
+
+    const snapshotSelectionKey = `${snapshot.scopeKey}\0${snapshot.targetArtist}\0${snapshot.trackOffset}`;
+    if (currentTrackOffsetRef.current === snapshot.trackOffset) {
+      if (removedTrackId !== null) {
+        setSelectionState((prev) => {
+          if (prev.key !== snapshotSelectionKey) return prev;
+          const next = new Set(prev.ids);
+          next.delete(removedTrackId);
+          return { key: snapshotSelectionKey, ids: next };
+        });
+      } else {
+        clearSelection(snapshotSelectionKey);
+      }
+    }
+
+    if (snapshot.trackOffset > 0 && snapshot.trackOffset >= nextTotal) {
+      setTrackOffset(
+        clampOffset(snapshot.trackOffset, nextTotal, TRACK_PAGE_SIZE),
+        `${snapshot.scopeKey}\0${snapshot.targetArtist}`,
+      );
+    }
+    return false;
   };
 
   const deleteTrackMutation = useMutation({
     mutationFn: async (vars: {
       track: Track;
       blacklist: boolean;
-      artistName: string;
+      snapshot: MutationSnapshot;
     }) => {
       const res = await api.deleteTrack(
         vars.track.id,
@@ -271,20 +464,11 @@ export function IndexQueuePreviewPanel({
       );
       return { res, ...vars };
     },
-    onSuccess: ({ track, blacklist, artistName }) => {
+    onSuccess: ({ track, blacklist, snapshot }) => {
       useCrateStore.getState().remove(track.id);
       usePlayerStore.getState().removeTrack(track.id);
-      updateSelection((prev) => {
-        prev.delete(track.id);
-        return prev;
-      });
-      const nextTotal = Math.max(0, artistTotal - 1);
-      if (nextTotal === 0) {
-        advanceAfterArtistRemoved(artistName);
-      } else if (trackOffset > 0 && trackOffset >= nextTotal) {
-        setTrackOffset(clampOffset(trackOffset, nextTotal, TRACK_PAGE_SIZE));
-      }
-      invalidateAll();
+      const emptied = applyTrackMutationUiState(snapshot, 1, track.id);
+      invalidateAll(emptied ? snapshot.targetArtist : undefined);
       toast.success(
         blacklist
           ? `Removed and blacklisted "${track.title}".`
@@ -300,7 +484,7 @@ export function IndexQueuePreviewPanel({
     mutationFn: async (vars: {
       trackIds: string[];
       blacklist: boolean;
-      artistName: string;
+      snapshot: MutationSnapshot;
     }) => {
       const res = await api.bulkDeleteTracks({
         track_ids: vars.trackIds,
@@ -309,7 +493,7 @@ export function IndexQueuePreviewPanel({
       });
       return { res, ...vars };
     },
-    onSuccess: ({ res, trackIds, blacklist, artistName }) => {
+    onSuccess: ({ res, trackIds, blacklist, snapshot }) => {
       const missing = new Set(res.missing_ids ?? []);
       const crate = useCrateStore.getState();
       const player = usePlayerStore.getState();
@@ -318,14 +502,8 @@ export function IndexQueuePreviewPanel({
         crate.remove(id);
         player.removeTrack(id);
       }
-      clearSelection();
-      const nextTotal = Math.max(0, artistTotal - res.deleted_count);
-      if (nextTotal === 0) {
-        advanceAfterArtistRemoved(artistName);
-      } else if (trackOffset > 0 && trackOffset >= nextTotal) {
-        setTrackOffset(clampOffset(trackOffset, nextTotal, TRACK_PAGE_SIZE));
-      }
-      invalidateAll();
+      const emptied = applyTrackMutationUiState(snapshot, res.deleted_count, null);
+      invalidateAll(emptied ? snapshot.targetArtist : undefined);
       toast.success(
         blacklist
           ? `Removed ${fmtCount(res.deleted_count)} track(s) and blacklisted ${fmtCount(res.blacklisted_count)} key(s).`
@@ -340,19 +518,30 @@ export function IndexQueuePreviewPanel({
   });
 
   const deleteArtistMutation = useMutation({
-    mutationFn: async (vars: { artist: string; blacklist: boolean }) => {
+    mutationFn: async (vars: {
+      blacklist: boolean;
+      snapshot: MutationSnapshot;
+    }) => {
       const res = await api.deleteArtist(
-        vars.artist,
+        vars.snapshot.targetArtist,
         vars.blacklist,
         vars.blacklist ? TRIAGE_REASON : undefined,
       );
       return { res, ...vars };
     },
-    onSuccess: ({ res, artist, blacklist }) => {
-      useCrateStore.getState().removeByArtist(artist);
-      usePlayerStore.getState().removeByArtist(artist);
-      advanceAfterArtistRemoved(artist);
-      invalidateAll();
+    onSuccess: ({ res, blacklist, snapshot }) => {
+      useCrateStore.getState().removeByArtist(snapshot.targetArtist);
+      usePlayerStore.getState().removeByArtist(snapshot.targetArtist);
+      if (currentScopeKeyRef.current === snapshot.scopeKey) {
+        markArtistRemoved(snapshot.scopeKey, snapshot.targetArtist);
+        if (
+          artistKey(currentSelectedArtistRef.current ?? "") ===
+          artistKey(snapshot.targetArtist)
+        ) {
+          advanceAfterArtistRemoved(snapshot);
+        }
+      }
+      invalidateAll(snapshot.targetArtist);
       if (res.block_withheld) {
         toast.warning(
           `Removed "${res.artist}" (${fmtCount(res.tracks_deleted)} tracks deleted), but blacklist was withheld because the artist is liked or collided with an existing key.`,
@@ -396,13 +585,19 @@ export function IndexQueuePreviewPanel({
   const allOnPageSelected =
     pageTrackIds.length > 0 && pageTrackIds.every((id) => selectedIds.has(id));
 
-  const artistPage = Math.floor(artistOffset / ARTIST_PAGE_SIZE) + 1;
   const artistTotalPages = Math.max(
     1,
     Math.ceil(matchedArtists / ARTIST_PAGE_SIZE),
   );
-  const trackPage = Math.floor(trackOffset / TRACK_PAGE_SIZE) + 1;
+  const artistPage = Math.min(
+    artistTotalPages,
+    Math.floor(clampedArtistOffset / ARTIST_PAGE_SIZE) + 1,
+  );
   const trackTotalPages = Math.max(1, Math.ceil(artistTotal / TRACK_PAGE_SIZE));
+  const trackPage = Math.min(
+    trackTotalPages,
+    Math.floor(clampedTrackOffset / TRACK_PAGE_SIZE) + 1,
+  );
 
   const handleToggleSelectAll = () => {
     if (actionsDisabled) return;
@@ -475,14 +670,14 @@ export function IndexQueuePreviewPanel({
                 <button
                   key={a.artist}
                   type="button"
-                  className="pill font-num min-h-11 cursor-pointer px-2.5 text-ink-dim transition-colors hover:border-line-strong hover:text-heading sm:min-h-8"
+                  className="pill font-num min-h-11 max-w-full cursor-pointer px-2.5 text-ink-dim transition-colors hover:border-line-strong hover:text-heading sm:min-h-8"
                   onClick={() => {
                     setSelectedArtist(a.artist);
-                    setTrackOffset(0);
                     setExpanded(true);
                   }}
                 >
-                  {a.artist} ({a.track_count})
+                  <span className="min-w-0 truncate">{a.artist}</span>{" "}
+                  <span className="shrink-0">({a.track_count})</span>
                 </button>
               ))}
             </div>
@@ -522,45 +717,49 @@ export function IndexQueuePreviewPanel({
 
                 {needsTriageFetch && triageQuery.isLoading && !artistListData ? (
                   <p className="text-xs text-ink-faint">Filtering queued artists…</p>
-                ) : visibleArtists.length > 0 ? (
+                ) : filteredVisibleArtists.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
-                    {visibleArtists.map((a) => {
+                    {filteredVisibleArtists.map((a) => {
                       const isSelected = a.artist === selectedArtist;
                       return (
                         <button
                           key={a.artist}
                           type="button"
                           aria-pressed={isSelected}
-                          className={`pill font-num min-h-11 cursor-pointer px-2.5 transition-colors sm:min-h-8 ${
+                          className={`pill font-num min-h-11 max-w-full cursor-pointer px-2.5 transition-colors sm:min-h-8 ${
                             isSelected
                               ? "pill-active"
                               : "text-ink-dim hover:border-line-strong hover:text-heading"
                           }`}
                           onClick={() => {
                             setSelectedArtist(a.artist);
-                            setTrackOffset(0);
+                            setTrackOffset(0, `${scopeKey}\0${a.artist}`);
                           }}
                         >
                           {a.is_liked ? (
-                            <Heart
-                              size={10}
-                              fill="currentColor"
-                              aria-hidden="true"
-                              className="shrink-0 text-accent"
-                            />
+                            <>
+                              <Heart
+                                size={10}
+                                fill="currentColor"
+                                aria-hidden="true"
+                                className="shrink-0 text-accent"
+                              />
+                              <span className="sr-only"> (liked artist)</span>
+                            </>
                           ) : null}
-                          {a.artist} ({a.track_count})
+                          <span className="min-w-0 truncate">{a.artist}</span>{" "}
+                          <span className="shrink-0">({a.track_count})</span>
                         </button>
                       );
                     })}
                   </div>
-                ) : (
+                ) : !(needsTriageFetch && triageQuery.isError) ? (
                   <p className="text-xs text-ink-faint">
                     {artistQuery.trim()
                       ? `No queued artists match "${artistQuery.trim()}".`
                       : "No queued artists on this page."}
                   </p>
-                )}
+                ) : null}
 
                 {matchedArtists > ARTIST_PAGE_SIZE ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -572,9 +771,11 @@ export function IndexQueuePreviewPanel({
                       <button
                         type="button"
                         className="btn min-h-11 px-2.5 font-mono text-[10px] sm:min-h-8"
-                        disabled={artistOffset === 0}
+                        disabled={clampedArtistOffset === 0}
                         onClick={() =>
-                          setArtistOffset(Math.max(0, artistOffset - ARTIST_PAGE_SIZE))
+                          setArtistOffset(
+                            Math.max(0, clampedArtistOffset - ARTIST_PAGE_SIZE),
+                          )
                         }
                       >
                         Prev
@@ -582,9 +783,11 @@ export function IndexQueuePreviewPanel({
                       <button
                         type="button"
                         className="btn min-h-11 px-2.5 font-mono text-[10px] sm:min-h-8"
-                        disabled={artistOffset + ARTIST_PAGE_SIZE >= matchedArtists}
+                        disabled={
+                          clampedArtistOffset + ARTIST_PAGE_SIZE >= matchedArtists
+                        }
                         onClick={() =>
-                          setArtistOffset(artistOffset + ARTIST_PAGE_SIZE)
+                          setArtistOffset(clampedArtistOffset + ARTIST_PAGE_SIZE)
                         }
                       >
                         Next
@@ -603,12 +806,15 @@ export function IndexQueuePreviewPanel({
                           {selectedArtist}
                         </h3>
                         {artistIsLiked ? (
-                          <Heart
-                            size={12}
-                            fill="currentColor"
-                            aria-hidden="true"
-                            className="shrink-0 text-accent"
-                          />
+                          <>
+                            <Heart
+                              size={12}
+                              fill="currentColor"
+                              aria-hidden="true"
+                              className="shrink-0 text-accent"
+                            />
+                            <span className="sr-only"> (liked artist)</span>
+                          </>
                         ) : null}
                       </div>
                       <p className="font-num mt-0.5 text-[11px] text-ink-dim">
@@ -641,8 +847,8 @@ export function IndexQueuePreviewPanel({
                       <ConfirmActionButton
                         onConfirm={() =>
                           deleteArtistMutation.mutate({
-                            artist: selectedArtist,
                             blacklist: false,
+                            snapshot: takeSnapshot(selectedArtist),
                           })
                         }
                         label="REMOVE ARTIST"
@@ -653,8 +859,8 @@ export function IndexQueuePreviewPanel({
                       <ConfirmActionButton
                         onConfirm={() =>
                           deleteArtistMutation.mutate({
-                            artist: selectedArtist,
                             blacklist: true,
+                            snapshot: takeSnapshot(selectedArtist),
                           })
                         }
                         label="REMOVE & BLACKLIST"
@@ -709,7 +915,7 @@ export function IndexQueuePreviewPanel({
                             bulkDeleteTracksMutation.mutate({
                               trackIds: Array.from(selectedIds),
                               blacklist: false,
-                              artistName: selectedArtist,
+                              snapshot: takeSnapshot(selectedArtist),
                             })
                           }
                         >
@@ -723,7 +929,7 @@ export function IndexQueuePreviewPanel({
                             bulkDeleteTracksMutation.mutate({
                               trackIds: Array.from(selectedIds),
                               blacklist: true,
-                              artistName: selectedArtist,
+                              snapshot: takeSnapshot(selectedArtist),
                             })
                           }
                         >
@@ -732,7 +938,7 @@ export function IndexQueuePreviewPanel({
                         <button
                           type="button"
                           className="btn btn-ghost min-h-11 px-2 font-mono text-[10px] sm:min-h-8"
-                          onClick={clearSelection}
+                          onClick={() => clearSelection()}
                         >
                           CLEAR
                         </button>
@@ -811,12 +1017,12 @@ export function IndexQueuePreviewPanel({
                               </p>
                               <div className="mt-1 flex flex-wrap items-center gap-1">
                                 {track.genre ? (
-                                  <span className="pill !text-[9px] text-ink-dim">
-                                    {track.genre}
+                                  <span className="pill max-w-full !text-[9px] text-ink-dim">
+                                    <span className="truncate">{track.genre}</span>
                                   </span>
                                 ) : null}
                                 {track.release_year ? (
-                                  <span className="pill font-num !text-[9px] text-ink-dim">
+                                  <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
                                     {track.release_year}
                                   </span>
                                 ) : null}
@@ -827,13 +1033,13 @@ export function IndexQueuePreviewPanel({
                                   />
                                 ) : null}
                                 {failureCount > 0 ? (
-                                  <span className="pill pill-danger font-num !text-[9px]">
+                                  <span className="pill pill-danger font-num max-w-full !text-[9px]">
                                     {failureCount}{" "}
                                     {failureCount === 1 ? "fail" : "fails"}
                                   </span>
                                 ) : null}
                                 {showEmbeddedPill && track.is_embedded ? (
-                                  <span className="pill font-num !text-[9px] text-ink-dim">
+                                  <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
                                     EMBEDDED
                                   </span>
                                 ) : null}
@@ -849,7 +1055,7 @@ export function IndexQueuePreviewPanel({
                                   deleteTrackMutation.mutate({
                                     track,
                                     blacklist: false,
-                                    artistName: selectedArtist,
+                                    snapshot: takeSnapshot(selectedArtist),
                                   })
                                 }
                               >
@@ -863,7 +1069,7 @@ export function IndexQueuePreviewPanel({
                                   deleteTrackMutation.mutate({
                                     track,
                                     blacklist: true,
-                                    artistName: selectedArtist,
+                                    snapshot: takeSnapshot(selectedArtist),
                                   })
                                 }
                               >
@@ -874,11 +1080,11 @@ export function IndexQueuePreviewPanel({
                         );
                       })}
                     </ul>
-                  ) : (
+                  ) : !artistTracksQuery.isError ? (
                     <p className="py-2 text-xs text-ink-faint">
                       No queued tracks remain for this artist.
                     </p>
-                  )}
+                  ) : null}
 
                   {artistTotal > TRACK_PAGE_SIZE ? (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
@@ -890,9 +1096,11 @@ export function IndexQueuePreviewPanel({
                         <button
                           type="button"
                           className="btn min-h-11 px-2.5 font-mono text-[10px] sm:min-h-8"
-                          disabled={trackOffset === 0}
+                          disabled={clampedTrackOffset === 0}
                           onClick={() =>
-                            setTrackOffset(Math.max(0, trackOffset - TRACK_PAGE_SIZE))
+                            setTrackOffset(
+                              Math.max(0, clampedTrackOffset - TRACK_PAGE_SIZE),
+                            )
                           }
                         >
                           Prev
@@ -900,8 +1108,12 @@ export function IndexQueuePreviewPanel({
                         <button
                           type="button"
                           className="btn min-h-11 px-2.5 font-mono text-[10px] sm:min-h-8"
-                          disabled={trackOffset + TRACK_PAGE_SIZE >= artistTotal}
-                          onClick={() => setTrackOffset(trackOffset + TRACK_PAGE_SIZE)}
+                          disabled={
+                            clampedTrackOffset + TRACK_PAGE_SIZE >= artistTotal
+                          }
+                          onClick={() =>
+                            setTrackOffset(clampedTrackOffset + TRACK_PAGE_SIZE)
+                          }
                         >
                           Next
                         </button>
