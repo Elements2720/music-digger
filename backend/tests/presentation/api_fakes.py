@@ -15,6 +15,7 @@ from domain.entities.analytics import (
     CatalogAnalytics,
     GenreStat,
     IndexQueueArtistItem,
+    IndexQueueArtistTracksResult,
     IndexQueuePreviewResult,
     KeyStat,
     MalformedSeedsPurgeResult,
@@ -813,6 +814,27 @@ class FakeTrackRepository(ITrackRepository):
         )
         return (len(seed_tracks), tuple(matches[: max(0, limit)]))
 
+    def _fake_artist_catalog_stats(
+        self, artist_keys: Sequence[str]
+    ) -> dict[str, tuple[int, int, int]]:
+        from domain.normalization import normalize_artist_key
+
+        wanted = set(k for k in artist_keys if k)
+        counts: dict[str, list[int]] = {k: [0, 0, 0] for k in wanted}
+        for t in self.tracks.values():
+            ak = normalize_artist_key(t.artist) or t.artist.casefold()
+            bucket = counts.get(ak)
+            if bucket is None:
+                continue
+            bucket[0] += 1
+            if t.embedding is not None:
+                bucket[1] += 1
+            if t.source == "local" or (
+                t.local_path is not None and bool(t.local_path.strip())
+            ):
+                bucket[2] += 1
+        return {k: (v[0], v[1], v[2]) for k, v in counts.items()}
+
     async def preview_index_queue(
         self,
         *,
@@ -829,8 +851,15 @@ class FakeTrackRepository(ITrackRepository):
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
         artist_limit: int = 50,
+        artist_offset: int = 0,
+        artist_query: str | None = None,
     ) -> IndexQueuePreviewResult:
         from domain.normalization import normalize_artist_key
+
+        if artist_limit < 0:
+            raise ValueError("artist_limit must not be negative")
+        if artist_offset < 0:
+            raise ValueError("artist_offset must not be negative")
 
         candidate_ids = await self.resolve_index_candidate_ids(
             limit=limit,
@@ -846,24 +875,159 @@ class FakeTrackRepository(ITrackRepository):
             electronic_only=electronic_only,
             allow_missing_genre=allow_missing_genre,
         )
-        counts: dict[str, int] = {}
+        normalized_liked = frozenset(
+            k
+            for k in (
+                normalize_artist_key(k) for k in liked_artist_keys if k and k.strip()
+            )
+            if k
+        )
+        buckets: dict[str, list[Any]] = {}
         for tid in candidate_ids:
             trk = self.tracks.get(tid)
-            if trk is not None:
-                counts[trk.artist] = counts.get(trk.artist, 0) + 1
+            if trk is None:
+                continue
+            ak = normalize_artist_key(trk.artist) or trk.artist.casefold()
+            is_liked = ak in normalized_liked
+            existing = buckets.get(ak)
+            if existing is None:
+                buckets[ak] = [trk.artist, 1, is_liked]
+            else:
+                existing[1] += 1
+                existing[2] = bool(existing[2] or is_liked)
+
+        if not buckets:
+            return IndexQueuePreviewResult(0, 0, (), matched_artists=0)
+
+        keyed_items = [
+            (ak, str(b[0]), int(b[1]), bool(b[2])) for ak, b in buckets.items()
+        ]
+        if prioritize_liked:
+            keyed_items.sort(
+                key=lambda item: (not item[3], -item[2], item[1].casefold())
+            )
+        else:
+            keyed_items.sort(
+                key=lambda item: (-item[2], not item[3], item[1].casefold())
+            )
+
+        raw_query = artist_query.strip() if artist_query else ""
+        if raw_query:
+            q_fold = raw_query.casefold()
+            q_norm = normalize_artist_key(raw_query)
+            q_compact = q_norm.replace(" ", "")
+            filtered_items = [
+                item
+                for item in keyed_items
+                if (
+                    q_fold in item[1].casefold()
+                    or (q_norm and q_norm in item[0])
+                    or (q_compact and q_compact in item[0].replace(" ", ""))
+                )
+            ]
+        else:
+            filtered_items = keyed_items
+
+        page_items = (
+            filtered_items[artist_offset : artist_offset + artist_limit]
+            if artist_limit > 0
+            else []
+        )
+        stats_by_key = self._fake_artist_catalog_stats([item[0] for item in page_items])
         items = [
             IndexQueueArtistItem(
-                artist=artist,
+                artist=display,
                 track_count=cnt,
-                is_liked=normalize_artist_key(artist) in liked_artist_keys,
+                is_liked=is_liked,
+                catalog_track_count=stats_by_key.get(ak, (0, 0, 0))[0],
+                embedded_track_count=stats_by_key.get(ak, (0, 0, 0))[1],
+                local_track_count=stats_by_key.get(ak, (0, 0, 0))[2],
             )
-            for artist, cnt in counts.items()
+            for ak, display, cnt, is_liked in page_items
         ]
-        items.sort(key=lambda item: (-item.track_count, item.artist.casefold()))
         return IndexQueuePreviewResult(
             total_tracks=len(candidate_ids),
-            total_artists=len(counts),
-            artists=tuple(items[: max(0, artist_limit)]),
+            total_artists=len(keyed_items),
+            artists=tuple(items),
+            matched_artists=len(filtered_items),
+        )
+
+    async def preview_index_queue_artist_tracks(
+        self,
+        *,
+        artist: str,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        local_upgrade_only: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        track_limit: int = 100,
+        track_offset: int = 0,
+    ) -> IndexQueueArtistTracksResult:
+        from domain.normalization import normalize_artist_key
+
+        clean_artist = artist.strip()
+        if not clean_artist:
+            raise ValueError("artist must not be empty")
+        if track_limit < 0:
+            raise ValueError("track_limit must not be negative")
+        if track_offset < 0:
+            raise ValueError("track_offset must not be negative")
+
+        target_key = normalize_artist_key(clean_artist) or clean_artist.casefold()
+        candidate_ids = await self.resolve_index_candidate_ids(
+            limit=limit,
+            max_failures=max_failures,
+            reindex=reindex,
+            local_upgrade_only=local_upgrade_only,
+            artists=artists,
+            liked_only=liked_only,
+            prioritize_liked=prioritize_liked,
+            liked_artist_keys=liked_artist_keys,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
+        )
+        matching_tracks: list[Track] = []
+        for tid in candidate_ids:
+            trk = self.tracks.get(tid)
+            if trk is None:
+                continue
+            if (normalize_artist_key(trk.artist) or trk.artist.casefold()) == target_key:
+                matching_tracks.append(trk)
+
+        normalized_liked = frozenset(
+            k
+            for k in (
+                normalize_artist_key(k) for k in liked_artist_keys if k and k.strip()
+            )
+            if k
+        )
+        catalog_cnt, embedded_cnt, local_cnt = self._fake_artist_catalog_stats(
+            [target_key]
+        ).get(target_key, (0, 0, 0))
+        page_tracks = (
+            tuple(matching_tracks[track_offset : track_offset + track_limit])
+            if track_limit > 0
+            else ()
+        )
+        artist_label = matching_tracks[0].artist if matching_tracks else clean_artist
+        return IndexQueueArtistTracksResult(
+            artist=artist_label,
+            total=len(matching_tracks),
+            tracks=page_tracks,
+            catalog_track_count=catalog_cnt,
+            embedded_track_count=embedded_cnt,
+            local_track_count=local_cnt,
+            is_liked=target_key in normalized_liked,
         )
 
     async def count_tracks_by_artists(self, artists: Sequence[str]) -> dict[str, int]:

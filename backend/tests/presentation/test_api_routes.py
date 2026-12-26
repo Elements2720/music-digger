@@ -2910,6 +2910,272 @@ async def test_openapi_exposes_job_memory_and_heartbeat_and_seed_promote() -> No
     assert "ts" in event_schema["properties"]
 
 
+async def test_index_preview_returns_matched_artists_and_catalog_stats() -> None:
+    from api_fakes import make_container, make_track
+
+    tracks = [
+        make_track("itunes:ac1", title="Thunder", artist="AC/DC", embedding=None),
+        make_track("itunes:ac2", title="Back In Black", artist="AC/DC", embedding=None),
+        make_track("itunes:ac3", title="Shoot To Thrill", artist="AC/DC", embedding=(1.0, 0.0)),
+        make_track(
+            "local:ac4",
+            title="Hells Bells",
+            artist="AC/DC",
+            source="local",
+            local_path="C:/music/hells.flac",
+            embedding=(0.0, 1.0),
+        ),
+        make_track("itunes:be1", title="Halo", artist="Beyoncé", embedding=None),
+        make_track("itunes:so1", title="Track 1", artist="Solomun", embedding=None),
+    ]
+    container = make_container(tracks=tracks)
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        page_res = await client.post(
+            "/api/catalog/index-preview",
+            json={"limit": 50, "artist_limit": 1, "artist_offset": 1},
+        )
+        assert page_res.status_code == 200
+        page_body = page_res.json()
+        assert page_body["total_tracks"] == 4
+        assert page_body["total_artists"] == 3
+        assert page_body["matched_artists"] == 3
+        assert len(page_body["artists"]) == 1
+        assert page_body["artists"][0]["artist"] == "Beyoncé"
+        assert page_body["artists"][0]["catalog_track_count"] == 1
+        assert page_body["artists"][0]["embedded_track_count"] == 0
+        assert page_body["artists"][0]["local_track_count"] == 0
+
+        search_res = await client.post(
+            "/api/catalog/index-preview",
+            json={"limit": 50, "artist_query": "acdc"},
+        )
+        assert search_res.status_code == 200
+        search_body = search_res.json()
+        assert search_body["total_tracks"] == 4
+        assert search_body["total_artists"] == 3
+        assert search_body["matched_artists"] == 1
+        assert len(search_body["artists"]) == 1
+        ac_item = search_body["artists"][0]
+        assert ac_item["artist"] == "AC/DC"
+        assert ac_item["track_count"] == 2
+        assert ac_item["catalog_track_count"] == 4
+        assert ac_item["embedded_track_count"] == 2
+        assert ac_item["local_track_count"] == 1
+
+
+async def test_index_preview_artist_tracks_hydrates_heard_liked_and_failure_counts() -> None:
+    from api_fakes import make_container, make_track
+
+    tracks = [
+        make_track("itunes:ac1", title="One", artist="AC/DC", embedding=None),
+        make_track("itunes:ac2", title="Two", artist="AC/DC", embedding=None),
+        make_track("itunes:ac3", title="Emb", artist="AC/DC", embedding=(1.0, 0.0)),
+        make_track(
+            "local:ac4",
+            title="Disk",
+            artist="AC/DC",
+            source="local",
+            local_path="C:/music/disk.flac",
+            embedding=(0.0, 1.0),
+        ),
+        make_track("itunes:other1", title="Other", artist="Solomun", embedding=None),
+    ]
+    container = make_container(tracks=tracks)
+    await container.track_repository.set_heard("itunes:ac1", True)
+    await container.liked_track_repository.like("itunes:ac2")
+    await container.liked_artist_repository.like("AC/DC")
+
+    captured_failure_ids: list[str] = []
+
+    async def _fake_failures(track_ids: Any) -> dict[str, int]:
+        ids = list(track_ids)
+        captured_failure_ids.extend(ids)
+        return {"itunes:ac1": 2}
+
+    container.track_repository.get_index_failure_counts = _fake_failures  # type: ignore[method-assign]
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        res = await client.post(
+            "/api/catalog/index-preview/tracks",
+            json={
+                "artist": "AC/DC",
+                "limit": 50,
+                "liked_only": True,
+                "track_limit": 10,
+                "track_offset": 0,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["artist"] == "AC/DC"
+        assert body["total"] == 2
+        assert body["is_liked"] is True
+        assert body["catalog_track_count"] == 4
+        assert body["embedded_track_count"] == 2
+        assert body["local_track_count"] == 1
+        assert body["index_failure_counts"] == {"itunes:ac1": 2}
+        assert set(captured_failure_ids) == {"itunes:ac1", "itunes:ac2"}
+        by_id = {t["id"]: t for t in body["tracks"]}
+        assert by_id["itunes:ac1"]["is_heard"] is True
+        assert by_id["itunes:ac1"]["is_liked"] is False
+        assert by_id["itunes:ac2"]["is_heard"] is False
+        assert by_id["itunes:ac2"]["is_liked"] is True
+
+        non_liked_res = await client.post(
+            "/api/catalog/index-preview/tracks",
+            json={"artist": "Solomun", "limit": 50, "liked_only": True},
+        )
+        assert non_liked_res.status_code == 200
+        assert non_liked_res.json()["total"] == 0
+        assert non_liked_res.json()["tracks"] == []
+        assert non_liked_res.json()["is_liked"] is False
+
+
+async def test_bulk_delete_tracks_endpoint_success_and_validation() -> None:
+    from api_fakes import make_container, make_track
+
+    container = make_container(
+        tracks=[
+            make_track("itunes:1", title="One", artist="ARTBAT", embedding=None),
+            make_track("itunes:2", title="Two", artist="Solomun", embedding=None),
+            make_track("itunes:3", title="Keep", artist="Dixon", embedding=None),
+        ]
+    )
+    lock_ops: list[str] = []
+
+    class _SpyLock:
+        def acquire(self, op: str, **_kwargs: Any) -> Any:
+            class _Ctx:
+                async def __aenter__(self_inner) -> None:
+                    lock_ops.append(op)
+
+                async def __aexit__(self_inner, *exc: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    container.catalog_write_lock = _SpyLock()
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        empty_res = await client.post(
+            "/api/catalog/tracks/bulk-delete",
+            json={"track_ids": []},
+        )
+        assert empty_res.status_code == 422
+
+        too_many_res = await client.post(
+            "/api/catalog/tracks/bulk-delete",
+            json={"track_ids": [f"itunes:{i}" for i in range(501)]},
+        )
+        assert too_many_res.status_code == 422
+
+        ok_res = await client.post(
+            "/api/catalog/tracks/bulk-delete",
+            json={
+                "track_ids": ["itunes:1", "itunes:2", "itunes:missing"],
+                "blacklist": True,
+                "reason": "pre-index triage",
+            },
+        )
+        assert ok_res.status_code == 200
+        assert ok_res.json() == {
+            "requested_count": 3,
+            "deleted_count": 2,
+            "blacklisted_count": 2,
+            "missing_ids": ["itunes:missing"],
+        }
+        assert lock_ops == ["bulk_delete_tracks"]
+        assert "itunes:3" in container.track_repository.tracks
+        assert "itunes:1" not in container.track_repository.tracks
+        entries = await container.blacklist_repository.list_all(kind="track")
+        assert len(entries) == 2
+        assert all(e.reason == "pre-index triage" for e in entries)
+
+
+async def test_bulk_delete_tracks_returns_409_when_colab_protected() -> None:
+    from api_fakes import make_container, make_track
+
+    container = make_container(
+        tracks=[
+            make_track("itunes:1", title="Safe", artist="ARTBAT", embedding=None),
+            make_track("itunes:2", title="Colab", artist="Solomun", embedding=None),
+        ]
+    )
+
+    async def _outstanding() -> frozenset[str]:
+        return frozenset({"itunes:2"})
+
+    container.colab_work_tracker.list_outstanding_track_ids = _outstanding  # type: ignore[method-assign]
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        res = await client.post(
+            "/api/catalog/tracks/bulk-delete",
+            json={
+                "track_ids": ["itunes:1", "itunes:2"],
+                "blacklist": True,
+                "reason": "pre-index triage",
+            },
+        )
+        assert res.status_code == 409
+        assert "itunes:1" in container.track_repository.tracks
+        assert "itunes:2" in container.track_repository.tracks
+        assert list(await container.blacklist_repository.list_all(kind="track")) == []
+
+
+async def test_delete_artist_supports_slash_name_and_exposes_block_withheld() -> None:
+    from api_fakes import make_container, make_track
+
+    container = make_container(
+        tracks=[
+            make_track("itunes:ac1", title="Thunder", artist="AC/DC", embedding=None),
+            make_track("itunes:lk1", title="Fav", artist="Fav DJ", embedding=None),
+        ]
+    )
+    await container.liked_artist_repository.like("Fav DJ")
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        slash_res = await client.delete(
+            "/api/catalog/artists/AC%2FDC",
+            params={"blacklist": "true", "reason": "pre-index triage"},
+        )
+        assert slash_res.status_code == 200
+        slash_body = slash_res.json()
+        assert slash_body["success"] is True
+        assert slash_body["artist"] == "AC/DC"
+        assert slash_body["tracks_deleted"] == 1
+        assert slash_body["blacklisted"] is True
+        assert slash_body["block_withheld"] is False
+
+        liked_res = await client.delete(
+            "/api/catalog/artists/Fav%20DJ",
+            params={"blacklist": "true", "reason": "pre-index triage"},
+        )
+        assert liked_res.status_code == 200
+        liked_body = liked_res.json()
+        assert liked_body["success"] is True
+        assert liked_body["artist"] == "Fav DJ"
+        assert liked_body["tracks_deleted"] == 1
+        assert liked_body["blacklisted"] is False
+        assert liked_body["block_withheld"] is True
+
+
 
 
 

@@ -153,6 +153,23 @@ export type DiscoverRelatedResponse = Omit<
 export type IndexQueuePreviewPayload = Partial<Schemas["IndexQueuePreviewRequest"]>;
 export type IndexQueueArtistItem = Schemas["IndexQueueArtistItemDTO"];
 export type IndexQueuePreviewResponse = Schemas["IndexQueuePreviewResponse"];
+export type IndexQueueArtistTracksPayload = Pick<
+  Schemas["IndexQueueArtistTracksRequest"],
+  "artist"
+> &
+  Partial<Schemas["IndexQueueArtistTracksRequest"]>;
+export type IndexQueueArtistTracksResponse = Omit<
+  Schemas["IndexQueueArtistTracksResponse"],
+  "tracks"
+> & {
+  tracks: Track[];
+};
+export type BulkDeleteTracksPayload = Pick<
+  Schemas["BulkDeleteTracksRequest"],
+  "track_ids"
+> &
+  Partial<Schemas["BulkDeleteTracksRequest"]>;
+export type BulkDeleteTracksResponse = Schemas["BulkDeleteTracksResponse"];
 
 export type BulkDeleteArtistsResponse = RequiredNullables<
   Schemas["BulkDeleteArtistsResponse"]

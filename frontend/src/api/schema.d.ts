@@ -397,6 +397,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/index-preview/tracks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Index Queue Artist Tracks
+         * @description Return paginated queued tracks and catalog context for one artist.
+         */
+        post: operations["preview_index_queue_artist_tracks_api_catalog_index_preview_tracks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/liked-artists": {
         parameters: {
             query?: never;
@@ -699,6 +719,29 @@ export interface paths {
         get: operations["get_taste_ranking_api_catalog_taste_ranking_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/catalog/tracks/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Delete Tracks
+         * @description Delete multiple tracks from the catalog, optionally blacklisting them.
+         *
+         *     Never deletes user audio files on disk (only DB rows). Aborts all-or-nothing
+         *     with HTTP 409 if any selected track belongs to an active Colab export.
+         */
+        post: operations["bulk_delete_tracks_api_catalog_tracks_bulk_delete_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1878,6 +1921,32 @@ export interface components {
             /** Withheld Artists */
             withheld_artists?: string[];
         };
+        /**
+         * BulkDeleteTracksRequest
+         * @description Delete multiple tracks by ID, optionally blacklisting them.
+         */
+        BulkDeleteTracksRequest: {
+            /**
+             * Blacklist
+             * @default false
+             */
+            blacklist: boolean;
+            /** Reason */
+            reason?: string | null;
+            /** Track Ids */
+            track_ids: string[];
+        };
+        /** BulkDeleteTracksResponse */
+        BulkDeleteTracksResponse: {
+            /** Blacklisted Count */
+            blacklisted_count: number;
+            /** Deleted Count */
+            deleted_count: number;
+            /** Missing Ids */
+            missing_ids?: string[];
+            /** Requested Count */
+            requested_count: number;
+        };
         /** CatalogAnalyticsDTO */
         CatalogAnalyticsDTO: {
             /** Bpm Buckets */
@@ -2011,6 +2080,11 @@ export interface components {
             artist: string;
             /** Blacklisted */
             blacklisted: boolean;
+            /**
+             * Block Withheld
+             * @default false
+             */
+            block_withheld: boolean;
             /** Seed Removed */
             seed_removed: boolean;
             /** Success */
@@ -2196,12 +2270,124 @@ export interface components {
             /** Artist */
             artist: string;
             /**
+             * Catalog Track Count
+             * @default 0
+             */
+            catalog_track_count: number;
+            /**
+             * Embedded Track Count
+             * @default 0
+             */
+            embedded_track_count: number;
+            /**
              * Is Liked
              * @default false
              */
             is_liked: boolean;
+            /**
+             * Local Track Count
+             * @default 0
+             */
+            local_track_count: number;
             /** Track Count */
             track_count: number;
+        };
+        /**
+         * IndexQueueArtistTracksRequest
+         * @description Dry-run queued tracks lookup for a single artist.
+         */
+        IndexQueueArtistTracksRequest: {
+            /**
+             * Allow Missing Genre
+             * @default true
+             */
+            allow_missing_genre: boolean;
+            /** Allowed Genres */
+            allowed_genres?: string[] | null;
+            /** Artist */
+            artist: string;
+            /** Artists */
+            artists?: string[];
+            /**
+             * Electronic Only
+             * @default false
+             */
+            electronic_only: boolean;
+            /**
+             * Liked Only
+             * @default false
+             */
+            liked_only: boolean;
+            /**
+             * Limit
+             * @default 500
+             */
+            limit: number;
+            /**
+             * Local Upgrade Only
+             * @default false
+             */
+            local_upgrade_only: boolean;
+            /** Min Year */
+            min_year?: number | null;
+            /**
+             * Prioritize Liked
+             * @default false
+             */
+            prioritize_liked: boolean;
+            /**
+             * Reindex
+             * @default false
+             */
+            reindex: boolean;
+            /**
+             * Retry Failed
+             * @default false
+             */
+            retry_failed: boolean;
+            /**
+             * Track Limit
+             * @default 50
+             */
+            track_limit: number;
+            /**
+             * Track Offset
+             * @default 0
+             */
+            track_offset: number;
+        };
+        /** IndexQueueArtistTracksResponse */
+        IndexQueueArtistTracksResponse: {
+            /** Artist */
+            artist: string;
+            /**
+             * Catalog Track Count
+             * @default 0
+             */
+            catalog_track_count: number;
+            /**
+             * Embedded Track Count
+             * @default 0
+             */
+            embedded_track_count: number;
+            /** Index Failure Counts */
+            index_failure_counts?: {
+                [key: string]: number;
+            };
+            /**
+             * Is Liked
+             * @default false
+             */
+            is_liked: boolean;
+            /**
+             * Local Track Count
+             * @default 0
+             */
+            local_track_count: number;
+            /** Total */
+            total: number;
+            /** Tracks */
+            tracks: components["schemas"]["TrackDTO"][];
         };
         /**
          * IndexQueuePreviewRequest
@@ -2220,6 +2406,13 @@ export interface components {
              * @default 50
              */
             artist_limit: number;
+            /**
+             * Artist Offset
+             * @default 0
+             */
+            artist_offset: number;
+            /** Artist Query */
+            artist_query?: string | null;
             /** Artists */
             artists?: string[];
             /**
@@ -2264,6 +2457,11 @@ export interface components {
         IndexQueuePreviewResponse: {
             /** Artists */
             artists: components["schemas"]["IndexQueueArtistItemDTO"][];
+            /**
+             * Matched Artists
+             * @default 0
+             */
+            matched_artists: number;
             /** Total Artists */
             total_artists: number;
             /** Total Tracks */
@@ -3922,6 +4120,39 @@ export interface operations {
             };
         };
     };
+    preview_index_queue_artist_tracks_api_catalog_index_preview_tracks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IndexQueueArtistTracksRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexQueueArtistTracksResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_liked_artists_api_catalog_liked_artists_get: {
         parameters: {
             query?: never;
@@ -4438,6 +4669,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TasteRankingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_delete_tracks_api_catalog_tracks_bulk_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkDeleteTracksRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkDeleteTracksResponse"];
                 };
             };
             /** @description Validation Error */

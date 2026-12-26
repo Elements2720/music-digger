@@ -212,6 +212,14 @@ class TrackLookupRequest(BaseModel):
     track_ids: list[str] = Field(..., min_length=1, max_length=500)
 
 
+class BulkDeleteTracksRequest(BaseModel):
+    """Delete multiple tracks by ID, optionally blacklisting them."""
+
+    track_ids: list[str] = Field(..., min_length=1, max_length=500)
+    blacklist: bool = False
+    reason: str | None = Field(default=None, max_length=200)
+
+
 class DiscoverRelatedRequest(BaseModel):
     """Expand outward from local-disk and/or liked artists via Deezer graph."""
 
@@ -221,8 +229,8 @@ class DiscoverRelatedRequest(BaseModel):
     save_as_pending_seeds: bool = False
 
 
-class IndexQueuePreviewRequest(BaseModel):
-    """Dry-run indexing scope preview request."""
+class _IndexQueueScopeFields(BaseModel):
+    """Shared scope filters for index queue preview endpoints."""
 
     limit: int = Field(default=500, ge=0, le=1_000_000_000)
     retry_failed: bool = False
@@ -235,7 +243,6 @@ class IndexQueuePreviewRequest(BaseModel):
     allowed_genres: list[str] | None = None
     electronic_only: bool = False
     allow_missing_genre: bool = True
-    artist_limit: int = Field(default=50, ge=1, le=200)
 
     @field_validator("artists", mode="before")
     @classmethod
@@ -252,6 +259,22 @@ class IndexQueuePreviewRequest(BaseModel):
             return None
         items = _comma_or_verbatim_str_list(v)
         return items or None
+
+
+class IndexQueuePreviewRequest(_IndexQueueScopeFields):
+    """Dry-run indexing scope preview request."""
+
+    artist_limit: int = Field(default=50, ge=1, le=200)
+    artist_offset: int = Field(default=0, ge=0, le=100_000)
+    artist_query: str | None = Field(default=None, max_length=200)
+
+
+class IndexQueueArtistTracksRequest(_IndexQueueScopeFields):
+    """Dry-run queued tracks lookup for a single artist."""
+
+    artist: str = Field(..., min_length=1, max_length=200)
+    track_limit: int = Field(default=50, ge=1, le=200)
+    track_offset: int = Field(default=0, ge=0, le=100_000)
 
 
 # -------------------------------------------------------------- response models
@@ -484,12 +507,20 @@ class DeleteTrackResponse(BaseModel):
     blacklisted: bool
 
 
+class BulkDeleteTracksResponse(BaseModel):
+    requested_count: int
+    deleted_count: int
+    blacklisted_count: int
+    missing_ids: list[str] = Field(default_factory=list)
+
+
 class DeleteArtistResponse(BaseModel):
     success: bool
     artist: str
     tracks_deleted: int
     seed_removed: bool
     blacklisted: bool
+    block_withheld: bool = False
 
 
 class BulkDeleteArtistsResponse(BaseModel):
@@ -772,12 +803,27 @@ class IndexQueueArtistItemDTO(BaseModel):
     artist: str
     track_count: int
     is_liked: bool = False
+    catalog_track_count: int = 0
+    embedded_track_count: int = 0
+    local_track_count: int = 0
 
 
 class IndexQueuePreviewResponse(BaseModel):
     total_tracks: int
     total_artists: int
+    matched_artists: int = 0
     artists: list[IndexQueueArtistItemDTO]
+
+
+class IndexQueueArtistTracksResponse(BaseModel):
+    artist: str
+    total: int
+    tracks: list[TrackDTO]
+    index_failure_counts: dict[str, int] = Field(default_factory=dict)
+    catalog_track_count: int = 0
+    embedded_track_count: int = 0
+    local_track_count: int = 0
+    is_liked: bool = False
 
 
 class SetSummaryDTO(BaseModel):
@@ -1252,11 +1298,17 @@ def index_queue_preview_payload(preview: Any) -> dict[str, Any]:
     return {
         "total_tracks": preview.total_tracks,
         "total_artists": preview.total_artists,
+        "matched_artists": int(
+            getattr(preview, "matched_artists", preview.total_artists)
+        ),
         "artists": [
             {
                 "artist": item.artist,
                 "track_count": item.track_count,
                 "is_liked": item.is_liked,
+                "catalog_track_count": int(getattr(item, "catalog_track_count", 0)),
+                "embedded_track_count": int(getattr(item, "embedded_track_count", 0)),
+                "local_track_count": int(getattr(item, "local_track_count", 0)),
             }
             for item in preview.artists
         ],

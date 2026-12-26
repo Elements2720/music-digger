@@ -50,6 +50,8 @@ from ..schemas import (
     BulkCleanupPreviewResponse,
     BulkDeleteArtistsRequest,
     BulkDeleteArtistsResponse,
+    BulkDeleteTracksRequest,
+    BulkDeleteTracksResponse,
     CatalogAnalyticsDTO,
     CleanupPreviewTracksResponse,
     DashboardResponse,
@@ -64,6 +66,8 @@ from ..schemas import (
     GenresResponse,
     HeardRequest,
     HeardToggleResponse,
+    IndexQueueArtistTracksRequest,
+    IndexQueueArtistTracksResponse,
     IndexQueuePreviewRequest,
     IndexQueuePreviewResponse,
     LatestCleanupRunResponse,
@@ -545,6 +549,34 @@ async def lookup_tracks(
     heard = await container.track_repository.get_heard_ids_for([t.id for t in ordered])
     liked = await load_liked_track_ids(container)
     return {"tracks": [track_payload(t, heard=heard, liked=liked) for t in ordered]}
+
+
+@router.post("/catalog/tracks/bulk-delete", response_model=BulkDeleteTracksResponse)
+async def bulk_delete_tracks(
+    req: BulkDeleteTracksRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Delete multiple tracks from the catalog, optionally blacklisting them.
+
+    Never deletes user audio files on disk (only DB rows). Aborts all-or-nothing
+    with HTTP 409 if any selected track belongs to an active Colab export.
+    """
+    async with acquire_catalog_write_lock(container, "bulk_delete_tracks"):
+        try:
+            result = await container.manage_catalog.delete_tracks(
+                req.track_ids,
+                blacklist=req.blacklist,
+                reason=req.reason,
+            )
+        except Exception as err:
+            _raise_cleanup_http_error(err)
+            raise
+    return {
+        "requested_count": result.requested_count,
+        "deleted_count": result.deleted_count,
+        "blacklisted_count": result.blacklisted_count,
+        "missing_ids": list(result.missing_ids),
+    }
 
 
 @router.get("/catalog/analytics", response_model=CatalogAnalyticsDTO)
@@ -1195,7 +1227,7 @@ async def dismiss_staged_review_tracks(
     return res
 
 
-@router.delete("/catalog/artists/{artist_name}", response_model=DeleteArtistResponse)
+@router.delete("/catalog/artists/{artist_name:path}", response_model=DeleteArtistResponse)
 async def delete_artist(
     artist_name: str,
     blacklist: bool = Query(False),
@@ -1220,6 +1252,7 @@ async def delete_artist(
         "tracks_deleted": result.tracks_deleted,
         "seed_removed": result.seed_removed,
         "blacklisted": result.blacklisted,
+        "block_withheld": bool(getattr(result, "block_withheld", False)),
     }
 
 
@@ -1443,10 +1476,62 @@ async def preview_index_queue(
             electronic_only=req.electronic_only,
             allow_missing_genre=req.allow_missing_genre,
             artist_limit=req.artist_limit,
+            artist_offset=req.artist_offset,
+            artist_query=req.artist_query,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return index_queue_preview_payload(preview)
+
+
+@router.post(
+    "/catalog/index-preview/tracks",
+    response_model=IndexQueueArtistTracksResponse,
+)
+async def preview_index_queue_artist_tracks(
+    req: IndexQueueArtistTracksRequest,
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Return paginated queued tracks and catalog context for one artist."""
+    liked_keys = (
+        await container.liked_artist_repository.get_liked_keys()
+        if getattr(container, "liked_artist_repository", None)
+        else frozenset()
+    )
+    try:
+        result = await container.track_repository.preview_index_queue_artist_tracks(
+            artist=req.artist,
+            limit=req.limit,
+            max_failures=999_999 if req.retry_failed else 3,
+            reindex=req.reindex,
+            local_upgrade_only=req.local_upgrade_only,
+            artists=tuple(req.artists),
+            liked_only=req.liked_only,
+            prioritize_liked=req.prioritize_liked,
+            liked_artist_keys=liked_keys,
+            min_year=req.min_year,
+            allowed_genres=tuple(req.allowed_genres) if req.allowed_genres else None,
+            electronic_only=req.electronic_only,
+            allow_missing_genre=req.allow_missing_genre,
+            track_limit=req.track_limit,
+            track_offset=req.track_offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    track_ids = [t.id for t in result.tracks]
+    heard = await container.track_repository.get_heard_ids_for(track_ids)
+    liked = await load_liked_track_ids(container)
+    failure_counts = await container.track_repository.get_index_failure_counts(track_ids)
+    return {
+        "artist": result.artist,
+        "total": result.total,
+        "tracks": [track_payload(t, heard=heard, liked=liked) for t in result.tracks],
+        "index_failure_counts": dict(failure_counts),
+        "catalog_track_count": result.catalog_track_count,
+        "embedded_track_count": result.embedded_track_count,
+        "local_track_count": result.local_track_count,
+        "is_liked": result.is_liked,
+    }
 
 
 @router.get("/catalog/liked-artists", response_model=LikedArtistsResponse)

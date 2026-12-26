@@ -17,6 +17,8 @@ import type {
   BulkCleanupPreviewPayload,
   BulkCleanupPreviewResponse,
   BulkDeleteArtistsResponse,
+  BulkDeleteTracksPayload,
+  BulkDeleteTracksResponse,
   CatalogAnalytics,
   DashboardSummaryResponse,
   DeleteArtistResponse,
@@ -30,6 +32,8 @@ import type {
   GenresResponse,
   HardwareResponse,
   HeardToggleResponse,
+  IndexQueueArtistTracksPayload,
+  IndexQueueArtistTracksResponse,
   IndexQueuePreviewPayload,
   IndexQueuePreviewResponse,
   JobCancelResponse,
@@ -332,6 +336,16 @@ export const api = {
     );
   },
 
+  bulkDeleteTracks(
+    payload: BulkDeleteTracksPayload,
+  ): Promise<BulkDeleteTracksResponse> {
+    return unwrap(
+      openapiClient.POST("/api/catalog/tracks/bulk-delete", {
+        body: payload as Schemas["BulkDeleteTracksRequest"],
+      }),
+    );
+  },
+
   // -------------------------------------------------------------- artists
 
   artists(
@@ -459,6 +473,18 @@ export const api = {
     return unwrap(
       openapiClient.POST("/api/catalog/index-preview", {
         body: payload as Schemas["IndexQueuePreviewRequest"],
+        ...options,
+      }),
+    );
+  },
+
+  previewIndexQueueArtistTracks(
+    payload: IndexQueueArtistTracksPayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<IndexQueueArtistTracksResponse> {
+    return unwrap(
+      openapiClient.POST("/api/catalog/index-preview/tracks", {
+        body: payload as Schemas["IndexQueueArtistTracksRequest"],
         ...options,
       }),
     );
