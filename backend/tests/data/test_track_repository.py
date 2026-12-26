@@ -4818,3 +4818,290 @@ async def test_reset_embeddings_preserves_local_bpm_key_and_resets_all_failures(
         0,
     )
 
+
+async def test_preview_index_queue_filters_by_normalized_query_and_paginates(
+    repository: HybridTrackRepository,
+) -> None:
+    """preview_index_queue keeps full totals, normalizes artist_query, paginates, and loads page catalog stats."""
+    from data.normalization import normalize_artist_key
+
+    await repository.upsert_many(
+        [
+            # AC/DC: 2 queued + 1 embedded + 1 local (unembedded)
+            _track("itunes:ac1", title="Thunderstruck", artist="AC/DC"),
+            _track("itunes:ac2", title="Back In Black", artist="AC/DC"),
+            _track(
+                "itunes:ac_emb",
+                title="Highway to Hell",
+                artist="AC/DC",
+                embedding=_embedding(0.1),
+                embed_source="preview",
+            ),
+            Track(
+                id="local:ac_loc",
+                title="Shoot to Thrill",
+                artist="AC/DC",
+                source="local",
+                local_path="/m/ac_loc.flac",
+                duration_seconds=317.0,
+            ),
+            # Beyoncé: 1 queued + 1 embedded local
+            _track("itunes:bey1", title="Halo", artist="Beyoncé"),
+            _track(
+                "itunes:bey_emb_loc",
+                title="Crazy in Love",
+                artist="Beyoncé",
+                local_path="/m/bey.m4a",
+                embedding=_embedding(0.2),
+                embed_source="local_core",
+            ),
+            # Third artist to verify pagination & total_artists vs matched_artists
+            _track("itunes:sol1", title="Night Drive", artist="Solomun"),
+            _track("itunes:sol2", title="Customer Is King", artist="Solomun"),
+            _track("itunes:sol3", title="Something We All Adore", artist="Solomun"),
+        ]
+    )
+    # Malformed row lacking '|' in normalized_key must never crash or pollute stats
+    await repository._sqlite.execute(
+        "INSERT INTO tracks (id, title, artist, normalized_key, source, preview_url, is_embedded) "
+        "VALUES ('itunes:bad_key', 'Bad', 'AC/DC', 'ac dc no pipe', 'itunes', 'https://example.test/b.m4a', 1)"
+    )
+
+    liked_keys = frozenset({normalize_artist_key("Beyoncé")})
+
+    # Full page 1 (limit=2, offset=0): Solomun (3), AC/DC (2) — Beyoncé (1) on page 2
+    page1 = await repository.preview_index_queue(
+        limit=50,
+        liked_artist_keys=liked_keys,
+        artist_limit=2,
+        artist_offset=0,
+    )
+    assert page1.total_tracks == 6
+    assert page1.total_artists == 3
+    assert page1.matched_artists == 3
+    assert [(a.artist, a.track_count) for a in page1.artists] == [
+        ("Solomun", 3),
+        ("AC/DC", 2),
+    ]
+    ac_item = page1.artists[1]
+    assert ac_item.catalog_track_count == 4
+    assert ac_item.embedded_track_count == 1
+    assert ac_item.local_track_count == 1
+
+    # Page 2 slices cleanly
+    page2 = await repository.preview_index_queue(
+        limit=50,
+        liked_artist_keys=liked_keys,
+        artist_limit=2,
+        artist_offset=2,
+    )
+    assert page2.total_tracks == 6
+    assert page2.total_artists == 3
+    assert page2.matched_artists == 3
+    assert len(page2.artists) == 1
+    bey_item = page2.artists[0]
+    assert bey_item.artist == "Beyoncé"
+    assert bey_item.track_count == 1
+    assert bey_item.is_liked is True
+    assert bey_item.catalog_track_count == 2
+    assert bey_item.embedded_track_count == 1
+    assert bey_item.local_track_count == 1
+
+    # Diacritic normalization: "beyonce" -> "Beyoncé"
+    bey_search = await repository.preview_index_queue(
+        limit=50,
+        liked_artist_keys=liked_keys,
+        artist_query="beyonce",
+    )
+    assert bey_search.total_tracks == 6
+    assert bey_search.total_artists == 3
+    assert bey_search.matched_artists == 1
+    assert [a.artist for a in bey_search.artists] == ["Beyoncé"]
+
+    # Compact & space-separated punctuation normalization: "acdc" and "ac dc" -> "AC/DC"
+    for q in ("acdc", "ac dc", "AC/DC"):
+        ac_search = await repository.preview_index_queue(
+            limit=50,
+            artist_query=q,
+        )
+        assert ac_search.total_artists == 3
+        assert ac_search.matched_artists == 1
+        assert [a.artist for a in ac_search.artists] == ["AC/DC"]
+
+    # Zero artist_limit and out-of-range offset return empty artists while preserving counts
+    zero_limit = await repository.preview_index_queue(
+        limit=50, artist_query="beyonce", artist_limit=0
+    )
+    assert zero_limit.matched_artists == 1
+    assert zero_limit.artists == ()
+
+    past_end = await repository.preview_index_queue(
+        limit=50, artist_query="beyonce", artist_offset=5
+    )
+    assert past_end.matched_artists == 1
+    assert past_end.artists == ()
+
+    # Negative artist_limit / artist_offset rejected
+    with pytest.raises(ValueError, match="artist_limit"):
+        await repository.preview_index_queue(artist_limit=-1)
+    with pytest.raises(ValueError, match="artist_offset"):
+        await repository.preview_index_queue(artist_offset=-1)
+
+
+async def test_preview_index_queue_artist_tracks_respects_global_limit_and_parity(
+    repository: HybridTrackRepository,
+) -> None:
+    """Global limit splitting an artist matches preview_index_queue pill count and resolve_index_candidate_ids."""
+    await repository.upsert_many(
+        [
+            _track("itunes:a1", title="One", artist="AC/DC"),
+            _track("itunes:a2", title="Two", artist="AC/DC"),
+            _track("itunes:b1", title="Three", artist="Other"),
+            _track("itunes:a3", title="Four", artist="AC/DC"),
+        ]
+    )
+    # Force deterministic created_at order so global limit=3 splits AC/DC (a1, a2, then b1, leaving a3 out)
+    for idx, tid in enumerate(("itunes:a1", "itunes:a2", "itunes:b1", "itunes:a3")):
+        await repository._sqlite.execute(
+            "UPDATE tracks SET created_at = ? WHERE id = ?",
+            (f"2026-01-01T00:00:0{idx}Z", tid),
+        )
+
+    expected_ids = await repository.resolve_index_candidate_ids(limit=3)
+    assert expected_ids == ("itunes:a1", "itunes:a2", "itunes:b1")
+
+    preview = await repository.preview_index_queue(limit=3)
+    ac_pill = next(item for item in preview.artists if item.artist == "AC/DC")
+    assert ac_pill.track_count == 2
+
+    res = await repository.preview_index_queue_artist_tracks(
+        artist="AC/DC",
+        limit=3,
+    )
+    assert res.artist == "AC/DC"
+    assert res.total == ac_pill.track_count == 2
+    assert tuple(t.id for t in res.tracks) == ("itunes:a1", "itunes:a2")
+    assert res.catalog_track_count == 3
+    assert res.embedded_track_count == 0
+    assert res.local_track_count == 0
+    assert res.is_liked is False
+    # SQLite-only hydration: tracks never load vectors
+    assert all(t.embedding is None for t in res.tracks)
+
+
+async def test_preview_index_queue_artist_tracks_local_upgrade_and_reindex_modes(
+    repository: HybridTrackRepository,
+) -> None:
+    """local_upgrade_only and reindex modes respect track_offset/track_limit, is_liked, and catalog stats."""
+    from data.normalization import normalize_artist_key
+
+    await repository.upsert_many(
+        [
+            _track(
+                "itunes:lu1",
+                title="Prev 1",
+                artist="RÜFÜS DU SOL",
+                local_path="/m/lu1.m4a",
+                embedding=_embedding(0.1),
+                embed_source="preview",
+            ),
+            Track(
+                id="local:lu2",
+                title="Local Unemb",
+                artist="RÜFÜS DU SOL",
+                source="local",
+                local_path="/m/lu2.flac",
+                duration_seconds=240.0,
+            ),
+            Track(
+                id="local:core",
+                title="Already Core",
+                artist="RÜFÜS DU SOL",
+                source="local",
+                local_path="/m/core.flac",
+                duration_seconds=250.0,
+                embedding=_embedding(0.2),
+                embed_source="local_core",
+            ),
+            _track(
+                "itunes:pend",
+                title="Remote Pending",
+                artist="RÜFÜS DU SOL",
+            ),
+        ]
+    )
+    for idx, tid in enumerate(("itunes:lu1", "local:lu2", "local:core", "itunes:pend")):
+        await repository._sqlite.execute(
+            "UPDATE tracks SET created_at = ? WHERE id = ?",
+            (f"2026-02-01T00:00:0{idx}Z", tid),
+        )
+    liked_keys = frozenset({normalize_artist_key("RÜFÜS DU SOL")})
+
+    # local_upgrade_only returns lu1 and lu2 only, with full catalog stats (4 total, 2 embedded, 3 local)
+    up_page = await repository.preview_index_queue_artist_tracks(
+        artist="rufus du sol",
+        limit=50,
+        local_upgrade_only=True,
+        liked_artist_keys=liked_keys,
+        track_limit=1,
+        track_offset=1,
+    )
+    assert up_page.artist == "RÜFÜS DU SOL"
+    assert up_page.total == 2
+    assert [t.id for t in up_page.tracks] == ["local:lu2"]
+    assert up_page.catalog_track_count == 4
+    assert up_page.embedded_track_count == 2
+    assert up_page.local_track_count == 3
+    assert up_page.is_liked is True
+
+    # reindex returns all 4 tracks with valid pagination
+    re_page = await repository.preview_index_queue_artist_tracks(
+        artist="RÜFÜS DU SOL",
+        limit=50,
+        reindex=True,
+        liked_artist_keys=liked_keys,
+        track_limit=2,
+        track_offset=1,
+    )
+    assert re_page.total == 4
+    assert [t.id for t in re_page.tracks] == ["local:lu2", "local:core"]
+
+    # Zero track_limit returns empty tuple with intact counts and liked flag
+    zero_page = await repository.preview_index_queue_artist_tracks(
+        artist="RÜFÜS DU SOL",
+        limit=50,
+        reindex=True,
+        liked_artist_keys=liked_keys,
+        track_limit=0,
+    )
+    assert zero_page.total == 4
+    assert zero_page.tracks == ()
+    assert zero_page.is_liked is True
+
+    # Artist with zero matching queued tracks still preserves clean_artist and catalog stats
+    empty_q = await repository.preview_index_queue_artist_tracks(
+        artist="rufus du sol",
+        limit=50,
+        artists=["Other Artist"],
+        liked_artist_keys=liked_keys,
+    )
+    assert empty_q.artist == "rufus du sol"
+    assert empty_q.total == 0
+    assert empty_q.tracks == ()
+    assert empty_q.catalog_track_count == 4
+    assert empty_q.embedded_track_count == 2
+    assert empty_q.local_track_count == 3
+    assert empty_q.is_liked is True
+
+
+async def test_preview_index_queue_artist_tracks_rejects_blank_artist_or_negative_offsets(
+    repository: HybridTrackRepository,
+) -> None:
+    with pytest.raises(ValueError, match="artist"):
+        await repository.preview_index_queue_artist_tracks(artist="   ")
+    with pytest.raises(ValueError, match="track_limit"):
+        await repository.preview_index_queue_artist_tracks(artist="Artist", track_limit=-1)
+    with pytest.raises(ValueError, match="track_offset"):
+        await repository.preview_index_queue_artist_tracks(artist="Artist", track_offset=-1)
+
+

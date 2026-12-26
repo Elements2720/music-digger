@@ -14,6 +14,7 @@ from domain.entities.analytics import (
     CatalogAnalytics,
     GenreStat,
     IndexQueueArtistItem,
+    IndexQueueArtistTracksResult,
     IndexQueuePreviewResult,
     KeyStat,
     SimilarArtistMatch,
@@ -254,6 +255,39 @@ class TrackAnalyticsQueriesMixin:
                 out[artist] = compute_representative_artist_score(kept_scores)
         return out
 
+    async def _load_artist_catalog_stats(
+        self, artist_keys: Sequence[str]
+    ) -> dict[str, tuple[int, int, int]]:
+        """Return ``{artist_key: (total_cnt, embedded_cnt, local_cnt)}`` in 900-key chunks."""
+        unique_keys = list(dict.fromkeys(k for k in artist_keys if k))
+        if not unique_keys:
+            return {}
+        stats: dict[str, tuple[int, int, int]] = {}
+        for start in range(0, len(unique_keys), 900):
+            chunk = unique_keys[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT
+                    substr(normalized_key, 1, instr(normalized_key, '|') - 1) AS ak,
+                    COUNT(*) AS total_cnt,
+                    SUM(CASE WHEN is_embedded = 1 THEN 1 ELSE 0 END) AS embedded_cnt,
+                    SUM(CASE WHEN {_HAS_LOCAL_SQL} THEN 1 ELSE 0 END) AS local_cnt
+                FROM tracks
+                WHERE instr(normalized_key, '|') > 1
+                  AND substr(normalized_key, 1, instr(normalized_key, '|') - 1) IN ({placeholders})
+                GROUP BY ak
+                """,
+                tuple(chunk),
+            )
+            for row in rows:
+                stats[str(row["ak"])] = (
+                    int(row["total_cnt"] or 0),
+                    int(row["embedded_cnt"] or 0),
+                    int(row["local_cnt"] or 0),
+                )
+        return stats
+
     async def preview_index_queue(
         self,
         *,
@@ -270,10 +304,14 @@ class TrackAnalyticsQueriesMixin:
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
         artist_limit: int = 50,
+        artist_offset: int = 0,
+        artist_query: str | None = None,
     ) -> IndexQueuePreviewResult:
         """Return dry-run track/artist counts and per-artist breakdown for indexing."""
         if artist_limit < 0:
             raise ValueError("artist_limit must not be negative")
+        if artist_offset < 0:
+            raise ValueError("artist_offset must not be negative")
         entries = await self._query_scoped_index_candidates(
             limit=limit,
             max_failures=max_failures,
@@ -289,7 +327,7 @@ class TrackAnalyticsQueriesMixin:
             allow_missing_genre=allow_missing_genre,
         )
         if not entries:
-            return IndexQueuePreviewResult(0, 0, ())
+            return IndexQueuePreviewResult(0, 0, (), matched_artists=0)
 
         # Aggregate per normalized artist key preserving first-seen display name
         buckets: dict[str, list[Any]] = {}
@@ -302,35 +340,150 @@ class TrackAnalyticsQueriesMixin:
                 existing[1] += 1
                 existing[2] = bool(existing[2] or is_liked)
 
-        items = [
-            IndexQueueArtistItem(
-                artist=str(bucket[0]),
-                track_count=int(bucket[1]),
-                is_liked=bool(bucket[2]),
-            )
-            for bucket in buckets.values()
+        keyed_items = [
+            (ak, str(bucket[0]), int(bucket[1]), bool(bucket[2]))
+            for ak, bucket in buckets.items()
         ]
         if prioritize_liked:
-            items.sort(
-                key=lambda item: (
-                    not item.is_liked,
-                    -item.track_count,
-                    item.artist.casefold(),
-                )
+            keyed_items.sort(
+                key=lambda item: (not item[3], -item[2], item[1].casefold())
             )
         else:
-            items.sort(
-                key=lambda item: (
-                    -item.track_count,
-                    not item.is_liked,
-                    item.artist.casefold(),
+            keyed_items.sort(
+                key=lambda item: (-item[2], not item[3], item[1].casefold())
+            )
+
+        total_tracks = len(entries)
+        total_artists = len(keyed_items)
+
+        raw_query = artist_query.strip() if artist_query else ""
+        if raw_query:
+            q_fold = raw_query.casefold()
+            q_norm = normalize_artist_key(raw_query)
+            q_compact = q_norm.replace(" ", "")
+            filtered_items = [
+                item
+                for item in keyed_items
+                if (
+                    q_fold in item[1].casefold()
+                    or (q_norm and q_norm in item[0])
+                    or (q_compact and q_compact in item[0].replace(" ", ""))
+                )
+            ]
+        else:
+            filtered_items = keyed_items
+
+        matched_artists = len(filtered_items)
+        page_items = (
+            filtered_items[artist_offset : artist_offset + artist_limit]
+            if artist_limit > 0
+            else []
+        )
+        stats_by_key = (
+            await self._load_artist_catalog_stats([item[0] for item in page_items])
+            if page_items
+            else {}
+        )
+        sliced: list[IndexQueueArtistItem] = []
+        for ak, display, count, is_liked in page_items:
+            catalog_cnt, embedded_cnt, local_cnt = stats_by_key.get(ak, (0, 0, 0))
+            sliced.append(
+                IndexQueueArtistItem(
+                    artist=display,
+                    track_count=count,
+                    is_liked=is_liked,
+                    catalog_track_count=catalog_cnt,
+                    embedded_track_count=embedded_cnt,
+                    local_track_count=local_cnt,
                 )
             )
-        sliced = tuple(items[:artist_limit]) if artist_limit > 0 else ()
         return IndexQueuePreviewResult(
-            total_tracks=len(entries),
-            total_artists=len(items),
-            artists=sliced,
+            total_tracks=total_tracks,
+            total_artists=total_artists,
+            artists=tuple(sliced),
+            matched_artists=matched_artists,
+        )
+
+    async def preview_index_queue_artist_tracks(
+        self,
+        *,
+        artist: str,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        local_upgrade_only: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        track_limit: int = 100,
+        track_offset: int = 0,
+    ) -> IndexQueueArtistTracksResult:
+        """Return paginated queued tracks and catalog context for one artist."""
+        clean_artist = artist.strip()
+        if not clean_artist:
+            raise ValueError("artist must not be empty")
+        if track_limit < 0:
+            raise ValueError("track_limit must not be negative")
+        if track_offset < 0:
+            raise ValueError("track_offset must not be negative")
+
+        target_key = normalize_artist_key(clean_artist) or clean_artist.casefold()
+        entries = await self._query_scoped_index_candidates(
+            limit=limit,
+            max_failures=max_failures,
+            reindex=reindex,
+            local_upgrade_only=local_upgrade_only,
+            artists=artists,
+            liked_only=liked_only,
+            prioritize_liked=prioritize_liked,
+            liked_artist_keys=liked_artist_keys,
+            min_year=min_year,
+            allowed_genres=allowed_genres,
+            electronic_only=electronic_only,
+            allow_missing_genre=allow_missing_genre,
+        )
+        matching_entries = [
+            entry
+            for entry in entries
+            if (normalize_artist_key(entry[1]) or entry[1].casefold()) == target_key
+        ]
+        normalized_liked_keys = frozenset(
+            k
+            for k in (
+                normalize_artist_key(k) for k in liked_artist_keys if k and k.strip()
+            )
+            if k
+        )
+        is_liked = any(flag for _, _, flag in matching_entries) or (
+            target_key in normalized_liked_keys
+        )
+        stats_by_key = await self._load_artist_catalog_stats([target_key])
+        catalog_cnt, embedded_cnt, local_cnt = stats_by_key.get(target_key, (0, 0, 0))
+        page_ids = (
+            [
+                tid
+                for tid, _, _ in matching_entries[
+                    track_offset : track_offset + track_limit
+                ]
+            ]
+            if track_limit > 0
+            else []
+        )
+        tracks = tuple(await self.get_many(page_ids)) if page_ids else ()
+        artist_label = matching_entries[0][1] if matching_entries else clean_artist
+        return IndexQueueArtistTracksResult(
+            artist=artist_label,
+            total=len(matching_entries),
+            tracks=tracks,
+            catalog_track_count=catalog_cnt,
+            embedded_track_count=embedded_cnt,
+            local_track_count=local_cnt,
+            is_liked=is_liked,
         )
 
     async def find_similar_artists_by_seed_keys(
