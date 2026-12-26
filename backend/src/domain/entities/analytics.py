@@ -582,6 +582,9 @@ class IndexQueueArtistItem:
     artist: str
     track_count: int
     is_liked: bool = False
+    catalog_track_count: int = 0
+    embedded_track_count: int = 0
+    local_track_count: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))
@@ -590,6 +593,15 @@ class IndexQueueArtistItem:
             raise ValueError("track_count must be non-negative")
         object.__setattr__(self, "track_count", cnt)
         object.__setattr__(self, "is_liked", require_bool(self.is_liked, "is_liked"))
+        for field_name in (
+            "catalog_track_count",
+            "embedded_track_count",
+            "local_track_count",
+        ):
+            val = require_int(getattr(self, field_name), field_name)
+            if val < 0:
+                raise ValueError(f"{field_name} must be non-negative")
+            object.__setattr__(self, field_name, val)
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,6 +611,7 @@ class IndexQueuePreviewResult:
     total_tracks: int
     total_artists: int
     artists: tuple[IndexQueueArtistItem, ...] = ()
+    matched_artists: int | None = None
 
     def __post_init__(self) -> None:
         tracks_cnt = require_int(self.total_tracks, "total_tracks")
@@ -614,8 +627,43 @@ class IndexQueuePreviewResult:
             "artists",
             freeze_tuple(self.artists, "artists", IndexQueueArtistItem),
         )
+        if self.matched_artists is None:
+            object.__setattr__(self, "matched_artists", artists_cnt)
+        else:
+            matched_cnt = require_int(self.matched_artists, "matched_artists")
+            if matched_cnt < 0:
+                raise ValueError("matched_artists must be non-negative")
+            object.__setattr__(self, "matched_artists", matched_cnt)
 
     @property
     def items(self) -> tuple[IndexQueueArtistItem, ...]:
         """Alias for ``artists``."""
         return self.artists
+
+
+@dataclass(frozen=True, slots=True)
+class IndexQueueArtistTracksResult:
+    """Paginated queued tracks and catalog context for one artist in index preview."""
+
+    artist: str
+    total: int
+    tracks: tuple[Track, ...] = ()
+    catalog_track_count: int = 0
+    embedded_track_count: int = 0
+    local_track_count: int = 0
+    is_liked: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "artist", require_str(self.artist, "artist"))
+        for field_name in (
+            "total",
+            "catalog_track_count",
+            "embedded_track_count",
+            "local_track_count",
+        ):
+            val = require_int(getattr(self, field_name), field_name)
+            if val < 0:
+                raise ValueError(f"{field_name} must be non-negative")
+            object.__setattr__(self, field_name, val)
+        object.__setattr__(self, "tracks", freeze_tuple(self.tracks, "tracks", Track))
+        object.__setattr__(self, "is_liked", require_bool(self.is_liked, "is_liked"))

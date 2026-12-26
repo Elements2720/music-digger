@@ -340,6 +340,16 @@ class DeleteTrackResult:
 
 
 @dataclass(frozen=True, slots=True)
+class BulkDeleteTracksResult:
+    """Outcome of deleting multiple tracks in one batch."""
+
+    requested_count: int
+    deleted_count: int
+    blacklisted_count: int
+    missing_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class DeleteArtistResult:
     """Outcome of deleting an artist and their tracks from the catalog."""
 
@@ -849,6 +859,74 @@ class ManageCatalog:
             track_id=clean_id,
             deleted=deleted_count > 0,
             blacklisted=blacklist,
+        )
+
+    async def delete_tracks(
+        self,
+        track_ids: Sequence[str],
+        *,
+        blacklist: bool = False,
+        reason: str | None = None,
+    ) -> BulkDeleteTracksResult:
+        """Delete multiple tracks atomically with respect to Colab protection."""
+        unique_ids = list(
+            dict.fromkeys(
+                tid.strip()
+                for tid in track_ids
+                if isinstance(tid, str) and tid.strip()
+            )
+        )
+        if not unique_ids:
+            raise ValueError("track_ids must contain at least one non-empty ID")
+
+        if self._colab_work_tracker is not None:
+            outstanding = await self._colab_work_tracker.list_outstanding_track_ids()
+            if any(tid in outstanding for tid in unique_ids):
+                raise CleanupProtectedError(
+                    "One or more selected tracks belong to an active Colab export; discard or finish it first."
+                )
+
+        found_tracks = await self._track_repository.get_many(unique_ids)
+        found_by_id = {track.id: track for track in found_tracks}
+        missing_ids = tuple(tid for tid in unique_ids if tid not in found_by_id)
+        if not found_by_id:
+            return BulkDeleteTracksResult(
+                requested_count=len(unique_ids),
+                deleted_count=0,
+                blacklisted_count=0,
+                missing_ids=missing_ids,
+            )
+
+        blacklisted_count = 0
+        if blacklist:
+            seen_keys: set[str] = set()
+            for track in found_by_id.values():
+                norm_key = normalize_track_key(track.artist, track.title)
+                if norm_key in seen_keys:
+                    continue
+                seen_keys.add(norm_key)
+                await self._blacklist_repository.add(
+                    BlacklistEntry(
+                        id=None,
+                        kind="track",
+                        normalized_key=norm_key,
+                        display_name=f"{track.artist} - {track.title}",
+                        artist_name=track.artist,
+                        track_title=track.title,
+                        reason=reason,
+                    )
+                )
+            blacklisted_count = len(seen_keys)
+
+        deleted_count = await self._track_repository.delete_by_ids(
+            list(found_by_id.keys())
+        )
+        self._track_repository.invalidate_all_caches()
+        return BulkDeleteTracksResult(
+            requested_count=len(unique_ids),
+            deleted_count=deleted_count,
+            blacklisted_count=blacklisted_count,
+            missing_ids=missing_ids,
         )
 
     async def delete_artist(

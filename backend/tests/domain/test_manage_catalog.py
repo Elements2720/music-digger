@@ -2011,3 +2011,135 @@ async def test_discover_related_from_taste_includes_downloaded_local_and_batches
     assert by_name["RelA Downloaded Hero"].seed_status == "fetched"
     assert by_name["RelB Downloaded Hero"].seed_status is None
 
+
+class _SpyBulkTrackRepo(FakeTrackRepository):
+    def __init__(self, tracks: Sequence[Track] = ()) -> None:
+        super().__init__(tracks)
+        self.delete_by_ids_calls: list[list[str]] = []
+        self.invalidate_calls = 0
+
+    async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
+        self.delete_by_ids_calls.append(list(track_ids))
+        return await super().delete_by_ids(track_ids)
+
+    def invalidate_all_caches(self) -> None:
+        self.invalidate_calls += 1
+
+
+class _SpyBlacklistRepo(FakeBlacklistRepository):
+    def __init__(self) -> None:
+        super().__init__()
+        self.add_calls = 0
+
+    async def add(self, entry: BlacklistEntry) -> BlacklistEntry:
+        self.add_calls += 1
+        return await super().add(entry)
+
+
+async def test_delete_tracks_dedups_deletes_and_reports_missing(
+    sample_tracks: list[Track],
+) -> None:
+    track_repo = _SpyBulkTrackRepo(sample_tracks)
+    blacklist_repo = _SpyBlacklistRepo()
+    manage = ManageCatalog(
+        track_repository=track_repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=blacklist_repo,
+    )
+
+    missing_only = await manage.delete_tracks(
+        [" missing-1 ", "missing-1", "   ", "missing-2"],
+        blacklist=True,
+        reason="pre-index triage",
+    )
+    assert missing_only.requested_count == 2
+    assert missing_only.deleted_count == 0
+    assert missing_only.blacklisted_count == 0
+    assert missing_only.missing_ids == ("missing-1", "missing-2")
+    assert track_repo.delete_by_ids_calls == []
+    assert track_repo.invalidate_calls == 0
+    assert blacklist_repo.add_calls == 0
+
+    result = await manage.delete_tracks(
+        [" t1 ", "", "missing-1", "t1", "   ", "t3", "missing-2"]
+    )
+    assert result.requested_count == 4
+    assert result.deleted_count == 2
+    assert result.blacklisted_count == 0
+    assert result.missing_ids == ("missing-1", "missing-2")
+    assert track_repo.delete_by_ids_calls == [["t1", "t3"]]
+    assert track_repo.invalidate_calls == 1
+    assert set(track_repo.tracks.keys()) == {"t2"}
+    assert await blacklist_repo.count() == 0
+
+
+async def test_delete_tracks_blacklist_dedups_normalized_keys() -> None:
+    track_repo = _SpyBulkTrackRepo(
+        [
+            Track(id="t1", title="Solaris", artist="Artbat"),
+            Track(id="t2", title="solaris!", artist="ÁRTBAT"),
+            Track(id="t3", title="Age of Love", artist="Charlotte de Witte"),
+        ]
+    )
+    blacklist_repo = _SpyBlacklistRepo()
+    manage = ManageCatalog(
+        track_repository=track_repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=blacklist_repo,
+    )
+
+    result = await manage.delete_tracks(
+        ["t1", "t2", "t3"],
+        blacklist=True,
+        reason="pre-index triage",
+    )
+    assert result.requested_count == 3
+    assert result.deleted_count == 3
+    assert result.blacklisted_count == 2
+    assert result.missing_ids == ()
+    assert blacklist_repo.add_calls == 2
+    assert track_repo.delete_by_ids_calls == [["t1", "t2", "t3"]]
+    assert track_repo.invalidate_calls == 1
+    blocked = await blacklist_repo.get_blocked_track_keys()
+    assert blocked == frozenset({"artbat|solaris", "charlotte de witte|age of love"})
+
+
+async def test_delete_tracks_aborts_all_or_nothing_on_colab_protected(
+    sample_tracks: list[Track],
+) -> None:
+    track_repo = _SpyBulkTrackRepo(sample_tracks)
+    blacklist_repo = _SpyBlacklistRepo()
+    manage = ManageCatalog(
+        track_repository=track_repo,
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=blacklist_repo,
+        colab_work_tracker=FakeColabWorkTracker(["t2"]),
+    )
+
+    with pytest.raises(CleanupProtectedError):
+        await manage.delete_tracks(
+            ["t1", "t2", "t3"],
+            blacklist=True,
+            reason="pre-index triage",
+        )
+
+    assert track_repo.delete_by_ids_calls == []
+    assert track_repo.invalidate_calls == 0
+    assert blacklist_repo.add_calls == 0
+    assert await blacklist_repo.count() == 0
+    assert set(track_repo.tracks.keys()) == {"t1", "t2", "t3"}
+
+
+async def test_delete_tracks_rejects_empty_ids(sample_tracks: list[Track]) -> None:
+    manage = ManageCatalog(
+        track_repository=_SpyBulkTrackRepo(sample_tracks),
+        seed_repository=FakeSeedRepository(),
+        blacklist_repository=_SpyBlacklistRepo(),
+    )
+
+    with pytest.raises(ValueError, match="track_ids"):
+        await manage.delete_tracks([])
+    with pytest.raises(ValueError, match="track_ids"):
+        await manage.delete_tracks(["", "   "])
+
+

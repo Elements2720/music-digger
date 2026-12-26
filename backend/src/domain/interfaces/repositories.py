@@ -21,6 +21,7 @@ from ..entities.analytics import (
     ArtistSummary,
     CatalogAnalytics,
     GenreStat,
+    IndexQueueArtistTracksResult,
     IndexQueuePreviewResult,
     MalformedSeedsPurgeResult,
     SeedBreakdown,
@@ -629,6 +630,8 @@ class ITrackAnalyticsStore(ABC):
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
         artist_limit: int = 50,
+        artist_offset: int = 0,
+        artist_query: str | None = None,
     ) -> IndexQueuePreviewResult:
         """Return dry-run track/artist counts and per-artist breakdown for indexing."""
         del (
@@ -645,8 +648,48 @@ class ITrackAnalyticsStore(ABC):
             electronic_only,
             allow_missing_genre,
             artist_limit,
+            artist_offset,
+            artist_query,
         )
         return IndexQueuePreviewResult(0, 0, ())
+
+    async def preview_index_queue_artist_tracks(
+        self,
+        *,
+        artist: str,
+        limit: int = 500,
+        max_failures: int = 3,
+        reindex: bool = False,
+        local_upgrade_only: bool = False,
+        artists: Sequence[str] = (),
+        liked_only: bool = False,
+        prioritize_liked: bool = False,
+        liked_artist_keys: frozenset[str] = frozenset(),
+        min_year: int | None = None,
+        allowed_genres: Sequence[str] | None = None,
+        electronic_only: bool = False,
+        allow_missing_genre: bool = True,
+        track_limit: int = 100,
+        track_offset: int = 0,
+    ) -> IndexQueueArtistTracksResult:
+        """Return paginated queued tracks and catalog context for one artist."""
+        del (
+            limit,
+            max_failures,
+            reindex,
+            local_upgrade_only,
+            artists,
+            liked_only,
+            prioritize_liked,
+            liked_artist_keys,
+            min_year,
+            allowed_genres,
+            electronic_only,
+            allow_missing_genre,
+            track_limit,
+            track_offset,
+        )
+        return IndexQueueArtistTracksResult(artist=artist.strip() or artist, total=0)
 
     async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
         """Return top genres ordered by descending track count."""

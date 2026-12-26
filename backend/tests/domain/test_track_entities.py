@@ -591,3 +591,87 @@ def test_catalog_analytics_validates_upgrade_and_liked_counts() -> None:
         )
 
 
+def test_index_queue_entities_extended_fields_and_validation() -> None:
+    from domain.entities import (
+        IndexQueueArtistItem,
+        IndexQueueArtistTracksResult,
+        IndexQueuePreviewResult,
+    )
+
+    item = IndexQueueArtistItem(
+        artist="Solomun",
+        track_count=2,
+        is_liked=True,
+        catalog_track_count=5,
+        embedded_track_count=3,
+        local_track_count=1,
+    )
+    assert item.catalog_track_count == 5
+    assert item.embedded_track_count == 3
+    assert item.local_track_count == 1
+
+    default_item = IndexQueueArtistItem(artist="Solomun", track_count=2)
+    assert default_item.catalog_track_count == 0
+    assert default_item.embedded_track_count == 0
+    assert default_item.local_track_count == 0
+
+    for field in ("catalog_track_count", "embedded_track_count", "local_track_count"):
+        with pytest.raises(ValueError, match=field):
+            IndexQueueArtistItem(artist="Solomun", track_count=2, **{field: -1})  # type: ignore[arg-type]
+
+    default_preview = IndexQueuePreviewResult(total_tracks=10, total_artists=4, artists=(item,))
+    assert default_preview.matched_artists == 4
+
+    filtered_preview = IndexQueuePreviewResult(
+        total_tracks=10,
+        total_artists=4,
+        artists=(item,),
+        matched_artists=1,
+    )
+    assert filtered_preview.matched_artists == 1
+
+    with pytest.raises(ValueError, match="matched_artists"):
+        IndexQueuePreviewResult(
+            total_tracks=10,
+            total_artists=4,
+            artists=(),
+            matched_artists=-1,
+        )
+
+    track = Track(id="t1", title="Eternity", artist="Solomun")
+    tracks_res = IndexQueueArtistTracksResult(
+        artist="Solomun",
+        total=2,
+        tracks=[track],  # type: ignore[arg-type]
+        catalog_track_count=5,
+        embedded_track_count=3,
+        local_track_count=1,
+        is_liked=True,
+    )
+    assert tracks_res.tracks == (track,)
+    assert isinstance(tracks_res.tracks, tuple)
+    assert tracks_res.total == 2
+    assert tracks_res.catalog_track_count == 5
+    assert tracks_res.embedded_track_count == 3
+    assert tracks_res.local_track_count == 1
+    assert tracks_res.is_liked is True
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        tracks_res.total = 99  # type: ignore[misc]
+    with pytest.raises(ValueError, match="artist"):
+        IndexQueueArtistTracksResult(artist="   ", total=0)
+    for field in (
+        "total",
+        "catalog_track_count",
+        "embedded_track_count",
+        "local_track_count",
+    ):
+        kwargs: dict[str, object] = {"artist": "Solomun", "total": 0}
+        kwargs[field] = -1
+        with pytest.raises(ValueError, match=field):
+            IndexQueueArtistTracksResult(**kwargs)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="is_liked"):
+        IndexQueueArtistTracksResult(artist="Solomun", total=0, is_liked="yes")  # type: ignore[arg-type]
+
+
+
