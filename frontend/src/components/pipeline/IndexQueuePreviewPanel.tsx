@@ -964,89 +964,91 @@ export function IndexQueuePreviewPanel({
                         return (
                           <li
                             key={track.id}
-                            className={`flex flex-wrap items-center gap-2 py-2 ${
+                            className={`flex flex-col gap-2 py-2.5 sm:flex-row sm:items-center sm:py-2 ${
                               checked ? "bg-accent/[0.06]" : ""
                             }`}
                           >
-                            <label
-                              className={`flex min-h-11 min-w-11 shrink-0 items-center justify-center sm:min-h-8 sm:min-w-8 ${
-                                actionsDisabled
-                                  ? "cursor-not-allowed opacity-60"
-                                  : "cursor-pointer"
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                className="h-4 w-4 shrink-0 accent-accent"
-                                aria-label={`Select ${track.title}`}
-                                checked={checked}
-                                disabled={actionsDisabled}
-                                onChange={() => handleToggleTrack(track.id)}
-                              />
-                            </label>
-
-                            <button
-                              type="button"
-                              className="btn btn-ghost min-h-11 min-w-11 shrink-0 p-0 sm:min-h-8 sm:min-w-8"
-                              disabled={!canPlay}
-                              aria-label={
-                                isPlayingThis
-                                  ? `Pause ${track.title}`
-                                  : `Play preview of ${track.title}`
-                              }
-                              onClick={() =>
-                                isCurrent
-                                  ? togglePlayback()
-                                  : playTrack(track, pageTracks)
-                              }
-                            >
-                              {isPlayingThis ? (
-                                <Pause size={14} aria-hidden="true" />
-                              ) : (
-                                <Play size={14} aria-hidden="true" />
-                              )}
-                            </button>
-
-                            <div className="min-w-0 flex-1">
-                              <p
-                                className={`min-w-0 break-words text-xs font-medium leading-snug ${
-                                  isCurrent ? "text-accent" : "text-heading"
+                            <div className="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+                              <label
+                                className={`flex min-h-11 min-w-11 shrink-0 items-center justify-center sm:min-h-8 sm:min-w-8 ${
+                                  actionsDisabled
+                                    ? "cursor-not-allowed opacity-60"
+                                    : "cursor-pointer"
                                 }`}
                               >
-                                {track.title}
-                              </p>
-                              <div className="mt-1 flex flex-wrap items-center gap-1">
-                                {track.genre ? (
-                                  <span className="pill max-w-full !text-[9px] text-ink-dim">
-                                    <span className="truncate">{track.genre}</span>
-                                  </span>
-                                ) : null}
-                                {track.release_year ? (
-                                  <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
-                                    {track.release_year}
-                                  </span>
-                                ) : null}
-                                {track.local_path ? (
-                                  <LocalBadge
-                                    has={true}
-                                    embedSource={track.embed_source}
-                                  />
-                                ) : null}
-                                {failureCount > 0 ? (
-                                  <span className="pill pill-danger font-num max-w-full !text-[9px]">
-                                    {failureCount}{" "}
-                                    {failureCount === 1 ? "fail" : "fails"}
-                                  </span>
-                                ) : null}
-                                {showEmbeddedPill && track.is_embedded ? (
-                                  <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
-                                    EMBEDDED
-                                  </span>
-                                ) : null}
+                                <input
+                                  type="checkbox"
+                                  className="h-4 w-4 shrink-0 accent-accent"
+                                  aria-label={`Select ${track.title}`}
+                                  checked={checked}
+                                  disabled={actionsDisabled}
+                                  onChange={() => handleToggleTrack(track.id)}
+                                />
+                              </label>
+
+                              <button
+                                type="button"
+                                className="btn btn-ghost min-h-11 min-w-11 shrink-0 p-0 sm:min-h-8 sm:min-w-8"
+                                disabled={!canPlay}
+                                aria-label={
+                                  isPlayingThis
+                                    ? `Pause ${track.title}`
+                                    : `Play preview of ${track.title}`
+                                }
+                                onClick={() =>
+                                  isCurrent
+                                    ? togglePlayback()
+                                    : playTrack(track, pageTracks)
+                                }
+                              >
+                                {isPlayingThis ? (
+                                  <Pause size={14} aria-hidden="true" />
+                                ) : (
+                                  <Play size={14} aria-hidden="true" />
+                                )}
+                              </button>
+
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className={`min-w-0 break-words text-xs font-medium leading-snug ${
+                                    isCurrent ? "text-accent" : "text-heading"
+                                  }`}
+                                >
+                                  {track.title}
+                                </p>
+                                <div className="mt-1 flex flex-wrap items-center gap-1">
+                                  {track.genre ? (
+                                    <span className="pill max-w-full !text-[9px] text-ink-dim">
+                                      <span className="truncate">{track.genre}</span>
+                                    </span>
+                                  ) : null}
+                                  {track.release_year ? (
+                                    <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
+                                      {track.release_year}
+                                    </span>
+                                  ) : null}
+                                  {track.local_path ? (
+                                    <LocalBadge
+                                      has={true}
+                                      embedSource={track.embed_source}
+                                    />
+                                  ) : null}
+                                  {failureCount > 0 ? (
+                                    <span className="pill pill-danger font-num max-w-full !text-[9px]">
+                                      {failureCount}{" "}
+                                      {failureCount === 1 ? "fail" : "fails"}
+                                    </span>
+                                  ) : null}
+                                  {showEmbeddedPill && track.is_embedded ? (
+                                    <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
+                                      EMBEDDED
+                                    </span>
+                                  ) : null}
+                                </div>
                               </div>
                             </div>
 
-                            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-[104px] sm:pl-0">
                               <button
                                 type="button"
                                 className="btn min-h-11 px-2.5 font-mono text-[10px] sm:min-h-8"
