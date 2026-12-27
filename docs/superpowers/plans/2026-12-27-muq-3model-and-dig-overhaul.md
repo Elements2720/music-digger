@@ -47,17 +47,17 @@
 **Interfaces:**
 - Produces: `Settings.{muq_mulan_model_id, muq_mulan_model_revision, muq_mulan_batch_size, muq_large_model_id, muq_large_model_revision, muq_large_batch_size, muq_domain_center_min_samples, gpu_sequential_offload_vram_gb}` (no `clap_model_id` / `clap_batch_size`).
 
-- [ ] **Step 1: Write failing tests** in `backend/tests/test_container.py` asserting: default pinned MuQ IDs/revisions/batch sizes (`8`, `4`), `muq_domain_center_min_samples >= 2` clamp, `gpu_sequential_offload_vram_gb == 12.0` (rejects negative/NaN), legacy `CLAP_MODEL_ID`/`CLAP_BATCH_SIZE` in `.env` ignored via `extra="ignore"`, and `hasattr(settings, "clap_model_id") is False`.
-- [ ] **Step 2: Run pytest to verify RED.**
+- [x] **Step 1: Write failing tests** in `backend/tests/test_container.py` asserting: default pinned MuQ IDs/revisions/batch sizes (`8`, `4`), `muq_domain_center_min_samples >= 2` clamp, `gpu_sequential_offload_vram_gb == 12.0` (rejects negative/NaN), legacy `CLAP_MODEL_ID`/`CLAP_BATCH_SIZE` in `.env` ignored via `extra="ignore"`, and `hasattr(settings, "clap_model_id") is False`.
+- [x] **Step 2: Run pytest to verify RED.**
   Run: `uv run --no-sync --directory backend pytest tests/test_container.py -k "settings or muq" -q`
-- [ ] **Step 3: Update `backend/pyproject.toml`, `.env.example`, and `Settings`.**
+- [x] **Step 3: Update `backend/pyproject.toml`, `.env.example`, and `Settings`.**
   - Pin `"transformers>=4.45,<4.48"`, `"huggingface-hub>=0.24.0,<1.0"`, `"muq>=0.1.0,<0.2"`.
   - Add `torchvision = [{ index = "pytorch-cu124" }]` under `[tool.uv.sources]`.
   - Update `.env.example` (drop `CLAP_*`, add `MUQ_*` and `GPU_SEQUENTIAL_OFFLOAD_VRAM_GB=12.0`).
   - Install ONLY the non-PyTorch delta (`muq==0.1.0`, `transformers==4.47.1`, `huggingface-hub==0.36.2`, `tokenizers==0.21.4`, `einops`, `easydict`, `nnaudio`, `x-clip`, `torchvision` cu124 matching `torch 2.6.0+cu124`) — verify `torch.__version__` stays `2.6.0+cu124` and `from muq import MuQ, MuQMuLan` imports cleanly!
-- [ ] **Step 4: Run tests and Ruff to verify GREEN.**
+- [x] **Step 4: Run tests and Ruff to verify GREEN.**
   Run: `uv run --no-sync --directory backend pytest tests/test_container.py -k "settings or muq" -q; uv run --no-sync --directory backend ruff check src tests scripts`
-- [ ] **Step 5: Commit** (`build,config: pin transformers<4.48, add muq, replace CLAP settings`).
+- [x] **Step 5: Commit** (`build,config: pin transformers<4.48, add muq, replace CLAP settings`).
 
 ---
 
@@ -80,11 +80,11 @@
 **Interfaces:**
 - Produces: `DomainMeans`, `select_domain_mean`, `center_and_normalize`, `dot_unit`, `soft_bpm_bonus`, `MuqTrackEmbedding(track_id, mulan_vector=None, large_vector=None, embed_source="preview", bpm=None, camelot_key=None, genre=None)`, `StyleStat`, `SearchFilter.style_filter`, `Track.muq_*`, `DJSet.embedding_model`.
 
-- [ ] **Step 1: Write failing domain tests** for `DomainMeans` symmetry guard (both domains `>= min_samples` AND both means non-`None`; degenerate `preview_mean=None` → `global_mean`; total short → `None`), `center_and_normalize` zero-norm & dim-mismatch → `None`, `soft_bpm_bonus` (`Δ=0 → 0.05`, `Δ=6 → 0.05/e`, `None`/`NaN`/`Inf` → `0.0`), `Track` MuQ flags/validation & `is_embedded` derivation, `DJSet.embedding_model`, `SearchFilter.style_filter`, `StyleStat`, and `CatalogAnalytics`.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement all pure-stdlib domain entities, `similarity_math.py`, docstring cleanups, and ABC defaults.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/test_domain_purity.py tests/domain/test_similarity_math.py tests/domain/test_track_entities.py tests/domain/test_interfaces.py -q` and Ruff.**
-- [ ] **Step 5: Commit** (`feat(domain): add MuQ contracts, StyleStat, style_filter, and similarity_math`).
+- [x] **Step 1: Write failing domain tests** for `DomainMeans` symmetry guard (both domains `>= min_samples` AND both means non-`None`; degenerate `preview_mean=None` → `global_mean`; total short → `None`), `center_and_normalize` zero-norm & dim-mismatch → `None`, `soft_bpm_bonus` (`Δ=0 → 0.05`, `Δ=6 → 0.05/e`, `None`/`NaN`/`Inf` → `0.0`), `Track` MuQ flags/validation & `is_embedded` derivation, `DJSet.embedding_model`, `SearchFilter.style_filter`, `StyleStat`, and `CatalogAnalytics`.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement all pure-stdlib domain entities, `similarity_math.py`, docstring cleanups, and ABC defaults.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/test_domain_purity.py tests/domain/test_similarity_math.py tests/domain/test_track_entities.py tests/domain/test_interfaces.py -q` and Ruff.**
+- [x] **Step 5: Commit** (`feat(domain): add MuQ contracts, StyleStat, style_filter, and similarity_math`).
 
 ---
 
@@ -99,11 +99,11 @@
 **Interfaces:**
 - Produces: SQLite `v7` schema, `LanceDBClient.compute_domain_means()`, `LanceDBClient.fetch_vectors_with_sources()`, `MUQ_MULAN_DIMENSION`, `MUQ_LARGE_DIMENSION`, `DomainMeansSnapshot`.
 
-- [ ] **Step 1: Write failing tests** covering: `v6 → v7` migration preserving `is_embedded=1` on `maest_embedded=1` rows, nulling `'clap'` `set_passages.embedding` while keeping timestamps/BPM/key/exact IDs/`closest_matches_json`, leaving `colab_exports` `'clap'` rows intact; `_select_pq_sub_vectors(1024) == 64`, `(512) == 32`, `(519) is None`; `include_embed_source=True` rejecting missing/blank `"embed_source"` on `upsert_many`; `compute_domain_means()` streaming + NaN/null/zero-norm skips + `'local_segment'` mapping; and `fetch_vectors_with_sources()`.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement SQLite `v7` migration and `LanceDBClient` updates.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_sqlite_client.py tests/data/test_lancedb_client.py -q` and Ruff.**
-- [ ] **Step 5: Commit** (`feat(storage): migrate SQLite to v7 and add multi-table MuQ LanceDB support`).
+- [x] **Step 1: Write failing tests** covering: `v6 → v7` migration preserving `is_embedded=1` on `maest_embedded=1` rows, nulling `'clap'` `set_passages.embedding` while keeping timestamps/BPM/key/exact IDs/`closest_matches_json`, leaving `colab_exports` `'clap'` rows intact; `_select_pq_sub_vectors(1024) == 64`, `(512) == 32`, `(519) is None`; `include_embed_source=True` rejecting missing/blank `"embed_source"` on `upsert_many`; `compute_domain_means()` streaming + NaN/null/zero-norm skips + `'local_segment'` mapping; and `fetch_vectors_with_sources()`.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement SQLite `v7` migration and `LanceDBClient` updates.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_sqlite_client.py tests/data/test_lancedb_client.py -q` and Ruff.**
+- [x] **Step 5: Commit** (`feat(storage): migrate SQLite to v7 and add multi-table MuQ LanceDB support`).
 
 ---
 
@@ -144,11 +144,11 @@
 - Consumes: Task 2 domain contracts, Task 3 SQLite `v7` & `LanceDBClient`.
 - Produces: Complete multi-store `HybridTrackRepository` and model-safe `HybridSetRepository`.
 
-- [ ] **Step 1: Write failing repository tests** covering `upsert_many` self-heal NOT wiping `maest_embedded=1` rows, `upsert_muq_many` atomicity + `"embed_source"` + `local_core` protection, `_vector_epoch` NOT bumped on `liked_changed`/`_write_heard_flag`/`mark_index_failed`/`set_local_path` (while `delete_vectors_by_ids` DOES bump `_vector_epoch` and `_write_heard_flag` DOES clear `_track_taste_ranking_cache`!), `_track_taste_ranking_cache` MMR order + `engine` + `style_filter` isolation, malformed JSON1 resilience, `get_top_styles`, `find_by_filter_page` + `count_by_filter`, `approx=True` `style_filter` recall `3000`, `list_artists_summary(style=...)`, taste fallback using `muq_mulan_embedded`, scoped `reset_embeddings("muq")`, `delete_unembedded_by_artist`, multi-store `repair_missing_audio_features`, `muq_backfill_only` preview filtering, and `HybridSetRepository` `'clap'` guards.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement mappers and repository updates.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_track_repository.py tests/data/test_set_repository.py tests/data/test_audit_regressions.py tests/data/test_blacklist_repository.py tests/data/test_cleanup_disposable_proof.py tests/data/test_release_review_regressions.py tests/data/test_staged_review_repository.py -q` and Ruff.**
-- [ ] **Step 5: Commit** (`feat(data): wire 3-model HybridTrackRepository, guarded styles, and ranking/filter caches`).
+- [x] **Step 1: Write failing repository tests** covering `upsert_many` self-heal NOT wiping `maest_embedded=1` rows, `upsert_muq_many` atomicity + `"embed_source"` + `local_core` protection, `_vector_epoch` NOT bumped on `liked_changed`/`_write_heard_flag`/`mark_index_failed`/`set_local_path` (while `delete_vectors_by_ids` DOES bump `_vector_epoch` and `_write_heard_flag` DOES clear `_track_taste_ranking_cache`!), `_track_taste_ranking_cache` MMR order + `engine` + `style_filter` isolation, malformed JSON1 resilience, `get_top_styles`, `find_by_filter_page` + `count_by_filter`, `approx=True` `style_filter` recall `3000`, `list_artists_summary(style=...)`, taste fallback using `muq_mulan_embedded`, scoped `reset_embeddings("muq")`, `delete_unembedded_by_artist`, multi-store `repair_missing_audio_features`, `muq_backfill_only` preview filtering, and `HybridSetRepository` `'clap'` guards.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement mappers and repository updates.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_track_repository.py tests/data/test_set_repository.py tests/data/test_audit_regressions.py tests/data/test_blacklist_repository.py tests/data/test_cleanup_disposable_proof.py tests/data/test_release_review_regressions.py tests/data/test_staged_review_repository.py -q` and Ruff.**
+- [x] **Step 5: Commit** (`feat(data): wire 3-model HybridTrackRepository, guarded styles, and ranking/filter caches`).
 
 ---
 
@@ -168,11 +168,11 @@
 **Interfaces:**
 - Produces: `MuqMulanAudioEmbedder(IAudioEmbedder)`, `MuqLargeAudioEmbedder(IAudioEmbedder)`, `MaestAudioEmbedder.offload_to_cpu()`.
 
-- [ ] **Step 1: Write failing tests** (mocked `model_loader`, zero network!) covering: `soxr` non-24k fallback, `10s` window slicing + `< 0.5s` micro-tail drop + `< 1.0s` pad + **Uniform Mean** pooling, strict FP32 (no `autocast`), `_attn_implementation` patch, `MuqLargeAudioEmbedder` `last_4` mean, `MuqMulanAudioEmbedder.embed_text` L2 norm, `MuqLargeAudioEmbedder.embed_text` raising `NotImplementedError`, `.batch_size` setter validation, `reset_run_stats()`/`inference_stats()`, OOM halving backoff `8→4→2→1→CPU` / `4→2→1→CPU`, **`offload_to_cpu()` → next `embed_batch()` reloading back to `_target_device` AND permanent OOM CPU fallback NOT reloading back to CUDA** (for all 3 embedders!), `NaN`/`Inf`/zero-norm rejection, and `SetSegmenter` streaming at `24_000 Hz`.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement Task 5 files and delete `clap_embedder.py` + `test_clap_embedder.py`.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_muq_embedders.py tests/data/test_maest_embedder.py tests/data/test_set_segmenter.py -q` and Ruff.**
-- [ ] **Step 5: Commit** (`feat(ml): add FP32 MuQ-MuLan and MuQ-large embedders, remove ClapAudioEmbedder`).
+- [x] **Step 1: Write failing tests** (mocked `model_loader`, zero network!) covering: `soxr` non-24k fallback, `10s` window slicing + `< 0.5s` micro-tail drop + `< 1.0s` pad + **Uniform Mean** pooling, strict FP32 (no `autocast`), `_attn_implementation` patch, `MuqLargeAudioEmbedder` `last_4` mean, `MuqMulanAudioEmbedder.embed_text` L2 norm, `MuqLargeAudioEmbedder.embed_text` raising `NotImplementedError`, `.batch_size` setter validation, `reset_run_stats()`/`inference_stats()`, OOM halving backoff `8→4→2→1→CPU` / `4→2→1→CPU`, **`offload_to_cpu()` → next `embed_batch()` reloading back to `_target_device` AND permanent OOM CPU fallback NOT reloading back to CUDA** (for all 3 embedders!), `NaN`/`Inf`/zero-norm rejection, and `SetSegmenter` streaming at `24_000 Hz`.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement Task 5 files and delete `clap_embedder.py` + `test_clap_embedder.py`.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_muq_embedders.py tests/data/test_maest_embedder.py tests/data/test_set_segmenter.py -q` and Ruff.**
+- [x] **Step 5: Commit** (`feat(ml): add FP32 MuQ-MuLan and MuQ-large embedders, remove ClapAudioEmbedder`).
 
 ---
 
@@ -192,7 +192,7 @@
 - Consumes: Tasks 2, 4, 5.
 - Produces: Pure-domain 3-model orchestration with zero pre-backfill regressions.
 
-- [ ] **Step 1: Write failing use-case tests** verifying:
+- [x] **Step 1: Write failing use-case tests** verifying:
   - `DigSimilarTracks`: `40/30/30 + soft_bpm` clamped `<= 1.0`, `< 50%` pool MuQ coverage returning uniform raw `maest_01` / `"maest"`, **`50%–99%` mixed pool partitioning hybrids strictly ahead of `maest`-only fallback tail**, `ref_mulan_c is None and ref_large_c is None` → `0%` coverage, `50/50` fallback, `picked`-derived `similarity_model`, `canonical_base_song_key` dedup across all models, `||v - μ||_2 <= 1e-9` fallback.
   - `VibeSearch` queries `find_similar_muq_mulan`.
   - `AnalyzeDJSet` decodes at `24_000 Hz` & tags `embedding_model="muq_mulan"`.
@@ -200,10 +200,10 @@
   - `DJSetHelper` falls back cleanly to `maest` vectors without mixing dimensions.
   - `IndexCatalog` offloads inactive models at start, between embedders, and in `finally:`; retains `24 kHz` buffer across both MuQ models; supports targeted `muq_backfill_only=True, track_ids=[...]` on `maest_embedded=1` rows; respects backlog gate; returns `count_muq_mulan_embedded()`.
   - `ImportLocalLibrary` skips only 3-model-complete `local_core` tracks, runs sequential offload, decodes directly at `24_000 Hz`, and persists brand-new local files in 3 ordered steps (`upsert_many(metadata)` → `resolve_canonical_ids` → `upsert_muq_many` → `upsert_maest_many`).
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement all 7 use-case updates.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/ -q` and Ruff.**
-- [ ] **Step 5: Commit** (`feat(domain): upgrade use cases to 3-model OpenMuQ + MAEST stack with safe fallbacks`).
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement all 7 use-case updates.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/ -q` and Ruff.**
+- [x] **Step 5: Commit** (`feat(domain): upgrade use cases to 3-model OpenMuQ + MAEST stack with safe fallbacks`).
 
 ---
 
@@ -225,11 +225,11 @@
 - Consumes: Tasks 2–4, 5 invariants.
 - Produces: `validate_multi_results()`, `ColabEngine`, `StoredColabEngine`, `_normalize_stored_engine()`, `list_outstanding_track_ids(engines=...)`, synced `notebooks/digdeeper_colab_index_pilot.ipynb`.
 
-- [ ] **Step 1: Write/update failing Colab tests** for `MULTI_RESULT_FORMAT_VERSION` per-engine validation (reject `"all"` missing `maest_embedding`, reject `"muq"` carrying `maest_embedding`, reject legacy CLAP result imports), raw single-`.jsonl` upload + MAEST/`"all"` imports (`_ExportGroupInfo.engine=None` inferring from `payloads[0]`), `engine="muq"`/`"all"` exporting `maest_embedded=1` preview rows while excluding `local_path` tracks (incl. in `export_failed_manifest`), `muq_embed_source == "local_core"` import downgrade guard, historical `'clap'` `colab_exports` readability via `_normalize_stored_engine()`, `db_manifests` preserving `engine`, `list_outstanding_track_ids(engines=("muq", "all"))` catching active `'all'` exports, `worker.py` `-t 45` after `-i pipe:0` on real M4A bytes, `importlib.metadata.version()` `transformers==4.47.1` pin in regenerated notebook, notebook byte-sync, `search_verify.py` multi-dim checks, and `benchmark.py` per-engine queries.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement Colab Pilot v2 updates and regenerate `notebooks/digdeeper_colab_index_pilot.ipynb`.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_colab_pilot.py tests/presentation/test_cli_pilot.py -q` and Ruff.**
-- [ ] **Step 5: Commit** (`feat(colab): add v2 multi-model L4 worker for muq/maest/all and remove CLAP`).
+- [x] **Step 1: Write/update failing Colab tests** for `MULTI_RESULT_FORMAT_VERSION` per-engine validation (reject `"all"` missing `maest_embedding`, reject `"muq"` carrying `maest_embedding`, reject legacy CLAP result imports), raw single-`.jsonl` upload + MAEST/`"all"` imports (`_ExportGroupInfo.engine=None` inferring from `payloads[0]`), `engine="muq"`/`"all"` exporting `maest_embedded=1` preview rows while excluding `local_path` tracks (incl. in `export_failed_manifest`), `muq_embed_source == "local_core"` import downgrade guard, historical `'clap'` `colab_exports` readability via `_normalize_stored_engine()`, `db_manifests` preserving `engine`, `list_outstanding_track_ids(engines=("muq", "all"))` catching active `'all'` exports, `worker.py` `-t 45` after `-i pipe:0` on real M4A bytes, `importlib.metadata.version()` `transformers==4.47.1` pin in regenerated notebook, notebook byte-sync, `search_verify.py` multi-dim checks, and `benchmark.py` per-engine queries.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement Colab Pilot v2 updates and regenerate `notebooks/digdeeper_colab_index_pilot.ipynb`.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_colab_pilot.py tests/presentation/test_cli_pilot.py -q` and Ruff.**
+- [x] **Step 5: Commit** (`feat(colab): add v2 multi-model L4 worker for muq/maest/all and remove CLAP`).
 
 ---
 
@@ -255,11 +255,11 @@
 - Consumes: Tasks 1–7.
 - Produces: Complete backend REST/SSE/CLI surface + regenerated OpenAPI TypeScript client.
 
-- [ ] **Step 1: Write/update failing API, CLI, JobManager, and Container tests** (incl. `409` on busy-GPU `vibe-search`, `reset-embeddings?engine=muq` blocked by active `engine='all'` export, `LocalReindexWorker` 3-model `local_core` test, `muq_backfill_only` preview filtering, `422` on `approx=True & offset > 0`, whitespace `style="   "`, `open_track_repository` after `track_vectors` absent, and `apiClient.test.ts` `X-Pilot-Engine` header test).
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement Container, API, JobManager, CLI, `bench_index_pipeline.py`, `api_fakes.py`, and regenerate OpenAPI / TS client (delete `tmp_openapi.json`).**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/test_container.py tests/presentation/ -m "not browser" -q`, Ruff, and `npm --prefix frontend run typecheck`.**
-- [ ] **Step 5: Commit** (`feat(api,cli): wire 3-model OpenMuQ+MAEST stack, Dig overhaul routes, and regen OpenAPI`).
+- [x] **Step 1: Write/update failing API, CLI, JobManager, and Container tests** (incl. `409` on busy-GPU `vibe-search`, `reset-embeddings?engine=muq` blocked by active `engine='all'` export, `LocalReindexWorker` 3-model `local_core` test, `muq_backfill_only` preview filtering, `422` on `approx=True & offset > 0`, whitespace `style="   "`, `open_track_repository` after `track_vectors` absent, and `apiClient.test.ts` `X-Pilot-Engine` header test).
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement Container, API, JobManager, CLI, `bench_index_pipeline.py`, `api_fakes.py`, and regenerate OpenAPI / TS client (delete `tmp_openapi.json`).**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/test_container.py tests/presentation/ -m "not browser" -q`, Ruff, and `npm --prefix frontend run typecheck`.**
+- [x] **Step 5: Commit** (`feat(api,cli): wire 3-model OpenMuQ+MAEST stack, Dig overhaul routes, and regen OpenAPI`).
 
 ---
 
@@ -278,11 +278,11 @@
 - Modify: `frontend/src/components/ui.tsx` (`LocalBadge` at `:277-315, 650-653, 664` reads `track.muq_embed_source ?? track.embed_source`; `TrackRow` `variant?: "row" | "compact" | "grid"` with `styleTags` extracted OUTSIDE play `<button>` across all 3 variants + `min-w-0` in `compact`/`grid` + reusable `PaginationBar`)
 - Test: `frontend/tests/{settingsStore,clipboardAndSettings,pipelineParams,apiClient}.test.ts` (update `pipelineParams.test.ts:56` for blank/int default instead of `"auto"`), `frontend/tests/pipelineView.test.tsx` (update `:138,443,1050-1065,1347-1389` for `engine=muq`, `GPU batch size`, blank/int placeholder), plus update `TrackDTO` fixture stubs across `builderView`, `dialogsDndAndShortcuts`, `digView`, `downloadResultState`, `indexQueuePreviewPanel`, `libraryView`, `likesStore`, `mobileUx`, `playerStoreAndDock`, `querySync`, `trackContextMenuAndSelection`, `dashboardAndMixFixes`.
 
-- [ ] **Step 1: Write/update failing Vitest tests** for `v2 → v3` defaults (strict `migrateSettings(current, 2) === current` + `parseSettingsPatch` keeping new fields), `Settings` `05` & `07`, `Pipeline` `Backfill MuQ Audio` + `clearBackfill` across all 5 conflict flags + 3-way Colab toggle + `muq_colab_pending` Step 1 binding + legacy `"CLAP"` badge, `LocalBadge` `muq_embed_source ?? embed_source`, `TrackRow` 3 variants + non-nested clickable `style_tags` pills (assert zero `button button`, click stops play propagation, `min-w-0` on `compact`/`grid`), `PaginationBar`, and `apiClient.test.ts` `X-Pilot-Engine`.
-- [ ] **Step 2: Run Vitest to verify RED.**
-- [ ] **Step 3: Implement all Task 9 frontend updates and fixture updates.**
-- [ ] **Step 4: Run `npm --prefix frontend test; npm --prefix frontend run lint; npm --prefix frontend run typecheck`.**
-- [ ] **Step 5: Commit** (`feat(ui): add 3-model Pipeline/Settings UI, TrackRow variants, clickable style pills, and PaginationBar`).
+- [x] **Step 1: Write/update failing Vitest tests** for `v2 → v3` defaults (strict `migrateSettings(current, 2) === current` + `parseSettingsPatch` keeping new fields), `Settings` `05` & `07`, `Pipeline` `Backfill MuQ Audio` + `clearBackfill` across all 5 conflict flags + 3-way Colab toggle + `muq_colab_pending` Step 1 binding + legacy `"CLAP"` badge, `LocalBadge` `muq_embed_source ?? embed_source`, `TrackRow` 3 variants + non-nested clickable `style_tags` pills (assert zero `button button`, click stops play propagation, `min-w-0` on `compact`/`grid`), `PaginationBar`, and `apiClient.test.ts` `X-Pilot-Engine`.
+- [x] **Step 2: Run Vitest to verify RED.**
+- [x] **Step 3: Implement all Task 9 frontend updates and fixture updates.**
+- [x] **Step 4: Run `npm --prefix frontend test; npm --prefix frontend run lint; npm --prefix frontend run typecheck`.**
+- [x] **Step 5: Commit** (`feat(ui): add 3-model Pipeline/Settings UI, TrackRow variants, clickable style pills, and PaginationBar`).
 
 ---
 
@@ -296,11 +296,11 @@
 - Modify: `frontend/src/views/Mix.tsx` (legacy `"CLAP"` badge / re-analyze banner when `embedding_model === "clap"`)
 - Test: `frontend/tests/{digView,dashboardAndMixFixes,libraryView,querySync}.test.tsx` (update `querySync.test.tsx:194` `active_taste_model: "muq_mulan"` and `digView.test.tsx:387,423` model pill assertions; add `Mix.tsx` legacy `'clap'` badge test in `dashboardAndMixFixes.test.tsx`)
 
-- [ ] **Step 1: Write/update failing Vitest tests** for all 6 `ActiveModelPill` labels (zero `"clap"`), `FOR YOU` pagination & CSS Grid outside `VirtualList`, `VIBE & CATALOG` pagination (hidden for Vibe Search!) + quick-style chips + `?mode=vibe&style=Psy-Trance` re-hydration while mounted + `RESET` clearing URL params, `Dashboard` `TOP STYLES` (testing BOTH `styles: undefined` AND `styles: []` fallback!), `Library` `ALL STYLES` clearing `genre` passed to `BULK CLEANUP`, and `Mix` legacy `"CLAP"` badge / re-analyze banner.
-- [ ] **Step 2: Run Vitest to verify RED.**
-- [ ] **Step 3: Implement `App.tsx`, `Dig.tsx`, `Dashboard.tsx`, `Library.tsx`, and `Mix.tsx`.**
-- [ ] **Step 4: Run `npm --prefix frontend test; npm --prefix frontend run lint; npm --prefix frontend run typecheck; npm --prefix frontend run build`.**
-- [ ] **Step 5: Commit** (`feat(ui): wire 3-model Dig pills, paginated For You/Vibe, and clickable Discogs styles`).
+- [x] **Step 1: Write/update failing Vitest tests** for all 6 `ActiveModelPill` labels (zero `"clap"`), `FOR YOU` pagination & CSS Grid outside `VirtualList`, `VIBE & CATALOG` pagination (hidden for Vibe Search!) + quick-style chips + `?mode=vibe&style=Psy-Trance` re-hydration while mounted + `RESET` clearing URL params, `Dashboard` `TOP STYLES` (testing BOTH `styles: undefined` AND `styles: []` fallback!), `Library` `ALL STYLES` clearing `genre` passed to `BULK CLEANUP`, and `Mix` legacy `"CLAP"` badge / re-analyze banner.
+- [x] **Step 2: Run Vitest to verify RED.**
+- [x] **Step 3: Implement `App.tsx`, `Dig.tsx`, `Dashboard.tsx`, `Library.tsx`, and `Mix.tsx`.**
+- [x] **Step 4: Run `npm --prefix frontend test; npm --prefix frontend run lint; npm --prefix frontend run typecheck; npm --prefix frontend run build`.**
+- [x] **Step 5: Commit** (`feat(ui): wire 3-model Dig pills, paginated For You/Vibe, and clickable Discogs styles`).
 
 ---
 
@@ -310,10 +310,10 @@
 - Modify: `backend/tests/presentation/test_library_pagination_races.py` (update `test_discogs_maest_ui_desktop_and_mobile_e2e` selectors for 3-model stack, populate `styles` & `muq_*` fixtures, save screenshots to `REPOSITORY_ROOT / "tmp"` or `DIGDEEPER_CAPTURE_SCREENSHOT_DIR` — NOT hardcoded brain path!, add E2E checks for `Dashboard` `TOP STYLES` → `/dig?mode=vibe&style=...`, `Dig → FOR YOU` `Grid`/`Compact`/`Row` + Page 2, `Dig → MATCH A TRACK` `MAEST + MuQ + MuLan`, `Pipeline` `Backfill MuQ Audio` + 3-way Colab toggle, and `Settings` `05 / APPEARANCE` + `07 / ENGINE & PROVIDERS`)
 - Docs: `AGENTS.md`, `CODEBASE_CONTEXT.md`, `docs/README.md`, `docs/features/streaming-index-pipeline.md`, `docs/features/database-and-performance.md`, `docs/features/colab-pilot.md`, `docs/features/dj-workflow-and-frontend.md`, mark `- [x]` checkboxes in this plan, update spec status to `Implemented`.
 
-- [ ] **Step 1: Update & run Playwright Chromium E2E test**, capturing `1440×900` desktop & `390×844` mobile screenshots.
-- [ ] **Step 2: Inspect screenshots with `read_file`** verifying crisp Octave Editorial layout & zero horizontal overflow at `390×844`.
-- [ ] **Step 3: Sync all Gate 5 docs** accurately to verified code, schemas, endpoints, CLI flags, env keys, and test counts.
-- [ ] **Step 4: Run full Gate 4 verification:**
+- [x] **Step 1: Update & run Playwright Chromium E2E test**, capturing `1440×900` desktop & `390×844` mobile screenshots.
+- [x] **Step 2: Inspect screenshots with `read_file`** verifying crisp Octave Editorial layout & zero horizontal overflow at `390×844`.
+- [x] **Step 3: Sync all Gate 5 docs** accurately to verified code, schemas, endpoints, CLI flags, env keys, and test counts.
+- [x] **Step 4: Run full Gate 4 verification:**
   - `uv run --no-sync --directory backend pytest tests/domain/test_domain_purity.py -q`
   - `uv run --no-sync --directory backend pytest -m "not browser" -q`
   - `uv run --no-sync --directory backend ruff check src tests scripts`
@@ -322,4 +322,4 @@
   - `npm --prefix frontend test`
   - `npm --prefix frontend run build`
   - `uv run --no-sync --directory backend pytest -m browser -q`
-- [ ] **Step 5: Commit** (`test(e2e),docs: verify 3-model OpenMuQ+MAEST Dig overhaul and sync docs`).
+- [x] **Step 5: Commit** (`test(e2e),docs: verify 3-model OpenMuQ+MAEST Dig overhaul and sync docs`).

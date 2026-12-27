@@ -1,7 +1,7 @@
 # Unified Design Specification (Rev 4): 3-Model OpenMuQ + Discogs-MAEST Stack (CLAP Removal) & Dig Overhaul
 
 **Date:** 2026-12-27
-**Status:** Rev 4 — **APPROVED** by Final Deep Auditor (Round 4 Re-Verification: 0 Critical, 0 High, 0 Medium, 0 Low); awaiting explicit user approval (Gate 3)
+**Status:** **Implemented** (Rev 4 — approved and shipped on `feat/muq-3model-and-dig-overhaul`)
 **Branch (planned):** `feat/muq-3model-and-dig-overhaul`
 **Supersedes:** `2026-12-27-dig-hybrid-match-pagination-and-styles-design.md` (folded completely into this unified spec)
 **Database Migration:** SQLite **`PRAGMA user_version = 6 → 7`** (additive columns + index + safe `set_passages` BLOB nullification for legacy `'clap'` sets; **zero** rewrite of existing `maest_vectors` 18,227 rows).

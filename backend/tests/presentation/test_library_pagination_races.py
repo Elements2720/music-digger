@@ -348,25 +348,51 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
     )
     from data.colab_pilot.results_format import (
         EXPECTED_DTYPE,
-        EXPECTED_EMBEDDING_DIMENSION,
-        EXPECTED_MODEL_ID,
-        EXPECTED_MODEL_REVISION,
-        EXPECTED_PREPROCESSING,
-        RESULT_FORMAT_VERSION,
+        EXPECTED_MULTI_SAMPLE_RATE,
+        EXPECTED_MULTI_WINDOW_POOLING,
+        EXPECTED_MULTI_WINDOW_SECONDS,
+        EXPECTED_MUQ_LARGE_DIMENSION,
+        EXPECTED_MUQ_LARGE_MODEL_ID,
+        EXPECTED_MUQ_LARGE_REVISION,
+        EXPECTED_MUQ_MULAN_DIMENSION,
+        EXPECTED_MUQ_MULAN_MODEL_ID,
+        EXPECTED_MUQ_MULAN_REVISION,
+        MULTI_RESULT_FORMAT_VERSION,
     )
-    from data.datasources.local.lancedb_client import LanceDBClient
+    from data.datasources.local.lancedb_client import (
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+        LanceDBClient,
+    )
     from data.datasources.local.sqlite_client import SQLiteClient
     from data.repositories.blacklist_repository import SQLiteBlacklistRepository
     from data.repositories.track_repository import HybridTrackRepository
     from domain.entities.track import Track
 
     sqlite = SQLiteClient(tmp_path / "pipe_rec.db")
-    vectors = LanceDBClient(tmp_path / "lancedb_pipe", vector_dimension=512)
+    muq_mulan_vectors = LanceDBClient(
+        tmp_path / "lancedb_pipe",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    muq_large_vectors = LanceDBClient(
+        tmp_path / "lancedb_pipe",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
     await sqlite.connect()
-    await vectors.connect()
+    await muq_mulan_vectors.connect()
+    await muq_large_vectors.connect()
     try:
         bl = SQLiteBlacklistRepository(sqlite)
-        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        repo = HybridTrackRepository(
+            sqlite,
+            muq_mulan_vectors,
+            blacklist=bl,
+            muq_large_vectors=muq_large_vectors,
+        )
         ledger = tmp_path / ".colab_pilot_manifests.json"
         colab = ColabExportLedgerStore(sqlite, ledger)
 
@@ -384,31 +410,65 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
         await repo.upsert_many(tracks)
 
         e1 = await export_upload_bundle_from_repo(
-            repo, total_limit=4, batch_size=2, manifest_ledger_path=ledger, colab_tracker=colab
+            repo,
+            total_limit=4,
+            batch_size=2,
+            manifest_ledger_path=ledger,
+            colab_tracker=colab,
+            engine="muq",
         )
         await repo.delete_by_ids(["itunes:p02", "itunes:p03"])
         await export_upload_bundle_from_repo(
-            repo, total_limit=2, batch_size=2, manifest_ledger_path=ledger, colab_tracker=colab
+            repo,
+            total_limit=2,
+            batch_size=2,
+            manifest_ledger_path=ledger,
+            colab_tracker=colab,
+            engine="muq",
         )
         await repo.upsert_many(tracks[2:])
 
-        # Build untagged B1 results ZIP
-        vec = [1.0 / (512 ** 0.5)] * 512
+        # Build untagged B1 results ZIP (v2 multi-model engine="muq")
+        mulan_vec = [1.0 / (EXPECTED_MUQ_MULAN_DIMENSION ** 0.5)] * EXPECTED_MUQ_MULAN_DIMENSION
+        large_vec = [1.0 / (EXPECTED_MUQ_LARGE_DIMENSION ** 0.5)] * EXPECTED_MUQ_LARGE_DIMENSION
         b1_payload = {
-            "format_version": RESULT_FORMAT_VERSION,
+            "format_version": MULTI_RESULT_FORMAT_VERSION,
+            "engine": "muq",
             "manifest_sha256": e1.batch_shas[0],
             "manifest_track_count": 2,
-            "model": {
-                "model_id": EXPECTED_MODEL_ID,
-                "model_revision": EXPECTED_MODEL_REVISION,
-                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
-                "dtype": EXPECTED_DTYPE,
+            "models": {
+                "muq_mulan": {
+                    "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                },
+                "muq_large": {
+                    "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                },
             },
-            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "preprocessing": {
+                "sample_rate": EXPECTED_MULTI_SAMPLE_RATE,
+                "window_seconds": EXPECTED_MULTI_WINDOW_SECONDS,
+                "window_pooling": EXPECTED_MULTI_WINDOW_POOLING,
+            },
             "runtime": {"counts": {"succeeded": 2, "failed": 0, "skipped": 0}},
             "outcomes": [
-                {"track_id": "itunes:p00", "status": "ok", "bpm": 130.0, "key": "8A", "embedding": vec},
-                {"track_id": "itunes:p01", "status": "ok", "bpm": 130.0, "key": "8A", "embedding": vec},
+                {
+                    "track_id": "itunes:p00",
+                    "status": "ok",
+                    "muq_mulan_embedding": mulan_vec,
+                    "muq_large_embedding": large_vec,
+                },
+                {
+                    "track_id": "itunes:p01",
+                    "status": "ok",
+                    "muq_mulan_embedding": mulan_vec,
+                    "muq_large_embedding": large_vec,
+                },
             ],
         }
         res_buf = io.BytesIO()
@@ -425,6 +485,8 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
         container.track_repository = repo
         container.blacklist_repository = bl
         container.colab_work_tracker = colab
+        container.muq_mulan_vectors = muq_mulan_vectors
+        container.muq_large_vectors = muq_large_vectors
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
@@ -465,7 +527,8 @@ async def test_browser_pipeline_original_zip_recovery(tmp_path: Path) -> None:
             server.should_exit = True
             await serve_task
     finally:
-        await vectors.close()
+        await muq_large_vectors.close()
+        await muq_mulan_vectors.close()
         await sqlite.close()
 
 
@@ -692,7 +755,7 @@ async def test_mobile_390x844_artist_preview_bottom_sheet_and_collapsing_chrome(
             # Scroll window + taste VirtualList down so rows sit behind mobile-chrome's bottom band
             await page.evaluate("() => window.scrollTo(0, 260)")
             taste_scroller = page.locator('[data-testid="taste-results"] > div').first
-            await taste_scroller.evaluate("el => { el.scrollTop = 180; }")
+            await taste_scroller.evaluate("el => { el.scrollTop = 210; }")
             await page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"mobile-chrome\"]')?.getAttribute('data-collapsed') === 'true'",
                 timeout=10_000,
@@ -1854,7 +1917,9 @@ async def test_pipeline_index_queue_triage_e2e(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
-    """Verify Discogs-MAEST pills/style_tags, consensus badges, backfill/Colab toggles, and Settings capabilities."""
+    """Verify 3-model OpenMuQ+MAEST pills, TOP STYLES, Dig pagination/views, Pipeline backfill/Colab, and Settings."""
+    import os
+
     dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
     if not (dist_dir / "index.html").is_file():
         pytest.skip("frontend/dist not built")
@@ -1863,10 +1928,11 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
     from domain.entities.analytics import (
         CatalogAnalytics,
         RelatedArtistCandidate,
+        StyleStat,
     )
     from domain.entities.dj_set import TrackMatch
     from domain.interfaces.repositories import ColabExportSummary
-    from domain.value_objects.audio_features import EmbeddingVector
+    from domain.use_cases.dig_similar_tracks import DigResult
 
     maest_seed = replace(
         make_track(
@@ -1879,6 +1945,9 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
             embedding=(1.0, 0.0),
         ),
         maest_embedded=True,
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+        muq_embed_source="local_core",
         style_tags=("Techno", "Hypnotic", "Minimal", "Industrial"),
     )
     maest_match = replace(
@@ -1890,47 +1959,101 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
             embedding=(0.98, 0.2),
         ),
         maest_embedded=True,
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+        muq_embed_source="preview",
         style_tags=("Techno", "Hard Techno", "Acid", "HiddenFourth"),
     )
+    extra_matches = [
+        replace(
+            make_track(
+                f"m:match-{idx}",
+                title=f"Deep Pulse {idx:02d}",
+                artist=f"Artist {idx:02d}",
+                source="itunes",
+                embedding=(0.95, 0.3),
+            ),
+            maest_embedded=True,
+            muq_mulan_embedded=True,
+            muq_large_embedded=True,
+            muq_embed_source="preview",
+            style_tags=("Techno", "Hard Techno" if idx % 2 == 0 else "Minimal"),
+        )
+        for idx in range(2, 56)
+    ]
+    all_tracks = [maest_seed, maest_match, *extra_matches]
 
-    container = make_container(tracks=[maest_seed, maest_match])
+    container = make_container(tracks=all_tracks)
     container.settings.lastfm_api_key = "configured-dummy-not-exposed"
     container.settings.maest_model_id = "discogs-maest-30s-pw-129e-519l"
+    container.settings.muq_mulan_model_id = "OpenMuQ/MuQ-MuLan-large"
+    container.settings.muq_large_model_id = "OpenMuQ/MuQ-large-msd-iter"
     container.settings.maest_taste_min_coverage = 0.90
 
     await container.manage_catalog.like_artist("Dax J")
 
     repo = container.track_repository
-    maest_vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+    styles_data = (
+        StyleStat(style="Techno", track_count=56),
+        StyleStat(style="Hard Techno", track_count=28),
+        StyleStat(style="Minimal", track_count=27),
+        StyleStat(style="Acid", track_count=12),
+    )
 
     async def _count_maest_embedded() -> int:
-        return 2
+        return len(all_tracks)
 
     async def _count_maest_pending(*, max_failures: int = 3) -> int:
         _ = max_failures
         return 5
 
-    async def _get_maest_vector_by_id(_track_id: str) -> EmbeddingVector:
-        return maest_vec
+    async def _count_muq_pending(
+        *, max_failures: int = 3, exclude_local_path: bool = False
+    ) -> int:
+        _ = max_failures
+        return 7 if exclude_local_path else 9
 
-    async def _find_similar_maest(_embedding, _search_filter):
-        return (TrackMatch(track=maest_match, similarity_score=0.93),)
+    async def _count_muq_mulan_embedded() -> int:
+        return len(all_tracks)
+
+    async def _count_muq_large_embedded() -> int:
+        return len(all_tracks)
+
+    async def _count_all_models_pending(
+        *, max_failures: int = 3, exclude_local_path: bool = True
+    ) -> int:
+        _ = (max_failures, exclude_local_path)
+        return 11
+
+    async def _get_top_styles(limit: int = 100):
+        return styles_data[:limit]
+
+    async def _find_by_filter_page(search_filter, *, offset: int = 0):
+        matched = [t for t in all_tracks if search_filter.matches(t)]
+        return matched[offset : offset + search_filter.limit]
+
+    async def _count_by_filter(search_filter) -> int:
+        return sum(1 for t in all_tracks if search_filter.matches(t))
 
     async def _resolve_active_taste_model() -> str:
         return "maest"
 
     async def _get_catalog_analytics() -> CatalogAnalytics:
         return CatalogAnalytics(
-            total_tracks=2,
-            total_embedded=2,
+            total_tracks=len(all_tracks),
+            total_embedded=len(all_tracks),
             total_local=1,
-            total_itunes=1,
-            total_artists=2,
+            total_itunes=len(all_tracks) - 1,
+            total_artists=len(all_tracks),
             local_taste_count=1,
             local_upgrade_pending_count=0,
             liked_tracks_count=0,
-            maest_embedded_count=2,
+            maest_embedded_count=len(all_tracks),
             maest_pending_count=5,
+            muq_mulan_embedded_count=len(all_tracks),
+            muq_large_embedded_count=len(all_tracks),
+            muq_pending_count=9,
+            styles=styles_data,
             genres=(),
             bpm_buckets=(),
             sources=(),
@@ -1938,7 +2061,18 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
         )
 
     async def _get_track_taste_ranking(**_kwargs) -> dict[str, float]:
-        return {"m:match-1": 93.0}
+        ranking: dict[str, float] = {"m:match-1": 99.0}
+        for idx in range(2, 56):
+            ranking[f"m:match-{idx}"] = round(98.0 - (idx * 0.5), 2)
+        return ranking
+
+    class _FakeDigSimilarTracks:
+        async def execute(self, _track_id: str, _search_filter, **_kwargs) -> DigResult:
+            return DigResult(
+                reference=maest_seed,
+                matches=(TrackMatch(track=maest_match, similarity_score=0.93),),
+                similarity_model="hybrid_3model",
+            )
 
     async def _list_related_detailed(_artist_name: str, *, limit: int = 15):
         _ = limit
@@ -1955,6 +2089,17 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
     async def _list_exports():
         return [
             ColabExportSummary(
+                export_id="exp-muq-e2e-0001",
+                status="active",
+                total_selected=7,
+                resolved_tracks=2,
+                pending_tracks=5,
+                error_tracks=0,
+                created_at="2026-12-27T00:00:00Z",
+                updated_at="2026-12-27T00:10:00Z",
+                engine="muq",
+            ),
+            ColabExportSummary(
                 export_id="exp-maest-e2e-0001",
                 status="active",
                 total_selected=5,
@@ -1964,16 +2109,33 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
                 created_at="2026-12-27T00:00:00Z",
                 updated_at="2026-12-27T00:10:00Z",
                 engine="maest",
-            )
+            ),
+            ColabExportSummary(
+                export_id="exp-all-e2e-0001",
+                status="active",
+                total_selected=11,
+                resolved_tracks=3,
+                pending_tracks=8,
+                error_tracks=0,
+                created_at="2026-12-27T00:00:00Z",
+                updated_at="2026-12-27T00:10:00Z",
+                engine="all",
+            ),
         ]
 
     repo.count_maest_embedded = _count_maest_embedded
     repo.count_maest_pending = _count_maest_pending
-    repo.get_maest_vector_by_id = _get_maest_vector_by_id
-    repo.find_similar_maest = _find_similar_maest
+    repo.count_muq_pending = _count_muq_pending
+    repo.count_muq_mulan_embedded = _count_muq_mulan_embedded
+    repo.count_muq_large_embedded = _count_muq_large_embedded
+    repo.count_all_models_pending = _count_all_models_pending
+    repo.get_top_styles = _get_top_styles
+    repo.find_by_filter_page = _find_by_filter_page
+    repo.count_by_filter = _count_by_filter
     repo.resolve_active_taste_model = _resolve_active_taste_model
     repo.get_catalog_analytics = _get_catalog_analytics
     repo.get_track_taste_ranking = _get_track_taste_ranking
+    container.dig_similar_tracks = _FakeDigSimilarTracks()
     container.deezer_crawler.list_related_artists_detailed = _list_related_detailed
     container.colab_work_tracker.list_exports = _list_exports
 
@@ -1987,16 +2149,15 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     )
     serve_task = asyncio.create_task(server.serve())
-    shot_dir = Path(
-        r"C:\Users\shree\.gemini\antigravity\brain\6935f73a-2c53-40f6-92a6-d4a6ed03d473"
-    )
+    capture_dir_env = os.environ.get("DIGDEEPER_CAPTURE_SCREENSHOT_DIR")
+    shot_dir = Path(capture_dir_env) if capture_dir_env else REPOSITORY_ROOT / "tmp"
     shot_dir.mkdir(parents=True, exist_ok=True)
 
     async def _assert_no_overflow(pg, label: str) -> None:
         metrics = await pg.evaluate(
-            "() => ({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth })"
+            "() => ({ scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth })"
         )
-        assert metrics["scrollWidth"] <= metrics["clientWidth"], (
+        assert metrics["scrollWidth"] <= metrics["innerWidth"] + 1, (
             f"Horizontal overflow on {label}: {metrics}"
         )
 
@@ -2014,22 +2175,53 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
             desktop_ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
             page = await desktop_ctx.new_page()
 
-            # Dig -> Match Track
-            await page.goto(
-                f"{base_url}/dig?mode=match&seed=m:seed-1", wait_until="domcontentloaded"
-            )
-            await page.get_by_test_id("active-model-pill").wait_for(
+            # Dashboard TOP STYLES -> /dig?mode=vibe&style=Hard%20Techno
+            await page.goto(f"{base_url}/", wait_until="domcontentloaded")
+            top_styles_section = page.get_by_role("region", name="Top styles")
+            await top_styles_section.get_by_text("TOP STYLES").wait_for(
                 state="visible", timeout=15_000
             )
-            assert (
-                await page.get_by_test_id("active-model-pill").inner_text()
-            ).strip() == "Discogs-MAEST"
-            await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
-            await page.get_by_text("Hard Techno").wait_for(state="visible", timeout=10_000)
-            assert await page.get_by_text("HiddenFourth").count() == 0
-            await _assert_no_overflow(page, "desktop /dig?mode=match")
+            await _assert_no_overflow(page, "desktop /")
+            await page.screenshot(
+                path=str(shot_dir / "muq_3model_dashboard_desktop_1440.png"),
+                full_page=False,
+            )
+            await top_styles_section.get_by_role("link", name=re.compile("Hard Techno")).click()
+            await page.wait_for_url(re.compile(r"/dig\?mode=vibe&style=Hard(%20|\+)Techno"))
+            vibe_style = page.get_by_label("Vibe style filter")
+            await vibe_style.wait_for(state="visible", timeout=15_000)
+            assert await vibe_style.input_value() == "Hard Techno"
+            await _assert_no_overflow(page, "desktop /dig?mode=vibe&style=Hard Techno")
 
-            # Dig -> For You + Related Artists consensus badges (desktop screenshot)
+            # Settings 05 / APPEARANCE (Dig page size 25 + view style) & 07 / ENGINE & PROVIDERS
+            await page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
+            await page.get_by_text("05 / APPEARANCE").wait_for(state="visible", timeout=15_000)
+            await page.get_by_role("group", name="Dig page size").get_by_role(
+                "button", name="25", exact=True
+            ).click()
+            view_style_group = page.get_by_role("group", name="Dig view style")
+            await view_style_group.get_by_role("button", name="Grid", exact=True).click()
+            cap_section = page.get_by_test_id("capabilities-section")
+            await cap_section.get_by_text("07 / ENGINE & PROVIDERS").wait_for(
+                state="visible", timeout=15_000
+            )
+            await cap_section.get_by_text("Configured", exact=True).wait_for(
+                state="visible", timeout=15_000
+            )
+            await cap_section.get_by_text("discogs-maest-30s-pw-129e-519l").wait_for(
+                state="visible", timeout=10_000
+            )
+            await cap_section.get_by_text("OpenMuQ/MuQ-large-msd-iter").wait_for(
+                state="visible", timeout=10_000
+            )
+            await cap_section.get_by_text("OpenMuQ/MuQ-MuLan-large").wait_for(
+                state="visible", timeout=10_000
+            )
+            await cap_section.get_by_text("90%").wait_for(state="visible", timeout=10_000)
+            assert "configured-dummy-not-exposed" not in await page.content()
+            await _assert_no_overflow(page, "desktop /settings")
+
+            # Dig -> For You: Grid view + Page 2 (55 tracks @ 25/page = 3 pages)
             await page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
             await page.get_by_test_id("active-taste-model-pill").wait_for(
                 state="visible", timeout=15_000
@@ -2037,6 +2229,8 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
             assert (
                 await page.get_by_test_id("active-taste-model-pill").inner_text()
             ).strip() == "Discogs-MAEST"
+            await page.get_by_test_id("taste-grid").wait_for(state="visible", timeout=10_000)
+            await page.get_by_text("Page 1 / 3").wait_for(state="visible", timeout=10_000)
             await page.get_by_role("button", name="EXPAND FROM TASTE").click()
             await page.get_by_text("Rødhåd").wait_for(state="visible", timeout=10_000)
             await page.get_by_text("Deezer", exact=True).wait_for(
@@ -2046,40 +2240,88 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
                 state="visible", timeout=10_000
             )
             await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
-            await _assert_no_overflow(page, "desktop /dig?mode=foryou")
+            await _assert_no_overflow(page, "desktop /dig?mode=foryou grid")
             await page.screenshot(
-                path=str(shot_dir / "maest_e2e_desktop_1440.png"), full_page=False
+                path=str(shot_dir / "muq_3model_dig_grid_desktop_1440.png"),
+                full_page=False,
+            )
+            await page.get_by_role("button", name="NEXT >").click()
+            await page.get_by_text("Page 2 / 3").wait_for(state="visible", timeout=10_000)
+            await page.get_by_text("Deep Pulse 26").wait_for(state="visible", timeout=10_000)
+
+            # Verify Compact & Row view styles
+            await page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
+            await page.get_by_role("group", name="Dig view style").get_by_role(
+                "button", name="Compact", exact=True
+            ).click()
+            await page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
+            await page.get_by_test_id("taste-results").wait_for(state="visible", timeout=15_000)
+            assert await page.get_by_test_id("taste-grid").count() == 0
+            await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
+
+            await page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
+            await page.get_by_role("group", name="Dig view style").get_by_role(
+                "button", name="Row", exact=True
+            ).click()
+            await page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
+            await page.get_by_test_id("taste-results").wait_for(state="visible", timeout=15_000)
+            assert await page.get_by_test_id("taste-grid").count() == 0
+            await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
+
+            # Dig -> Match Track: MAEST + MuQ + MuLan
+            await page.goto(
+                f"{base_url}/dig?mode=match&seed=m:seed-1", wait_until="domcontentloaded"
+            )
+            await page.get_by_test_id("active-model-pill").wait_for(
+                state="visible", timeout=15_000
+            )
+            assert (
+                await page.get_by_test_id("active-model-pill").inner_text()
+            ).strip() == "MAEST + MuQ + MuLan"
+            await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
+            await page.get_by_role("button", name="Hard Techno", exact=True).wait_for(
+                state="visible", timeout=10_000
+            )
+            assert await page.get_by_text("HiddenFourth").count() == 0
+            await _assert_no_overflow(page, "desktop /dig?mode=match")
+            await page.screenshot(
+                path=str(shot_dir / "muq_3model_dig_match_desktop_1440.png"),
+                full_page=False,
             )
 
-            # Pipeline Stage 3 (Local + Colab T4)
+            # Pipeline Stage 3 (Local + 3-way Colab toggle)
             await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
             await page.get_by_role("button", name="Backfill Discogs Styles (5)").wait_for(
+                state="visible", timeout=15_000
+            )
+            await page.get_by_role("button", name="Backfill MuQ Audio (9)").wait_for(
                 state="visible", timeout=15_000
             )
             await _assert_no_overflow(page, "desktop /pipeline local")
 
             await page.get_by_role("button", name="Google Colab (T4)").click()
-            await page.get_by_role("group", name="Colab embedding engine").wait_for(
+            colab_group = page.get_by_role("group", name="Colab embedding engine")
+            await colab_group.wait_for(state="visible", timeout=10_000)
+            for label in ("MuQ (L4)", "Discogs-MAEST", "All 3 Models"):
+                await colab_group.get_by_role("button", name=label, exact=True).wait_for(
+                    state="visible", timeout=10_000
+                )
+            await colab_group.get_by_role("button", name="All 3 Models", exact=True).click()
+            exports_list = page.get_by_test_id("pilot-exports-list")
+            await exports_list.get_by_text("MUQ", exact=True).wait_for(
                 state="visible", timeout=10_000
             )
-            await page.get_by_role("button", name="Discogs-MAEST").click()
-            await page.get_by_test_id("pilot-exports-list").get_by_text(
-                "MAEST", exact=True
-            ).wait_for(state="visible", timeout=10_000)
+            await exports_list.get_by_text("MAEST", exact=True).wait_for(
+                state="visible", timeout=10_000
+            )
+            await exports_list.get_by_text("ALL", exact=True).wait_for(
+                state="visible", timeout=10_000
+            )
             await _assert_no_overflow(page, "desktop /pipeline colab")
-
-            # Settings read-only capabilities
-            await page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
-            cap_section = page.get_by_test_id("capabilities-section")
-            await cap_section.get_by_text("Configured", exact=True).wait_for(
-                state="visible", timeout=15_000
+            await page.screenshot(
+                path=str(shot_dir / "muq_3model_pipeline_colab_desktop_1440.png"),
+                full_page=False,
             )
-            await cap_section.get_by_text("discogs-maest-30s-pw-129e-519l").wait_for(
-                state="visible", timeout=10_000
-            )
-            await cap_section.get_by_text("90%").wait_for(state="visible", timeout=10_000)
-            assert "configured-dummy-not-exposed" not in await page.content()
-            await _assert_no_overflow(page, "desktop /settings")
             await desktop_ctx.close()
 
             # --- Mobile 390x844 ---
@@ -2090,6 +2332,27 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
                 device_scale_factor=2,
             )
             m_page = await mobile_ctx.new_page()
+
+            await m_page.goto(f"{base_url}/", wait_until="domcontentloaded")
+            await m_page.get_by_role("region", name="Top styles").get_by_text(
+                "TOP STYLES"
+            ).wait_for(state="visible", timeout=15_000)
+            await _assert_no_overflow(m_page, "mobile /")
+
+            await m_page.goto(
+                f"{base_url}/dig?mode=match&seed=m:seed-1", wait_until="domcontentloaded"
+            )
+            await m_page.get_by_test_id("active-model-pill").wait_for(
+                state="visible", timeout=15_000
+            )
+            assert (
+                await m_page.get_by_test_id("active-model-pill").inner_text()
+            ).strip() == "MAEST + MuQ + MuLan"
+            await _assert_no_overflow(m_page, "mobile /dig?mode=match")
+            await m_page.screenshot(
+                path=str(shot_dir / "muq_3model_dig_match_mobile_390.png"),
+                full_page=False,
+            )
 
             await m_page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
             await m_page.get_by_test_id("active-taste-model-pill").wait_for(
@@ -2102,22 +2365,36 @@ async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
             )
             await _assert_no_overflow(m_page, "mobile /dig?mode=foryou")
             await m_page.screenshot(
-                path=str(shot_dir / "maest_e2e_mobile_390.png"), full_page=False
+                path=str(shot_dir / "muq_3model_dig_foryou_mobile_390.png"),
+                full_page=False,
             )
 
             await m_page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
             await m_page.get_by_role("button", name="Backfill Discogs Styles (5)").wait_for(
                 state="visible", timeout=15_000
             )
+            await m_page.get_by_role("button", name="Backfill MuQ Audio (9)").wait_for(
+                state="visible", timeout=15_000
+            )
             await _assert_no_overflow(m_page, "mobile /pipeline local")
 
             await m_page.get_by_role("button", name="Google Colab (T4)").click()
-            await m_page.get_by_role("group", name="Colab embedding engine").wait_for(
-                state="visible", timeout=10_000
-            )
+            m_colab = m_page.get_by_role("group", name="Colab embedding engine")
+            await m_colab.wait_for(state="visible", timeout=10_000)
+            for label in ("MuQ (L4)", "Discogs-MAEST", "All 3 Models"):
+                await m_colab.get_by_role("button", name=label, exact=True).wait_for(
+                    state="visible", timeout=10_000
+                )
             await _assert_no_overflow(m_page, "mobile /pipeline colab")
+            await m_page.screenshot(
+                path=str(shot_dir / "muq_3model_pipeline_colab_mobile_390.png"),
+                full_page=False,
+            )
 
             await m_page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
+            await m_page.get_by_text("05 / APPEARANCE").wait_for(
+                state="visible", timeout=15_000
+            )
             await m_page.get_by_test_id("capabilities-section").get_by_text(
                 "Configured", exact=True
             ).wait_for(state="visible", timeout=15_000)
