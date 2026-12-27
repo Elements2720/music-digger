@@ -355,6 +355,22 @@ test("SettingsView updates copyTrackFormat, digPageSize, and digViewStyle chips"
   )!;
   await user.click(gridBtn);
   assert.equal(useSettingsStore.getState().digViewStyle, "grid");
+
+  const digSeedsSizeGroup = screen.getByRole("group", { name: "Dig seeds page size" });
+  const digSeedsSize60 = Array.from(digSeedsSizeGroup.querySelectorAll("button")).find(
+    (b) => b.textContent?.trim() === "60",
+  )!;
+  await user.click(digSeedsSize60);
+  assert.equal(useSettingsStore.getState().digSeedsPageSize, 60);
+  assert.equal(useSettingsStore.getState().digPageSize, 75);
+
+  const digSeedsStyleGroup = screen.getByRole("group", { name: "Dig seeds view style" });
+  const compactSeedsBtn = Array.from(digSeedsStyleGroup.querySelectorAll("button")).find(
+    (b) => b.textContent?.trim() === "Compact",
+  )!;
+  await user.click(compactSeedsBtn);
+  assert.equal(useSettingsStore.getState().digSeedsViewStyle, "compact");
+  assert.equal(useSettingsStore.getState().digViewStyle, "grid");
 });
 
 test("SettingsView displays read-only Last.fm API Key status, 3-model IDs with dims/FP32, and coverage gate", async () => {

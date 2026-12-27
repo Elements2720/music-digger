@@ -17,6 +17,7 @@ import { ConsoleSlider } from "../components/ui";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DIG_PAGE_SIZE_OPTIONS,
+  DIG_SEEDS_PAGE_SIZE_OPTIONS,
   PROFILE_LIMITS,
   useActiveProfile,
   useSettingsStore,
@@ -26,6 +27,7 @@ import type {
   ArtistsPerPage,
   CopyTrackFormat,
   DigPageSize,
+  DigSeedsPageSize,
   DigViewStyle,
   RowDensity,
   TasteMode,
@@ -805,6 +807,35 @@ export function SettingsView() {
                 { value: "grid", label: "Grid" },
               ]}
               onChange={(v) => settings.update({ digViewStyle: v })}
+            />
+          </Field>
+          <Field
+            label="Dig seeds page size"
+            hint="Number of tracks per page in the Dig Seeds sidebar (Recent, Local, Taste)."
+          >
+            <Chips<DigSeedsPageSize>
+              label="Dig seeds page size"
+              value={settings.digSeedsPageSize}
+              options={DIG_SEEDS_PAGE_SIZE_OPTIONS.map((n: DigSeedsPageSize) => ({
+                value: n,
+                label: String(n),
+              }))}
+              onChange={(v) => settings.update({ digSeedsPageSize: v })}
+            />
+          </Field>
+          <Field
+            label="Dig seeds view style"
+            hint="Layout density for tracks in the Dig Seeds sidebar."
+          >
+            <Chips<DigViewStyle>
+              label="Dig seeds view style"
+              value={settings.digSeedsViewStyle}
+              options={[
+                { value: "row", label: "Row" },
+                { value: "compact", label: "Compact" },
+                { value: "grid", label: "Grid" },
+              ]}
+              onChange={(v) => settings.update({ digSeedsViewStyle: v })}
             />
           </Field>
           <Field label="Open Set Crate on load" hint="Keep the crate drawer ready while digging.">

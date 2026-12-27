@@ -13,6 +13,11 @@ export const DIG_VIEW_STYLES = ["row", "compact", "grid"] as const;
 export type DigViewStyle = (typeof DIG_VIEW_STYLES)[number];
 export const DEFAULT_DIG_VIEW_STYLE: DigViewStyle = "row";
 
+export const DIG_SEEDS_PAGE_SIZE_OPTIONS = [20, 40, 60] as const;
+export type DigSeedsPageSize = (typeof DIG_SEEDS_PAGE_SIZE_OPTIONS)[number];
+export const DEFAULT_DIG_SEEDS_PAGE_SIZE: DigSeedsPageSize = 40;
+export const DEFAULT_DIG_SEEDS_VIEW_STYLE: DigViewStyle = "row";
+
 export const KEY_NOTATIONS = ["camelot", "musical"] as const satisfies readonly KeyNotation[];
 export const DEFAULT_KEY_NOTATION: KeyNotation = "camelot";
 
@@ -61,6 +66,7 @@ const clampInt = (min: number, max: number) =>
 
 const ArtistsPerPageField = z.literal(ARTISTS_PER_PAGE_OPTIONS);
 const DigPageSizeField = z.literal(DIG_PAGE_SIZE_OPTIONS);
+const DigSeedsPageSizeField = z.literal(DIG_SEEDS_PAGE_SIZE_OPTIONS);
 const DigViewStyleField = z.enum(DIG_VIEW_STYLES);
 const DigSortField = z.enum(DIG_SORTS);
 const MaxKeyDistanceField = z.literal(MAX_KEY_DISTANCE_OPTIONS);
@@ -85,7 +91,7 @@ export function legacyHarmonicModeToDistance(value: unknown): MaxKeyDistance | n
 }
 
 /** Version of the persisted settings store; bump together with `migrateSettings`. */
-export const SETTINGS_STORE_VERSION = 3;
+export const SETTINGS_STORE_VERSION = 4;
 
 /** Upgrade a persisted settings object written by an older store version. */
 export function migrateSettings(persisted: unknown, version: number): unknown {
@@ -187,6 +193,8 @@ export const SettingsFieldSchemas = {
   artistsPerPage: ArtistsPerPageField,
   digPageSize: DigPageSizeField,
   digViewStyle: DigViewStyleField,
+  digSeedsPageSize: DigSeedsPageSizeField,
+  digSeedsViewStyle: DigViewStyleField,
   defaultCrateOpen: z.boolean(),
   m3u8PathMode: z.enum(M3U8_PATH_MODES),
   m3u8PathPrefix: z.string().transform((s) => s.slice(0, 80)),
@@ -223,6 +231,8 @@ export const DEFAULT_SETTINGS = {
   artistsPerPage: DEFAULT_ARTISTS_PER_PAGE,
   digPageSize: DEFAULT_DIG_PAGE_SIZE,
   digViewStyle: DEFAULT_DIG_VIEW_STYLE,
+  digSeedsPageSize: DEFAULT_DIG_SEEDS_PAGE_SIZE,
+  digSeedsViewStyle: DEFAULT_DIG_SEEDS_VIEW_STYLE,
   defaultCrateOpen: false,
   m3u8PathMode: "file-url" as M3u8PathMode,
   m3u8PathPrefix: "/music",
@@ -292,6 +302,12 @@ const RawSettingsObjectSchema = z.object({
   ),
   digViewStyle: SettingsFieldSchemas.digViewStyle.catch(
     DEFAULT_SETTINGS.digViewStyle,
+  ),
+  digSeedsPageSize: SettingsFieldSchemas.digSeedsPageSize.catch(
+    DEFAULT_SETTINGS.digSeedsPageSize,
+  ),
+  digSeedsViewStyle: SettingsFieldSchemas.digSeedsViewStyle.catch(
+    DEFAULT_SETTINGS.digSeedsViewStyle,
   ),
   defaultCrateOpen: SettingsFieldSchemas.defaultCrateOpen.catch(
     DEFAULT_SETTINGS.defaultCrateOpen,

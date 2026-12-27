@@ -4,8 +4,11 @@ import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
   DEFAULT_DIG_PAGE_SIZE,
+  DEFAULT_DIG_SEEDS_PAGE_SIZE,
+  DEFAULT_DIG_SEEDS_VIEW_STYLE,
   DEFAULT_DIG_VIEW_STYLE,
   DIG_PAGE_SIZE_OPTIONS,
+  DIG_SEEDS_PAGE_SIZE_OPTIONS,
   DIG_SORTS,
   DIG_VIEW_STYLES,
   KEY_MATCH_MODES,
@@ -215,9 +218,9 @@ test("autoReindexOnDownload defaults to true and round-trips through JSON import
   assert.equal(useSettingsStore.getState().autoReindexOnDownload, false);
 });
 
-test("SETTINGS_STORE_VERSION is 3 and digPageSize / digViewStyle preserve v2 migration identity, re-exports, and validation", async () => {
+test("SETTINGS_STORE_VERSION is 4 and digPageSize / digViewStyle preserve v2 migration identity, re-exports, and validation", async () => {
   localStorage.clear();
-  assert.equal(SETTINGS_STORE_VERSION, 3);
+  assert.equal(SETTINGS_STORE_VERSION, 4);
   assert.deepEqual([...DIG_PAGE_SIZE_OPTIONS], [25, 50, 75]);
   assert.equal(DEFAULT_DIG_PAGE_SIZE, 50);
   assert.deepEqual([...DIG_VIEW_STYLES], ["row", "compact", "grid"]);
@@ -249,7 +252,7 @@ test("SETTINGS_STORE_VERSION is 3 and digPageSize / digViewStyle preserve v2 mig
     version: number;
     settings: Record<string, unknown>;
   };
-  assert.equal(parsedExport.version, 3);
+  assert.equal(parsedExport.version, 4);
   assert.equal(parsedExport.settings.digPageSize, 75);
   assert.equal(parsedExport.settings.digViewStyle, "grid");
 
@@ -260,4 +263,59 @@ test("SETTINGS_STORE_VERSION is 3 and digPageSize / digViewStyle preserve v2 mig
   storeMod.useSettingsStore.getState().importJson(exported);
   assert.equal(storeMod.useSettingsStore.getState().digPageSize, 75);
   assert.equal(storeMod.useSettingsStore.getState().digViewStyle, "grid");
+});
+
+test("SETTINGS_STORE_VERSION is 4 and digSeedsPageSize / digSeedsViewStyle preserve v2/v3 identity, self-heal, and round-trip independently", async () => {
+  localStorage.clear();
+  assert.equal(SETTINGS_STORE_VERSION, 4);
+  assert.deepEqual([...DIG_SEEDS_PAGE_SIZE_OPTIONS], [20, 40, 60]);
+  assert.equal(DEFAULT_DIG_SEEDS_PAGE_SIZE, 40);
+  assert.equal(DEFAULT_DIG_SEEDS_VIEW_STYLE, "row");
+
+  const v3State = { digPageSize: 75, digViewStyle: "grid", artistsPerPage: 100 };
+  assert.equal(migrateSettings(v3State, 3), v3State);
+
+  const { SettingsSchema } = await import("../src/stores/settingsHelpers.ts");
+  const fromV3 = SettingsSchema.parse(v3State);
+  assert.equal(fromV3.digSeedsPageSize, 40);
+  assert.equal(fromV3.digSeedsViewStyle, "row");
+  assert.equal(fromV3.digPageSize, 75);
+  assert.equal(fromV3.digViewStyle, "grid");
+
+  const invalid = SettingsSchema.parse({ digSeedsPageSize: 50, digSeedsViewStyle: "masonry" });
+  assert.equal(invalid.digSeedsPageSize, 40);
+  assert.equal(invalid.digSeedsViewStyle, "row");
+
+  const storeMod = await import("../src/stores/settingsStore.ts");
+  assert.deepEqual([...storeMod.DIG_SEEDS_PAGE_SIZE_OPTIONS], [20, 40, 60]);
+  assert.equal(storeMod.DEFAULT_DIG_SEEDS_PAGE_SIZE, 40);
+  assert.equal(storeMod.DEFAULT_DIG_SEEDS_VIEW_STYLE, "row");
+
+  storeMod.useSettingsStore.getState().resetToDefaults();
+  storeMod.useSettingsStore.getState().update({
+    digPageSize: 25,
+    digViewStyle: "compact",
+    digSeedsPageSize: 60,
+    digSeedsViewStyle: "grid",
+  });
+  const exported = storeMod.useSettingsStore.getState().exportJson();
+  const parsedExport = JSON.parse(exported) as {
+    version: number;
+    settings: Record<string, unknown>;
+  };
+  assert.equal(parsedExport.version, 4);
+  assert.equal(parsedExport.settings.digSeedsPageSize, 60);
+  assert.equal(parsedExport.settings.digSeedsViewStyle, "grid");
+  assert.equal(parsedExport.settings.digPageSize, 25);
+  assert.equal(parsedExport.settings.digViewStyle, "compact");
+
+  storeMod.useSettingsStore.getState().resetToDefaults();
+  assert.equal(storeMod.useSettingsStore.getState().digSeedsPageSize, 40);
+  assert.equal(storeMod.useSettingsStore.getState().digSeedsViewStyle, "row");
+
+  storeMod.useSettingsStore.getState().importJson(exported);
+  assert.equal(storeMod.useSettingsStore.getState().digSeedsPageSize, 60);
+  assert.equal(storeMod.useSettingsStore.getState().digSeedsViewStyle, "grid");
+  assert.equal(storeMod.useSettingsStore.getState().digPageSize, 25);
+  assert.equal(storeMod.useSettingsStore.getState().digViewStyle, "compact");
 });
