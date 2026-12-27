@@ -694,6 +694,16 @@ class IndexCatalog:
             raise ValueError(
                 "maest_backfill_only requires style_embedder to be configured"
             )
+        if maest_backfill_only and (
+            len(artists) > 0
+            or liked_only
+            or prioritize_liked
+            or local_upgrade_only
+        ):
+            raise ValueError(
+                "maest_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, or local_upgrade_only"
+            )
 
         loop = asyncio.get_running_loop()
         clock = self._clock or loop.time

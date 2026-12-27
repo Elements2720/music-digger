@@ -31,6 +31,8 @@ function makeTrack(id: string, overrides: Partial<Track> = {}): Track {
     is_liked: false,
     is_embedded: false,
     embed_source: null,
+    maest_embedded: false,
+    style_tags: [],
     ...overrides,
   };
 }

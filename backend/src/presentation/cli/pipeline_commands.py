@@ -73,6 +73,11 @@ def index(
         "--upgrade-local",
         help="Re-embed local/downloaded tracks lacking 3-zone local_core embeddings.",
     ),
+    maest_backfill: bool = typer.Option(
+        False,
+        "--maest-backfill",
+        help="Backfill Discogs-MAEST 519-style embeddings only (skip CLAP/CPU features).",
+    ),
     turbo: bool = typer.Option(
         False,
         "--turbo",
@@ -176,6 +181,14 @@ def index(
                 "--track-ids must contain at least one track ID"
             )
 
+    if maest_backfill and (
+        parsed_artists or liked_only or prioritize_liked or upgrade_local
+    ):
+        raise typer.BadParameter(
+            "--maest-backfill cannot be combined with --artists, --liked-only, "
+            "--prioritize-liked, or --upgrade-local"
+        )
+
     async def run() -> None:
         async with Container(settings) as container:
             assert container.index_catalog is not None
@@ -184,6 +197,10 @@ def index(
             max_failures_val = 10**9 if retry_failed else 3
             if parsed_track_ids:
                 total_estimate = len(parsed_track_ids)
+            elif maest_backfill:
+                total_estimate = await container.track_repository.count_maest_pending(
+                    max_failures=max_failures_val
+                )
             elif parsed_artists or liked_only or upgrade_local or reindex:
                 liked_keys = (
                     await container.liked_artist_repository.get_liked_keys()
@@ -264,6 +281,8 @@ def index(
                     selective_kwargs["prioritize_liked"] = True
                 if upgrade_local:
                     selective_kwargs["local_upgrade_only"] = True
+                if maest_backfill:
+                    selective_kwargs["maest_backfill_only"] = True
                 try:
                     async with container.catalog_write_lock.acquire("index"):
                         result = await container.index_catalog.execute(
@@ -416,7 +435,11 @@ def reset_embeddings(
             assert container.catalog_write_lock is not None
             async with container.catalog_write_lock.acquire("reset_embeddings"):
                 if container.colab_work_tracker is not None:
-                    outstanding = await container.colab_work_tracker.list_outstanding_track_ids()
+                    outstanding = (
+                        await container.colab_work_tracker.list_outstanding_track_ids(
+                            engine="clap"
+                        )
+                    )
                     if outstanding:
                         console.print(
                             "[red]Cannot reset embeddings while a Colab export is active or partial.[/]"

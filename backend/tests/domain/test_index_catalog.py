@@ -2676,3 +2676,45 @@ async def test_maest_backfill_only_without_style_embedder_raises_value_error() -
         await uc.execute(maest_backfill_only=True)
 
 
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"artists": ("Solomun",)},
+        {"liked_only": True},
+        {"prioritize_liked": True},
+        {"local_upgrade_only": True},
+    ],
+)
+async def test_maest_backfill_only_rejects_incompatible_scope_flags(
+    bad_kwargs: dict[str, Any],
+) -> None:
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+
+    class StubStyleEmbedder(IStyleEmbedder):
+        @property
+        def model_id(self) -> str:
+            return "fake-maest"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            return []
+
+    uc = IndexCatalog(
+        track_repository=FakeTrackRepository([make_track(1)]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        style_embedder=StubStyleEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    with pytest.raises(ValueError, match="maest_backfill_only"):
+        await uc.execute(maest_backfill_only=True, **bad_kwargs)
+
+
+

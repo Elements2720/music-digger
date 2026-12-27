@@ -842,6 +842,7 @@ class FakeTrackRepository(ITrackRepository):
         max_failures: int = 3,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -960,6 +961,7 @@ class FakeTrackRepository(ITrackRepository):
         max_failures: int = 3,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -2295,7 +2297,10 @@ def make_container(
         def __init__(self) -> None:
             self.exports: list[ColabExportSummary] = []
 
-        async def list_outstanding_track_ids(self) -> frozenset[str]:
+        async def list_outstanding_track_ids(
+            self, engine: str | None = None
+        ) -> frozenset[str]:
+            del engine
             return frozenset()
 
         async def list_exports(self):
@@ -2344,6 +2349,23 @@ def make_container(
                     external_id="dz:101",
                 ),
             )[:limit]
+
+        async def list_related_artists_detailed(
+            self, artist_name: str, *, limit: int = 15
+        ) -> Sequence[Any]:
+            from domain.entities.analytics import RelatedArtistCandidate
+
+            seeds = await self.list_related_artists(artist_name, limit=limit)
+            return tuple(
+                RelatedArtistCandidate(
+                    artist=seed.name,
+                    priority_score=seed.priority_score,
+                    source=seed.source,
+                    external_id=seed.external_id,
+                    provider_sources=(seed.source,),
+                )
+                for seed in seeds
+            )
 
     ns_holder: dict[str, SimpleNamespace] = {}
 

@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -152,11 +152,15 @@ async def pilot_status(
     total = await repo.count()
     embedded = await repo.count_embedded()
     eligible_pending = await repo.count_indexable_pending()
+    maest_pending = await repo.count_maest_pending()
+    maest_embedded = await repo.count_maest_embedded()
     return {
         "total_tracks": total,
         "embedded_tracks": embedded,
         "eligible_pending": eligible_pending,
         "active_job": bool(job_manager.active),
+        "maest_pending": maest_pending,
+        "maest_embedded": maest_embedded,
     }
 
 
@@ -172,6 +176,7 @@ async def pilot_export_bundle(
     allowed_genres: str | None = Query(None),
     electronic_only: bool = Query(False),
     allow_missing_genre: bool = Query(True),
+    engine: Literal["clap", "maest"] = Query("clap"),
     container: Any = Depends(get_container),
     job_manager: Any = Depends(get_job_manager),
 ) -> Response:
@@ -198,6 +203,7 @@ async def pilot_export_bundle(
                 allowed_genres=genres_list or None,
                 electronic_only=electronic_only,
                 allow_missing_genre=allow_missing_genre,
+                engine=engine,
                 colab_tracker=getattr(container, "colab_work_tracker", None),
             )
     except ValueError as exc:
@@ -211,6 +217,7 @@ async def pilot_export_bundle(
             "X-Pilot-Selected-Count": str(result.total_selected),
             "X-Pilot-Batch-Count": str(result.batch_count),
             "X-Pilot-Skipped-Urls": str(result.skipped_non_public_url),
+            "X-Pilot-Engine": engine,
         },
     )
 
@@ -385,6 +392,7 @@ async def pilot_list_exports(
                 "error_tracks": e.error_tracks,
                 "created_at": e.created_at,
                 "updated_at": e.updated_at,
+                "engine": getattr(e, "engine", "clap"),
             }
             for e in exports
         ]

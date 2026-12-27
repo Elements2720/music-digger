@@ -220,6 +220,7 @@ class IndexJobParams(BaseModel):
     turbo: StrictBool = False
     reindex: StrictBool = False
     local_upgrade_only: StrictBool = False
+    maest_backfill_only: StrictBool = False
     retry_failed: StrictBool = False
     min_year: int | None = None
     allowed_genres: tuple[str, ...] | None = None

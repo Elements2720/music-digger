@@ -61,6 +61,8 @@ function makeTrack(overrides: Partial<Track> = {}): Track {
     has_local_file: overrides.has_local_file ?? false,
     local_path: overrides.local_path ?? null,
     embed_source: overrides.embed_source ?? null,
+    maest_embedded: overrides.maest_embedded ?? false,
+    style_tags: overrides.style_tags ?? [],
   };
 }
 

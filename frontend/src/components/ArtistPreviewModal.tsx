@@ -40,6 +40,8 @@ function previewTrackToPlayable(item: ArtistPreviewTrack): Track {
     is_liked: false,
     is_embedded: false,
     embed_source: null,
+    maest_embedded: false,
+    style_tags: [],
   };
 }
 

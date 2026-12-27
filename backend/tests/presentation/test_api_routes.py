@@ -779,7 +779,8 @@ async def test_explicit_empty_selection_422_and_reset_embeddings_colab_409() -> 
             updated_at="2026-11-28T00:00:00Z",
         )
     )
-    async def _outstanding() -> frozenset[str]:
+    async def _outstanding(engine: str | None = None) -> frozenset[str]:
+        del engine
         return frozenset({"itunes:1"})
 
     container.colab_work_tracker.list_outstanding_track_ids = _outstanding
@@ -3113,7 +3114,8 @@ async def test_bulk_delete_tracks_returns_409_when_colab_protected() -> None:
         ]
     )
 
-    async def _outstanding() -> frozenset[str]:
+    async def _outstanding(engine: str | None = None) -> frozenset[str]:
+        del engine
         return frozenset({"itunes:2"})
 
     container.colab_work_tracker.list_outstanding_track_ids = _outstanding  # type: ignore[method-assign]
@@ -3174,6 +3176,228 @@ async def test_delete_artist_supports_slash_name_and_exposes_block_withheld() ->
         assert liked_body["tracks_deleted"] == 1
         assert liked_body["blacklisted"] is False
         assert liked_body["block_withheld"] is True
+
+
+async def test_maest_and_discovery_dtos_and_capabilities_secret_safety() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from api_fakes import make_container, make_track
+
+    from domain.entities.analytics import RelatedArtistCandidate
+    from domain.interfaces.repositories import ColabExportSummary
+
+    secret_key = "SUPER_SECRET_LASTFM_KEY_999"
+    t1 = replace(
+        make_track("itunes:m1", title="Hypno", artist="Rødhåd"),
+        maest_embedded=True,
+        style_tags=("Techno", "Dub Techno"),
+    )
+    t2 = make_track("itunes:m2", title="Pulse", artist="DVS1", embedding=(0.9, 0.1))
+    container = make_container(tracks=[t1, t2])
+    container.settings = SimpleNamespace(
+        **{
+            **vars(container.settings),
+            "lastfm_api_key": secret_key,
+            "maest_model_id": "discogs-maest-30s-pw-129e-519l",
+            "maest_taste_min_coverage": 0.90,
+        }
+    )
+
+    async def _active_taste() -> str:
+        return "maest"
+
+    async def _maest_pending(*, max_failures: int = 3) -> int:
+        del max_failures
+        return 7
+
+    async def _maest_embedded() -> int:
+        return 3
+
+    container.track_repository.resolve_active_taste_model = _active_taste  # type: ignore[method-assign]
+    container.track_repository.count_maest_pending = _maest_pending  # type: ignore[method-assign]
+    container.track_repository.count_maest_embedded = _maest_embedded  # type: ignore[method-assign]
+
+    preview_calls: list[dict[str, object]] = []
+    orig_preview = container.track_repository.preview_index_queue
+
+    async def _spy_preview(**kwargs: object) -> object:
+        preview_calls.append(kwargs)
+        return await orig_preview(**kwargs)  # type: ignore[arg-type]
+
+    preview_tracks_calls: list[dict[str, object]] = []
+    orig_preview_tracks = container.track_repository.preview_index_queue_artist_tracks
+
+    async def _spy_preview_tracks(**kwargs: object) -> object:
+        preview_tracks_calls.append(kwargs)
+        return await orig_preview_tracks(**kwargs)  # type: ignore[arg-type]
+
+    container.track_repository.preview_index_queue = _spy_preview  # type: ignore[method-assign]
+    container.track_repository.preview_index_queue_artist_tracks = _spy_preview_tracks  # type: ignore[method-assign]
+
+    outstanding_engines: list[str | None] = []
+
+    async def _spy_outstanding(engine: str | None = None) -> frozenset[str]:
+        outstanding_engines.append(engine)
+        return frozenset()
+
+    container.colab_work_tracker.list_outstanding_track_ids = _spy_outstanding  # type: ignore[method-assign]
+    container.colab_work_tracker.exports.append(
+        ColabExportSummary(
+            export_id="exp_maest",
+            status="active",
+            total_selected=5,
+            resolved_tracks=0,
+            pending_tracks=5,
+            error_tracks=0,
+            created_at="2026-12-27T00:00:00Z",
+            updated_at="2026-12-27T00:00:00Z",
+            engine="maest",
+        )
+    )
+
+    export_calls: list[dict[str, object]] = []
+
+    async def _spy_export_bundle(*args: object, **kwargs: object) -> object:
+        del args
+        export_calls.append(kwargs)
+        return SimpleNamespace(
+            zip_bytes=b"PK\x05\x06" + b"\x00" * 18,
+            total_selected=1,
+            batch_count=1,
+            skipped_non_public_url=0,
+        )
+
+    container.pilot_export_upload_bundle = _spy_export_bundle
+
+    await container.liked_artist_repository.like("Rødhåd")
+
+    async def _fake_discover_related(**kwargs: object) -> tuple[RelatedArtistCandidate, ...]:
+        del kwargs
+        return (
+            RelatedArtistCandidate(
+                artist="Blawan",
+                priority_score=0.92,
+                matched_roots=("Rødhåd",),
+                source="deezer",
+                external_id="dz:777",
+                provider_sources=("deezer-graph", "listenbrainz", "lastfm"),
+            ),
+        )
+
+    container.manage_catalog.discover_related_from_taste = _fake_discover_related  # type: ignore[method-assign]
+
+    app = create_app(container=container)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        # 1. TrackDTO + DigResponse.similarity_model
+        dig_res = await client.get("/api/dig/itunes:m1", params={"limit": 5})
+        assert dig_res.status_code == 200
+        dig_body = dig_res.json()
+        assert dig_body["reference"]["maest_embedded"] is True
+        assert dig_body["reference"]["style_tags"] == ["Techno", "Dub Techno"]
+        assert dig_body["similarity_model"] in ("maest", "clap")
+
+        # 2. CatalogAnalyticsDTO includes maest counts
+        analytics_res = await client.get("/api/catalog/analytics")
+        assert analytics_res.status_code == 200
+        analytics_body = analytics_res.json()
+        assert "maest_embedded_count" in analytics_body
+        assert "maest_pending_count" in analytics_body
+
+        # 3. TasteRankingResponse.active_taste_model
+        taste_res = await client.get("/api/catalog/taste-ranking", params={"mode": "both"})
+        assert taste_res.status_code == 200
+        assert taste_res.json()["active_taste_model"] == "maest"
+
+        # 4. RelatedArtistCandidateDTO.provider_sources
+        rel_res = await client.post(
+            "/api/catalog/liked-artists/discover-related",
+            json={"source_mode": "liked"},
+        )
+        assert rel_res.status_code == 200
+        assert rel_res.json()["items"][0]["provider_sources"] == [
+            "deezer-graph",
+            "listenbrainz",
+            "lastfm",
+        ]
+
+        # 5. preview_index_queue & tracks forward maest_backfill_only + reject scoped combo (HTTP 400)
+        prev_res = await client.post(
+            "/api/catalog/index-preview",
+            json={"maest_backfill_only": True, "limit": 20},
+        )
+        assert prev_res.status_code == 200
+        assert preview_calls[-1]["maest_backfill_only"] is True
+
+        prev_trk_res = await client.post(
+            "/api/catalog/index-preview/tracks",
+            json={"artist": "DVS1", "maest_backfill_only": True, "limit": 20},
+        )
+        assert prev_trk_res.status_code == 200
+        assert preview_tracks_calls[-1]["maest_backfill_only"] is True
+
+        bad_prev = await client.post(
+            "/api/catalog/index-preview",
+            json={"maest_backfill_only": True, "liked_only": True},
+        )
+        assert bad_prev.status_code == 400
+
+        bad_prev_trk = await client.post(
+            "/api/catalog/index-preview/tracks",
+            json={"artist": "DVS1", "maest_backfill_only": True, "artists": ["DVS1"]},
+        )
+        assert bad_prev_trk.status_code == 400
+
+        bad_job = await client.post(
+            "/api/jobs",
+            json={"kind": "index", "params": {"maest_backfill_only": True, "local_upgrade_only": True}},
+        )
+        assert bad_job.status_code == 400
+
+        # 6. reset_embeddings passes engine="clap"
+        rst_res = await client.post("/api/reset-embeddings", json={"confirm": True})
+        assert rst_res.status_code == 200
+        assert outstanding_engines == ["clap"]
+
+        # 7. pilot_status MAEST counts
+        st_res = await client.get("/api/pilot/status")
+        assert st_res.status_code == 200
+        st_body = st_res.json()
+        assert st_body["maest_pending"] == 7
+        assert st_body["maest_embedded"] == 3
+
+        # 8. pilot_export_bundle engine="maest" + X-Pilot-Engine header
+        exp_res = await client.post("/api/pilot/export", params={"engine": "maest"})
+        assert exp_res.status_code == 200
+        assert export_calls[-1]["engine"] == "maest"
+        assert exp_res.headers["x-pilot-engine"] == "maest"
+
+        # 9. pilot_list_exports returns engine
+        list_res = await client.get("/api/pilot/exports")
+        assert list_res.status_code == 200
+        assert list_res.json()["exports"][0]["engine"] == "maest"
+
+        # 10. GET /api/stats/capabilities never exposes LASTFM_API_KEY
+        cap_res = await client.get("/api/stats/capabilities")
+        assert cap_res.status_code == 200
+        assert secret_key not in cap_res.text
+        cap_body = cap_res.json()
+        assert cap_body == {
+            "lastfm_configured": True,
+            "maest_model_id": "discogs-maest-30s-pw-129e-519l",
+            "maest_taste_min_coverage": 0.90,
+        }
+
+        container.settings = SimpleNamespace(
+            **{**vars(container.settings), "lastfm_api_key": "   "}
+        )
+        cap_empty = await client.get("/api/stats/capabilities")
+        assert cap_empty.status_code == 200
+        assert cap_empty.json()["lastfm_configured"] is False
+
 
 
 

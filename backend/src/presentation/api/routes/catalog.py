@@ -52,6 +52,7 @@ from ..schemas import (
     BulkDeleteArtistsResponse,
     BulkDeleteTracksRequest,
     BulkDeleteTracksResponse,
+    CapabilitiesResponse,
     CatalogAnalyticsDTO,
     CleanupPreviewTracksResponse,
     DashboardResponse,
@@ -165,6 +166,25 @@ async def stats(container: Any = Depends(get_container)) -> dict[str, Any]:
         "sets": {
             "total": await container.set_repository.count(),
         },
+    }
+
+
+@router.get("/stats/capabilities", response_model=CapabilitiesResponse)
+async def get_capabilities(
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Return non-secret runtime capability flags without exposing API keys."""
+    settings = getattr(container, "settings", None)
+    raw_key = getattr(settings, "lastfm_api_key", None)
+    lastfm_configured = bool(isinstance(raw_key, str) and raw_key.strip())
+    return {
+        "lastfm_configured": lastfm_configured,
+        "maest_model_id": str(
+            getattr(settings, "maest_model_id", "discogs-maest-30s-pw-129e-519l")
+        ),
+        "maest_taste_min_coverage": float(
+            getattr(settings, "maest_taste_min_coverage", 0.90)
+        ),
     }
 
 
@@ -325,6 +345,7 @@ async def dig(
         "matches": [
             match_payload(match, heard=heard, liked=liked) for match in result.matches
         ],
+        "similarity_model": getattr(result, "similarity_model", "clap"),
     }
 
 
@@ -385,7 +406,7 @@ async def reset_embeddings(
     async with acquire_catalog_write_lock(container, "reset_embeddings"):
         tracker = getattr(container, "colab_work_tracker", None)
         if tracker is not None:
-            outstanding = await tracker.list_outstanding_track_ids()
+            outstanding = await tracker.list_outstanding_track_ids(engine="clap")
             if outstanding:
                 raise HTTPException(
                     status_code=409,
@@ -879,7 +900,13 @@ async def get_taste_ranking(
         for tid, score in ordered
         if tid in by_id
     ]
-    return {"matches": matches, "total": len(matches), "mode": taste_mode}
+    active_taste_model = await container.track_repository.resolve_active_taste_model()
+    return {
+        "matches": matches,
+        "total": len(matches),
+        "mode": taste_mode,
+        "active_taste_model": active_taste_model,
+    }
 
 
 @router.get("/catalog/artists/{artist_name}/tracks", response_model=ArtistTracksResponse)
@@ -1456,6 +1483,16 @@ async def preview_index_queue(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Return a read-only dry-run count and per-artist breakdown for selective indexing."""
+    if req.maest_backfill_only and (
+        req.artists or req.liked_only or req.prioritize_liked or req.local_upgrade_only
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "maest_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, or local_upgrade_only"
+            ),
+        )
     liked_keys = (
         await container.liked_artist_repository.get_liked_keys()
         if getattr(container, "liked_artist_repository", None)
@@ -1467,6 +1504,7 @@ async def preview_index_queue(
             max_failures=999_999 if req.retry_failed else 3,
             reindex=req.reindex,
             local_upgrade_only=req.local_upgrade_only,
+            maest_backfill_only=req.maest_backfill_only,
             artists=tuple(req.artists),
             liked_only=req.liked_only,
             prioritize_liked=req.prioritize_liked,
@@ -1493,6 +1531,16 @@ async def preview_index_queue_artist_tracks(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Return paginated queued tracks and catalog context for one artist."""
+    if req.maest_backfill_only and (
+        req.artists or req.liked_only or req.prioritize_liked or req.local_upgrade_only
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "maest_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, or local_upgrade_only"
+            ),
+        )
     liked_keys = (
         await container.liked_artist_repository.get_liked_keys()
         if getattr(container, "liked_artist_repository", None)
@@ -1505,6 +1553,7 @@ async def preview_index_queue_artist_tracks(
             max_failures=999_999 if req.retry_failed else 3,
             reindex=req.reindex,
             local_upgrade_only=req.local_upgrade_only,
+            maest_backfill_only=req.maest_backfill_only,
             artists=tuple(req.artists),
             liked_only=req.liked_only,
             prioritize_liked=req.prioritize_liked,

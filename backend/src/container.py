@@ -27,13 +27,20 @@ from pydantic_settings import (
 )
 
 from data.colab_pilot.bundle import ColabExportLedgerStore
-from data.datasources.local.lancedb_client import SET_VECTOR_SCHEMA, LanceDBClient
+from data.datasources.local.lancedb_client import (
+    MAEST_DIMENSION,
+    SET_VECTOR_SCHEMA,
+    LanceDBClient,
+)
 from data.datasources.local.local_library_scanner import LocalLibraryScanner
 from data.datasources.local.sqlite_client import SQLiteClient
 from data.datasources.remote.amdl_http_downloader import AmdlHttpTrackDownloader
 from data.datasources.remote.artist_parser import parse_collaborators
+from data.datasources.remote.composite_discovery import CompositeSimilarArtistDiscovery
 from data.datasources.remote.deezer_seed_crawler import DeezerSeedCrawler
 from data.datasources.remote.itunes_provider import ITunesProvider
+from data.datasources.remote.lastfm_provider import LastFmSimilarProvider
+from data.datasources.remote.listenbrainz_provider import ListenBrainzSimilarProvider
 from data.datasources.remote.shazam_client import ShazamFingerprinter
 from data.datasources.remote.ytdlp_downloader import YtDlpSetDownloader
 from data.llm.multi_llm_client import MultiLLMClient
@@ -44,9 +51,13 @@ from data.ml.librosa_analyzer import (
     LibrosaFeatureExtractor,
     configure_analysis_worker_process,
 )
+from data.ml.maest_embedder import MaestAudioEmbedder
 from data.ml.sequence_optimizer import SciPySequenceOptimizer
 from data.ml.set_segmenter import SetSegmenter
 from data.ml.tracklist_aligner import HungarianTracklistAligner
+from data.repositories.artist_mbid_cache_repository import (
+    SQLiteArtistMbidCacheRepository,
+)
 from data.repositories.blacklist_repository import SQLiteBlacklistRepository
 from data.repositories.cleanup_run_repository import SQLiteCleanupRunRepository
 from data.repositories.liked_artist_repository import SQLiteLikedArtistRepository
@@ -167,6 +178,18 @@ class Settings(BaseSettings):
     device: str = "cuda"
     clap_model_id: str = "laion/clap-htsat-unfused"
     clap_batch_size: int | Literal["auto"] = "auto"
+    maest_model_id: str = "discogs-maest-30s-pw-129e-519l"
+    maest_model_sha256: str = (
+        "d6044e642b6ae295ee1164cc52b33ac663e247f03b4b100a0af1a5edfab18cdb"
+    )
+    maest_batch_size: int = 8
+    maest_style_min_prob: float = 0.15
+    maest_style_top_k: int = 5
+    maest_taste_min_coverage: float = 0.90
+    lastfm_api_key: str | None = None
+    listenbrainz_user_agent: str = (
+        "DigDeeperLocal/1.0 (+https://github.com/digdeeper-local)"
+    )
     cpu_workers: int = Field(
         default=6,
         validation_alias=AliasChoices("cpu_workers", "ANALYSIS_MAX_WORKERS"),
@@ -333,10 +356,25 @@ class Settings(BaseSettings):
         "preview_concurrency",
         "index_queue_maxsize",
         "track_batch_size",
+        "maest_batch_size",
     )
     @classmethod
     def _clamp_at_least_one(cls, value: int) -> int:
         return max(1, value)
+
+    @field_validator("maest_style_top_k")
+    @classmethod
+    def _validate_maest_top_k(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("maest_style_top_k must be non-negative")
+        return value
+
+    @field_validator("maest_style_min_prob", "maest_taste_min_coverage")
+    @classmethod
+    def _validate_unit_interval(cls, value: float) -> float:
+        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+            raise ValueError(f"Probability/coverage must be in [0.0, 1.0], got {value!r}")
+        return value
 
     @field_validator("itunes_country")
     @classmethod
@@ -374,7 +412,9 @@ class Container:
         self.settings = settings or Settings.from_env()
         self.sqlite: SQLiteClient | None = None
         self.vectors: LanceDBClient | None = None
+        self.maest_vectors: LanceDBClient | None = None
         self.seed_repository: SQLiteSeedRepository | None = None
+        self.artist_mbid_cache_repository: SQLiteArtistMbidCacheRepository | None = None
         self.track_repository: HybridTrackRepository | None = None
         self.blacklist_repository: SQLiteBlacklistRepository | None = None
         self.liked_artist_repository: SQLiteLikedArtistRepository | None = None
@@ -385,10 +425,14 @@ class Container:
         self.http_client: httpx.AsyncClient | None = None
         self.itunes_provider: ITunesProvider | None = None
         self.deezer_crawler: DeezerSeedCrawler | None = None
+        self.listenbrainz_provider: ListenBrainzSimilarProvider | None = None
+        self.lastfm_provider: LastFmSimilarProvider | None = None
+        self.composite_discovery: CompositeSimilarArtistDiscovery | None = None
         self.llm_service: MultiLLMClient | None = None
         self.audio_decoder: FFmpegAudioDecoder | None = None
         self.feature_extractor: LibrosaFeatureExtractor | None = None
         self.clap_embedder: ClapAudioEmbedder | None = None
+        self.maest_embedder: MaestAudioEmbedder | None = None
         self.hardware_probe: HardwareProbe | None = None
         self.set_vectors: LanceDBClient | None = None
         self.set_repository: HybridSetRepository | None = None
@@ -492,13 +536,26 @@ class Container:
         vectors = LanceDBClient(settings.lancedb_path, auto_index_on_upsert=False)
         self.vectors = vectors
         await vectors.connect()
+        maest_vectors = LanceDBClient(
+            settings.lancedb_path,
+            table_name="maest_vectors",
+            vector_dimension=MAEST_DIMENSION,
+            auto_index_on_upsert=False,
+        )
+        self.maest_vectors = maest_vectors
+        await maest_vectors.connect()
         blacklist_repository = SQLiteBlacklistRepository(sqlite)
         liked_artist_repository = SQLiteLikedArtistRepository(sqlite)
         liked_track_repository = SQLiteLikedTrackRepository(sqlite)
         planned_set_repository = SQLitePlannedSetRepository(sqlite)
         seed_repository = SQLiteSeedRepository(sqlite, blacklist=blacklist_repository)
+        artist_mbid_cache_repository = SQLiteArtistMbidCacheRepository(sqlite)
         track_repository = HybridTrackRepository(
-            sqlite, vectors, blacklist=blacklist_repository
+            sqlite,
+            vectors,
+            blacklist=blacklist_repository,
+            maest_vectors=maest_vectors,
+            maest_taste_min_coverage=settings.maest_taste_min_coverage,
         )
 
         http_client = httpx.AsyncClient(
@@ -516,6 +573,20 @@ class Container:
             http_client=http_client,
             rate_limit_per_second=settings.deezer_rate_limit_per_second,
             timeout_seconds=settings.deezer_timeout_seconds,
+        )
+        listenbrainz_provider = ListenBrainzSimilarProvider(
+            mbid_cache=artist_mbid_cache_repository,
+            user_agent=settings.listenbrainz_user_agent,
+        )
+        lastfm_provider = LastFmSimilarProvider(
+            api_key=settings.lastfm_api_key,
+        )
+        composite_discovery = CompositeSimilarArtistDiscovery(
+            primary=deezer_crawler,
+            secondary_providers=[
+                ("listenbrainz", listenbrainz_provider),
+                ("lastfm", lastfm_provider),
+            ],
         )
         llm_service = MultiLLMClient(
             base_url=settings.llm_base_url,
@@ -536,15 +607,23 @@ class Container:
             device=settings.device,
             batch_size=settings.clap_batch_size,
         )
+        maest_embedder = MaestAudioEmbedder(
+            model_id=settings.maest_model_id,
+            batch_size=settings.maest_batch_size,
+            min_style_prob=settings.maest_style_min_prob,
+            top_k_styles=settings.maest_style_top_k,
+        )
         hardware_probe = HardwareProbe()
 
         self.sqlite = sqlite
         self.vectors = vectors
+        self.maest_vectors = maest_vectors
         self.blacklist_repository = blacklist_repository
         self.liked_artist_repository = liked_artist_repository
         self.liked_track_repository = liked_track_repository
         self.planned_set_repository = planned_set_repository
         self.seed_repository = seed_repository
+        self.artist_mbid_cache_repository = artist_mbid_cache_repository
         staged_review_repository = SQLiteStagedReviewRepository(sqlite)
         self.staged_review_repository = staged_review_repository
         self.colab_work_tracker = ColabExportLedgerStore(
@@ -558,10 +637,14 @@ class Container:
         self.http_client = http_client
         self.itunes_provider = itunes_provider
         self.deezer_crawler = deezer_crawler
+        self.listenbrainz_provider = listenbrainz_provider
+        self.lastfm_provider = lastfm_provider
+        self.composite_discovery = composite_discovery
         self.llm_service = llm_service
         self.audio_decoder = audio_decoder
         self.feature_extractor = feature_extractor
         self.clap_embedder = clap_embedder
+        self.maest_embedder = maest_embedder
         self.hardware_probe = hardware_probe
         self.worker_initializer = configure_analysis_worker_process
         self.clock = time.monotonic
@@ -585,6 +668,7 @@ class Container:
             audio_decoder=audio_decoder,
             feature_extractor=feature_extractor,
             audio_embedder=clap_embedder,
+            style_embedder=maest_embedder,
             liked_artist_repository=liked_artist_repository,
             blacklist_repository=blacklist_repository,
             cpu_workers=settings.cpu_workers,
@@ -621,7 +705,7 @@ class Container:
             colab_work_tracker=self.colab_work_tracker,
             staged_review_repository=staged_review_repository,
             catalog_provider=itunes_provider,
-            seed_discovery=deezer_crawler,
+            seed_discovery=composite_discovery,
             write_lock=self.catalog_write_lock,
             run_id_factory=lambda: f"cleanup_{uuid.uuid4().hex[:16]}",
         )
@@ -759,9 +843,26 @@ class Container:
                         exc_info=True,
                     )
 
+            maest_embedder = getattr(self, "maest_embedder", None)
+            self.maest_embedder = None
+            if maest_embedder is not None:
+                try:
+                    close_fn = getattr(maest_embedder, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                except Exception:
+                    LOGGER.warning(
+                        "Failed closing container MAEST embedder",
+                        exc_info=True,
+                    )
+
+            self.composite_discovery = None
             for attr, method_name in (
+                ("listenbrainz_provider", "aclose"),
+                ("lastfm_provider", "aclose"),
                 ("http_client", "aclose"),
                 ("set_vectors", "close"),
+                ("maest_vectors", "close"),
                 ("vectors", "close"),
                 ("sqlite", "close"),
             ):
@@ -829,6 +930,7 @@ class Container:
         max_failures: int = 3,
         allow_fewer: bool = False,
         exclude_embedded_from: Path | None = None,
+        engine: Literal["clap", "maest"] = "clap",
     ) -> object:
         """Export a frozen JSONL manifest from a disposable catalog snapshot."""
         from data.colab_pilot.exporter import export_manifest_from_snapshot
@@ -840,6 +942,7 @@ class Container:
             max_failures=max_failures,
             allow_fewer=allow_fewer,
             exclude_embedded_from=exclude_embedded_from,
+            engine=engine,
         )
 
     @staticmethod
@@ -852,6 +955,7 @@ class Container:
         max_failures: int = 3,
         allow_fewer: bool = False,
         exclude_embedded_from: Path | None = None,
+        engine: Literal["clap", "maest"] = "clap",
     ) -> object:
         """Export resumable Colab batch manifests from a disposable snapshot."""
         from data.colab_pilot.exporter import export_batches_from_snapshot
@@ -864,6 +968,7 @@ class Container:
             max_failures=max_failures,
             allow_fewer=allow_fewer,
             exclude_embedded_from=exclude_embedded_from,
+            engine=engine,
         )
 
     @staticmethod
@@ -926,6 +1031,7 @@ class Container:
         allowed_genres: Any = None,
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
+        engine: Literal["clap", "maest"] = "clap",
         colab_tracker: Any = None,
     ) -> object:
         """Package eligible pending tracks from a repository into one Colab upload zip."""
@@ -942,6 +1048,7 @@ class Container:
             allowed_genres=allowed_genres,
             electronic_only=electronic_only,
             allow_missing_genre=allow_missing_genre,
+            engine=engine,
             colab_tracker=colab_tracker,
         )
 
@@ -960,10 +1067,15 @@ class Container:
         telemetry_interval_seconds: float = 1.0,
         disk_monitor: Any = None,
         colab_tracker: Any = None,
+        maest_vectors: Any = None,
     ) -> object:
         """Validate and import a Colab results zip (or single JSON) automatically."""
         from data.colab_pilot.bundle import import_results_bundle_to_repo
 
+        if maest_vectors is not None:
+            connect_fn = getattr(maest_vectors, "connect", None)
+            if callable(connect_fn):
+                await connect_fn()
         return await import_results_bundle_to_repo(
             track_repository,
             raw_bytes,
@@ -987,16 +1099,24 @@ class Container:
         storage_dir: Path,
         apply: bool = False,
         batch_size: int = 16,
+        engine: Literal["clap", "maest"] | None = None,
+        maest_vectors: Any = None,
     ) -> object:
         """Validate and optionally import Colab results into an explicit disposable catalog."""
         from data.colab_pilot.importer import import_results_to_catalog
 
+        if maest_vectors is not None:
+            connect_fn = getattr(maest_vectors, "connect", None)
+            if callable(connect_fn):
+                await connect_fn()
         return await import_results_to_catalog(
             manifest_path,
             results_path,
             storage_dir,
             apply=apply,
             batch_size=batch_size,
+            engine=engine,
+            maest_vectors=maest_vectors,
         )
 
     @staticmethod

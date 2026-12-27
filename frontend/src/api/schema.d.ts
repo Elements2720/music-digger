@@ -1336,6 +1336,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/stats/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Capabilities
+         * @description Return non-secret runtime capability flags without exposing API keys.
+         */
+        get: operations["get_capabilities_api_stats_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tracks/recent": {
         parameters: {
             query?: never;
@@ -1947,6 +1967,15 @@ export interface components {
             /** Requested Count */
             requested_count: number;
         };
+        /** CapabilitiesResponse */
+        CapabilitiesResponse: {
+            /** Lastfm Configured */
+            lastfm_configured: boolean;
+            /** Maest Model Id */
+            maest_model_id: string;
+            /** Maest Taste Min Coverage */
+            maest_taste_min_coverage: number;
+        };
         /** CatalogAnalyticsDTO */
         CatalogAnalyticsDTO: {
             /** Bpm Buckets */
@@ -1968,6 +1997,16 @@ export interface components {
              * @default 0
              */
             local_upgrade_pending_count: number;
+            /**
+             * Maest Embedded Count
+             * @default 0
+             */
+            maest_embedded_count: number;
+            /**
+             * Maest Pending Count
+             * @default 0
+             */
+            maest_pending_count: number;
             /** Sources */
             sources: components["schemas"]["SourceStatDTO"][];
             /** Top Keys */
@@ -2106,6 +2145,12 @@ export interface components {
             /** Matches */
             matches: components["schemas"]["MatchDTO"][];
             reference: components["schemas"]["TrackDTO"];
+            /**
+             * Similarity Model
+             * @default clap
+             * @enum {string}
+             */
+            similarity_model: "maest" | "clap";
         };
         /**
          * DiscoverRelatedRequest
@@ -2328,6 +2373,11 @@ export interface components {
              * @default false
              */
             local_upgrade_only: boolean;
+            /**
+             * Maest Backfill Only
+             * @default false
+             */
+            maest_backfill_only: boolean;
             /** Min Year */
             min_year?: number | null;
             /**
@@ -2435,6 +2485,11 @@ export interface components {
              * @default false
              */
             local_upgrade_only: boolean;
+            /**
+             * Maest Backfill Only
+             * @default false
+             */
+            maest_backfill_only: boolean;
             /** Min Year */
             min_year?: number | null;
             /**
@@ -2739,6 +2794,12 @@ export interface components {
         PilotExportSummaryDTO: {
             /** Created At */
             created_at: string;
+            /**
+             * Engine
+             * @default clap
+             * @enum {string}
+             */
+            engine: "clap" | "maest";
             /** Error Tracks */
             error_tracks: number;
             /** Export Id */
@@ -2817,6 +2878,16 @@ export interface components {
             eligible_pending: number;
             /** Embedded Tracks */
             embedded_tracks: number;
+            /**
+             * Maest Embedded
+             * @default 0
+             */
+            maest_embedded: number;
+            /**
+             * Maest Pending
+             * @default 0
+             */
+            maest_pending: number;
             /** Total Tracks */
             total_tracks: number;
         };
@@ -2902,6 +2973,8 @@ export interface components {
             matched_roots: string[];
             /** Priority Score */
             priority_score: number;
+            /** Provider Sources */
+            provider_sources?: string[];
             /** Seed Status */
             seed_status?: string | null;
             /** Shared Root Count */
@@ -3328,6 +3401,11 @@ export interface components {
             key?: string | null;
             /** Local Path */
             local_path?: string | null;
+            /**
+             * Maest Embedded
+             * @default false
+             */
+            maest_embedded: boolean;
             /** Preview Url */
             preview_url?: string | null;
             /** Release Year */
@@ -3339,6 +3417,8 @@ export interface components {
             source: string;
             /** Store Url */
             store_url?: string | null;
+            /** Style Tags */
+            style_tags?: string[];
             /** Taste Percent */
             taste_percent: number;
             /** Title */
@@ -3346,6 +3426,12 @@ export interface components {
         };
         /** TasteRankingResponse */
         TasteRankingResponse: {
+            /**
+             * Active Taste Model
+             * @default clap
+             * @enum {string}
+             */
+            active_taste_model: "maest" | "clap";
             /** Matches */
             matches: components["schemas"]["TasteRankedMatchDTO"][];
             /** Mode */
@@ -3405,6 +3491,11 @@ export interface components {
             key?: string | null;
             /** Local Path */
             local_path?: string | null;
+            /**
+             * Maest Embedded
+             * @default false
+             */
+            maest_embedded: boolean;
             /** Preview Url */
             preview_url?: string | null;
             /** Release Year */
@@ -3416,6 +3507,8 @@ export interface components {
             source: string;
             /** Store Url */
             store_url?: string | null;
+            /** Style Tags */
+            style_tags?: string[];
             /** Title */
             title: string;
         };
@@ -5090,6 +5183,7 @@ export interface operations {
                 allowed_genres?: string | null;
                 electronic_only?: boolean;
                 allow_missing_genre?: boolean;
+                engine?: "clap" | "maest";
             };
             header?: never;
             path?: never;
@@ -5654,6 +5748,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StatsResponse"];
+                };
+            };
+        };
+    };
+    get_capabilities_api_stats_capabilities_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilitiesResponse"];
                 };
             };
         };

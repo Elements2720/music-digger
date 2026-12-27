@@ -106,8 +106,17 @@ def pilot_export(
         "--exclude-embedded-from",
         help="Optional disposable catalog copy whose already-embedded IDs should be skipped.",
     ),
+    engine: str = typer.Option(
+        "clap",
+        "--engine",
+        help="Embedding engine for the Colab manifest ('clap' or 'maest').",
+    ),
 ) -> None:
     """Export a frozen JSONL manifest (track_id + preview_url) from a disposable snapshot."""
+    norm_engine = engine.strip().lower()
+    if norm_engine not in ("clap", "maest"):
+        raise typer.BadParameter("--engine must be 'clap' or 'maest'")
+
     def _resolve() -> tuple[Path, Path, Path, Path | None]:
         r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
         r_out = Container.pilot_refuse_protected_output(
@@ -134,10 +143,12 @@ def pilot_export(
             max_failures=max_failures,
             allow_fewer=allow_fewer,
             exclude_embedded_from=resolved_excl,
+            engine=norm_engine,  # type: ignore[arg-type]
         )
         table = Table(title="Colab pilot manifest export")
         table.add_column("Metric")
         table.add_column("Value", justify="right")
+        table.add_row("Engine", norm_engine)
         table.add_row("Selected tracks", str(report.selected_count))
         table.add_row("Scanned candidates", str(report.scanned_candidates))
         table.add_row("Skipped non-public URLs", str(report.skipped_non_public_url))

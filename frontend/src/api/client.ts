@@ -19,6 +19,7 @@ import type {
   BulkDeleteArtistsResponse,
   BulkDeleteTracksPayload,
   BulkDeleteTracksResponse,
+  CapabilitiesResponse,
   CatalogAnalytics,
   DashboardSummaryResponse,
   DeleteArtistResponse,
@@ -194,6 +195,10 @@ export const api = {
 
   stats(options?: { signal?: AbortSignal }): Promise<StatsResponse> {
     return unwrap(openapiClient.GET("/api/stats", options));
+  },
+
+  getCapabilities(options?: { signal?: AbortSignal }): Promise<CapabilitiesResponse> {
+    return unwrap(openapiClient.GET("/api/stats/capabilities", options));
   },
 
   dashboardSummary(options?: { signal?: AbortSignal }): Promise<DashboardSummaryResponse> {
@@ -850,6 +855,7 @@ export const api = {
     filename: string;
     selectedCount: number;
     batchCount: number;
+    engine: "clap" | "maest";
   }> {
     let result: { data?: Blob; error?: unknown; response: Response };
     try {
@@ -871,11 +877,16 @@ export const api = {
       Number(result.response.headers.get("X-Pilot-Selected-Count") ?? "0") || 0;
     const batchCount =
       Number(result.response.headers.get("X-Pilot-Batch-Count") ?? "0") || 0;
+    const engine: "clap" | "maest" =
+      result.response.headers.get("X-Pilot-Engine") === "maest"
+        ? "maest"
+        : "clap";
     return {
       blob: result.data,
       filename: "digdeeper_colab_upload.zip",
       selectedCount,
       batchCount,
+      engine,
     };
   },
 

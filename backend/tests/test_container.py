@@ -156,7 +156,18 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
     )
     assert container.manage_catalog is not None
     assert container.manage_catalog._catalog_provider is container.itunes_provider
-    assert container.manage_catalog._seed_discovery is container.deezer_crawler
+    assert container.manage_catalog._seed_discovery is container.composite_discovery
+    assert container.composite_discovery is not None
+    assert container.composite_discovery._primary is container.deezer_crawler
+    assert container.build_seed_list is not None
+    assert container.build_seed_list._discovery is container.deezer_crawler
+    assert container.maest_vectors is not None
+    assert container.maest_embedder is not None
+    assert container.maest_embedder.resolved_device is None  # lazy-loaded
+    assert container.index_catalog._style_embedder is container.maest_embedder
+    assert container.artist_mbid_cache_repository is not None
+    assert container.listenbrainz_provider is not None
+    assert container.lastfm_provider is not None
     assert container.dj_set_helper is not None
     assert container.dj_set_helper._sequence_optimizer is not None
     assert container.analyze_dj_set is not None
@@ -170,16 +181,85 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
 
     dl_close = AsyncMock()
     release_cache = MagicMock()
+    maest_close = MagicMock()
+    lb_aclose = AsyncMock()
+    lfm_aclose = AsyncMock()
     assert container.track_downloader is not None
     assert container.clap_embedder is not None
     container.track_downloader.close = dl_close  # type: ignore[method-assign]
     container.clap_embedder.release_cache = release_cache  # type: ignore[method-assign]
+    container.maest_embedder.close = maest_close  # type: ignore[method-assign]
+    container.listenbrainz_provider.aclose = lb_aclose  # type: ignore[method-assign]
+    container.lastfm_provider.aclose = lfm_aclose  # type: ignore[method-assign]
 
     await container.close()
     await container.close()  # idempotent
 
     dl_close.assert_awaited_once_with(shutting_down=True)
     release_cache.assert_called_once()
+    maest_close.assert_called_once()
+    lb_aclose.assert_awaited_once()
+    lfm_aclose.assert_awaited_once()
+    assert container.maest_vectors is None
+    assert container.maest_embedder is None
+    assert container.listenbrainz_provider is None
+    assert container.lastfm_provider is None
+    assert container.composite_discovery is None
+
+
+async def test_container_maest_settings_and_pilot_facades(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAEST_MODEL_ID", "custom-maest")
+    monkeypatch.setenv("MAEST_BATCH_SIZE", "4")
+    monkeypatch.setenv("MAEST_STYLE_MIN_PROB", "0.2")
+    monkeypatch.setenv("MAEST_STYLE_TOP_K", "7")
+    monkeypatch.setenv("MAEST_TASTE_MIN_COVERAGE", "0.85")
+    monkeypatch.setenv("LASTFM_API_KEY", "secret-lfm-key")
+    monkeypatch.setenv("LISTENBRAINZ_USER_AGENT", "CustomAgent/2.0")
+
+    settings = Settings.from_env(tmp_path)
+    assert settings.maest_model_id == "custom-maest"
+    assert settings.maest_batch_size == 4
+    assert settings.maest_style_min_prob == 0.2
+    assert settings.maest_style_top_k == 7
+    assert settings.maest_taste_min_coverage == 0.85
+    assert settings.lastfm_api_key == "secret-lfm-key"
+    assert settings.listenbrainz_user_agent == "CustomAgent/2.0"
+
+    import data.colab_pilot.bundle as bundle_mod
+    import data.colab_pilot.importer as importer_mod
+
+    captured_export: dict[str, object] = {}
+
+    async def fake_export(*args: object, **kwargs: object) -> object:
+        captured_export.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(bundle_mod, "export_upload_bundle_from_repo", fake_export)
+    await Container.pilot_export_upload_bundle(object(), engine="maest")
+    assert captured_export["engine"] == "maest"
+
+    fake_maest_vec = MagicMock()
+    fake_maest_vec.connect = AsyncMock()
+    captured_import: dict[str, object] = {}
+
+    async def fake_import(*args: object, **kwargs: object) -> object:
+        captured_import.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(importer_mod, "import_results_to_catalog", fake_import)
+    await Container.pilot_import_results(
+        manifest_path=tmp_path / "m.jsonl",
+        results_path=tmp_path / "r.json",
+        storage_dir=tmp_path / "disp",
+        engine="maest",
+        maest_vectors=fake_maest_vec,
+    )
+    fake_maest_vec.connect.assert_awaited_once()
+    assert captured_import["engine"] == "maest"
+    assert captured_import["maest_vectors"] is fake_maest_vec
 
 
 async def test_container_wires_blacklist_repository_into_crawl_itunes_seeds(

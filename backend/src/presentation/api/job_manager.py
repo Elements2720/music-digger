@@ -49,6 +49,10 @@ class JobParamError(ValueError):
     """A job was requested with invalid parameters."""
 
 
+class JobBadRequestError(JobParamError):
+    """A job was requested with incompatible parameter combinations (HTTP 400)."""
+
+
 def _source_byte_length(src: bytes | bytearray | memoryview | IO[bytes]) -> int:
     if isinstance(src, (bytes, bytearray, memoryview)):
         return len(src)
@@ -153,6 +157,16 @@ class JobManager:
         if self.active:
             raise JobConflictError("a job is already running")
         config = self._validate(kind, params)
+        if kind == "index" and config.get("maest_backfill_only") and (
+            config.get("artists")
+            or config.get("liked_only")
+            or config.get("prioritize_liked")
+            or config.get("local_upgrade_only")
+        ):
+            raise JobBadRequestError(
+                "maest_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, or local_upgrade_only"
+            )
         if kind == "analyze-set":
             container = self._get_container()
             resolver = getattr(container, "dns_resolver", None) if container is not None else None
@@ -415,11 +429,16 @@ class JobManager:
         liked_only = bool(config.get("liked_only", False))
         prioritize_liked = bool(config.get("prioritize_liked", False))
         local_upgrade_only = bool(config.get("local_upgrade_only", False))
+        maest_backfill_only = bool(config.get("maest_backfill_only", False))
         max_failures = _UNLIMITED if config["retry_failed"] else 3
         liked_repo = getattr(container, "liked_artist_repository", None)
 
         if scoped_track_ids:
             estimate = len(scoped_track_ids)
+        elif maest_backfill_only:
+            estimate = await repository.count_maest_pending(
+                max_failures=max_failures
+            )
         elif scoped_artists or liked_only or local_upgrade_only or config["reindex"]:
             liked_keys = (
                 await liked_repo.get_liked_keys()
@@ -533,26 +552,32 @@ class JobManager:
                     "queue_maxsize": eff_queue,
                 }
                 blacklist_repo = getattr(container, "blacklist_repository", None)
-                if liked_repo is not None or blacklist_repo is not None:
-                    try:
-                        sig = inspect.signature(self._index_factory)
-                        has_var_kw = any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
-                        )
-                        accepts_liked = (
-                            has_var_kw or "liked_artist_repository" in sig.parameters
-                        )
-                        accepts_blacklist = (
-                            has_var_kw or "blacklist_repository" in sig.parameters
-                        )
-                    except (TypeError, ValueError):
-                        accepts_liked = True
-                        accepts_blacklist = True
-                    if liked_repo is not None and accepts_liked:
-                        factory_kwargs["liked_artist_repository"] = liked_repo
-                    if blacklist_repo is not None and accepts_blacklist:
-                        factory_kwargs["blacklist_repository"] = blacklist_repo
+                style_embedder = getattr(container, "maest_embedder", None)
+                try:
+                    sig = inspect.signature(self._index_factory)
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    accepts_liked = (
+                        has_var_kw or "liked_artist_repository" in sig.parameters
+                    )
+                    accepts_blacklist = (
+                        has_var_kw or "blacklist_repository" in sig.parameters
+                    )
+                    accepts_style_embedder = (
+                        has_var_kw or "style_embedder" in sig.parameters
+                    )
+                except (TypeError, ValueError):
+                    accepts_liked = True
+                    accepts_blacklist = True
+                    accepts_style_embedder = True
+                if style_embedder is not None and accepts_style_embedder:
+                    factory_kwargs["style_embedder"] = style_embedder
+                if liked_repo is not None and accepts_liked:
+                    factory_kwargs["liked_artist_repository"] = liked_repo
+                if blacklist_repo is not None and accepts_blacklist:
+                    factory_kwargs["blacklist_repository"] = blacklist_repo
                 worker_init = getattr(container, "worker_initializer", None) or getattr(
                     container.index_catalog, "_worker_initializer", None
                 )
@@ -614,6 +639,8 @@ class JobManager:
                 exec_kwargs["prioritize_liked"] = True
             if local_upgrade_only:
                 exec_kwargs["local_upgrade_only"] = True
+            if maest_backfill_only:
+                exec_kwargs["maest_backfill_only"] = True
 
             try:
                 result = await catalog.execute(**exec_kwargs)
@@ -1312,6 +1339,11 @@ class JobManager:
                 self._emit(event_payload)
 
             try:
+                maest_vectors = getattr(container, "maest_vectors", None)
+                if maest_vectors is not None:
+                    connect_fn = getattr(maest_vectors, "connect", None)
+                    if callable(connect_fn):
+                        await connect_fn()
                 report: Any = await container.pilot_import_results_bundle(
                     container.track_repository,
                     raw_bytes=results_bytes,

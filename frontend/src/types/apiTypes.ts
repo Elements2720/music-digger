@@ -48,12 +48,17 @@ export type DashboardSummaryResponse = Omit<
   recent_tracks: Track[];
 };
 export type StatsResponse = Schemas["StatsResponse"];
+export type CapabilitiesResponse = Schemas["CapabilitiesResponse"];
 export type GenresResponse = Schemas["GenresResponse"];
 export type GenrePresetsResponse = Schemas["GenrePresetsResponse"];
 export type ArtistTasteBadgesResponse = Schemas["ArtistTasteBadgesResponse"];
 
 export type SeedPurgeBody = Partial<Schemas["SeedPurgeRequest"]>;
-export type DigResponse = { reference: Track; matches: Match[] };
+export type DigResponse = {
+  reference: Track;
+  matches: Match[];
+  similarity_model: "maest" | "clap";
+};
 export type VibeSearchResponse = { query: string; matches: Match[] };
 export type FilterCatalogResponse = { tracks: Track[] };
 export type SearchTracksResponse = { tracks: Track[]; query: string };

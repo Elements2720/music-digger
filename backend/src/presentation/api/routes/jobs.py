@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-from ..job_manager import JobConflictError, JobParamError
+from ..job_manager import JobBadRequestError, JobConflictError, JobParamError
 from ..schemas import (
     JobCancelResponse,
     JobCurrentResponse,
@@ -30,6 +30,8 @@ async def start_job(
         job = await manager.start(payload.kind, payload.params)
     except JobConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except JobBadRequestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except JobParamError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"job": job}

@@ -466,3 +466,111 @@ def test_dig_stats_and_seed_crawl_and_fetch_cli_parity(
     assert idx_exec_calls[-1]["allow_missing_genre"] is False
     assert idx_exec_calls[-1]["allowed_genres"] == ("Techno", "House")
 
+
+def test_dig_index_maest_backfill_reset_engine_and_pilot_export_engine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import presentation.cli.pilot_commands as pilot_mod
+
+    fake = make_container()
+    pending_calls: list[int] = []
+    exec_calls: list[dict[str, Any]] = []
+    outstanding_engines: list[str | None] = []
+
+    async def _maest_pending(*, max_failures: int = 3) -> int:
+        pending_calls.append(max_failures)
+        return 9
+
+    async def _fake_execute(**kwargs: Any) -> Any:
+        exec_calls.append(kwargs)
+        return SimpleNamespace(
+            processed=9,
+            failed=0,
+            embedded_total=9,
+            tracks_per_minute=180.0,
+            elapsed_seconds=3.0,
+            cold_start_seconds=0.1,
+            input_wait_seconds=0.2,
+            embed_call_seconds=2.0,
+            persist_seconds=0.2,
+            effective_cpu_workers=6,
+            effective_decode_workers=16,
+            oom_retries=0,
+            cpu_fallbacks=0,
+        )
+
+    async def _spy_outstanding(engine: str | None = None) -> frozenset[str]:
+        outstanding_engines.append(engine)
+        return frozenset()
+
+    fake.track_repository.count_maest_pending = _maest_pending  # type: ignore[method-assign]
+    fake.index_catalog.execute = _fake_execute
+    fake.colab_work_tracker.list_outstanding_track_ids = _spy_outstanding  # type: ignore[method-assign]
+    _patch_cli_container(monkeypatch, fake)
+
+    runner = CliRunner()
+
+    # Incompatible flag combo rejected before running
+    bad_idx = runner.invoke(cli_app, ["index", "--maest-backfill", "--liked-only"])
+    assert bad_idx.exit_code != 0
+
+    # Valid --maest-backfill
+    ok_idx = runner.invoke(cli_app, ["index", "--maest-backfill", "--limit", "0"])
+    assert ok_idx.exit_code == 0, ok_idx.output
+    assert pending_calls == [3]
+    assert exec_calls[-1]["maest_backfill_only"] is True
+
+    # reset-embeddings passes engine="clap"
+    rst_res = runner.invoke(cli_app, ["reset-embeddings", "--force"])
+    assert rst_res.exit_code == 0, rst_res.output
+    assert outstanding_engines == ["clap"]
+
+    # pilot export --engine maest forwards engine="maest"
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir()
+    out_path = tmp_path / "manifest.jsonl"
+    export_kwargs: list[dict[str, Any]] = []
+
+    async def _fake_export_manifest(**kwargs: Any) -> Any:
+        export_kwargs.append(kwargs)
+        return SimpleNamespace(
+            selected_count=3,
+            scanned_candidates=3,
+            skipped_non_public_url=0,
+            manifest_sha256="abc123",
+        )
+
+    monkeypatch.setattr(
+        pilot_mod.Container,
+        "pilot_resolve_storage",
+        staticmethod(lambda p: (snap_dir, snap_dir / "app.db", snap_dir / "lancedb")),
+    )
+    monkeypatch.setattr(
+        pilot_mod.Container,
+        "pilot_refuse_protected_output",
+        staticmethod(lambda p, **_kw: out_path),
+    )
+    monkeypatch.setattr(
+        pilot_mod.Container,
+        "pilot_export_manifest",
+        staticmethod(_fake_export_manifest),
+    )
+
+    exp_res = runner.invoke(
+        cli_app,
+        [
+            "pilot",
+            "export",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--output",
+            str(out_path),
+            "--engine",
+            "maest",
+        ],
+    )
+    assert exp_res.exit_code == 0, exp_res.output
+    assert export_kwargs[-1]["engine"] == "maest"
+
+

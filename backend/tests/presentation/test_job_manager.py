@@ -1739,5 +1739,62 @@ async def test_task_5_job_manager_finalization_memory_eta_and_broadcast() -> Non
     assert "2 re-indexed" in dl_snap["message"]
 
 
+async def test_turbo_forwards_style_embedder_and_maest_backfill_sizes_total() -> None:
+    from types import SimpleNamespace
+
+    container = make_container()
+    sentinel_maest = object()
+    container.maest_embedder = sentinel_maest
+    captured_factory: list[dict[str, Any]] = []
+    captured_exec: list[dict[str, Any]] = []
+
+    class _SpyMaestIdx:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_factory.append(kwargs)
+
+        async def execute(self, **kwargs: Any) -> Any:
+            captured_exec.append(kwargs)
+            return SimpleNamespace(
+                processed=4,
+                failed=0,
+                embedded_total=4,
+                elapsed_seconds=1.0,
+                tracks_per_minute=240.0,
+                cold_start_seconds=0.1,
+                input_wait_seconds=0.1,
+                embed_call_seconds=0.6,
+                persist_seconds=0.1,
+                oom_retries=0,
+                cpu_fallbacks=0,
+                effective_cpu_workers=8,
+                effective_decode_workers=24,
+                window_batch_sizes=[8],
+            )
+
+    async def _maest_pending(*, max_failures: int = 3) -> int:
+        del max_failures
+        return 42
+
+    container.track_repository.count_maest_pending = _maest_pending  # type: ignore[method-assign]
+    manager = make_manager(container, index_factory=_SpyMaestIdx)
+
+    await manager.start("index", {"limit": 0, "turbo": True, "maest_backfill_only": True})
+    await manager.wait()
+
+    snap = manager.snapshot()
+    assert snap is not None
+    assert snap["status"] == "done"
+    assert snap["total"] == 42
+    assert captured_factory[-1]["style_embedder"] is sentinel_maest
+    assert captured_exec[-1]["maest_backfill_only"] is True
+
+    # Incompatible scope flags rejected synchronously
+    with pytest.raises(JobParamError, match="maest_backfill_only"):
+        await manager.start("index", {"maest_backfill_only": True, "artists": ["Solomun"]})
+    with pytest.raises(JobParamError, match="maest_backfill_only"):
+        await manager.start("index", {"maest_backfill_only": True, "liked_only": True})
+
+
+
 
 
