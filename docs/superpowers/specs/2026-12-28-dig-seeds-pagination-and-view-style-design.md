@@ -1,7 +1,7 @@
 # Design Specification (Rev 2): Independent `DIG SEEDS` Pagination & View Style Settings
 
 **Date:** 2026-12-28
-**Status:** Rev 2 — Pending Auditor Sign-Off
+**Status:** **Implemented** (Rev 2 — approved by independent auditor and implemented on `feat/dig-seeds-pagination-and-view-style`)
 **Planned Branch:** `feat/dig-seeds-pagination-and-view-style`
 **Size:** Small change (frontend-heavy, plus 1-line `Cache-Control: no-cache` header on served SPA `index.html`)
 
