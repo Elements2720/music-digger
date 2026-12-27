@@ -2719,18 +2719,21 @@ async def test_built_spa_fallback_mounts_without_fastapi_error_and_preserves_api
         transport=httpx.ASGITransport(app=built_app),
         base_url="http://127.0.0.1",
     ) as spa_client:
-        for route in ("/", "/dig", "/builder", "/library/nested"):
+        for route in ("/", "/dig", "/builder", "/library/nested", "/index.html"):
             spa_res = await spa_client.get(route)
             assert spa_res.status_code == 200
             assert "DigDeeper Built SPA" in spa_res.text
+            assert spa_res.headers.get("cache-control") == "no-cache"
 
         icon_res = await spa_client.get("/favicon.svg")
         assert icon_res.status_code == 200
         assert icon_res.text == "<svg/>"
+        assert "no-cache" not in icon_res.headers.get("cache-control", "")
 
         asset_res = await spa_client.get("/assets/main.js")
         assert asset_res.status_code == 200
         assert "console.log('ok');" in asset_res.text
+        assert "no-cache" not in asset_res.headers.get("cache-control", "")
 
         api_missing = await spa_client.get("/api/nonexistent")
         assert api_missing.status_code == 404

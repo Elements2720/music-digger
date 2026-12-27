@@ -264,14 +264,16 @@ def create_app(
             if not dist_index.is_file():
                 return HTMLResponse(content=_UNBUILT_FRONTEND_HTML, status_code=503)
             resolved_dist = dist_dir.resolve()
+            resolved_index = dist_index.resolve()
             candidate = (resolved_dist / spa_path).resolve()
             if (
                 spa_path
                 and candidate.is_file()
                 and candidate.is_relative_to(resolved_dist)
+                and candidate != resolved_index
             ):
                 return FileResponse(candidate)
-            return FileResponse(dist_index)
+            return FileResponse(dist_index, headers={"Cache-Control": "no-cache"})
 
     else:
 
