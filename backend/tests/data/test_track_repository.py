@@ -6857,7 +6857,7 @@ async def test_count_muq_any_embedded_counts_disjoint_half_embedded(tmp_path) ->
 
 
 async def test_list_artists_summary_local_artwork_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sqlite = SQLiteClient(tmp_path / "app.db")
     vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)

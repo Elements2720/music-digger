@@ -462,7 +462,8 @@ async def test_cache_hits_negative_cache_and_invalidation_on_change_or_delete(
     assert await reader.read_artwork(empty_file) is None
     assert empty_calls == 1
 
-    # Transient OSError / PermissionError is NOT negative-cached
+    # Transient OSError / PermissionError wrapped in MutagenError (real mutagen 1.48.1 behavior)
+    # must NOT be negative-cached.
     lock_file = tmp_path / "locked.m4a"
     lock_file.write_bytes(b"locked")
     lock_calls = 0
@@ -471,7 +472,8 @@ async def test_cache_hits_negative_cache_and_invalidation_on_change_or_delete(
         nonlocal lock_calls
         lock_calls += 1
         if lock_calls == 1:
-            raise PermissionError("WinError 32 simulated lock")
+            err = PermissionError("WinError 32 simulated lock")
+            raise mutagen.MutagenError(err) from err
         return SimpleNamespace(tags={"covr": [jpg_v1]}, pictures=[])
 
     monkeypatch.setattr(mutagen, "File", fake_lock)

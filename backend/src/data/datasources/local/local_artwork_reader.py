@@ -241,6 +241,17 @@ def _process_image_bytes(
         return None
 
 
+def _wraps_os_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is an ``OSError`` or a ``MutagenError`` wrapping one."""
+    if isinstance(exc, OSError) or isinstance(exc.__cause__, OSError):
+        return True
+    return (
+        isinstance(exc, mutagen.MutagenError)
+        and bool(exc.args)
+        and isinstance(exc.args[0], OSError)
+    )
+
+
 def _compute_etag(data: bytes) -> str:
     return f'"{hashlib.sha256(data).hexdigest()[:16]}"'
 
@@ -295,19 +306,32 @@ class MutagenLocalArtworkReader(ILocalArtworkReader):
 
         try:
             audio = mutagen.File(resolved, easy=False)
-        except OSError:
-            # Transient sharing lock / permission error: never poison negative cache.
-            return None
-        except (mutagen.MutagenError, ValueError, KeyError, struct.error, EOFError):
-            with self._lock:
-                self._cache[cache_key] = _MISSING
+        except (
+            OSError,
+            mutagen.MutagenError,
+            ValueError,
+            KeyError,
+            struct.error,
+            EOFError,
+        ) as exc:
+            # mutagen wraps open()/read() OSError in MutagenError; never poison negative cache.
+            if not _wraps_os_error(exc):
+                with self._lock:
+                    self._cache[cache_key] = _MISSING
             return None
 
         try:
             raw = _extract_raw_artwork(audio)
-        except OSError:
-            return None
-        except (mutagen.MutagenError, ValueError, KeyError, struct.error, EOFError):
+        except (
+            OSError,
+            mutagen.MutagenError,
+            ValueError,
+            KeyError,
+            struct.error,
+            EOFError,
+        ) as exc:
+            if _wraps_os_error(exc):
+                return None
             raw = None
 
         if not raw or len(raw) > self._max_raw_bytes:

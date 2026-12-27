@@ -13,8 +13,9 @@ from domain.interfaces import (
 
 
 def test_embedded_artwork_validation_and_immutability() -> None:
-    assert ALLOWED_ARTWORK_MEDIA_TYPES == frozenset(
-        {"image/jpeg", "image/png", "image/webp"}
+    assert (
+        frozenset({"image/jpeg", "image/png", "image/webp"})
+        == ALLOWED_ARTWORK_MEDIA_TYPES
     )
     art = EmbeddedArtwork(
         data=b"\xff\xd8\xff\xe0", media_type="image/jpeg", etag='"abc123"'
