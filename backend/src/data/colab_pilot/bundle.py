@@ -1,4 +1,4 @@
-"""In-memory upload bundle packager and verified results bundle importer."""
+"""In-memory upload bundle packager and verified results bundle importer (Colab Pilot v2)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import os
 import time
 import zipfile
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,34 +38,52 @@ from domain.interfaces.repositories import (
     IColabWorkTracker,
     ITrackRepository,
     MaestTrackEmbedding,
+    MuqTrackEmbedding,
 )
 
 from .disk_io import DiskWriteMonitor
 from .manifest import is_public_https_preview_url, read_manifest_bytes
 from .results_format import (
     MAEST_RESULT_FORMAT_VERSION,
-    RESULT_FORMAT_VERSION,
+    MULTI_RESULT_FORMAT_VERSION,
     ValidatedMaestOutcome,
     ValidatedMaestResults,
-    ValidatedOutcome,
-    ValidatedResults,
+    ValidatedMultiOutcome,
+    ValidatedMultiResults,
     validate_maest_results,
-    validate_results_payload,
+    validate_multi_results,
 )
 
-ColabEngine = Literal["clap", "maest"]
+ColabEngine = Literal["muq", "maest", "all"]
+StoredColabEngine = Literal["muq", "maest", "all", "clap"]
+
+_VALID_ENGINES: tuple[ColabEngine, ...] = ("muq", "maest", "all")
+_VALID_STORED_ENGINES: tuple[StoredColabEngine, ...] = ("muq", "maest", "all", "clap")
 
 
 def _normalize_engine(value: Any) -> ColabEngine:
     if value is None or value == "":
+        return "muq"
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in _VALID_ENGINES:
+            return cleaned  # type: ignore[return-value]
+    raise ValueError(
+        f"Unsupported Colab engine {value!r}; expected 'muq', 'maest', or 'all'"
+    )
+
+
+def _normalize_stored_engine(value: Any) -> StoredColabEngine:
+    if value is None or value == "":
         return "clap"
     if isinstance(value, str):
         cleaned = value.strip().lower()
-        if cleaned == "clap":
-            return "clap"
-        if cleaned == "maest":
-            return "maest"
-    raise ValueError(f"Unsupported Colab engine {value!r}; expected 'clap' or 'maest'")
+        if cleaned in _VALID_STORED_ENGINES:
+            return cleaned  # type: ignore[return-value]
+    raise ValueError(
+        f"Unsupported stored Colab engine {value!r}; expected 'muq', 'maest', 'all', or 'clap'"
+    )
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -158,7 +176,7 @@ class UploadBundleResult:
     skipped_non_public_url: int
     batches: tuple[UploadBundleBatch, ...]
     export_id: str = ""
-    engine: ColabEngine = "clap"
+    engine: ColabEngine = "muq"
 
     @property
     def batch_shas(self) -> tuple[str, ...]:
@@ -169,7 +187,7 @@ class UploadBundleResult:
 class _LedgerManifestEntry:
     track_ids: list[str]
     export_id: str | None = None
-    engine: ColabEngine = "clap"
+    engine: StoredColabEngine | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +196,7 @@ class _ExportGroupInfo:
     total_selected: int
     batch_shas: tuple[str, ...]
     upload_bytes: int
-    engine: ColabEngine = "clap"
+    engine: StoredColabEngine | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +237,7 @@ class BundleImportReport:
     export_total: int | None = None
     export_remaining: int | None = None
     skipped_locally: int = 0
-    engine: ColabEngine = "clap"
+    engine: ColabEngine = "muq"
 
 
 def _source_byte_length(src: bytes | bytearray | memoryview | IO[bytes]) -> int:
@@ -349,10 +367,10 @@ def _load_manifest_ledger(
             if not isinstance(raw_ids, list):
                 continue
             exp_id = entry.get("export_id")
-            entry_engine: ColabEngine = "clap"
+            entry_engine: StoredColabEngine | None = None
             if isinstance(entry.get("engine"), str):
                 with contextlib.suppress(ValueError):
-                    entry_engine = _normalize_engine(entry.get("engine"))
+                    entry_engine = _normalize_stored_engine(entry.get("engine"))
             manifests[sha] = _LedgerManifestEntry(
                 track_ids=[str(x) for x in raw_ids],
                 export_id=exp_id if isinstance(exp_id, str) else None,
@@ -380,10 +398,10 @@ def _load_manifest_ledger(
                             f"Colab manifest ledger export {exp_id!r} has invalid numeric field."
                         ) from exc
                     continue
-                exp_engine: ColabEngine = "clap"
+                exp_engine: StoredColabEngine | None = None
                 if isinstance(exp_obj.get("engine"), str):
                     with contextlib.suppress(ValueError):
-                        exp_engine = _normalize_engine(exp_obj.get("engine"))
+                        exp_engine = _normalize_stored_engine(exp_obj.get("engine"))
                 exports[exp_id] = _ExportGroupInfo(
                     export_id=exp_id,
                     total_selected=parsed_exp.total_selected,
@@ -396,7 +414,10 @@ def _load_manifest_ledger(
     # Legacy v1 flat map: {manifest_sha256: [track_ids]}
     for sha, ids in raw.items():
         if isinstance(sha, str) and isinstance(ids, list):
-            manifests[sha] = _LedgerManifestEntry(track_ids=[str(x) for x in ids])
+            manifests[sha] = _LedgerManifestEntry(
+                track_ids=[str(x) for x in ids],
+                engine=None,
+            )
     return manifests, exports
 
 
@@ -408,8 +429,10 @@ def _save_manifest_ledger(
 ) -> None:
     manifests, exports = _load_manifest_ledger(ledger_path)
     export_id = export_group.export_id if export_group is not None else None
-    entry_engine: ColabEngine = (
-        export_group.engine if export_group is not None else "clap"
+    entry_engine: StoredColabEngine = (
+        export_group.engine
+        if (export_group is not None and export_group.engine is not None)
+        else "muq"
     )
     for sha, ids in entries:
         manifests[sha] = _LedgerManifestEntry(
@@ -485,7 +508,6 @@ class ColabExportLedgerStore(IColabWorkTracker):
         )
         if migrated_row is not None:
             return
-        # Validate JSON strictly BEFORE trusting protection state whenever ledger exists
         manifests, exports = _load_manifest_ledger(self._ledger_path, strict=True)
 
         async with self._sqlite.transaction() as conn:
@@ -580,7 +602,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
         ledger_entries: Sequence[tuple[str, list[str]]],
         total_selected: int,
         upload_bytes: int,
-        engine: ColabEngine = "clap",
+        engine: ColabEngine = "muq",
     ) -> None:
         norm_engine = _normalize_engine(engine)
         await self.ensure_legacy_migrated()
@@ -680,15 +702,20 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 (verified_export.export_id,),
             )
             if exp_row is not None:
-                row_engine = _normalize_engine(
+                row_engine = _normalize_stored_engine(
                     exp_row["engine"] if "engine" in exp_row.keys() else "clap"
                 )
-                if row_engine != verified_export.engine:
+                if verified_export.engine is not None and row_engine != verified_export.engine:
                     raise ValueError(
                         f"Engine mismatch: export {verified_export.export_id!r} is recorded as "
                         f"{row_engine!r}, but attached upload ZIP declares {verified_export.engine!r}."
                     )
-                return verified_export.export_id, {}, verified_export
+                resolved_verified = (
+                    replace(verified_export, engine=row_engine)
+                    if verified_export.engine is None
+                    else verified_export
+                )
+                return verified_export.export_id, {}, resolved_verified
             if explicit_export_id:
                 raise ValueError(
                     f"Export {explicit_export_id!r} was not found in this catalog's export ledger."
@@ -713,7 +740,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
                     )
                     if leg_row is not None:
                         shas = tuple(orjson.loads(str(leg_row["batch_shas_json"])))
-                        leg_engine = _normalize_engine(
+                        leg_engine = _normalize_stored_engine(
                             leg_row["engine"] if "engine" in leg_row.keys() else "clap"
                         )
                         return (
@@ -737,7 +764,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
             if row is not None:
                 tracks_by_sha = await self._load_export_tracks_by_sha(explicit_export_id)
                 shas = tuple(orjson.loads(str(row["batch_shas_json"])))
-                row_engine = _normalize_engine(
+                row_engine = _normalize_stored_engine(
                     row["engine"] if "engine" in row.keys() else "clap"
                 )
                 return (
@@ -759,8 +786,6 @@ class ColabExportLedgerStore(IColabWorkTracker):
             return None, {}, None
 
         placeholders = ", ".join("?" for _ in unique_shas)
-        # Intersect evidence across ALL known exports (active, partial, completed, discarded, legacy):
-        # an export is only a candidate if it contains EVERY batch SHA in the uploaded results.
         rows = await self._sqlite.fetchall(
             f"""
             SELECT export_id
@@ -787,7 +812,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
             tracks_by_sha = await self._load_export_tracks_by_sha(exp_id)
             if exp_row is not None:
                 shas = tuple(orjson.loads(str(exp_row["batch_shas_json"])))
-                exp_engine = _normalize_engine(
+                exp_engine = _normalize_stored_engine(
                     exp_row["engine"] if "engine" in exp_row.keys() else "clap"
                 )
                 return (
@@ -832,6 +857,11 @@ class ColabExportLedgerStore(IColabWorkTracker):
         async with self._sqlite.transaction() as conn:
             if verified_export is not None and verified_upload_manifests is not None:
                 shas = list(verified_export.batch_shas)
+                persist_engine: StoredColabEngine = (
+                    verified_export.engine
+                    if verified_export.engine is not None
+                    else "muq"
+                )
                 await conn.execute(
                     """
                     INSERT OR IGNORE INTO colab_exports (
@@ -844,7 +874,7 @@ class ColabExportLedgerStore(IColabWorkTracker):
                         verified_export.total_selected,
                         verified_export.upload_bytes,
                         orjson.dumps(shas).decode("utf-8"),
-                        verified_export.engine,
+                        persist_engine,
                     ),
                 )
                 for idx, (sha, entry) in enumerate(verified_upload_manifests.items(), start=1):
@@ -878,7 +908,6 @@ class ColabExportLedgerStore(IColabWorkTracker):
             current_status = str(exp_row[0])
             source_format = str(exp_row[1]) if exp_row[1] is not None else "v2_zip"
             total_selected = int(exp_row[2] or 0)
-            # Never downgrade an already completed export on stale partial replay
             if current_status == "completed":
                 return
 
@@ -942,7 +971,6 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 """,
                 (new_status, new_status, export_id),
             )
-            # Reconcile any synthetic legacy_manifest_<sha> holds when original legacy upload ZIP resolves them
             if (
                 new_status == "completed"
                 and verified_upload_manifests
@@ -982,13 +1010,25 @@ class ColabExportLedgerStore(IColabWorkTracker):
             )
 
     async def list_outstanding_track_ids(
-        self, engine: Literal["clap", "maest"] | None = None
+        self,
+        *,
+        engines: Collection[StoredColabEngine] | None = None,
     ) -> frozenset[str]:
-        if engine is not None:
-            engine = _normalize_engine(engine)
+        norm_engines: tuple[StoredColabEngine, ...] | None = None
+        if engines is not None:
+            norm_engines = tuple(
+                dict.fromkeys(_normalize_stored_engine(eng) for eng in engines)
+            )
+            if not norm_engines:
+                return frozenset()
         await self.ensure_legacy_migrated()
-        engine_clause = "AND e.engine = ?" if engine is not None else ""
-        params: tuple[Any, ...] = (engine,) if engine is not None else ()
+        if norm_engines is not None:
+            placeholders = ", ".join("?" for _ in norm_engines)
+            engine_clause = f"AND e.engine IN ({placeholders})"
+            params: tuple[Any, ...] = norm_engines
+        else:
+            engine_clause = ""
+            params = ()
         incomplete = await self._sqlite.fetchone(
             f"""
             SELECT e.export_id
@@ -1050,7 +1090,9 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 error_tracks=int(r["error_tracks"] or 0),
                 created_at=str(r["created_at"]),
                 updated_at=str(r["updated_at"]),
-                engine=_normalize_engine(r["engine"] if "engine" in r.keys() else "clap"),
+                engine=_normalize_stored_engine(
+                    r["engine"] if "engine" in r.keys() else "clap"
+                ),
             )
             for r in rows
         )
@@ -1105,9 +1147,22 @@ def _is_track_blocked(
     )
 
 
-async def _select_maest_upload_candidates(
+def _track_is_complete_for_engine(track: Track, engine: ColabEngine) -> bool:
+    if engine == "maest":
+        return bool(track.maest_embedded)
+    if engine == "muq":
+        return bool(track.muq_mulan_embedded and track.muq_large_embedded)
+    return bool(
+        track.muq_mulan_embedded
+        and track.muq_large_embedded
+        and track.maest_embedded
+    )
+
+
+async def _select_engine_upload_candidates(
     track_repository: ITrackRepository,
     *,
+    engine: ColabEngine,
     total_limit: int,
     max_failures: int,
     blocked_artists: frozenset[str],
@@ -1117,7 +1172,7 @@ async def _select_maest_upload_candidates(
     electronic_only: bool,
     allow_missing_genre: bool,
 ) -> tuple[list[tuple[str, str]], int]:
-    """Select pending ``maest_embedded=0`` public-HTTPS tracks regardless of CLAP state."""
+    """Select pending public-HTTPS non-local tracks matching the requested engine."""
     selected: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
     skipped_non_public = 0
@@ -1128,18 +1183,47 @@ async def _select_maest_upload_candidates(
         or not allow_missing_genre
     )
 
-    pending_total = await track_repository.count_maest_pending(max_failures=max_failures)
+    if engine == "maest":
+        pending_total = await track_repository.count_maest_pending(
+            max_failures=max_failures
+        )
+    elif engine == "muq":
+        pending_total = await track_repository.count_muq_pending(
+            max_failures=max_failures,
+            exclude_local_path=True,
+        )
+    else:
+        pending_total = await track_repository.count_all_models_pending(
+            max_failures=max_failures,
+            exclude_local_path=True,
+        )
+
     if pending_total <= 0:
         return selected, skipped_non_public
 
     fetch_limit = min(pending_total, max(total_limit * 2, 1000))
     scanned_prefix = 0
     while len(selected) < total_limit:
-        ids = await track_repository.get_maest_pending_ids(
-            limit=fetch_limit,
-            max_failures=max_failures,
-            local_first=False,
-        )
+        if engine == "maest":
+            ids = await track_repository.get_maest_pending_ids(
+                limit=fetch_limit,
+                max_failures=max_failures,
+                local_first=False,
+            )
+        elif engine == "muq":
+            ids = await track_repository.get_muq_pending_ids(
+                limit=fetch_limit,
+                max_failures=max_failures,
+                local_first=False,
+                exclude_local_path=True,
+            )
+        else:
+            ids = await track_repository.get_all_models_pending_ids(
+                limit=fetch_limit,
+                max_failures=max_failures,
+                exclude_local_path=True,
+            )
+
         new_ids = ids[scanned_prefix:]
         if not new_ids:
             break
@@ -1147,7 +1231,7 @@ async def _select_maest_upload_candidates(
             chunk_ids = new_ids[start : start + 500]
             tracks = await track_repository.get_many(chunk_ids)
             for track in tracks:
-                if track.id in seen_ids or track.maest_embedded:
+                if track.id in seen_ids or _track_is_complete_for_engine(track, engine):
                     continue
                 if track.source == "local" or (
                     track.local_path and track.local_path.strip()
@@ -1194,13 +1278,10 @@ async def export_upload_bundle_from_repo(
     allowed_genres: Sequence[str] | None = None,
     electronic_only: bool = False,
     allow_missing_genre: bool = True,
-    engine: ColabEngine = "clap",
+    engine: ColabEngine = "muq",
     colab_tracker: ColabExportLedgerStore | None = None,
 ) -> UploadBundleResult:
-    """Package up to ``total_limit`` pending public-HTTPS tracks into one upload zip.
-
-    Reads only from ``track_repository`` without touching audio previews or disk cache.
-    """
+    """Package up to ``total_limit`` pending public-HTTPS tracks into one upload zip."""
     norm_engine = _normalize_engine(engine)
     if total_limit < 1:
         raise ValueError("total_limit must be at least 1")
@@ -1213,64 +1294,18 @@ async def export_upload_bundle_from_repo(
         track_repository, blacklist_repository
     )
 
-    if norm_engine == "maest":
-        selected, skipped_non_public = await _select_maest_upload_candidates(
-            track_repository,
-            total_limit=total_limit,
-            max_failures=max_failures,
-            blocked_artists=blocked_artists,
-            blocked_tracks=blocked_tracks,
-            min_year=min_year,
-            allowed_genres=allowed_genres,
-            electronic_only=electronic_only,
-            allow_missing_genre=allow_missing_genre,
-        )
-    else:
-        selected = []
-        seen_ids: set[str] = set()
-        skipped_non_public = 0
-        cursor: str | None = None
-        page_size = min(1000, max(200, batch_size))
-
-        while len(selected) < total_limit:
-            page, next_cursor = await track_repository.list_index_candidates_page(
-                limit=page_size,
-                cursor=cursor,
-                max_failures=max_failures,
-                reindex=False,
-            )
-            for track in page:
-                if track.id in seen_ids:
-                    continue
-                if track.source == "local" or (track.local_path and track.local_path.strip()):
-                    continue
-                if _is_track_blocked(track, blocked_artists, blocked_tracks):
-                    continue
-                if (
-                    min_year is not None
-                    or allowed_genres
-                    or electronic_only
-                    or not allow_missing_genre
-                ) and not track_passes_backlog_gate(
-                    track.genre,
-                    track.release_year,
-                    min_year=min_year,
-                    allowed_genres=allowed_genres or (),
-                    electronic_only=electronic_only,
-                    allow_missing_genre=allow_missing_genre,
-                ):
-                    continue
-                url = (track.preview_url or "").strip()
-                if not is_public_https_preview_url(url):
-                    skipped_non_public += 1
-                    continue
-                seen_ids.add(track.id)
-                selected.append((track.id, url))
-                if len(selected) >= total_limit:
-                    break
-            if next_cursor is None or not page:
-                break
-            cursor = next_cursor
+    selected, skipped_non_public = await _select_engine_upload_candidates(
+        track_repository,
+        engine=norm_engine,
+        total_limit=total_limit,
+        max_failures=max_failures,
+        blocked_artists=blocked_artists,
+        blocked_tracks=blocked_tracks,
+        min_year=min_year,
+        allowed_genres=allowed_genres,
+        electronic_only=electronic_only,
+        allow_missing_genre=allow_missing_genre,
+    )
 
     if not selected:
         raise ValueError(
@@ -1451,12 +1486,13 @@ def _parse_upload_manifests(
     rows, sha = read_manifest_bytes(raw_jsonl, source_name="upload_manifest.jsonl")
     tids = [row.track_id for row in rows]
     return {
-        sha: _LedgerManifestEntry(track_ids=tids, export_id=sha)
+        sha: _LedgerManifestEntry(track_ids=tids, export_id=sha, engine=None)
     }, _ExportGroupInfo(
         export_id=sha,
         total_selected=len(tids),
         batch_shas=(sha,),
         upload_bytes=upload_len,
+        engine=None,
     )
 
 
@@ -1531,7 +1567,20 @@ def _extract_result_payloads_with_meta(
     if not isinstance(obj, dict):
         raise ValueError("Results file root must be a JSON object")
     rt = obj.get("runtime")
-    return [obj], 0, (dict(rt) if isinstance(rt, dict) else {}), None, None
+    raw_single_engine = obj.get("engine")
+    if isinstance(raw_single_engine, str):
+        single_engine: str | None = raw_single_engine.strip() or None
+    elif raw_single_engine is None:
+        single_engine = None
+    else:
+        raise ValueError(f"Invalid engine {raw_single_engine!r} in results payload")
+    return (
+        [obj],
+        0,
+        (dict(rt) if isinstance(rt, dict) else {}),
+        None,
+        single_engine,
+    )
 
 
 def _extract_result_payloads_with_export_id(
@@ -1554,27 +1603,16 @@ def _extract_result_payloads(
     return payloads, upload_bytes, runtime_summary
 
 
-async def _get_embedded_ids_chunked(
-    track_repository: ITrackRepository,
-    track_ids: Sequence[str],
-) -> set[str]:
-    embedded: set[str] = set()
-    for start in range(0, len(track_ids), 500):
-        chunk_ids = track_ids[start : start + 500]
-        embedded.update(await track_repository.get_embedded_ids(chunk_ids))
-    return embedded
-
-
 @dataclass(frozen=True, slots=True)
 class _PreparedBundleData:
-    validated_batches: tuple[ValidatedResults | ValidatedMaestResults, ...]
+    validated_batches: tuple[ValidatedMultiResults | ValidatedMaestResults, ...]
     upload_bytes_from_index: int
     runtime_summary: dict[str, Any]
     all_exported_ids: tuple[str, ...]
     verified_upload_manifests: dict[str, _LedgerManifestEntry] | None
     verified_export: _ExportGroupInfo | None
     export_group: _ExportGroupInfo | None
-    engine: ColabEngine = "clap"
+    engine: ColabEngine = "muq"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1707,32 +1745,54 @@ def _prepare_and_validate_bundle_sync(
         if extracted.index_engine is not None
         else None
     )
-    if export_group is not None:
-        expected_engine = export_group.engine
+    if export_group is not None and export_group.engine is not None:
+        expected_engine: StoredColabEngine = export_group.engine
     elif index_engine is not None:
         expected_engine = index_engine
     else:
-        first_fmt = (
-            payloads[0].get("format_version")
-            if payloads and isinstance(payloads[0], dict)
-            else None
-        )
-        expected_engine = (
-            "maest" if first_fmt == MAEST_RESULT_FORMAT_VERSION else "clap"
-        )
+        first_payload = payloads[0] if payloads and isinstance(payloads[0], dict) else {}
+        first_fmt = first_payload.get("format_version")
+        if first_fmt == MAEST_RESULT_FORMAT_VERSION:
+            expected_engine = "maest"
+        elif first_fmt == MULTI_RESULT_FORMAT_VERSION:
+            raw_first_engine = first_payload.get("engine")
+            if raw_first_engine is None or (
+                isinstance(raw_first_engine, str) and not raw_first_engine.strip()
+            ):
+                raise ValueError(
+                    f"Results payload with format_version={MULTI_RESULT_FORMAT_VERSION!r} "
+                    "is missing required 'engine' field ('muq' or 'all')."
+                )
+            parsed_first = _normalize_engine(raw_first_engine)
+            if parsed_first == "maest":
+                raise ValueError(
+                    f"Unsupported engine='maest' for format_version={MULTI_RESULT_FORMAT_VERSION!r}."
+                )
+            expected_engine = parsed_first
+        else:
+            raise ValueError(
+                f"Unsupported or legacy Colab results format_version={first_fmt!r}; "
+                "legacy CLAP bundles are no longer supported."
+            )
 
+    if expected_engine == "clap":
+        raise ValueError(
+            "Legacy Colab engine='clap' bundles are no longer supported for import; "
+            "re-export with engine='muq', 'maest', or 'all'."
+        )
     if index_engine is not None and index_engine != expected_engine:
         raise ValueError(
             f"Engine mismatch: export/bundle expects {expected_engine!r}, "
             f"but results_index.json declares {index_engine!r}."
         )
 
-    validated_batches: list[ValidatedResults | ValidatedMaestResults] = []
+    active_engine: ColabEngine = expected_engine
+    validated_batches: list[ValidatedMultiResults | ValidatedMaestResults] = []
     for raw_payload in payloads:
         sha = str(raw_payload["manifest_sha256"])
         entry = manifest_source[sha]
         fmt = raw_payload.get("format_version")
-        if expected_engine == "maest":
+        if active_engine == "maest":
             if fmt != MAEST_RESULT_FORMAT_VERSION:
                 raise ValueError(
                     f"Engine mismatch: export/bundle expects engine='maest' "
@@ -1746,16 +1806,23 @@ def _prepare_and_validate_bundle_sync(
                 )
             )
         else:
-            if fmt == MAEST_RESULT_FORMAT_VERSION:
+            if fmt != MULTI_RESULT_FORMAT_VERSION:
                 raise ValueError(
-                    f"Engine mismatch: export/bundle expects engine='clap' "
-                    f"({RESULT_FORMAT_VERSION!r}), got format_version={fmt!r}."
+                    f"Engine mismatch: export/bundle expects engine={active_engine!r} "
+                    f"({MULTI_RESULT_FORMAT_VERSION!r}), got format_version={fmt!r}."
+                )
+            raw_payload_engine = raw_payload.get("engine")
+            if raw_payload_engine != active_engine:
+                raise ValueError(
+                    f"Engine mismatch: export/bundle expects engine={active_engine!r}, "
+                    f"got payload engine={raw_payload_engine!r}."
                 )
             validated_batches.append(
-                validate_results_payload(
+                validate_multi_results(
                     raw_payload,
                     expected_manifest_sha256=sha,
                     expected_track_ids=entry.track_ids,
+                    expected_engine=active_engine,
                 )
             )
 
@@ -1786,7 +1853,7 @@ def _prepare_and_validate_bundle_sync(
         verified_upload_manifests=verified_upload_manifests,
         verified_export=verified_export,
         export_group=export_group,
-        engine=expected_engine,
+        engine=active_engine,
     )
 
 
@@ -1806,7 +1873,7 @@ async def import_results_bundle_to_repo(
     disk_monitor: DiskWriteMonitor | None = None,
     colab_tracker: ColabExportLedgerStore | None = None,
 ) -> BundleImportReport:
-    """Validate and automatically import a Colab results zip (or single JSON) into ``track_repository``."""
+    """Validate and import a Colab v2 results zip (or single JSON) into ``track_repository``."""
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
 
@@ -1850,8 +1917,13 @@ async def import_results_bundle_to_repo(
             )
         )
         if db_tracks_by_sha:
+            db_engine = db_export_group.engine if db_export_group is not None else None
             db_manifests = {
-                sha: _LedgerManifestEntry(track_ids=tids, export_id=resolved_export_id)
+                sha: _LedgerManifestEntry(
+                    track_ids=tids,
+                    export_id=resolved_export_id,
+                    engine=db_engine,
+                )
                 for sha, tids in db_tracks_by_sha.items()
             }
 
@@ -1889,11 +1961,9 @@ async def import_results_bundle_to_repo(
     verified_upload_manifests = prepared.verified_upload_manifests
     verified_export = prepared.verified_export
     export_group = prepared.export_group
-    bundle_engine = prepared.engine
-    is_maest = bundle_engine == "maest"
+    bundle_engine: ColabEngine = prepared.engine
 
-    # Deduplicate outcomes across all batches while validating every track exists locally.
-    ok_by_id: dict[str, ValidatedOutcome | ValidatedMaestOutcome] = {}
+    ok_by_id: dict[str, ValidatedMultiOutcome | ValidatedMaestOutcome] = {}
     error_ids: set[str] = set()
     skipped_ids: set[str] = set()
     all_ids_ordered: list[str] = []
@@ -1924,28 +1994,38 @@ async def import_results_bundle_to_repo(
             f"{len(missing_in_db)} track ID(s) in results do not exist in the local catalog: {sample}"
         )
 
-    if is_maest:
-        # MAEST backfill skips only maest_embedded=1 duplicates, never CLAP state.
+    if bundle_engine == "maest":
         protected_ids: set[str] = {
             tid for tid, track in by_id.items() if track.maest_embedded
         }
-    else:
-        already_embedded_ids = await _get_embedded_ids_chunked(
-            track_repository, all_ids_ordered
-        )
-        local_core_ids = {
-            tid for tid, track in by_id.items() if track.embed_source == "local_core"
+    elif bundle_engine == "muq":
+        protected_ids = {
+            tid
+            for tid, track in by_id.items()
+            if track.muq_embed_source == "local_core"
+            or (track.muq_mulan_embedded and track.muq_large_embedded)
         }
-        protected_ids = already_embedded_ids | local_core_ids
+    else:
+        protected_ids = {
+            tid
+            for tid, track in by_id.items()
+            if track.maest_embedded
+            and (
+                track.muq_embed_source == "local_core"
+                or (track.muq_mulan_embedded and track.muq_large_embedded)
+            )
+        }
 
     blocked_artists, blocked_tracks = await _load_blacklist_keys(
         track_repository, blacklist_repository
     )
 
-    to_upsert: list[Track] = []
-    to_upsert_maest: list[MaestTrackEmbedding] = []
+    muq_by_id: dict[str, MuqTrackEmbedding] = {}
+    maest_by_id: dict[str, MaestTrackEmbedding] = {}
+    target_ids_ordered: list[str] = []
     duplicates_skipped = 0
     skipped_locally = 0
+
     for tid, outcome in ok_by_id.items():
         if tid in protected_ids:
             duplicates_skipped += 1
@@ -1954,28 +2034,68 @@ async def import_results_bundle_to_repo(
         if _is_track_blocked(local_track, blocked_artists, blocked_tracks):
             skipped_locally += 1
             continue
-        assert outcome.embedding is not None
-        if is_maest:
+
+        if bundle_engine == "maest":
             assert isinstance(outcome, ValidatedMaestOutcome)
-            to_upsert_maest.append(
-                MaestTrackEmbedding(
+            assert outcome.embedding is not None
+            maest_by_id[tid] = MaestTrackEmbedding(
+                track_id=tid,
+                vector=outcome.embedding,
+                style_tags=outcome.style_tags,
+            )
+            target_ids_ordered.append(tid)
+        else:
+            assert isinstance(outcome, ValidatedMultiOutcome)
+            needs_muq = (
+                local_track.muq_embed_source != "local_core"
+                and (
+                    not local_track.muq_mulan_embedded
+                    or not local_track.muq_large_embedded
+                )
+            )
+            needs_maest = bundle_engine == "all" and not local_track.maest_embedded
+            if needs_muq:
+                resolved_bpm = (
+                    local_track.bpm.value
+                    if local_track.bpm is not None
+                    else (outcome.bpm.value if outcome.bpm is not None else None)
+                )
+                resolved_key = (
+                    local_track.key.notation
+                    if local_track.key is not None
+                    else (outcome.key.notation if outcome.key is not None else None)
+                )
+                mulan_vec = (
+                    outcome.muq_mulan_embedding
+                    if not local_track.muq_mulan_embedded
+                    else None
+                )
+                large_vec = (
+                    outcome.muq_large_embedding
+                    if not local_track.muq_large_embedded
+                    else None
+                )
+                if mulan_vec is not None or large_vec is not None:
+                    muq_by_id[tid] = MuqTrackEmbedding(
+                        track_id=tid,
+                        mulan_vector=mulan_vec,
+                        large_vector=large_vec,
+                        embed_source="preview",
+                        bpm=resolved_bpm,
+                        camelot_key=resolved_key,
+                    )
+            if needs_maest:
+                assert outcome.maest_embedding is not None
+                maest_by_id[tid] = MaestTrackEmbedding(
                     track_id=tid,
-                    vector=outcome.embedding,
+                    vector=outcome.maest_embedding,
                     style_tags=outcome.style_tags,
                 )
-            )
-        else:
-            assert isinstance(outcome, ValidatedOutcome)
-            resolved_bpm = local_track.bpm if local_track.bpm is not None else outcome.bpm
-            resolved_key = local_track.key if local_track.key is not None else outcome.key
-            to_upsert.append(
-                replace(local_track, bpm=resolved_bpm, key=resolved_key).with_embedding(
-                    outcome.embedding,
-                    embed_source="preview",
-                )
-            )
+            if tid in muq_by_id or tid in maest_by_id:
+                target_ids_ordered.append(tid)
+            else:
+                duplicates_skipped += 1
 
-    # Account for both in-batch "skipped" items and unstarted batches when stopped early.
     unstarted_ids = set(all_exported_ids) - seen_any
     stopped_early = bool(runtime_summary.get("stopped_early_time_budget")) or (
         int(runtime_summary.get("skipped_time_limit", 0) or 0) > 0
@@ -1987,7 +2107,7 @@ async def import_results_bundle_to_repo(
         time_skipped_ids - set(ok_by_id) - error_ids - protected_ids
     )
 
-    new_to_save = len(to_upsert_maest) if is_maest else len(to_upsert)
+    new_to_save = len(target_ids_ordered)
     effective_total = new_to_save
     monitor = disk_monitor or DiskWriteMonitor(storage_dir)
     disk_label = monitor.label
@@ -2090,15 +2210,35 @@ async def import_results_bundle_to_repo(
         sampler_task = asyncio.create_task(_telemetry_sampler())
         try:
             for start in range(0, new_to_save, batch_size):
-                if is_maest:
-                    chunk_m = to_upsert_maest[start : start + batch_size]
-                    written = await track_repository.upsert_maest_many(chunk_m)
-                    chunk_len = len(chunk_m)
+                chunk_ids = target_ids_ordered[start : start + batch_size]
+                chunk_len = len(chunk_ids)
+                if bundle_engine == "maest":
+                    chunk_maest = [maest_by_id[tid] for tid in chunk_ids]
+                    written = await track_repository.upsert_maest_many(chunk_maest)
+                elif bundle_engine == "muq":
+                    chunk_muq = [muq_by_id[tid] for tid in chunk_ids]
+                    written = await track_repository.upsert_muq_many(chunk_muq)
                 else:
-                    chunk = to_upsert[start : start + batch_size]
-                    written = await track_repository.upsert_many(chunk)
-                    chunk_len = len(chunk)
-                # Advance only after the batch commit returns successfully.
+                    chunk_muq = [muq_by_id[tid] for tid in chunk_ids if tid in muq_by_id]
+                    chunk_maest = [
+                        maest_by_id[tid] for tid in chunk_ids if tid in maest_by_id
+                    ]
+                    written_muq = (
+                        await track_repository.upsert_muq_many(chunk_muq)
+                        if chunk_muq
+                        else 0
+                    )
+                    written_maest = (
+                        await track_repository.upsert_maest_many(chunk_maest)
+                        if chunk_maest
+                        else 0
+                    )
+                    if written_muq == len(chunk_muq) and written_maest == len(chunk_maest):
+                        written = chunk_len
+                    else:
+                        existing_after = await track_repository.get_many(chunk_ids)
+                        written = len(existing_after)
+
                 imported += written
                 if written < chunk_len:
                     shortfall = chunk_len - written
@@ -2119,7 +2259,6 @@ async def import_results_bundle_to_repo(
                     eta_s = last_eta_s
                     disk_mib = last_disk_mib
 
-                # Always report every committed batch immediately so job state stays exact.
                 _emit(
                     BundleImportProgress(
                         stage="Saving tracks",
@@ -2185,14 +2324,20 @@ async def import_results_bundle_to_repo(
     if imported > 0:
         await track_repository.ensure_vector_index(wait=False)
 
+    verified_export_for_persist = (
+        replace(verified_export, engine=bundle_engine)
+        if verified_export is not None and verified_export.engine is None
+        else verified_export
+    )
+
     if (
         apply
         and colab_tracker is not None
         and hasattr(colab_tracker, "record_import_outcomes")
     ):
         target_export_id = resolved_export_id or (
-            verified_export.export_id
-            if verified_export is not None
+            verified_export_for_persist.export_id
+            if verified_export_for_persist is not None
             else (export_group.export_id if export_group is not None else None)
         )
         if target_export_id is not None:
@@ -2214,14 +2359,14 @@ async def import_results_bundle_to_repo(
                 outcomes_by_track=outcomes_to_record,
                 stopped_early=stopped_early,
                 verified_upload_manifests=verified_upload_manifests,
-                verified_export=verified_export,
+                verified_export=verified_export_for_persist,
             )
 
     if (
         apply
         and manifest_ledger_path is not None
         and verified_upload_manifests is not None
-        and verified_export is not None
+        and verified_export_for_persist is not None
     ):
         _save_manifest_ledger(
             manifest_ledger_path,
@@ -2229,37 +2374,37 @@ async def import_results_bundle_to_repo(
                 (sha, entry.track_ids)
                 for sha, entry in verified_upload_manifests.items()
             ],
-            export_group=verified_export,
+            export_group=verified_export_for_persist,
         )
 
     total_tracks = await track_repository.count()
-    if is_maest:
+    if bundle_engine == "maest":
         total_embedded = await track_repository.count_maest_embedded()
         remaining = await track_repository.count_maest_pending()
+    elif bundle_engine == "muq":
+        total_embedded = await track_repository.count_muq_mulan_embedded()
+        remaining = await track_repository.count_muq_pending(exclude_local_path=True)
     else:
         total_embedded = await track_repository.count_embedded()
-        remaining = await track_repository.count_indexable_pending()
+        remaining = await track_repository.count_all_models_pending(
+            exclude_local_path=True
+        )
 
     export_total: int | None = len(all_exported_ids) if all_exported_ids else None
     export_remaining: int | None = None
     if all_exported_ids:
-        if is_maest:
-            pending_in_export = 0
-            for start in range(0, len(all_exported_ids), 500):
-                chunk_ids = all_exported_ids[start : start + 500]
-                loaded = await track_repository.get_many(chunk_ids)
-                loaded_by_id = {t.id: t for t in loaded}
-                pending_in_export += sum(
-                    1
-                    for tid in chunk_ids
-                    if tid in loaded_by_id and not loaded_by_id[tid].maest_embedded
-                )
-            export_remaining = pending_in_export
-        else:
-            embedded_in_export = await _get_embedded_ids_chunked(
-                track_repository, all_exported_ids
+        pending_in_export = 0
+        for start in range(0, len(all_exported_ids), 500):
+            chunk_ids = all_exported_ids[start : start + 500]
+            loaded = await track_repository.get_many(chunk_ids)
+            loaded_by_id = {t.id: t for t in loaded}
+            pending_in_export += sum(
+                1
+                for tid in chunk_ids
+                if tid in loaded_by_id
+                and not _track_is_complete_for_engine(loaded_by_id[tid], bundle_engine)
             )
-            export_remaining = max(0, len(all_exported_ids) - len(embedded_in_export))
+        export_remaining = pending_in_export
 
     results_bytes = _source_byte_length(raw_bytes)
     effective_upload_bytes = (
@@ -2299,8 +2444,10 @@ __all__ = [
     "UPLOAD_BUNDLE_VERSION",
     "BundleImportProgress",
     "BundleImportReport",
+    "ColabEngine",
     "ColabExportLedgerStore",
     "MismatchedUploadArchiveError",
+    "StoredColabEngine",
     "UnknownManifestDigestError",
     "UploadBundleBatch",
     "UploadBundleResult",

@@ -12,13 +12,22 @@ import pytest
 from typer.testing import CliRunner
 
 from data.colab_pilot.results_format import (
-    EXPECTED_MODEL_ID,
-    EXPECTED_MODEL_REVISION,
-    EXPECTED_PREPROCESSING,
-    RESULT_FORMAT_VERSION,
+    EXPECTED_DTYPE,
+    EXPECTED_MUQ_LARGE_DIMENSION,
+    EXPECTED_MUQ_LARGE_MODEL_ID,
+    EXPECTED_MUQ_LARGE_REVISION,
+    EXPECTED_MUQ_MULAN_DIMENSION,
+    EXPECTED_MUQ_MULAN_MODEL_ID,
+    EXPECTED_MUQ_MULAN_REVISION,
+    MULTI_RESULT_FORMAT_VERSION,
 )
 from data.colab_pilot.storage_guard import live_storage_dir
-from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.lancedb_client import (
+    MAEST_DIMENSION,
+    MUQ_LARGE_DIMENSION,
+    MUQ_MULAN_DIMENSION,
+    LanceDBClient,
+)
 from data.datasources.local.sqlite_client import SQLiteClient
 from data.repositories.track_repository import HybridTrackRepository
 from domain.entities.track import Track
@@ -27,11 +36,31 @@ from presentation.cli.commands import app
 
 async def _seed_cli_catalog(storage_dir: Path) -> None:
     sqlite = SQLiteClient(storage_dir / "app.db")
-    vectors = LanceDBClient(storage_dir / "lancedb", vector_dimension=512)
+    mulan = LanceDBClient(
+        storage_dir / "lancedb",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    large = LanceDBClient(
+        storage_dir / "lancedb",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
+    maest = LanceDBClient(
+        storage_dir / "lancedb",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
     await sqlite.connect()
-    await vectors.connect()
+    await mulan.connect()
+    await large.connect()
+    await maest.connect()
     try:
-        repo = HybridTrackRepository(sqlite, vectors)
+        repo = HybridTrackRepository(
+            sqlite, mulan, maest_vectors=maest, muq_large_vectors=large
+        )
         await repo.upsert_many(
             [
                 Track(
@@ -53,38 +82,60 @@ async def _seed_cli_catalog(storage_dir: Path) -> None:
             ]
         )
     finally:
-        await vectors.close()
+        await maest.close()
+        await large.close()
+        await mulan.close()
         await sqlite.close()
 
 
 def _make_valid_results(manifest_sha: str, track_ids: list[str]) -> dict[str, object]:
-    unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    mulan_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    large_vec = [round(1.0 / math.sqrt(1024.0), 6)] * 1024
     return {
-        "format_version": RESULT_FORMAT_VERSION,
-        "created_at_utc": "2026-11-27T18:00:00Z",
+        "format_version": MULTI_RESULT_FORMAT_VERSION,
+        "engine": "muq",
+        "created_at_utc": "2026-12-27T18:00:00Z",
         "manifest_sha256": manifest_sha,
         "manifest_track_count": len(track_ids),
-        "model": {
-            "model_id": EXPECTED_MODEL_ID,
-            "model_revision": EXPECTED_MODEL_REVISION,
-            "embedding_dimension": 512,
-            "dtype": "float16",
+        "models": {
+            "muq_mulan": {
+                "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "audio_head|uniform_l2",
+            },
+            "muq_large": {
+                "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "last_4|uniform_l2",
+            },
         },
-        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "preprocessing": {
+            "sample_rate": 24_000,
+            "channels": 1,
+            "window_seconds": 10,
+            "window_pooling": "uniform_l2",
+        },
         "runtime": {
             "provider": "colab",
-            "gpu_name": "Tesla T4",
+            "gpu_name": "NVIDIA L4",
             "cpu_fallback": False,
             "timings": {"processing_seconds": 1.0, "setup_and_model_load_seconds": 2.0},
-            "counts": {"requested": len(track_ids), "succeeded": len(track_ids), "failed": 0},
+            "counts": {
+                "requested": len(track_ids),
+                "succeeded": len(track_ids),
+                "failed": 0,
+            },
         },
         "outcomes": [
             {
                 "track_id": tid,
                 "status": "ok",
-                "bpm": 126.0,
-                "camelot_key": "8A",
-                "embedding": unit_vec,
+                "muq_mulan_embedding": mulan_vec,
+                "muq_large_embedding": large_vec,
             }
             for tid in track_ids
         ],

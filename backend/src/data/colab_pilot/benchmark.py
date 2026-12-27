@@ -1,4 +1,4 @@
-"""Matched local vs Colab indexing benchmark and parity verification."""
+"""Matched local vs Colab v2 indexing benchmark and parity verification."""
 
 from __future__ import annotations
 
@@ -10,15 +10,24 @@ import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.lancedb_client import (
+    MAEST_DIMENSION,
+    MUQ_LARGE_DIMENSION,
+    MUQ_MULAN_DIMENSION,
+    LanceDBClient,
+)
 from data.datasources.local.sqlite_client import SQLiteClient
 from domain.value_objects.audio_features import CamelotKey
 
 from .importer import import_results_to_catalog
 from .manifest import ManifestRow, read_manifest
-from .results_format import validate_results_payload
+from .results_format import (
+    detect_results_engine,
+    validate_maest_results,
+    validate_multi_results,
+)
 from .search_verify import (
     SearchVerificationSummary,
     inspect_searchable_tracks,
@@ -30,6 +39,8 @@ from .storage_guard import (
     require_fresh_dir,
     resolve_explicit_storage_paths,
 )
+
+BenchmarkEngine = Literal["muq", "maest", "all"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,9 +107,30 @@ def clone_disposable_snapshot(
     return resolved_dest, (resolved_dest / "app.db").resolve(), (resolved_dest / "lancedb").resolve()
 
 
+def _engine_columns(engine: BenchmarkEngine) -> tuple[str, ...]:
+    if engine == "maest":
+        return ("maest_embedded",)
+    if engine == "muq":
+        return ("muq_mulan_embedded", "muq_large_embedded")
+    return ("muq_mulan_embedded", "muq_large_embedded", "maest_embedded")
+
+
+def _engine_vector_tables(engine: BenchmarkEngine) -> tuple[tuple[str, int, bool], ...]:
+    mulan = ("muq_mulan_vectors", MUQ_MULAN_DIMENSION, True)
+    large = ("muq_large_vectors", MUQ_LARGE_DIMENSION, True)
+    maest = ("maest_vectors", MAEST_DIMENSION, False)
+    if engine == "maest":
+        return (maest,)
+    if engine == "muq":
+        return (mulan, large)
+    return (mulan, large, maest)
+
+
 async def _verify_snapshot_frozen_workload(
     snapshot_dir: Path,
     manifest_rows: Sequence[ManifestRow],
+    *,
+    engine: BenchmarkEngine = "muq",
 ) -> set[str]:
     """Verify read-only that every manifest ID is still pending with the same preview URL."""
     sqlite_path = snapshot_dir / "app.db"
@@ -108,6 +140,8 @@ async def _verify_snapshot_frozen_workload(
     if not lancedb_path.is_dir():
         raise FileNotFoundError(f"Snapshot LanceDB directory not found: {lancedb_path}")
 
+    flag_cols = _engine_columns(engine)
+    flag_sql = ", ".join(flag_cols)
     sqlite = SQLiteClient(
         sqlite_path,
         read_only=True,
@@ -115,16 +149,11 @@ async def _verify_snapshot_frozen_workload(
         required_tracks_columns=(
             "id",
             "preview_url",
-            "is_embedded",
+            *flag_cols,
             "source",
             "local_path",
             "index_failures",
         ),
-    )
-    vectors = LanceDBClient(
-        lancedb_path,
-        auto_index_on_upsert=False,
-        read_only=True,
     )
     manifest_ids = [row.track_id for row in manifest_rows]
     expected_url_by_id = {row.track_id: row.preview_url for row in manifest_rows}
@@ -137,7 +166,7 @@ async def _verify_snapshot_frozen_workload(
             placeholders = ", ".join("?" for _ in chunk)
             rows = await sqlite.fetchall(
                 f"""
-                SELECT id, preview_url, is_embedded, source, local_path, index_failures
+                SELECT id, preview_url, {flag_sql}, source, local_path, index_failures
                 FROM tracks
                 WHERE id IN ({placeholders})
                 """,
@@ -157,7 +186,7 @@ async def _verify_snapshot_frozen_workload(
         non_eligible: list[str] = []
         for tid in manifest_ids:
             row = rows_by_id[tid]
-            if int(row["is_embedded"] or 0) != 0:
+            if any(int(row[col] or 0) != 0 for col in flag_cols):
                 not_pending.append(tid)
             if str(row["source"] or "") == "local" or str(row["local_path"] or "").strip():
                 non_eligible.append(f"{tid}(local)")
@@ -169,8 +198,8 @@ async def _verify_snapshot_frozen_workload(
 
         if not_pending:
             raise ValueError(
-                f"Snapshot has {len(not_pending)} manifest track(s) already embedded (not pending): "
-                f"{', '.join(not_pending[:5])}"
+                f"Snapshot has {len(not_pending)} manifest track(s) already embedded for "
+                f"engine={engine!r} (not pending): {', '.join(not_pending[:5])}"
             )
         if non_eligible:
             raise ValueError(
@@ -183,22 +212,29 @@ async def _verify_snapshot_frozen_workload(
                 f"{', '.join(url_mismatches[:5])}"
             )
 
-        pre_searchable_ids: set[str] = set()
-        try:
-            await vectors.connect()
-        except FileNotFoundError:
-            return pre_searchable_ids
-        try:
-            existing_vecs = await vectors.get_vectors(manifest_ids)
-            if existing_vecs:
-                sample = ", ".join(sorted(existing_vecs)[:5])
-                raise ValueError(
-                    f"Snapshot LanceDB already contains vectors for {len(existing_vecs)} "
-                    f"manifest track(s): {sample}"
-                )
-        finally:
-            await vectors.close()
-        return pre_searchable_ids
+        for table_name, dim, inc_src in _engine_vector_tables(engine):
+            if not (lancedb_path / f"{table_name}.lance").is_dir():
+                continue
+            store = LanceDBClient(
+                lancedb_path,
+                table_name=table_name,
+                vector_dimension=dim,
+                include_embed_source=inc_src,
+                auto_index_on_upsert=False,
+                read_only=True,
+            )
+            try:
+                await store.connect()
+                existing_vecs = await store.get_vectors(manifest_ids)
+                if existing_vecs:
+                    sample = ", ".join(sorted(existing_vecs)[:5])
+                    raise ValueError(
+                        f"Snapshot LanceDB table {table_name!r} already contains vectors for "
+                        f"{len(existing_vecs)} manifest track(s): {sample}"
+                    )
+            finally:
+                await store.close()
+        return set()
     finally:
         await sqlite.close()
 
@@ -338,6 +374,14 @@ def _compare_paired_outputs(
     }
 
 
+async def _count_embedded_for_engine(repo: Any, engine: BenchmarkEngine) -> int:
+    if engine == "maest":
+        return int(await repo.count_maest_embedded())
+    if engine == "muq":
+        return int(await repo.count_muq_mulan_embedded())
+    return int(await repo.count_embedded())
+
+
 async def run_matched_benchmark(
     *,
     manifest_path: Path,
@@ -348,9 +392,7 @@ async def run_matched_benchmark(
     local_container_factory: Any | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute matched Copy A (local) vs Copy B (Colab import) benchmark & comparison."""
-    from container import Container
-
+    """Execute matched Copy A (local) vs Copy B (Colab v2 import) benchmark & comparison."""
     resolved_manifest = manifest_path.expanduser().resolve()
     resolved_results = results_path.expanduser().resolve()
     resolved_snapshot, _, _ = resolve_explicit_storage_paths(
@@ -369,7 +411,6 @@ async def run_matched_benchmark(
         label="work directory",
     )
 
-    # 1. Validate frozen manifest + complete results file BEFORE touching snapshot/local indexer.
     manifest_rows, manifest_sha256 = read_manifest(resolved_manifest)
     manifest_ids = [row.track_id for row in manifest_rows]
     if not resolved_results.is_file():
@@ -379,15 +420,23 @@ async def run_matched_benchmark(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid JSON in results file {resolved_results}: {exc}") from exc
 
-    validate_results_payload(
-        raw_results,
-        expected_manifest_sha256=manifest_sha256,
-        expected_track_ids=manifest_ids,
-    )
+    engine: BenchmarkEngine = detect_results_engine(raw_results)
+    if engine == "maest":
+        validate_maest_results(
+            raw_results,
+            expected_manifest_sha256=manifest_sha256,
+            expected_track_ids=manifest_ids,
+        )
+    else:
+        validate_multi_results(
+            raw_results,
+            expected_manifest_sha256=manifest_sha256,
+            expected_track_ids=manifest_ids,
+            expected_engine=engine,
+        )
 
-    # 2. Prove read-only that snapshot still has every manifest ID pending with exact preview URL.
     pre_searchable_ids = await _verify_snapshot_frozen_workload(
-        resolved_snapshot, manifest_rows
+        resolved_snapshot, manifest_rows, engine=engine
     )
 
     copy_a_dir = (resolved_work / "copy_a_local").resolve()
@@ -396,34 +445,41 @@ async def run_matched_benchmark(
     _copy_snapshot(resolved_snapshot, copy_b_dir)
 
     # ------------------------------------------------------------------
-    # Copy A: Existing local indexer (6 CPU workers, Auto GPU batching)
+    # Copy A: Existing local indexer
     # ------------------------------------------------------------------
     settings_a = build_isolated_settings(copy_a_dir, repo_root=repo_root).replace(
         cpu_workers=6,
-        clap_batch_size="auto",
         track_batch_size=16,
         preview_concurrency=16,
     )
-    container_a = (
-        local_container_factory(settings_a)
-        if local_container_factory is not None
-        else Container(settings_a)
-    )
+    if local_container_factory is not None:
+        container_a = local_container_factory(settings_a)
+    else:
+        from container import Container
+
+        container_a = Container(settings_a)
+
     t_local0 = time.monotonic()
     async with container_a:
         assert container_a.track_repository is not None
         assert container_a.index_catalog is not None
-        embedded_before_a = await container_a.track_repository.count_embedded()
+        embedded_before_a = await _count_embedded_for_engine(
+            container_a.track_repository, engine
+        )
         local_index_res = await container_a.index_catalog.execute(
             limit=len(manifest_ids),
             batch_size=16,
             track_ids=manifest_ids,
+            maest_backfill_only=(engine == "maest"),
+            muq_backfill_only=(engine == "muq"),
         )
-        embedded_after_a = await container_a.track_repository.count_embedded()
+        embedded_after_a = await _count_embedded_for_engine(
+            container_a.track_repository, engine
+        )
     local_proc_s = max(1e-6, time.monotonic() - t_local0)
 
     searchable_a_ids, searchable_a_data = await inspect_searchable_tracks(
-        copy_a_dir, manifest_ids
+        copy_a_dir, manifest_ids, engine=engine
     )
     newly_searchable_a_ids = searchable_a_ids - pre_searchable_ids
     verify_a, _ = await verify_local_search_on_ids(
@@ -451,7 +507,7 @@ async def run_matched_benchmark(
     )
 
     # ------------------------------------------------------------------
-    # Copy B: Validate & import Colab results + verify local search
+    # Copy B: Validate & import Colab v2 results + verify local search
     # ------------------------------------------------------------------
     t_imp0 = time.monotonic()
     import_report = await import_results_to_catalog(
@@ -460,12 +516,13 @@ async def run_matched_benchmark(
         copy_b_dir,
         apply=True,
         batch_size=16,
+        engine=engine,
         repo_root=repo_root,
     )
     local_import_s = max(1e-6, time.monotonic() - t_imp0)
 
     searchable_b_ids, searchable_b_data = await inspect_searchable_tracks(
-        copy_b_dir, manifest_ids
+        copy_b_dir, manifest_ids, engine=engine
     )
     newly_searchable_b_ids = searchable_b_ids - pre_searchable_ids
     verify_b, _ = await verify_local_search_on_ids(
@@ -517,6 +574,7 @@ async def run_matched_benchmark(
     parity = _compare_paired_outputs(common_ids, searchable_a_data, searchable_b_data)
 
     report: dict[str, Any] = {
+        "engine": engine,
         "manifest_path": str(resolved_manifest),
         "manifest_sha256": manifest_sha256,
         "results_path": str(resolved_results),
@@ -525,7 +583,7 @@ async def run_matched_benchmark(
         "colab_runtime": {
             "gpu_name": raw_results.get("runtime", {}).get("gpu_name"),
             "cpu_fallback": raw_results.get("runtime", {}).get("cpu_fallback"),
-            "model_revision": raw_results.get("model", {}).get("model_revision"),
+            "models": raw_results.get("models") or raw_results.get("model"),
             "dependency_versions": raw_results.get("runtime", {}).get(
                 "dependency_versions"
             ),
@@ -558,6 +616,7 @@ async def run_matched_benchmark(
 
 
 __all__ = [
+    "BenchmarkEngine",
     "ManualTimings",
     "SearchVerificationSummary",
     "SideOutcomeSummary",

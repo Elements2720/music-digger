@@ -1,14 +1,13 @@
-"""Portable standalone indexing worker for DigDeeper Local (Colab / Kaggle).
+"""Portable standalone indexing worker v2 for DigDeeper Local (Colab / Kaggle).
 
 Zero dependency on the local repository package structure so it can be bundled
 into a notebook and run in a fresh remote GPU session with only the frozen
-JSONL manifest uploaded.
+upload ZIP / JSONL manifest uploaded.
 
-Mirrors the local ML stack in ``data.ml``:
-- HTTP preview download into RAM + single-threaded FFmpeg stdin/stdout f32le 48 kHz mono pipe
-- Librosa 22.05 kHz tempo (parabolic tempogram, [70, 175] fold) & Camelot key (chroma_cqt + KS)
-- HuggingFace CLAP (``laion/clap-htsat-unfused`` pinned revision), deterministic 10 s windows,
-  FP16 autocast on CUDA, Auto window batching with OOM backoff, float16 per-track mean + L2 norm
+Supports three engines via a single 24 kHz FFmpeg pipe decode (`-t 45` after `-i pipe:0`):
+- ``muq`` (default): FP32 ``OpenMuQ/MuQ-MuLan-large`` (512d) + FP32 ``OpenMuQ/MuQ-large-msd-iter`` (1024d)
+- ``maest``: Discogs-MAEST 519-style probability engine (Mel FP32 + ViT FP16 on CUDA, SHA-256 verified)
+- ``all``: All 3 models + Librosa ``soxr_lq`` BPM/Camelot key from the single 24 kHz buffer
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import importlib.metadata
 import io
 import ipaddress
 import json
@@ -39,16 +39,26 @@ from urllib.parse import urlsplit
 
 LOGGER = logging.getLogger("digdeeper.colab_worker")
 
-RESULT_FORMAT_VERSION = "digdeeper.colab_index_result.v1"
-DEFAULT_MODEL_ID = "laion/clap-htsat-unfused"
-DEFAULT_MODEL_REVISION = "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a"
-CLAP_EMBEDDING_DIMENSION = 512
-CLAP_SAMPLE_RATE = 48_000
-CLAP_CHANNELS = 1
-MAX_WINDOW_SAMPLES = 480_000
-MIN_TAIL_SAMPLES = 24_000
-DEFAULT_AUTO_START_WINDOWS = 24
-_AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
+WorkerEngine = Literal["muq", "maest", "all"]
+_VALID_ENGINES: tuple[WorkerEngine, ...] = ("muq", "maest", "all")
+
+MULTI_RESULT_FORMAT_VERSION = "digdeeper.colab_multi_result.v2"
+DEFAULT_MUQ_MULAN_MODEL_ID = "OpenMuQ/MuQ-MuLan-large"
+DEFAULT_MUQ_MULAN_REVISION = "2e01c796b71dca71b45251384c04cd7b237c9020"
+MUQ_MULAN_EMBEDDING_DIMENSION = 512
+
+DEFAULT_MUQ_LARGE_MODEL_ID = "OpenMuQ/MuQ-large-msd-iter"
+DEFAULT_MUQ_LARGE_REVISION = "0562a57814f6f8bbd9fdea0a25921a2fce1a841a"
+MUQ_LARGE_EMBEDDING_DIMENSION = 1024
+_MUQ_LAST_N_HIDDEN_LAYERS = 4
+
+MUQ_SAMPLE_RATE = 24_000
+MUQ_CHANNELS = 1
+MUQ_WINDOW_SECONDS = 10
+MUQ_WINDOW_SAMPLES = 240_000
+MUQ_MIN_TAIL_SAMPLES = 12_000
+MUQ_MIN_PAD_SAMPLES = 24_000
+DEFAULT_MUQ_BATCH_SIZE = 16
 
 MAEST_RESULT_FORMAT_VERSION = "digdeeper.colab_maest_result.v1"
 DEFAULT_MAEST_MODEL_ID = "discogs-maest-30s-pw-129e-519l"
@@ -68,7 +78,13 @@ MAEST_CLIP_SAMPLES = 480_000
 MAEST_MIN_STYLE_PROB = 0.15
 MAEST_TOP_K_STYLES = 5
 DEFAULT_MAEST_BATCH_SIZE = 16
+
 _GIB = 1024**3
+_MAX_PAYLOAD_BYTES = 33_554_432
+_MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
+_PREVIEW_CAP_SECONDS = 45
+_MISSING = object()
 
 
 def _resolve_auto_maest_batch_size(vram_bytes: int | None) -> int:
@@ -82,16 +98,33 @@ def _resolve_auto_maest_batch_size(vram_bytes: int | None) -> int:
     return DEFAULT_MAEST_BATCH_SIZE
 
 
+def _resolve_auto_muq_batch_size(vram_bytes: int | None) -> int:
+    """Select an initial MuQ GPU batch size matched to assigned VRAM."""
+    if vram_bytes is None or vram_bytes <= 0:
+        return DEFAULT_MUQ_BATCH_SIZE
+    if vram_bytes >= 20 * _GIB:
+        return 32
+    if vram_bytes >= 12 * _GIB:
+        return 16
+    return DEFAULT_MUQ_BATCH_SIZE
+
+
 def _resolve_auto_runtime_tuning(
     *,
-    engine: Literal["clap", "maest"],
+    engine: WorkerEngine,
     vram_bytes: int | None,
     cpu_count: int | None,
     decode_workers: int | Literal["auto"],
     track_batch_size: int | Literal["auto"],
 ) -> tuple[int, int, int]:
     """Return ``(decode_workers, ffmpeg_workers, track_batch_size)``."""
-    decode_is_auto = isinstance(decode_workers, str) and decode_workers.strip().lower() == "auto"
+    if engine not in _VALID_ENGINES:
+        raise ValueError(
+            f"Unsupported engine {engine!r}; expected 'muq', 'maest', or 'all'"
+        )
+    decode_is_auto = (
+        isinstance(decode_workers, str) and decode_workers.strip().lower() == "auto"
+    )
     batch_is_auto = (
         isinstance(track_batch_size, str) and track_batch_size.strip().lower() == "auto"
     )
@@ -102,23 +135,25 @@ def _resolve_auto_runtime_tuning(
             auto_decode, auto_track_bs = 16, 32
         else:
             auto_decode, auto_track_bs = 12, 16
-        resolved_decode = auto_decode if decode_is_auto else max(1, int(decode_workers))
-        resolved_track_bs = (
-            auto_track_bs if batch_is_auto else max(1, int(track_batch_size))
-        )
-        resolved_ffmpeg = (
-            max(4, min(16, cpu_count or 4, resolved_decode))
-            if decode_is_auto
-            else resolved_decode
-        )
-        return resolved_decode, resolved_ffmpeg, resolved_track_bs
+    else:
+        # "muq" and "all"
+        if vram_bytes is not None and vram_bytes >= 20 * _GIB:
+            auto_decode, auto_track_bs = 32, 32
+        elif vram_bytes is not None and vram_bytes >= 12 * _GIB:
+            auto_decode, auto_track_bs = 16, 16
+        else:
+            auto_decode, auto_track_bs = 12, 16
 
-    resolved_decode = 4 if decode_is_auto else max(1, int(decode_workers))
-    resolved_track_bs = 16 if batch_is_auto else max(1, int(track_batch_size))
-    return resolved_decode, resolved_decode, resolved_track_bs
-_MAX_PAYLOAD_BYTES = 33_554_432
-_MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
-_MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
+    resolved_decode = auto_decode if decode_is_auto else max(1, int(decode_workers))
+    resolved_track_bs = (
+        auto_track_bs if batch_is_auto else max(1, int(track_batch_size))
+    )
+    resolved_ffmpeg = (
+        max(4, min(16, cpu_count or 4, resolved_decode))
+        if decode_is_auto
+        else resolved_decode
+    )
+    return resolved_decode, resolved_ffmpeg, resolved_track_bs
 
 
 def _read_zip_member_bounded(
@@ -145,6 +180,7 @@ def _read_zip_member_bounded(
         )
     return data
 
+
 ANALYSIS_SAMPLE_RATE = 22_050
 TEMPO_FOLD_LOW = 70.0
 TEMPO_FOLD_HIGH = 175.0
@@ -166,46 +202,14 @@ _THREAD_ENV_VARS = (
 _THREADPOOL_LIMITER: Any = None
 
 _KRUMHANSL_MAJOR: tuple[float, ...] = (
-    6.35,
-    2.23,
-    3.48,
-    2.33,
-    4.38,
-    4.09,
-    2.52,
-    5.19,
-    2.39,
-    3.66,
-    2.29,
-    2.88,
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
 )
 _KRUMHANSL_MINOR: tuple[float, ...] = (
-    6.33,
-    2.68,
-    3.52,
-    5.38,
-    2.60,
-    3.53,
-    2.54,
-    4.75,
-    3.98,
-    2.69,
-    3.34,
-    3.17,
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
 )
 _MAJOR_CAMELOT: Mapping[int, str] = {
-    0: "8B",
-    1: "3B",
-    2: "10B",
-    3: "5B",
-    4: "12B",
-    5: "7B",
-    6: "2B",
-    7: "9B",
-    8: "4B",
-    9: "11B",
-    10: "6B",
-    11: "1B",
+    0: "8B", 1: "3B", 2: "10B", 3: "5B", 4: "12B", 5: "7B",
+    6: "2B", 7: "9B", 8: "4B", 9: "11B", 10: "6B", 11: "1B",
 }
 _MINOR_CAMELOT: Mapping[int, str] = {
     root: f"{_MAJOR_CAMELOT[(root + 3) % 12][:-1]}A" for root in range(12)
@@ -308,10 +312,7 @@ def load_manifest_jsonl(manifest_path: Path) -> tuple[tuple[ManifestItem, ...], 
 def load_upload_bundle(
     upload_path: Path,
 ) -> tuple[list[tuple[str, tuple[ManifestItem, ...], str]], int]:
-    """Load either a ``.zip`` upload bundle or a single ``.jsonl`` manifest.
-
-    Returns ``(batches, upload_bytes)`` where each batch is ``(name, items, sha256)``.
-    """
+    """Load either a ``.zip`` upload bundle or a single ``.jsonl`` manifest."""
     raw_bytes = upload_path.read_bytes()
     upload_bytes = len(raw_bytes)
     if raw_bytes[:4] == b"PK\x03\x04":
@@ -359,7 +360,7 @@ def load_upload_bundle(
 
 
 def check_gpu_preflight() -> dict[str, Any]:
-    """Inspect PyTorch CUDA availability and FFmpeg presence without loading CLAP."""
+    """Inspect PyTorch CUDA availability and FFmpeg presence without loading models."""
     import torch
 
     cuda_available = bool(torch.cuda.is_available())
@@ -377,12 +378,29 @@ def check_gpu_preflight() -> dict[str, Any]:
 
 def _collect_dependency_versions(ffmpeg_bin: str = "ffmpeg") -> dict[str, str | None]:
     versions: dict[str, str | None] = {"python": platform.python_version()}
-    for pkg_name in ("torch", "transformers", "librosa", "scipy", "numpy", "httpx"):
-        try:
-            mod = __import__(pkg_name)
-            versions[pkg_name] = str(getattr(mod, "__version__", "unknown"))
-        except Exception:
-            versions[pkg_name] = None
+    specs = (
+        ("torch", "torch"),
+        ("torchaudio", "torchaudio"),
+        ("transformers", "transformers"),
+        ("huggingface_hub", "huggingface-hub"),
+        ("muq", "muq"),
+        ("maest_infer", "maest-infer"),
+        ("librosa", "librosa"),
+        ("scipy", "scipy"),
+        ("soxr", "soxr"),
+        ("numpy", "numpy"),
+        ("httpx", "httpx"),
+    )
+    for key, dist_name in specs:
+        ver: str | None = None
+        with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+            ver = importlib.metadata.version(dist_name)
+        if ver is None:
+            with contextlib.suppress(Exception):
+                mod = __import__(key)
+                raw = getattr(mod, "__version__", None)
+                ver = str(raw) if raw is not None else "unknown"
+        versions[key] = ver
     ffmpeg_path = shutil.which(ffmpeg_bin)
     if ffmpeg_path is None:
         versions["ffmpeg"] = None
@@ -603,7 +621,7 @@ def analyze_pcm(
 
 
 # ---------------------------------------------------------------------------
-# In-memory HTTP + FFmpeg pipe decoder (exact parity with data.ml.ffmpeg_decoder)
+# In-memory HTTP + FFmpeg pipe decoder (`-t 45` placed AFTER `-i pipe:0`)
 # ---------------------------------------------------------------------------
 
 
@@ -615,13 +633,14 @@ class PreviewDecoder:
         *,
         http_client: Any,
         ffmpeg_bin: str = "ffmpeg",
-        sample_rate: int = CLAP_SAMPLE_RATE,
-        channels: int = CLAP_CHANNELS,
+        sample_rate: int = MUQ_SAMPLE_RATE,
+        channels: int = MUQ_CHANNELS,
         download_concurrency: int = 16,
         ffmpeg_concurrency: int | None = None,
         max_retries: int = 2,
         ffmpeg_timeout_seconds: float = 60.0,
         max_payload_bytes: int = _MAX_PAYLOAD_BYTES,
+        max_duration_seconds: int = _PREVIEW_CAP_SECONDS,
         process_runner: FFmpegRunner | None = None,
         sleep: SleepFn | None = None,
     ) -> None:
@@ -636,6 +655,7 @@ class PreviewDecoder:
         self._max_retries = max_retries
         self._ffmpeg_timeout = ffmpeg_timeout_seconds
         self._max_payload_bytes = max_payload_bytes
+        self._max_duration_seconds = max_duration_seconds
         self._runner: FFmpegRunner = process_runner or self._run_ffmpeg
         self._sleep: SleepFn = sleep or asyncio.sleep
 
@@ -649,6 +669,8 @@ class PreviewDecoder:
             "1",
             "-i",
             "pipe:0",
+            "-t",
+            str(self._max_duration_seconds),
             "-vn",
             "-f",
             "f32le",
@@ -748,7 +770,6 @@ class PreviewDecoder:
                     ) from exc
                 attempt += 1
                 backoff = min(2.0**attempt, 8.0)
-                # Semaphore is already released so retrying tracks never stall other slots.
                 await self._sleep(backoff)
 
     async def _run_ffmpeg(
@@ -816,110 +837,212 @@ class PreviewDecoder:
 
 
 # ---------------------------------------------------------------------------
-# CLAP Embedder (exact parity with data.ml.clap_embedder)
+# Shared FP32 OpenMuQ helpers (exact parity with data.ml._muq_common)
 # ---------------------------------------------------------------------------
 
 
-class WorkerClapEmbedder:
-    """FP16, L2-normalized CLAP audio embedder with Auto & manual window batching."""
+def _patch_muq_configs(model: Any) -> None:
+    """Set ``_attn_implementation = 'eager'`` on sub-configs lacking the attribute."""
+    modules = model.modules() if hasattr(model, "modules") else (model,)
+    seen: set[int] = set()
+    for mod in modules:
+        cfg = getattr(mod, "config", None)
+        if cfg is None or id(cfg) in seen:
+            continue
+        seen.add(id(cfg))
+        if type(cfg) is dict:
+            continue
+        if getattr(cfg, "_attn_implementation", _MISSING) is _MISSING:
+            cfg._attn_implementation = "eager"
+
+
+def _prepare_muq_windows(audio: WorkerAudioBuffer) -> list[Any]:
+    """Slice mono float32 PCM into contiguous 10.0 s 24 kHz window arrays."""
+    import numpy as np
+
+    if len(audio.pcm_bytes) % 4 != 0:
+        raise ValueError(
+            "pcm_bytes length must be a multiple of 4 for float32 mono PCM"
+        )
+    wav = np.frombuffer(audio.pcm_bytes, dtype=np.float32)
+    if wav.size == 0:
+        raise ValueError("audio buffer contains no float32 samples")
+
+    if audio.sample_rate != MUQ_SAMPLE_RATE:
+        import soxr
+
+        wav = soxr.resample(
+            wav, audio.sample_rate, MUQ_SAMPLE_RATE, quality="HQ"
+        ).astype(np.float32, copy=False)
+    else:
+        wav = wav.astype(np.float32, copy=False)
+
+    slices = [
+        wav[start : start + MUQ_WINDOW_SAMPLES]
+        for start in range(0, wav.size, MUQ_WINDOW_SAMPLES)
+    ]
+    if len(slices) > 1 and slices[-1].size < MUQ_MIN_TAIL_SAMPLES:
+        slices.pop()
+    if len(slices) == 1 and slices[0].size < MUQ_MIN_PAD_SAMPLES:
+        slices[0] = np.pad(
+            slices[0], (0, MUQ_MIN_PAD_SAMPLES - slices[0].size), mode="constant"
+        )
+    return [np.ascontiguousarray(window, dtype=np.float32) for window in slices]
+
+
+def _to_compact_fp16_list(values: Sequence[float]) -> list[float]:
+    return [round(float(x), 6) for x in values]
+
+
+def _finalize_muq_fp16_row(
+    torch_mod: Any, vec_tensor: Any, expected_dim: int, label: str
+) -> list[float]:
+    vec = vec_tensor.detach().to(device="cpu", dtype=torch_mod.float32).reshape(-1)
+    if vec.numel() != expected_dim:
+        raise ValueError(f"{label} embedding has {vec.numel()} dims, expected {expected_dim}")
+    if not bool(torch_mod.isfinite(vec).all().item()):
+        raise ValueError(f"{label} embedding contains NaN or Inf values")
+    norm = float(torch_mod.linalg.vector_norm(vec).item())
+    if not math.isfinite(norm) or norm <= 1e-9:
+        raise ValueError(f"{label} embedding has zero or non-finite norm")
+    normalized = vec / norm
+    if not bool(torch_mod.isfinite(normalized).all().item()):
+        raise ValueError(f"{label} normalized embedding contains NaN or Inf values")
+    fp16 = normalized.to(torch_mod.float16)
+    if not bool(torch_mod.isfinite(fp16).all().item()):
+        raise ValueError(f"{label} float16 embedding contains NaN or Inf values")
+    return _to_compact_fp16_list(fp16.tolist())
+
+
+def _resolve_worker_device(
+    torch_mod: Any,
+    requested_device: str,
+    *,
+    require_gpu: bool,
+    cuda_available_override: bool | None,
+    label: str,
+) -> tuple[Any, bool, str | None, str | None, int | None, int]:
+    cuda_ready = (
+        bool(torch_mod.cuda.is_available())
+        if cuda_available_override is None
+        else bool(cuda_available_override)
+    )
+    if require_gpu and not cuda_ready:
+        raise RuntimeError(
+            f"No CUDA GPU assigned in this runtime; aborting before {label} run "
+            "(switch runtime to GPU and re-run)."
+        )
+    requested = requested_device
+    if requested in (None, "", "auto"):
+        requested = "cuda" if cuda_ready else "cpu"
+    device = torch_mod.device(requested)
+    cpu_fallbacks = 0
+    if device.type == "cuda" and not cuda_ready:
+        LOGGER.warning("CUDA requested but unavailable; falling back to CPU for %s", label)
+        device = torch_mod.device("cpu")
+        cpu_fallbacks = 1
+    gpu_name: str | None = None
+    cuda_version: str | None = None
+    vram_bytes: int | None = None
+    if cuda_ready and cuda_available_override is None:
+        gpu_name = torch_mod.cuda.get_device_name(0)
+        cuda_version = str(getattr(torch_mod.version, "cuda", None))
+        with contextlib.suppress(Exception):
+            vram_bytes = int(torch_mod.cuda.get_device_properties(0).total_memory)
+    elif cuda_ready:
+        gpu_name = "mock-cuda-gpu"
+        cuda_version = str(getattr(torch_mod.version, "cuda", "mock"))
+    return device, cuda_ready, gpu_name, cuda_version, vram_bytes, cpu_fallbacks
+
+
+# ---------------------------------------------------------------------------
+# OpenMuQ Embedders (strict FP32, pinned revisions, eager attn patch)
+# ---------------------------------------------------------------------------
+
+
+class WorkerMuqMulanEmbedder:
+    """Strict-FP32 ``OpenMuQ/MuQ-MuLan-large`` embedder (512d, uniform window mean)."""
 
     def __init__(
         self,
         *,
-        model_id: str = DEFAULT_MODEL_ID,
-        model_revision: str = DEFAULT_MODEL_REVISION,
+        model_id: str = DEFAULT_MUQ_MULAN_MODEL_ID,
+        model_revision: str = DEFAULT_MUQ_MULAN_REVISION,
         device: str = "cuda",
         batch_size: int | Literal["auto"] = "auto",
         require_gpu: bool = True,
         model_factory: Any | None = None,
         cuda_available: bool | None = None,
-        clock: Callable[[], float] | None = None,
+        gpu_vram_bytes: int | None = None,
     ) -> None:
         self._model_id = model_id
         self._model_revision = model_revision
         self._requested_device = device
-        self._batch_size = batch_size
+        self._batch_size_auto = batch_size == "auto"
+        self._batch_size = (
+            _resolve_auto_muq_batch_size(gpu_vram_bytes)
+            if self._batch_size_auto
+            else max(1, int(batch_size))
+        )
+        self._working_batch_size = self._batch_size
         self._require_gpu = require_gpu
         self._model_factory = model_factory
         self._cuda_available = cuda_available
-        self._clock = clock or time.monotonic
+        self._gpu_vram_bytes = gpu_vram_bytes
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._torch: Any | None = None
         self._model: Any | None = None
-        self._processor: Any | None = None
         self._device: Any | None = None
-
-        self._auto_window_size = DEFAULT_AUTO_START_WINDOWS
-        self._best_window_throughput = 0.0
-        self._auto_non_improving_probes = 0
-        self._auto_ceiling_locked = False
-        self._working_window_cap: int | None = None
-        self._last_proven_windows: int | None = None
         self._oom_retries = 0
         self._cpu_fallbacks = 0
-        self._window_batch_sizes: list[int] = []
+        self._batch_sizes_used: list[int] = []
         self._gpu_name: str | None = None
         self._cuda_version: str | None = None
         self._cuda_ready_at_load = False
 
-    def ensure_loaded(self) -> tuple[Any, Any, Any, Any]:
-        if self._torch is not None:
-            return self._torch, self._model, self._processor, self._device
+    def ensure_loaded(self) -> tuple[Any, Any, Any]:
+        if self._torch is not None and self._model is not None:
+            return self._torch, self._model, self._device
         with self._lock:
-            if self._torch is not None:
-                return self._torch, self._model, self._processor, self._device
+            if self._torch is not None and self._model is not None:
+                return self._torch, self._model, self._device
             import torch
 
-            cuda_ready = (
-                torch.cuda.is_available()
-                if self._cuda_available is None
-                else self._cuda_available
-            )
-            self._cuda_ready_at_load = bool(cuda_ready)
-            if self._require_gpu and not cuda_ready:
-                raise RuntimeError(
-                    "No CUDA GPU assigned in this runtime; aborting before benchmark "
-                    "(switch runtime to GPU and re-run)."
+            device, cuda_ready, gpu_name, cuda_version, detected_vram, fb = (
+                _resolve_worker_device(
+                    torch,
+                    self._requested_device,
+                    require_gpu=self._require_gpu,
+                    cuda_available_override=self._cuda_available,
+                    label="MuQ-MuLan",
                 )
-            requested = self._requested_device
-            if requested in (None, "", "auto"):
-                requested = "cuda" if cuda_ready else "cpu"
-            device = torch.device(requested)
-            if device.type == "cuda" and not cuda_ready:
-                LOGGER.warning("CUDA requested but unavailable; falling back to CPU")
-                device = torch.device("cpu")
-                self._cpu_fallbacks += 1
-
-            if cuda_ready and self._cuda_available is None:
-                self._gpu_name = torch.cuda.get_device_name(0)
-                self._cuda_version = str(getattr(torch.version, "cuda", None))
-            elif cuda_ready:
-                self._gpu_name = "mock-cuda-gpu"
-                self._cuda_version = str(getattr(torch.version, "cuda", "mock"))
+            )
+            self._cuda_ready_at_load = cuda_ready
+            self._gpu_name = gpu_name
+            self._cuda_version = cuda_version
+            self._cpu_fallbacks += fb
+            if self._gpu_vram_bytes is None and detected_vram is not None:
+                self._gpu_vram_bytes = detected_vram
+            if self._batch_size_auto:
+                self._batch_size = _resolve_auto_muq_batch_size(self._gpu_vram_bytes)
+                self._working_batch_size = self._batch_size
 
             if self._model_factory is not None:
-                bundle = self._model_factory()
-                model = bundle.model
-                processor = bundle.processor
+                model = self._model_factory()
             else:
-                from transformers import ClapModel, ClapProcessor
+                from muq import MuQMuLan
 
-                model = ClapModel.from_pretrained(
+                model = MuQMuLan.from_pretrained(
                     self._model_id, revision=self._model_revision
                 )
-                processor = ClapProcessor.from_pretrained(
-                    self._model_id, revision=self._model_revision
-                )
-            model = model.to(device)
+            _patch_muq_configs(model)
             model.eval()
-            if device.type == "cuda":
-                torch.backends.cudnn.benchmark = True
+            model = model.to(device)
             self._torch = torch
             self._model = model
-            self._processor = processor
             self._device = device
-            return torch, model, processor, device
+            return torch, model, device
 
     def stats(self) -> dict[str, Any]:
         with self._infer_lock:
@@ -929,6 +1052,13 @@ class WorkerClapEmbedder:
                 "device_resolved": resolved_type,
                 "cuda_available": self._cuda_ready_at_load,
                 "gpu_name": self._gpu_name,
+                "gpu_vram_bytes": self._gpu_vram_bytes,
+                "gpu_vram_gb": (
+                    round(self._gpu_vram_bytes / _GIB, 1)
+                    if self._gpu_vram_bytes
+                    else None
+                ),
+                "batch_size_initial": self._batch_size,
                 "cuda_version": self._cuda_version,
                 "cpu_fallback": bool(
                     self._cpu_fallbacks > 0
@@ -936,7 +1066,7 @@ class WorkerClapEmbedder:
                 ),
                 "oom_retries": self._oom_retries,
                 "cpu_fallbacks": self._cpu_fallbacks,
-                "window_batch_sizes": list(self._window_batch_sizes),
+                "window_batch_sizes": list(self._batch_sizes_used),
             }
 
     def release_cache(self) -> None:
@@ -948,332 +1078,317 @@ class WorkerClapEmbedder:
             ):
                 self._torch.cuda.empty_cache()
 
-    def _next_auto_window_step(self, current: int, cap: int | None) -> int | None:
-        for step in _AUTO_WINDOW_SCHEDULE:
-            if step > current and (cap is None or step <= cap):
-                return step
-        return None
+    def embed_batch(self, audios: Sequence[WorkerAudioBuffer]) -> list[list[float]]:
+        if not audios:
+            return []
+        import numpy as np
+
+        per_track_windows = [_prepare_muq_windows(audio) for audio in audios]
+        length_groups: dict[int, list[tuple[int, Any]]] = {}
+        for track_idx, windows in enumerate(per_track_windows):
+            for window in windows:
+                length_groups.setdefault(int(window.size), []).append(
+                    (track_idx, window)
+                )
+
+        with self._infer_lock:
+            torch, model, device = self.ensure_loaded()
+            track_sums: list[Any] = [None] * len(audios)
+            track_counts: list[int] = [0] * len(audios)
+
+            with torch.inference_mode():
+                for items in length_groups.values():
+                    offset = 0
+                    while offset < len(items):
+                        active_device = self._device or device
+                        chunk_len = min(self._working_batch_size, len(items) - offset)
+                        sub_items = items[offset : offset + chunk_len]
+                        batch_array = np.stack(
+                            [window for _, window in sub_items], axis=0
+                        ).astype(np.float32, copy=False)
+                        try:
+                            batch_tensor = torch.from_numpy(batch_array).to(active_device)
+                            # Strictly FP32: never enable autocast(float16).
+                            output = model(wavs=batch_tensor)
+                        except torch.cuda.OutOfMemoryError:
+                            if (
+                                chunk_len <= 1
+                                and getattr(active_device, "type", "cpu") != "cuda"
+                            ):
+                                raise
+                            self._oom_retries += 1
+                            torch.cuda.empty_cache()
+                            if (
+                                chunk_len <= 1
+                                and getattr(active_device, "type", "cpu") == "cuda"
+                            ):
+                                LOGGER.warning(
+                                    "CUDA OOM at MuQ-MuLan batch_size=1; falling back to CPU"
+                                )
+                                cpu_device = torch.device("cpu")
+                                model = model.to(cpu_device)
+                                self._model = model
+                                self._device = cpu_device
+                                self._cpu_fallbacks += 1
+                                continue
+                            self._working_batch_size = max(1, chunk_len // 2)
+                            continue
+                        finally:
+                            del batch_array, sub_items
+
+                        if not isinstance(output, torch.Tensor):
+                            raise RuntimeError(
+                                f"MuQ-MuLan returned {type(output).__name__} instead of Tensor"
+                            )
+                        tensor = output.unsqueeze(0) if (output.ndim == 1 and chunk_len == 1) else output
+                        expected = (chunk_len, MUQ_MULAN_EMBEDDING_DIMENSION)
+                        if tuple(tensor.shape) != expected:
+                            raise RuntimeError(
+                                f"MuQ-MuLan output shape {tuple(tensor.shape)}, expected {expected}"
+                            )
+                        out_f32 = tensor.detach().to(device="cpu", dtype=torch.float32)
+                        if not bool(torch.isfinite(out_f32).all().item()):
+                            raise ValueError("MuQ-MuLan output contains NaN or Inf values")
+                        self._batch_sizes_used.append(chunk_len)
+                        for row_idx, (track_idx, _) in enumerate(items[offset : offset + chunk_len]):
+                            row_vec = out_f32[row_idx]
+                            if track_sums[track_idx] is None:
+                                track_sums[track_idx] = row_vec.clone()
+                            else:
+                                track_sums[track_idx] = track_sums[track_idx] + row_vec
+                            track_counts[track_idx] += 1
+                        offset += chunk_len
+
+            results: list[list[float]] = []
+            for track_idx in range(len(audios)):
+                total = track_sums[track_idx]
+                count = track_counts[track_idx]
+                if total is None or count <= 0:
+                    raise RuntimeError(f"MuQ-MuLan produced no windows for track {track_idx}")
+                results.append(
+                    _finalize_muq_fp16_row(
+                        torch, total / float(count), MUQ_MULAN_EMBEDDING_DIMENSION, "MuQ-MuLan"
+                    )
+                )
+            return results
+
+
+class WorkerMuqLargeEmbedder:
+    """Strict-FP32 ``OpenMuQ/MuQ-large-msd-iter`` embedder (1024d, last-4 uniform mean)."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_MUQ_LARGE_MODEL_ID,
+        model_revision: str = DEFAULT_MUQ_LARGE_REVISION,
+        device: str = "cuda",
+        batch_size: int | Literal["auto"] = "auto",
+        require_gpu: bool = True,
+        model_factory: Any | None = None,
+        cuda_available: bool | None = None,
+        gpu_vram_bytes: int | None = None,
+    ) -> None:
+        self._model_id = model_id
+        self._model_revision = model_revision
+        self._requested_device = device
+        self._batch_size_auto = batch_size == "auto"
+        self._batch_size = (
+            _resolve_auto_muq_batch_size(gpu_vram_bytes)
+            if self._batch_size_auto
+            else max(1, int(batch_size))
+        )
+        self._working_batch_size = self._batch_size
+        self._require_gpu = require_gpu
+        self._model_factory = model_factory
+        self._cuda_available = cuda_available
+        self._gpu_vram_bytes = gpu_vram_bytes
+        self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._torch: Any | None = None
+        self._model: Any | None = None
+        self._device: Any | None = None
+        self._oom_retries = 0
+        self._cpu_fallbacks = 0
+        self._batch_sizes_used: list[int] = []
+        self._gpu_name: str | None = None
+        self._cuda_version: str | None = None
+        self._cuda_ready_at_load = False
+
+    def ensure_loaded(self) -> tuple[Any, Any, Any]:
+        if self._torch is not None and self._model is not None:
+            return self._torch, self._model, self._device
+        with self._lock:
+            if self._torch is not None and self._model is not None:
+                return self._torch, self._model, self._device
+            import torch
+
+            device, cuda_ready, gpu_name, cuda_version, detected_vram, fb = (
+                _resolve_worker_device(
+                    torch,
+                    self._requested_device,
+                    require_gpu=self._require_gpu,
+                    cuda_available_override=self._cuda_available,
+                    label="MuQ-large",
+                )
+            )
+            self._cuda_ready_at_load = cuda_ready
+            self._gpu_name = gpu_name
+            self._cuda_version = cuda_version
+            self._cpu_fallbacks += fb
+            if self._gpu_vram_bytes is None and detected_vram is not None:
+                self._gpu_vram_bytes = detected_vram
+            if self._batch_size_auto:
+                self._batch_size = _resolve_auto_muq_batch_size(self._gpu_vram_bytes)
+                self._working_batch_size = self._batch_size
+
+            if self._model_factory is not None:
+                model = self._model_factory()
+            else:
+                from muq import MuQ
+
+                model = MuQ.from_pretrained(
+                    self._model_id, revision=self._model_revision
+                )
+            _patch_muq_configs(model)
+            model.eval()
+            model = model.to(device)
+            self._torch = torch
+            self._model = model
+            self._device = device
+            return torch, model, device
+
+    def stats(self) -> dict[str, Any]:
+        with self._infer_lock:
+            resolved_type = getattr(self._device, "type", None)
+            return {
+                "device_requested": self._requested_device,
+                "device_resolved": resolved_type,
+                "cuda_available": self._cuda_ready_at_load,
+                "gpu_name": self._gpu_name,
+                "gpu_vram_bytes": self._gpu_vram_bytes,
+                "gpu_vram_gb": (
+                    round(self._gpu_vram_bytes / _GIB, 1)
+                    if self._gpu_vram_bytes
+                    else None
+                ),
+                "batch_size_initial": self._batch_size,
+                "cuda_version": self._cuda_version,
+                "cpu_fallback": bool(
+                    self._cpu_fallbacks > 0
+                    or (self._requested_device == "cuda" and resolved_type != "cuda")
+                ),
+                "oom_retries": self._oom_retries,
+                "cpu_fallbacks": self._cpu_fallbacks,
+                "window_batch_sizes": list(self._batch_sizes_used),
+            }
+
+    def release_cache(self) -> None:
+        with self._infer_lock:
+            if (
+                self._torch is not None
+                and getattr(self._device, "type", None) == "cuda"
+                and hasattr(self._torch.cuda, "empty_cache")
+            ):
+                self._torch.cuda.empty_cache()
 
     def embed_batch(self, audios: Sequence[WorkerAudioBuffer]) -> list[list[float]]:
         if not audios:
             return []
-        sample_rates = {audio.sample_rate for audio in audios}
-        if len(sample_rates) > 1:
-            raise RuntimeError(f"batch mixes sample rates {sorted(sample_rates)}")
-        sample_rate = sample_rates.pop()
-        if sample_rate != CLAP_SAMPLE_RATE:
-            raise ValueError(
-                f"CLAP requires {CLAP_SAMPLE_RATE} Hz audio, got {sample_rate} Hz"
-            )
+        import numpy as np
+
+        per_track_windows = [_prepare_muq_windows(audio) for audio in audios]
+        length_groups: dict[int, list[tuple[int, Any]]] = {}
+        for track_idx, windows in enumerate(per_track_windows):
+            for window in windows:
+                length_groups.setdefault(int(window.size), []).append(
+                    (track_idx, window)
+                )
 
         with self._infer_lock:
-            torch, model, processor, device = self.ensure_loaded()
-            import numpy as np
-
-            waveforms = [
-                np.frombuffer(audio.pcm_bytes, dtype=np.float32) for audio in audios
-            ]
-
-            windows, counts, weights = self._split_into_windows(waveforms)
-            window_vectors: list[list[float]] = []
-            cursor = 0
+            torch, model, device = self.ensure_loaded()
+            track_sums: list[Any] = [None] * len(audios)
+            track_counts: list[int] = [0] * len(audios)
 
             with torch.inference_mode():
-                while cursor < len(windows):
-                    remaining = len(windows) - cursor
-                    cap = self._working_window_cap
-                    if isinstance(self._batch_size, int):
-                        target = (
-                            min(self._batch_size, cap)
-                            if cap is not None
-                            else self._batch_size
-                        )
-                    else:
-                        base = (
-                            min(self._auto_window_size, cap)
-                            if cap is not None
-                            else self._auto_window_size
-                        )
-                        target = base
-                        if (
-                            not self._auto_ceiling_locked
-                            and self._best_window_throughput > 0.0
-                        ):
-                            next_step = self._next_auto_window_step(base, cap)
-                            if next_step is not None and remaining >= next_step:
-                                target = next_step
-
-                    chunk_len = max(1, min(target, remaining))
-                    chunk = windows[cursor : cursor + chunk_len]
-                    oom_before = self._oom_retries
-                    device_before = self._device
-                    t0 = self._clock()
-                    chunk_vecs = self._embed_chunk_backoff(
-                        torch, model, processor, device, chunk, sample_rate
-                    )
-                    t1 = self._clock()
-                    device = self._device
-                    window_vectors.extend(chunk_vecs)
-                    cursor += chunk_len
-
-                    if (
-                        self._oom_retries == oom_before
-                        and getattr(device_before, "type", "cpu")
-                        == getattr(self._device, "type", "cpu")
-                    ):
-                        self._last_proven_windows = max(
-                            self._last_proven_windows or 0, chunk_len
-                        )
-                        if self._batch_size == "auto":
-                            elapsed = max(t1 - t0, 1e-6)
-                            throughput = len(chunk) / elapsed
-                            if chunk_len > self._auto_window_size:
-                                if (
-                                    self._best_window_throughput <= 0.0
-                                    or throughput >= self._best_window_throughput * 1.02
-                                ):
-                                    self._auto_window_size = chunk_len
-                                    self._best_window_throughput = throughput
-                                    self._auto_non_improving_probes = 0
-                                else:
-                                    self._auto_non_improving_probes += 1
-                                    if self._auto_non_improving_probes >= 2:
-                                        self._auto_ceiling_locked = True
-                            elif (
-                                chunk_len == self._auto_window_size
-                                and throughput > self._best_window_throughput
+                for items in length_groups.values():
+                    offset = 0
+                    while offset < len(items):
+                        active_device = self._device or device
+                        chunk_len = min(self._working_batch_size, len(items) - offset)
+                        sub_items = items[offset : offset + chunk_len]
+                        batch_array = np.stack(
+                            [window for _, window in sub_items], axis=0
+                        ).astype(np.float32, copy=False)
+                        try:
+                            batch_tensor = torch.from_numpy(batch_array).to(active_device)
+                            # Strictly FP32: never enable autocast(float16).
+                            output = model(batch_tensor, output_hidden_states=True)
+                        except torch.cuda.OutOfMemoryError:
+                            if (
+                                chunk_len <= 1
+                                and getattr(active_device, "type", "cpu") != "cuda"
                             ):
-                                self._best_window_throughput = throughput
+                                raise
+                            self._oom_retries += 1
+                            torch.cuda.empty_cache()
+                            if (
+                                chunk_len <= 1
+                                and getattr(active_device, "type", "cpu") == "cuda"
+                            ):
+                                LOGGER.warning(
+                                    "CUDA OOM at MuQ-large batch_size=1; falling back to CPU"
+                                )
+                                cpu_device = torch.device("cpu")
+                                model = model.to(cpu_device)
+                                self._model = model
+                                self._device = cpu_device
+                                self._cpu_fallbacks += 1
+                                continue
+                            self._working_batch_size = max(1, chunk_len // 2)
+                            continue
+                        finally:
+                            del batch_array, sub_items
 
-            return self._average_windows(window_vectors, counts, weights)
+                        hidden_states = getattr(output, "hidden_states", None)
+                        if not hidden_states or len(hidden_states) < _MUQ_LAST_N_HIDDEN_LAYERS:
+                            actual = 0 if not hidden_states else len(hidden_states)
+                            raise RuntimeError(
+                                f"MuQ-large output must contain >= {_MUQ_LAST_N_HIDDEN_LAYERS} hidden_states, got {actual}"
+                            )
+                        selected = [
+                            layer.detach().to(device="cpu", dtype=torch.float32)
+                            for layer in hidden_states[-_MUQ_LAST_N_HIDDEN_LAYERS:]
+                        ]
+                        pooled = torch.stack(selected, dim=0).mean(dim=0).mean(dim=1)
+                        expected = (chunk_len, MUQ_LARGE_EMBEDDING_DIMENSION)
+                        if tuple(pooled.shape) != expected:
+                            raise RuntimeError(
+                                f"MuQ-large pooled shape {tuple(pooled.shape)}, expected {expected}"
+                            )
+                        if not bool(torch.isfinite(pooled).all().item()):
+                            raise ValueError("MuQ-large pooled output contains NaN or Inf values")
+                        self._batch_sizes_used.append(chunk_len)
+                        for row_idx, (track_idx, _) in enumerate(items[offset : offset + chunk_len]):
+                            row_vec = pooled[row_idx]
+                            if track_sums[track_idx] is None:
+                                track_sums[track_idx] = row_vec.clone()
+                            else:
+                                track_sums[track_idx] = track_sums[track_idx] + row_vec
+                            track_counts[track_idx] += 1
+                        offset += chunk_len
 
-    @staticmethod
-    def _split_into_windows(
-        waveforms: Sequence[Any],
-    ) -> tuple[list[Any], list[int], list[float]]:
-        import numpy as np
-
-        windows: list[Any] = []
-        counts: list[int] = []
-        weights: list[float] = []
-        for waveform in waveforms:
-            total = len(waveform)
-            if total <= MAX_WINDOW_SAMPLES:
-                windows.append(waveform)
-                counts.append(1)
-                weights.append(float(max(1, total)))
-                continue
-            slices = [
-                waveform[start : start + MAX_WINDOW_SAMPLES]
-                for start in range(0, total, MAX_WINDOW_SAMPLES)
-            ]
-            if len(slices) > 1 and len(slices[-1]) < MIN_TAIL_SAMPLES:
-                slices.pop()
-            windows.extend(slices)
-            counts.append(len(slices))
-            if len(slices) == 1:
-                weights.append(float(max(1, len(slices[0]))))
-                continue
-            rms_list: list[float] = []
-            for s in slices:
-                if len(s) == 0:
-                    rms_list.append(0.0)
-                else:
-                    clean_s = np.nan_to_num(
-                        np.asarray(s, dtype=np.float64),
-                        nan=0.0,
-                        posinf=1.0,
-                        neginf=-1.0,
+            results: list[list[float]] = []
+            for track_idx in range(len(audios)):
+                total = track_sums[track_idx]
+                count = track_counts[track_idx]
+                if total is None or count <= 0:
+                    raise RuntimeError(f"MuQ-large produced no windows for track {track_idx}")
+                results.append(
+                    _finalize_muq_fp16_row(
+                        torch, total / float(count), MUQ_LARGE_EMBEDDING_DIMENSION, "MuQ-large"
                     )
-                    rms_list.append(float(np.sqrt(np.mean(clean_s * clean_s))))
-            max_rms = max(rms_list)
-            min_rms = min(rms_list)
-            if not math.isfinite(max_rms) or max_rms <= 1e-6 or (min_rms / max_rms) >= 0.75:
-                weights.extend(float(max(1, len(s))) for s in slices)
-            else:
-                for s, rms in zip(slices, rms_list, strict=True):
-                    ratio = rms / max_rms
-                    gate = 0.10 if ratio < 0.35 else ratio**2
-                    weights.append(float(max(1, len(s))) * gate)
-        return windows, counts, weights
-
-    @staticmethod
-    def _average_windows(
-        vectors: Sequence[list[float]],
-        counts: Sequence[int],
-        weights: Sequence[float] | None = None,
-    ) -> list[list[float]]:
-        import numpy as np
-
-        if len(vectors) != sum(counts):
-            raise RuntimeError(
-                f"got {len(vectors)} window embeddings for {sum(counts)} windows"
-            )
-        if weights is not None and len(weights) != len(vectors):
-            raise RuntimeError(
-                f"got {len(weights)} window weights for {len(vectors)} windows"
-            )
-        averaged: list[list[float]] = []
-        offset = 0
-        for count in counts:
-            block = vectors[offset : offset + count]
-            block_weights = (
-                weights[offset : offset + count] if weights is not None else None
-            )
-            offset += count
-            if count == 1:
-                averaged.append(list(block[0]))
-                continue
-            stack = np.asarray(block, dtype=np.float32)
-            if block_weights is not None and sum(block_weights) > 0.0:
-                mean = np.average(
-                    stack,
-                    axis=0,
-                    weights=np.asarray(block_weights, dtype=np.float32),
-                ).astype(np.float32)
-            else:
-                mean = stack.mean(axis=0)
-            norm = float(np.linalg.norm(mean))
-            if norm <= 0.0:
-                raise RuntimeError("window embeddings cancelled out to zero")
-            mean_fp16 = (mean / norm).astype(np.float16)
-            averaged.append([float(x) for x in mean_fp16.tolist()])
-        return averaged
-
-    @staticmethod
-    def _extract_projection(torch: Any, features: Any, *, batch_size: int) -> Any:
-        tensor = features
-        if not isinstance(tensor, torch.Tensor):
-            tensor = getattr(tensor, "pooler_output", None)
-            if tensor is None and isinstance(features, (tuple, list)) and features:
-                tensor = features[0]
-            if not isinstance(tensor, torch.Tensor):
-                raise RuntimeError(
-                    f"CLAP model returned {type(features).__name__} without pooler_output"
                 )
-        if tensor.ndim == 1:
-            tensor = tensor.unsqueeze(0)
-        expected = (batch_size, CLAP_EMBEDDING_DIMENSION)
-        if tuple(tensor.shape) != expected:
-            raise RuntimeError(
-                f"CLAP projection has shape {tuple(tensor.shape)}, expected {expected}"
-            )
-        return tensor
-
-    def _try_embed_subchunk(
-        self,
-        torch: Any,
-        model: Any,
-        processor: Any,
-        active_device: Any,
-        subchunk: Sequence[Any],
-        sample_rate: int,
-    ) -> list[list[float]] | None:
-        try:
-            return self._embed_chunk(
-                torch, model, processor, active_device, subchunk, sample_rate
-            )
-        except torch.cuda.OutOfMemoryError:
-            if len(subchunk) <= 1 and getattr(active_device, "type", "cpu") != "cuda":
-                raise
-            return None
-
-    def _embed_chunk_backoff(
-        self,
-        torch: Any,
-        model: Any,
-        processor: Any,
-        device: Any,
-        chunk: Sequence[Any],
-        sample_rate: int,
-    ) -> list[list[float]]:
-        results: list[list[float]] = []
-        pending = list(chunk)
-        offset = 0
-        while offset < len(pending):
-            active_device = self._device or device
-            cap = self._working_window_cap
-            limit = len(pending) - offset
-            if cap is not None:
-                limit = min(limit, max(1, cap))
-            subchunk = pending[offset : offset + limit]
-            failed_len = len(subchunk)
-            chunk_vecs = self._try_embed_subchunk(
-                torch, model, processor, active_device, subchunk, sample_rate
-            )
-            del subchunk
-            if chunk_vecs is not None:
-                results.extend(chunk_vecs)
-                offset += failed_len
-                continue
-
-            self._oom_retries += 1
-            if getattr(active_device, "type", "cpu") == "cuda":
-                torch.cuda.empty_cache()
-            self._auto_ceiling_locked = True
-            if failed_len <= 1 and getattr(active_device, "type", "cpu") == "cuda":
-                LOGGER.warning(
-                    "CUDA OOM at 1-window floor; falling back to CPU for remainder of run"
-                )
-                cpu_device = torch.device("cpu")
-                model.to(cpu_device)
-                self._device = cpu_device
-                self._cpu_fallbacks += 1
-                continue
-
-            midpoint = failed_len // 2
-            proven = self._last_proven_windows
-            next_cap = (
-                proven
-                if proven is not None and midpoint < proven < failed_len
-                else midpoint
-            )
-            self._working_window_cap = (
-                next_cap
-                if self._working_window_cap is None
-                else min(self._working_window_cap, next_cap)
-            )
-            self._auto_window_size = min(
-                self._auto_window_size, self._working_window_cap
-            )
-        return results
-
-    def _embed_chunk(
-        self,
-        torch: Any,
-        model: Any,
-        processor: Any,
-        device: Any,
-        chunk: Sequence[Any],
-        sample_rate: int,
-    ) -> list[list[float]]:
-        try:
-            inputs = processor(
-                audio=list(chunk),
-                sampling_rate=sample_rate,
-                return_tensors="pt",
-                padding=True,
-            )
-        except TypeError:
-            inputs = processor(
-                audios=list(chunk),
-                sampling_rate=sample_rate,
-                return_tensors="pt",
-                padding=True,
-            )
-        if not hasattr(inputs, "items"):
-            inputs = inputs.data
-        tensor_inputs = {key: value.to(device) for key, value in dict(inputs).items()}
-        if device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                features = model.get_audio_features(**tensor_inputs)
-        else:
-            features = model.get_audio_features(**tensor_inputs)
-        features = self._extract_projection(torch, features, batch_size=len(chunk))
-        features = torch.nn.functional.normalize(features, p=2, dim=-1)
-        features = features.to(torch.float16).cpu()
-        self._window_batch_sizes.append(len(chunk))
-        return [[float(x) for x in row] for row in features.tolist()]
+            return results
 
 
 # ---------------------------------------------------------------------------
@@ -1417,37 +1532,21 @@ class WorkerMaestEmbedder:
                 return self._torch, self._model, self._labels, self._device
             import torch
 
-            cuda_ready = (
-                torch.cuda.is_available()
-                if self._cuda_available is None
-                else self._cuda_available
-            )
-            self._cuda_ready_at_load = bool(cuda_ready)
-            if self._require_gpu and not cuda_ready:
-                raise RuntimeError(
-                    "No CUDA GPU assigned in this runtime; aborting before MAEST run "
-                    "(switch runtime to GPU and re-run)."
+            device, cuda_ready, gpu_name, cuda_version, detected_vram, fb = (
+                _resolve_worker_device(
+                    torch,
+                    self._requested_device,
+                    require_gpu=self._require_gpu,
+                    cuda_available_override=self._cuda_available,
+                    label="MAEST",
                 )
-            requested = self._requested_device
-            if requested in (None, "", "auto"):
-                requested = "cuda" if cuda_ready else "cpu"
-            device = torch.device(requested)
-            if device.type == "cuda" and not cuda_ready:
-                LOGGER.warning("CUDA requested but unavailable; falling back to CPU")
-                device = torch.device("cpu")
-                self._cpu_fallbacks += 1
-
-            if cuda_ready and self._cuda_available is None:
-                self._gpu_name = torch.cuda.get_device_name(0)
-                self._cuda_version = str(getattr(torch.version, "cuda", None))
-                if self._gpu_vram_bytes is None:
-                    with contextlib.suppress(Exception):
-                        self._gpu_vram_bytes = int(
-                            torch.cuda.get_device_properties(0).total_memory
-                        )
-            elif cuda_ready:
-                self._gpu_name = "mock-cuda-gpu"
-                self._cuda_version = str(getattr(torch.version, "cuda", "mock"))
+            )
+            self._cuda_ready_at_load = cuda_ready
+            self._gpu_name = gpu_name
+            self._cuda_version = cuda_version
+            self._cpu_fallbacks += fb
+            if self._gpu_vram_bytes is None and detected_vram is not None:
+                self._gpu_vram_bytes = detected_vram
             if self._batch_size_auto:
                 self._batch_size = _resolve_auto_maest_batch_size(self._gpu_vram_bytes)
                 self._working_batch_size = self._batch_size
@@ -1554,11 +1653,7 @@ class WorkerMaestEmbedder:
             wav = np.pad(wav, (0, MAEST_CLIP_SAMPLES - wav.size), mode="constant")
         return wav.astype(np.float32, copy=False)
 
-    def _run_forward(
-        self, torch: Any, model: Any, device: Any, inputs: Any
-    ) -> Any:
-        # On CUDA, keep MelSpectrogram strictly FP32 and run the ViT tower in FP16
-        # matching maest_infer.model.MAEST.forward verbatim.
+    def _run_forward(self, torch: Any, model: Any, device: Any, inputs: Any) -> Any:
         if (
             device.type == "cuda"
             and hasattr(model, "melspectrogram")
@@ -1662,14 +1757,14 @@ class WorkerMaestEmbedder:
                             min_style_prob=self._min_style_prob,
                             top_k_styles=self._top_k_styles,
                         )
-                        results.append(([float(x) for x in norm_row], tags))
+                        results.append((_to_compact_fp16_list(norm_row), tags))
                     self._batch_sizes_used.append(chunk_len)
                     offset += chunk_len
             return results
 
 
 # ---------------------------------------------------------------------------
-# Streaming batch orchestrator
+# Streaming batch orchestrator (single 24 kHz decode reused across models)
 # ---------------------------------------------------------------------------
 
 
@@ -1684,17 +1779,65 @@ def _embed_and_release(
         del buffers
 
 
+def _embed_batch_multi(
+    muq_large_embedder: WorkerMuqLargeEmbedder,
+    muq_mulan_embedder: WorkerMuqMulanEmbedder,
+    maest_embedder: WorkerMaestEmbedder | None,
+    payload_box: list[tuple[WorkerAudioBuffer, ...]],
+) -> tuple[list[list[float]], list[list[float]], list[tuple[list[float], list[str]]] | None]:
+    """Run MuQ-large + MuQ-MuLan (+ MAEST for 'all') over the retained 24 kHz buffer tuple."""
+    buffers = payload_box.pop()
+    try:
+        large_vecs = muq_large_embedder.embed_batch(buffers)
+        mulan_vecs = muq_mulan_embedder.embed_batch(buffers)
+        maest_out = maest_embedder.embed_batch(buffers) if maest_embedder is not None else None
+        return mulan_vecs, large_vecs, maest_out
+    finally:
+        del buffers
+
+
+def _combined_embedder_stats(embedders: Sequence[Any]) -> dict[str, Any]:
+    stats_list = [e.stats() for e in embedders if e is not None]
+    primary = stats_list[0]
+    return {
+        "device_requested": primary["device_requested"],
+        "device_resolved": (
+            "cpu"
+            if any(s["device_resolved"] == "cpu" for s in stats_list)
+            else primary["device_resolved"]
+        ),
+        "cuda_available": primary["cuda_available"],
+        "gpu_name": next((s["gpu_name"] for s in stats_list if s.get("gpu_name")), None),
+        "gpu_vram_bytes": next(
+            (s["gpu_vram_bytes"] for s in stats_list if s.get("gpu_vram_bytes")), None
+        ),
+        "gpu_vram_gb": next(
+            (s["gpu_vram_gb"] for s in stats_list if s.get("gpu_vram_gb") is not None),
+            None,
+        ),
+        "cuda_version": next(
+            (s["cuda_version"] for s in stats_list if s.get("cuda_version")), None
+        ),
+        "cpu_fallback": any(bool(s["cpu_fallback"]) for s in stats_list),
+        "oom_retries": sum(int(s["oom_retries"]) for s in stats_list),
+        "cpu_fallbacks": sum(int(s["cpu_fallbacks"]) for s in stats_list),
+        "window_batch_sizes": primary["window_batch_sizes"],
+    }
+
+
 async def _process_manifest_with_runtime(
     *,
     items: Sequence[ManifestItem],
     manifest_sha256: str,
-    embedder: Any,
+    muq_mulan_embedder: WorkerMuqMulanEmbedder | None,
+    muq_large_embedder: WorkerMuqLargeEmbedder | None,
+    maest_embedder: WorkerMaestEmbedder | None,
     decoder: PreviewDecoder,
     executor: Executor | None,
     embed_executor: ThreadPoolExecutor,
     dep_versions: Mapping[str, str | None],
-    model_id: str,
-    model_revision: str,
+    maest_model_id: str,
+    maest_model_sha256: str,
     provider: str,
     track_batch_size: int,
     decode_workers: int,
@@ -1703,13 +1846,13 @@ async def _process_manifest_with_runtime(
     model_load_seconds: float,
     setup_total_s: float,
     upload_wait_seconds: float | None,
-    engine: Literal["clap", "maest"] = "clap",
+    engine: WorkerEngine = "muq",
     stop_new_work_at: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     progress_callback: Callable[[int, int, int], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Process one manifest reusing an already-loaded model and worker pools."""
-    is_maest = engine == "maest"
+    """Process one manifest reusing already-loaded models and worker pools."""
+    run_dsp = engine == "all"
     outcomes_by_id: dict[str, dict[str, Any]] = {}
     outcomes_lock = threading.Lock()
     counters = {"ok": 0, "err": 0, "skip": 0}
@@ -1774,19 +1917,18 @@ async def _process_manifest_with_runtime(
                     }
                 )
                 continue
-            if is_maest:
-                # Skip Librosa BPM/key extraction completely in MAEST mode.
-                await embed_queue.put((item.track_id, None, None, buf))
-            else:
+            if run_dsp:
                 await decode_queue.put((item.track_id, buf))
+            else:
+                await embed_queue.put((item.track_id, None, None, buf))
 
     async def run_decode_stage() -> None:
         await asyncio.gather(*(decode_worker() for _ in range(decode_workers)))
-        if is_maest:
-            await embed_queue.put(_SENTINEL)
-        else:
+        if run_dsp:
             for _ in range(cpu_workers):
                 await decode_queue.put(_SENTINEL)
+        else:
+            await embed_queue.put(_SENTINEL)
 
     async def cpu_worker() -> None:
         assert executor is not None
@@ -1812,7 +1954,7 @@ async def _process_manifest_with_runtime(
             await embed_queue.put((tid, bpm, key, buf))
 
     async def run_cpu_stage() -> None:
-        if is_maest:
+        if not run_dsp:
             return
         await asyncio.gather(*(cpu_worker() for _ in range(cpu_workers)))
         await embed_queue.put(_SENTINEL)
@@ -1857,9 +1999,23 @@ async def _process_manifest_with_runtime(
 
             t_emb0 = clock()
             try:
-                outputs = await asyncio.wrap_future(
-                    embed_executor.submit(_embed_and_release, embedder, payload_box)
-                )
+                if engine == "maest":
+                    assert maest_embedder is not None
+                    maest_outputs = await asyncio.wrap_future(
+                        embed_executor.submit(_embed_and_release, maest_embedder, payload_box)
+                    )
+                else:
+                    assert muq_large_embedder is not None
+                    assert muq_mulan_embedder is not None
+                    mulan_vecs, large_vecs, maest_outputs = await asyncio.wrap_future(
+                        embed_executor.submit(
+                            _embed_batch_multi,
+                            muq_large_embedder,
+                            muq_mulan_embedder,
+                            maest_embedder if engine == "all" else None,
+                            payload_box,
+                        )
+                    )
             except Exception as exc:
                 for tid, _, _ in meta:
                     record_outcome(
@@ -1874,8 +2030,8 @@ async def _process_manifest_with_runtime(
                 continue
             embed_call_seconds += max(0.0, clock() - t_emb0)
 
-            if is_maest:
-                for (tid, _bpm, _key), (vec, tags) in zip(meta, outputs, strict=True):
+            if engine == "maest":
+                for (tid, _bpm, _key), (vec, tags) in zip(meta, maest_outputs, strict=True):
                     record_outcome(
                         {
                             "track_id": tid,
@@ -1884,15 +2040,33 @@ async def _process_manifest_with_runtime(
                             "style_tags": tags,
                         }
                     )
-            else:
-                for (tid, bpm, key), vec in zip(meta, outputs, strict=True):
+            elif engine == "muq":
+                for (tid, _bpm, _key), m_vec, l_vec in zip(
+                    meta, mulan_vecs, large_vecs, strict=True
+                ):
                     record_outcome(
                         {
                             "track_id": tid,
                             "status": "ok",
+                            "muq_mulan_embedding": m_vec,
+                            "muq_large_embedding": l_vec,
+                        }
+                    )
+            else:
+                assert maest_outputs is not None
+                for (tid, bpm, key), m_vec, l_vec, (s_vec, tags) in zip(
+                    meta, mulan_vecs, large_vecs, maest_outputs, strict=True
+                ):
+                    record_outcome(
+                        {
+                            "track_id": tid,
+                            "status": "ok",
+                            "muq_mulan_embedding": m_vec,
+                            "muq_large_embedding": l_vec,
+                            "maest_embedding": s_vec,
+                            "style_tags": tags,
                             "bpm": bpm,
                             "camelot_key": key,
-                            "embedding": vec,
                         }
                     )
             if saw_sentinel:
@@ -1914,88 +2088,198 @@ async def _process_manifest_with_runtime(
         else 0.0
     )
 
-    embed_stats = embedder.stats()
-    if is_maest:
-        format_version = MAEST_RESULT_FORMAT_VERSION
-        model_block: dict[str, Any] = {
-            "model_id": model_id,
-            "model_sha256": model_revision,
+    active_embedders = [
+        e for e in (muq_mulan_embedder, muq_large_embedder, maest_embedder) if e is not None
+    ]
+    embed_stats = _combined_embedder_stats(active_embedders)
+    common_runtime: dict[str, Any] = {
+        "provider": provider,
+        "python_version": platform.python_version(),
+        "torch_version": dep_versions.get("torch"),
+        "cuda_version": embed_stats["cuda_version"],
+        "cuda_available": embed_stats["cuda_available"],
+        "gpu_name": embed_stats["gpu_name"],
+        "device_requested": embed_stats["device_requested"],
+        "device_resolved": embed_stats["device_resolved"],
+        "cpu_fallback": embed_stats["cpu_fallback"],
+        "oom_retries": embed_stats["oom_retries"],
+        "cpu_fallbacks": embed_stats["cpu_fallbacks"],
+        "window_batch_sizes": embed_stats["window_batch_sizes"],
+        "dependency_versions": dict(dep_versions),
+        "timings": {
+            "model_load_seconds": round(model_load_seconds, 3),
+            "setup_and_model_load_seconds": round(setup_total_s, 3),
+            "upload_wait_seconds": (
+                round(upload_wait_seconds, 3)
+                if upload_wait_seconds is not None
+                else None
+            ),
+            "processing_seconds": round(processing_seconds, 3),
+            "embed_call_seconds": round(embed_call_seconds, 3),
+            "tracks_per_minute_processing": tpm_processing,
+        },
+        "counts": {
+            "requested": len(items),
+            "succeeded": succeeded,
+            "failed": failed,
+            "skipped": skipped,
+        },
+    }
+
+    if engine == "maest":
+        return (
+            {
+                "format_version": MAEST_RESULT_FORMAT_VERSION,
+                "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "manifest_sha256": manifest_sha256,
+                "manifest_track_count": len(items),
+                "model": {
+                    "model_id": maest_model_id,
+                    "model_sha256": maest_model_sha256,
+                    "embedding_dimension": MAEST_EMBEDDING_DIMENSION,
+                    "dtype": "float16",
+                },
+                "preprocessing": {
+                    "sample_rate": MAEST_SAMPLE_RATE,
+                    "channels": 1,
+                    "clip_seconds": int(MAEST_CLIP_SECONDS),
+                    "max_clip_samples": MAEST_CLIP_SAMPLES,
+                    "mel_precision": "float32",
+                    "vit_precision": (
+                        "float16" if embed_stats["device_resolved"] == "cuda" else "float32"
+                    ),
+                    "min_style_prob": MAEST_MIN_STYLE_PROB,
+                    "top_k_styles": MAEST_TOP_K_STYLES,
+                },
+                "runtime": common_runtime,
+                "outcomes": ordered_outcomes,
+            },
+            stopped_early,
+        )
+
+    assert muq_mulan_embedder is not None and muq_large_embedder is not None
+    models_block: dict[str, Any] = {
+        "muq_mulan": {
+            "model_id": muq_mulan_embedder._model_id,
+            "model_revision": muq_mulan_embedder._model_revision,
+            "embedding_dimension": MUQ_MULAN_EMBEDDING_DIMENSION,
+            "dtype": "float16",
+            "pooling": "audio_head|uniform_l2",
+        },
+        "muq_large": {
+            "model_id": muq_large_embedder._model_id,
+            "model_revision": muq_large_embedder._model_revision,
+            "embedding_dimension": MUQ_LARGE_EMBEDDING_DIMENSION,
+            "dtype": "float16",
+            "pooling": "last_4|uniform_l2",
+        },
+    }
+    preprocessing_block: dict[str, Any] = {
+        "sample_rate": MUQ_SAMPLE_RATE,
+        "channels": MUQ_CHANNELS,
+        "window_seconds": MUQ_WINDOW_SECONDS,
+        "window_pooling": "uniform_l2",
+    }
+    if engine == "all":
+        assert maest_embedder is not None
+        maest_stats = maest_embedder.stats()
+        models_block["maest"] = {
+            "model_id": maest_model_id,
+            "model_sha256": maest_model_sha256,
             "embedding_dimension": MAEST_EMBEDDING_DIMENSION,
             "dtype": "float16",
+            "pooling": "sigmoid_l2",
         }
-        preprocessing_block: dict[str, Any] = {
+        preprocessing_block["analysis_sample_rate"] = ANALYSIS_SAMPLE_RATE
+        preprocessing_block["tempo_fold_low"] = TEMPO_FOLD_LOW
+        preprocessing_block["tempo_fold_high"] = TEMPO_FOLD_HIGH
+        preprocessing_block["maest"] = {
             "sample_rate": MAEST_SAMPLE_RATE,
-            "channels": 1,
             "clip_seconds": int(MAEST_CLIP_SECONDS),
-            "max_clip_samples": MAEST_CLIP_SAMPLES,
             "mel_precision": "float32",
             "vit_precision": (
-                "float16" if embed_stats["device_resolved"] == "cuda" else "float32"
+                "float16" if maest_stats["device_resolved"] == "cuda" else "float32"
             ),
             "min_style_prob": MAEST_MIN_STYLE_PROB,
             "top_k_styles": MAEST_TOP_K_STYLES,
         }
-    else:
-        format_version = RESULT_FORMAT_VERSION
-        model_block = {
-            "model_id": model_id,
-            "model_revision": model_revision,
-            "embedding_dimension": CLAP_EMBEDDING_DIMENSION,
-            "dtype": "float16",
-        }
-        preprocessing_block = {
-            "sample_rate": CLAP_SAMPLE_RATE,
-            "channels": CLAP_CHANNELS,
-            "window_seconds": 10,
-            "max_window_samples": MAX_WINDOW_SAMPLES,
-            "window_pooling": "mean_l2",
-            "analysis_sample_rate": ANALYSIS_SAMPLE_RATE,
-            "tempo_fold_low": TEMPO_FOLD_LOW,
-            "tempo_fold_high": TEMPO_FOLD_HIGH,
-        }
-    payload: dict[str, Any] = {
-        "format_version": format_version,
-        "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "manifest_sha256": manifest_sha256,
-        "manifest_track_count": len(items),
-        "model": model_block,
-        "preprocessing": preprocessing_block,
-        "runtime": {
-            "provider": provider,
-            "python_version": platform.python_version(),
-            "torch_version": dep_versions.get("torch"),
-            "cuda_version": embed_stats["cuda_version"],
-            "cuda_available": embed_stats["cuda_available"],
-            "gpu_name": embed_stats["gpu_name"],
-            "device_requested": embed_stats["device_requested"],
-            "device_resolved": embed_stats["device_resolved"],
-            "cpu_fallback": embed_stats["cpu_fallback"],
-            "oom_retries": embed_stats["oom_retries"],
-            "cpu_fallbacks": embed_stats["cpu_fallbacks"],
-            "window_batch_sizes": embed_stats["window_batch_sizes"],
-            "dependency_versions": dict(dep_versions),
-            "timings": {
-                "model_load_seconds": round(model_load_seconds, 3),
-                "setup_and_model_load_seconds": round(setup_total_s, 3),
-                "upload_wait_seconds": (
-                    round(upload_wait_seconds, 3)
-                    if upload_wait_seconds is not None
-                    else None
-                ),
-                "processing_seconds": round(processing_seconds, 3),
-                "embed_call_seconds": round(embed_call_seconds, 3),
-                "tracks_per_minute_processing": tpm_processing,
-            },
-            "counts": {
-                "requested": len(items),
-                "succeeded": succeeded,
-                "failed": failed,
-                "skipped": skipped,
-            },
+
+    return (
+        {
+            "format_version": MULTI_RESULT_FORMAT_VERSION,
+            "engine": engine,
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "manifest_sha256": manifest_sha256,
+            "manifest_track_count": len(items),
+            "models": models_block,
+            "preprocessing": preprocessing_block,
+            "runtime": common_runtime,
+            "outcomes": ordered_outcomes,
         },
-        "outcomes": ordered_outcomes,
-    }
-    return payload, stopped_early
+        stopped_early,
+    )
+
+
+def _build_embedders(
+    *,
+    engine: WorkerEngine,
+    model_id: str | None,
+    model_revision: str | None,
+    device: str,
+    batch_size: int | Literal["auto"],
+    require_gpu: bool,
+    cuda_available: bool | None,
+    model_factory: Any | None,
+    muq_mulan_model_factory: Any | None,
+    muq_large_model_factory: Any | None,
+    maest_model_factory: Any | None,
+) -> tuple[
+    WorkerMuqMulanEmbedder | None,
+    WorkerMuqLargeEmbedder | None,
+    WorkerMaestEmbedder | None,
+    str,
+    str,
+]:
+    maest_id = (
+        model_id
+        if engine == "maest" and model_id
+        else DEFAULT_MAEST_MODEL_ID
+    )
+    maest_sha = (
+        model_revision
+        if engine == "maest" and model_revision
+        else EXPECTED_MAEST_MODEL_SHA256
+    )
+    mulan_emb: WorkerMuqMulanEmbedder | None = None
+    large_emb: WorkerMuqLargeEmbedder | None = None
+    maest_emb: WorkerMaestEmbedder | None = None
+
+    if engine in ("muq", "all"):
+        mulan_emb = WorkerMuqMulanEmbedder(
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=muq_mulan_model_factory,
+            cuda_available=cuda_available,
+        )
+        large_emb = WorkerMuqLargeEmbedder(
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=muq_large_model_factory,
+            cuda_available=cuda_available,
+        )
+    if engine in ("maest", "all"):
+        maest_emb = WorkerMaestEmbedder(
+            model_id=maest_id,
+            expected_sha256=maest_sha,
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=maest_model_factory if maest_model_factory is not None else (model_factory if engine == "maest" else None),
+            cuda_available=cuda_available,
+        )
+    return mulan_emb, large_emb, maest_emb, maest_id, maest_sha
 
 
 async def run_worker(
@@ -2003,7 +2287,7 @@ async def run_worker(
     manifest_path: Path,
     output_path: Path,
     provider: str = "colab",
-    engine: Literal["clap", "maest"] = "clap",
+    engine: WorkerEngine = "muq",
     model_id: str | None = None,
     model_revision: str | None = None,
     device: str = "cuda",
@@ -2018,57 +2302,41 @@ async def run_worker(
     http_client: Any | None = None,
     process_runner: FFmpegRunner | None = None,
     model_factory: Any | None = None,
+    muq_mulan_model_factory: Any | None = None,
+    muq_large_model_factory: Any | None = None,
+    maest_model_factory: Any | None = None,
     cuda_available: bool | None = None,
     cpu_executor: Executor | None = None,
     progress_callback: Callable[[int, int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Run the full streaming preview indexing pipeline on one frozen JSONL manifest."""
+    """Run the streaming preview indexing pipeline on one frozen JSONL manifest."""
     import httpx
 
-    if engine not in ("clap", "maest"):
-        raise ValueError(f"Unsupported engine {engine!r}; expected 'clap' or 'maest'")
-    is_maest = engine == "maest"
-    effective_model_id = (
-        DEFAULT_MAEST_MODEL_ID
-        if is_maest and model_id in (None, DEFAULT_MODEL_ID)
-        else (model_id or (DEFAULT_MAEST_MODEL_ID if is_maest else DEFAULT_MODEL_ID))
-    )
-    effective_model_revision = (
-        EXPECTED_MAEST_MODEL_SHA256
-        if is_maest and model_revision in (None, DEFAULT_MODEL_REVISION)
-        else (
-            model_revision
-            or (EXPECTED_MAEST_MODEL_SHA256 if is_maest else DEFAULT_MODEL_REVISION)
+    if engine not in _VALID_ENGINES:
+        raise ValueError(
+            f"Unsupported engine {engine!r}; expected 'muq', 'maest', or 'all'"
         )
-    )
-
     items, manifest_sha256 = load_manifest_jsonl(manifest_path)
     effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
 
-    embedder: Any = (
-        WorkerMaestEmbedder(
-            model_id=effective_model_id,
-            expected_sha256=effective_model_revision,
-            device=device,
-            batch_size=batch_size,
-            require_gpu=require_gpu,
-            model_factory=model_factory,
-            cuda_available=cuda_available,
-        )
-        if is_maest
-        else WorkerClapEmbedder(
-            model_id=effective_model_id,
-            model_revision=effective_model_revision,
-            device=device,
-            batch_size=batch_size,
-            require_gpu=require_gpu,
-            model_factory=model_factory,
-            cuda_available=cuda_available,
-        )
+    mulan_emb, large_emb, maest_emb, maest_id, maest_sha = _build_embedders(
+        engine=engine,
+        model_id=model_id,
+        model_revision=model_revision,
+        device=device,
+        batch_size=batch_size,
+        require_gpu=require_gpu,
+        cuda_available=cuda_available,
+        model_factory=model_factory,
+        muq_mulan_model_factory=muq_mulan_model_factory,
+        muq_large_model_factory=muq_large_model_factory,
+        maest_model_factory=maest_model_factory,
     )
+    active_embedders = [e for e in (mulan_emb, large_emb, maest_emb) if e is not None]
 
     t_load0 = time.monotonic()
-    embedder.ensure_loaded()
+    for emb in active_embedders:
+        emb.ensure_loaded()
     model_load_seconds = time.monotonic() - t_load0
     setup_total_s = (
         setup_and_model_load_seconds
@@ -2083,21 +2351,22 @@ async def run_worker(
     )
     decoder = PreviewDecoder(
         http_client=client,
-        sample_rate=MAEST_SAMPLE_RATE if is_maest else CLAP_SAMPLE_RATE,
+        sample_rate=MAEST_SAMPLE_RATE if engine == "maest" else MUQ_SAMPLE_RATE,
         download_concurrency=decode_workers,
         process_runner=process_runner,
     )
-    owns_executor = (not is_maest) and (cpu_executor is None)
+    run_dsp = engine == "all"
+    owns_executor = run_dsp and (cpu_executor is None)
     executor: Executor | None = (
-        None
-        if is_maest
-        else (
+        (
             cpu_executor
             or ProcessPoolExecutor(
                 max_workers=effective_cpu_workers,
                 initializer=configure_analysis_worker_process,
             )
         )
+        if run_dsp
+        else None
     )
     embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
     dep_versions = _collect_dependency_versions()
@@ -2106,13 +2375,15 @@ async def run_worker(
         result_payload, _ = await _process_manifest_with_runtime(
             items=items,
             manifest_sha256=manifest_sha256,
-            embedder=embedder,
+            muq_mulan_embedder=mulan_emb,
+            muq_large_embedder=large_emb,
+            maest_embedder=maest_emb,
             decoder=decoder,
             executor=executor,
             embed_executor=embed_executor,
             dep_versions=dep_versions,
-            model_id=effective_model_id,
-            model_revision=effective_model_revision,
+            maest_model_id=maest_id,
+            maest_model_sha256=maest_sha,
             provider=provider,
             track_batch_size=track_batch_size,
             decode_workers=decode_workers,
@@ -2125,7 +2396,8 @@ async def run_worker(
             progress_callback=progress_callback,
         )
     finally:
-        embedder.release_cache()
+        for emb in active_embedders:
+            emb.release_cache()
         embed_executor.shutdown(wait=True, cancel_futures=True)
         if owns_executor and executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
@@ -2140,18 +2412,18 @@ async def run_worker(
     return result_payload
 
 
-def _read_upload_metadata(upload_path: Path) -> tuple[str | None, Literal["clap", "maest"]]:
+def _read_upload_metadata(upload_path: Path) -> tuple[str | None, WorkerEngine]:
     """Read ``(export_id, engine)`` from ``batches_index.json`` inside an upload zip."""
     try:
         raw_bytes = upload_path.read_bytes()
     except Exception:
-        return None, "clap"
+        return None, "muq"
     if raw_bytes[:4] != b"PK\x03\x04":
-        return None, "clap"
+        return None, "muq"
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
             if "batches_index.json" not in zf.namelist():
-                return None, "clap"
+                return None, "muq"
             idx_bytes = _read_zip_member_bounded(zf, "batches_index.json")
             idx_obj = json.loads(idx_bytes.decode("utf-8"))
             exp_id = idx_obj.get("export_id")
@@ -2162,22 +2434,19 @@ def _read_upload_metadata(upload_path: Path) -> tuple[str | None, Literal["clap"
             )
             raw_engine = idx_obj.get("engine")
             if raw_engine is None or raw_engine == "":
-                engine: Literal["clap", "maest"] = "clap"
-            elif isinstance(raw_engine, str) and raw_engine.strip().lower() in (
-                "clap",
-                "maest",
-            ):
+                engine: WorkerEngine = "muq"
+            elif isinstance(raw_engine, str) and raw_engine.strip().lower() in _VALID_ENGINES:
                 engine = raw_engine.strip().lower()  # type: ignore[assignment]
             else:
                 raise ValueError(
                     f"Unsupported engine {raw_engine!r} in batches_index.json; "
-                    "expected 'clap' or 'maest'"
+                    "expected 'muq', 'maest', or 'all'"
                 )
             return clean_exp_id, engine
     except ValueError:
         raise
     except Exception:
-        return None, "clap"
+        return None, "muq"
 
 
 def _read_upload_export_id(upload_path: Path) -> str | None:
@@ -2193,7 +2462,7 @@ def _write_results_bundle_zip(
     upload_bundle_bytes: int,
     summary_runtime: dict[str, Any],
     export_id: str | None = None,
-    engine: Literal["clap", "maest"] = "clap",
+    engine: WorkerEngine = "muq",
 ) -> None:
     import tempfile
 
@@ -2259,7 +2528,7 @@ async def run_bundle(
     output_zip_path: Path,
     checkpoint_zip_path: Path | None = None,
     provider: str = "colab",
-    engine: Literal["clap", "maest"] | None = None,
+    engine: WorkerEngine | None = None,
     model_id: str | None = None,
     model_revision: str | None = None,
     device: str = "cuda",
@@ -2277,6 +2546,9 @@ async def run_bundle(
     http_client: Any | None = None,
     process_runner: FFmpegRunner | None = None,
     model_factory: Any | None = None,
+    muq_mulan_model_factory: Any | None = None,
+    muq_large_model_factory: Any | None = None,
+    maest_model_factory: Any | None = None,
     cuda_available: bool | None = None,
     cpu_executor: Executor | None = None,
     clock: Callable[[], float] | None = None,
@@ -2297,55 +2569,32 @@ async def run_bundle(
 
     batches, upload_bytes = load_upload_bundle(upload_path)
     export_id, detected_engine = _read_upload_metadata(upload_path)
-    resolved_engine: Literal["clap", "maest"] = (
-        engine if engine is not None else detected_engine
-    )
-    if resolved_engine not in ("clap", "maest"):
+    resolved_engine: WorkerEngine = engine if engine is not None else detected_engine
+    if resolved_engine not in _VALID_ENGINES:
         raise ValueError(
-            f"Unsupported engine {resolved_engine!r}; expected 'clap' or 'maest'"
+            f"Unsupported engine {resolved_engine!r}; expected 'muq', 'maest', or 'all'"
         )
-    is_maest = resolved_engine == "maest"
-    effective_model_id = (
-        DEFAULT_MAEST_MODEL_ID
-        if is_maest and model_id in (None, DEFAULT_MODEL_ID)
-        else (model_id or (DEFAULT_MAEST_MODEL_ID if is_maest else DEFAULT_MODEL_ID))
-    )
-    effective_model_revision = (
-        EXPECTED_MAEST_MODEL_SHA256
-        if is_maest and model_revision in (None, DEFAULT_MODEL_REVISION)
-        else (
-            model_revision
-            or (EXPECTED_MAEST_MODEL_SHA256 if is_maest else DEFAULT_MODEL_REVISION)
-        )
-    )
     total_tracks = sum(len(items) for _, items, _ in batches)
     effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
 
-    embedder: Any = (
-        WorkerMaestEmbedder(
-            model_id=effective_model_id,
-            expected_sha256=effective_model_revision,
-            device=device,
-            batch_size=batch_size,
-            require_gpu=require_gpu,
-            model_factory=model_factory,
-            cuda_available=cuda_available,
-        )
-        if is_maest
-        else WorkerClapEmbedder(
-            model_id=effective_model_id,
-            model_revision=effective_model_revision,
-            device=device,
-            batch_size=batch_size,
-            require_gpu=require_gpu,
-            model_factory=model_factory,
-            cuda_available=cuda_available,
-            clock=clk,
-        )
+    mulan_emb, large_emb, maest_emb, maest_id, maest_sha = _build_embedders(
+        engine=resolved_engine,
+        model_id=model_id,
+        model_revision=model_revision,
+        device=device,
+        batch_size=batch_size,
+        require_gpu=require_gpu,
+        cuda_available=cuda_available,
+        model_factory=model_factory,
+        muq_mulan_model_factory=muq_mulan_model_factory,
+        muq_large_model_factory=muq_large_model_factory,
+        maest_model_factory=maest_model_factory,
     )
+    active_embedders = [e for e in (mulan_emb, large_emb, maest_emb) if e is not None]
 
     t_load0 = clk()
-    embedder.ensure_loaded()
+    for emb in active_embedders:
+        emb.ensure_loaded()
     model_load_seconds = max(0.0, clk() - t_load0)
     setup_total_s = (
         setup_and_model_load_seconds
@@ -2353,7 +2602,7 @@ async def run_bundle(
         else model_load_seconds
     )
 
-    embed_init_stats = embedder.stats()
+    embed_init_stats = _combined_embedder_stats(active_embedders)
     gpu_vram_bytes = embed_init_stats.get("gpu_vram_bytes")
     gpu_vram_gb = embed_init_stats.get("gpu_vram_gb")
     cpu_count = os.cpu_count()
@@ -2371,7 +2620,7 @@ async def run_bundle(
         f"vram_gb={gpu_vram_gb} cpus={cpu_count} | "
         f"decode_workers={resolved_decode_workers} ffmpeg_workers={resolved_ffmpeg_workers} "
         f"track_batch_size={resolved_track_batch_size} "
-        f"gpu_batch_size={embed_init_stats.get('batch_size_initial', batch_size)}",
+        f"gpu_batch_size={batch_size}",
         flush=True,
     )
 
@@ -2386,22 +2635,23 @@ async def run_bundle(
     )
     decoder = PreviewDecoder(
         http_client=client,
-        sample_rate=MAEST_SAMPLE_RATE if is_maest else CLAP_SAMPLE_RATE,
+        sample_rate=MAEST_SAMPLE_RATE if resolved_engine == "maest" else MUQ_SAMPLE_RATE,
         download_concurrency=resolved_decode_workers,
         ffmpeg_concurrency=resolved_ffmpeg_workers,
         process_runner=process_runner,
     )
-    owns_executor = (not is_maest) and (cpu_executor is None)
+    run_dsp = resolved_engine == "all"
+    owns_executor = run_dsp and (cpu_executor is None)
     executor: Executor | None = (
-        None
-        if is_maest
-        else (
+        (
             cpu_executor
             or ProcessPoolExecutor(
                 max_workers=effective_cpu_workers,
                 initializer=configure_analysis_worker_process,
             )
         )
+        if run_dsp
+        else None
     )
     embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
     dep_versions = _collect_dependency_versions()
@@ -2421,7 +2671,9 @@ async def run_bundle(
         for b_idx, (b_name, b_items, b_sha) in enumerate(batches, start=1):
             if stop_new_work_at is not None and clk() >= stop_new_work_at:
                 stopped_due_to_time_limit = True
-                cumulative_skip += sum(len(rem_items) for _, rem_items, _ in batches[b_idx - 1 :])
+                cumulative_skip += sum(
+                    len(rem_items) for _, rem_items, _ in batches[b_idx - 1 :]
+                )
                 break
 
             def _on_batch_progress(
@@ -2468,13 +2720,15 @@ async def run_bundle(
             payload, batch_stopped = await _process_manifest_with_runtime(
                 items=b_items,
                 manifest_sha256=b_sha,
-                embedder=embedder,
+                muq_mulan_embedder=mulan_emb,
+                muq_large_embedder=large_emb,
+                maest_embedder=maest_emb,
                 decoder=decoder,
                 executor=executor,
                 embed_executor=embed_executor,
                 dep_versions=dep_versions,
-                model_id=effective_model_id,
-                model_revision=effective_model_revision,
+                maest_model_id=maest_id,
+                maest_model_sha256=maest_sha,
                 provider=provider,
                 track_batch_size=resolved_track_batch_size,
                 decode_workers=resolved_decode_workers,
@@ -2532,10 +2786,13 @@ async def run_bundle(
 
             if batch_stopped:
                 stopped_due_to_time_limit = True
-                cumulative_skip += sum(len(rem_items) for _, rem_items, _ in batches[b_idx:])
+                cumulative_skip += sum(
+                    len(rem_items) for _, rem_items, _ in batches[b_idx:]
+                )
                 break
     finally:
-        embedder.release_cache()
+        for emb in active_embedders:
+            emb.release_cache()
         embed_executor.shutdown(wait=True, cancel_futures=True)
         if owns_executor and executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
@@ -2543,13 +2800,12 @@ async def run_bundle(
             await client.aclose()
 
     total_proc_s = max(1e-6, clk() - proc_t0)
+    final_stats = _combined_embedder_stats(active_embedders)
     final_summary = {
         "engine": resolved_engine,
-        "gpu_name": embedder.stats()["gpu_name"],
+        "gpu_name": final_stats["gpu_name"],
         "gpu_vram_gb": gpu_vram_gb,
-        "cpu_fallback": embedder.stats()["cpu_fallback"],
-        "model_id": effective_model_id,
-        "model_revision": effective_model_revision,
+        "cpu_fallback": final_stats["cpu_fallback"],
         "decode_workers": resolved_decode_workers,
         "ffmpeg_workers": resolved_ffmpeg_workers,
         "track_batch_size": resolved_track_batch_size,
@@ -2580,12 +2836,14 @@ async def run_bundle(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="DigDeeper Local portable Colab/Kaggle indexing worker"
+        description="DigDeeper Local portable Colab/Kaggle indexing worker v2"
     )
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--provider", type=str, default="colab")
-    parser.add_argument("--engine", type=str, choices=("clap", "maest"), default=None)
+    parser.add_argument(
+        "--engine", type=str, choices=("muq", "maest", "all"), default=None
+    )
     parser.add_argument("--model-id", type=str, default=None)
     parser.add_argument("--model-revision", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda")
@@ -2662,7 +2920,7 @@ def main() -> int:
             manifest_path=args.manifest,
             output_path=args.output,
             provider=args.provider,
-            engine=args.engine or "clap",
+            engine=args.engine or "muq",
             model_id=args.model_id,
             model_revision=args.model_revision,
             device=args.device,

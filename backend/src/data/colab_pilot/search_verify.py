@@ -1,4 +1,4 @@
-"""Read-only local catalog search verification (zero network, SQLite + LanceDB)."""
+"""Read-only multi-model local catalog search verification (zero network, SQLite + LanceDB)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from data.datasources.local.lancedb_client import LanceDBClient
+from data.datasources.local.lancedb_client import (
+    MAEST_DIMENSION,
+    MUQ_LARGE_DIMENSION,
+    MUQ_MULAN_DIMENSION,
+    LanceDBClient,
+)
 from data.datasources.local.sqlite_client import SQLiteClient
 from data.repositories.track_repository import HybridTrackRepository
 from domain.entities.search import SearchFilter
@@ -16,6 +21,12 @@ from domain.use_cases.dig_similar_tracks import DigSimilarTracks
 
 from .manifest import read_manifest
 from .storage_guard import refuse_live_storage, resolve_explicit_storage_paths
+
+_ACTIVE_TABLE_SPECS: tuple[tuple[str, int, str, bool], ...] = (
+    ("maest_vectors", MAEST_DIMENSION, "maest_embedded", False),
+    ("muq_mulan_vectors", MUQ_MULAN_DIMENSION, "muq_mulan_embedded", True),
+    ("muq_large_vectors", MUQ_LARGE_DIMENSION, "muq_large_embedded", True),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,50 +69,116 @@ class CatalogSearchReport:
     sample_matches: tuple[SearchMatchPreview, ...]
 
 
+def _present_active_table_specs(
+    lancedb_path: Path,
+) -> list[tuple[str, int, str, bool]]:
+    present = [
+        spec
+        for spec in _ACTIVE_TABLE_SPECS
+        if (lancedb_path / f"{spec[0]}.lance").is_dir()
+    ]
+    if not present:
+        raise FileNotFoundError(
+            f"No active LanceDB vector tables found in {lancedb_path} "
+            "(expected at least one of maest_vectors, muq_mulan_vectors, muq_large_vectors)."
+        )
+    return present
+
+
+def _open_readonly_active_stores(
+    lancedb_path: Path,
+) -> dict[str, LanceDBClient]:
+    specs = _present_active_table_specs(lancedb_path)
+    return {
+        table_name: LanceDBClient(
+            lancedb_path,
+            table_name=table_name,
+            vector_dimension=dim,
+            include_embed_source=inc_src,
+            auto_index_on_upsert=False,
+            read_only=True,
+        )
+        for table_name, dim, _flag_col, inc_src in specs
+    }
+
+
+def _preferred_table_order(engine: str | None) -> tuple[str, ...]:
+    if engine == "maest":
+        return ("maest_vectors", "muq_mulan_vectors", "muq_large_vectors")
+    return ("muq_mulan_vectors", "maest_vectors", "muq_large_vectors")
+
+
 async def inspect_searchable_tracks(
     storage_dir: Path,
     track_ids: Sequence[str],
+    *,
+    engine: str | None = None,
 ) -> tuple[set[str], dict[str, tuple[float | None, str | None, tuple[float, ...]]]]:
-    """Verify which ``track_ids`` are committed in SQLite AND present in LanceDB."""
+    """Verify which ``track_ids`` are committed in SQLite AND present in >= 1 active LanceDB table."""
+    lancedb_path = storage_dir / "lancedb"
+    active_specs = _present_active_table_specs(lancedb_path)
     if not track_ids:
         return set(), {}
+
+    spec_by_name = {spec[0]: spec for spec in active_specs}
+    ordered_specs = [
+        spec_by_name[name]
+        for name in _preferred_table_order(engine)
+        if name in spec_by_name
+    ]
+
     sqlite = SQLiteClient(
         storage_dir / "app.db",
         read_only=True,
         initialize_schema=False,
     )
-    vectors = LanceDBClient(
-        storage_dir / "lancedb",
-        auto_index_on_upsert=False,
-        read_only=True,
-    )
+    stores = {
+        table_name: LanceDBClient(
+            lancedb_path,
+            table_name=table_name,
+            vector_dimension=dim,
+            include_embed_source=inc_src,
+            auto_index_on_upsert=False,
+            read_only=True,
+        )
+        for table_name, dim, _flag_col, inc_src in ordered_specs
+    }
+
     await sqlite.connect()
     try:
-        await vectors.connect()
-        meta_by_id: dict[str, tuple[float | None, str | None]] = {}
-        for start in range(0, len(track_ids), 500):
-            chunk = track_ids[start : start + 500]
-            placeholders = ", ".join("?" for _ in chunk)
-            rows = await sqlite.fetchall(
-                f"SELECT id, bpm, camelot_key FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
-                tuple(chunk),
-            )
-            for row in rows:
-                bpm_val = float(row["bpm"]) if row["bpm"] is not None else None
-                key_val = str(row["camelot_key"]) if row["camelot_key"] else None
-                meta_by_id[str(row["id"])] = (bpm_val, key_val)
+        for store in stores.values():
+            await store.connect()
 
-        vec_map = await vectors.get_vectors(list(meta_by_id))
         searchable: dict[str, tuple[float | None, str | None, tuple[float, ...]]] = {}
-        for tid, (bpm_val, key_val) in meta_by_id.items():
-            vec = vec_map.get(tid)
-            if vec is None or len(vec) != 512:
+        for table_name, dim, flag_col, _inc_src in ordered_specs:
+            meta_by_id: dict[str, tuple[float | None, str | None]] = {}
+            for start in range(0, len(track_ids), 500):
+                chunk = track_ids[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = await sqlite.fetchall(
+                    f"SELECT id, bpm, camelot_key FROM tracks WHERE id IN ({placeholders}) AND {flag_col} = 1",
+                    tuple(chunk),
+                )
+                for row in rows:
+                    bpm_val = float(row["bpm"]) if row["bpm"] is not None else None
+                    key_val = str(row["camelot_key"]) if row["camelot_key"] else None
+                    meta_by_id[str(row["id"])] = (bpm_val, key_val)
+
+            if not meta_by_id:
                 continue
-            if all(math.isfinite(v) for v in vec) and sum(v * v for v in vec) > 0.0:
-                searchable[tid] = (bpm_val, key_val, vec)
+            vec_map = await stores[table_name].get_vectors(list(meta_by_id))
+            for tid, (bpm_val, key_val) in meta_by_id.items():
+                if tid in searchable:
+                    continue
+                vec = vec_map.get(tid)
+                if vec is None or len(vec) != dim:
+                    continue
+                if all(math.isfinite(v) for v in vec) and sum(v * v for v in vec) > 0.0:
+                    searchable[tid] = (bpm_val, key_val, vec)
         return set(searchable), searchable
     finally:
-        await vectors.close()
+        for store in stores.values():
+            await store.close()
         await sqlite.close()
 
 
@@ -114,20 +191,23 @@ async def verify_local_search_on_ids(
 ) -> tuple[SearchVerificationSummary, tuple[SearchMatchPreview, ...]]:
     """Run a real similarity query and a BPM-filtered query against ``storage_dir``."""
     t0 = time.monotonic()
+    lancedb_path = storage_dir / "lancedb"
+    stores = _open_readonly_active_stores(lancedb_path)
     sqlite = SQLiteClient(
         storage_dir / "app.db",
         read_only=True,
         initialize_schema=False,
     )
-    vectors = LanceDBClient(
-        storage_dir / "lancedb",
-        auto_index_on_upsert=False,
-        read_only=True,
-    )
     await sqlite.connect()
     try:
-        await vectors.connect()
-        repo = HybridTrackRepository(sqlite, vectors)
+        for store in stores.values():
+            await store.connect()
+        repo = HybridTrackRepository(
+            sqlite,
+            stores.get("muq_mulan_vectors"),
+            maest_vectors=stores.get("maest_vectors"),
+            muq_large_vectors=stores.get("muq_large_vectors"),
+        )
         tracks = await repo.get_many(candidate_ids)
         ref = next((t for t in tracks if t.bpm is not None and t.key is not None), None)
         if ref is None:
@@ -195,7 +275,8 @@ async def verify_local_search_on_ids(
             previews,
         )
     finally:
-        await vectors.close()
+        for store in stores.values():
+            await store.close()
         await sqlite.close()
 
 
@@ -221,11 +302,16 @@ async def verify_catalog_search(
     if not lancedb_path.is_dir():
         raise FileNotFoundError(f"LanceDB vector directory not found: {lancedb_path}")
 
+    _present_active_table_specs(lancedb_path)
+
     sqlite = SQLiteClient(sqlite_path, read_only=True, initialize_schema=False)
     await sqlite.connect()
     try:
         count_row = await sqlite.fetchone(
-            "SELECT COUNT(*) AS total FROM tracks WHERE is_embedded = 1"
+            """
+            SELECT COUNT(*) AS total FROM tracks
+            WHERE maest_embedded = 1 OR muq_mulan_embedded = 1 OR muq_large_embedded = 1
+            """
         )
         total_embedded = int(count_row["total"] or 0) if count_row else 0
         if resolved_manifest is not None:
@@ -233,7 +319,12 @@ async def verify_catalog_search(
             target_ids = [row.track_id for row in manifest_rows]
         else:
             rows = await sqlite.fetchall(
-                "SELECT id FROM tracks WHERE is_embedded = 1 ORDER BY updated_at DESC, id DESC LIMIT 500"
+                """
+                SELECT id FROM tracks
+                WHERE maest_embedded = 1 OR muq_mulan_embedded = 1 OR muq_large_embedded = 1
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 500
+                """
             )
             target_ids = [str(row["id"]) for row in rows]
     finally:
