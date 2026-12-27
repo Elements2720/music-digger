@@ -9,6 +9,7 @@ import { AppTooltipProvider } from "../src/components/ui.tsx";
 import { useDigTrailStore } from "../src/stores/digTrailStore.ts";
 import { useSettingsStore } from "../src/stores/settingsStore.ts";
 import { DigView } from "../src/views/Dig.tsx";
+import type { Track } from "../src/types/apiTypes.ts";
 
 const originalFetch = globalThis.fetch;
 
@@ -17,7 +18,10 @@ function toUrl(input: RequestInfo | URL): string {
   return String(input);
 }
 
-function makeDigTrack(id: string, overrides: Record<string, unknown> = {}) {
+function makeDigTrack(
+  id: string,
+  overrides: Partial<Track> & { taste_percent?: number } = {},
+): Track {
   return {
     id,
     title: `Track ${id}`,
