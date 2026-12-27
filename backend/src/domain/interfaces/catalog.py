@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from ..entities.track import SeedArtist, Track
 
 if TYPE_CHECKING:
+    from ..entities.analytics import RelatedArtistCandidate
     from ..use_cases.build_seed_list import CrawlProgress
 
 
@@ -97,6 +98,27 @@ class ISeedDiscovery(ABC):
         """Return direct related-artist seeds for ``artist_name`` (default: empty)."""
         del artist_name, limit
         return ()
+
+    async def list_related_artists_detailed(
+        self,
+        artist_name: str,
+        *,
+        limit: int = 15,
+    ) -> Sequence[RelatedArtistCandidate]:
+        """Return related-artist candidates with provenance metadata."""
+        from ..entities.analytics import RelatedArtistCandidate
+
+        seeds = await self.list_related_artists(artist_name, limit=limit)
+        return tuple(
+            RelatedArtistCandidate(
+                artist=seed.name,
+                priority_score=seed.priority_score,
+                source=seed.source,
+                external_id=seed.external_id,
+                provider_sources=(seed.source,),
+            )
+            for seed in seeds
+        )
 
 
 class ISeedCrawler(ABC):

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .._validation import freeze_tuple
 from ..entities.dj_set import DownloadedSet
 from ..entities.track import AudioBuffer, Track, TrackReference
 from ..value_objects.audio_features import (
@@ -100,6 +102,43 @@ class IAudioEmbedder(ABC):
         single-modality embedders stay honest about their capabilities.
         """
         raise NotImplementedError("this embedder does not support text queries")
+
+
+@dataclass(frozen=True, slots=True)
+class StyleEmbeddingResult:
+    """Embedding vector paired with predicted Discogs style tags."""
+
+    vector: EmbeddingVector
+    style_tags: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.vector, EmbeddingVector):
+            raise TypeError("vector must be an EmbeddingVector")
+        object.__setattr__(
+            self,
+            "style_tags",
+            freeze_tuple(self.style_tags, "style_tags", str),
+        )
+
+
+class IStyleEmbedder(ABC):
+    """Produces audio embeddings paired with predicted style tags (e.g. MAEST)."""
+
+    @property
+    @abstractmethod
+    def model_id(self) -> str:
+        """Model identifier, for example ``mtg-upf/discogs-maest-30s-pw-129e``."""
+
+    @property
+    @abstractmethod
+    def embedding_dimension(self) -> int:
+        """Width of the vectors returned by this embedder."""
+
+    @abstractmethod
+    def embed_batch_with_styles(
+        self, audios: Sequence[AudioBuffer]
+    ) -> Sequence[StyleEmbeddingResult]:
+        """Embed a batch of audio buffers and return vectors with style tags."""
 
 
 class IAudioSegmenter(ABC):

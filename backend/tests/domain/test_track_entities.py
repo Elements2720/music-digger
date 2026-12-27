@@ -674,4 +674,119 @@ def test_index_queue_entities_extended_fields_and_validation() -> None:
         IndexQueueArtistTracksResult(artist="Solomun", total=0, is_liked="yes")  # type: ignore[arg-type]
 
 
+def test_track_maest_fields_validation_and_defaults() -> None:
+    bare = Track(id="t", title="Title", artist="Artist")
+    assert bare.maest_embedded is False
+    assert bare.style_tags == ()
+
+    populated = Track(
+        id="t",
+        title="Title",
+        artist="Artist",
+        maest_embedded=True,
+        style_tags=["Electronic---Techno", "Electronic---Minimal"],  # type: ignore[arg-type]
+    )
+    assert populated.maest_embedded is True
+    assert populated.style_tags == ("Electronic---Techno", "Electronic---Minimal")
+    assert isinstance(populated.style_tags, tuple)
+
+    with pytest.raises(TypeError, match="maest_embedded"):
+        Track(id="t", title="Title", artist="Artist", maest_embedded=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="style_tags"):
+        Track(id="t", title="Title", artist="Artist", style_tags="Techno")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="style_tags"):
+        Track(id="t", title="Title", artist="Artist", style_tags=("Techno", 123))  # type: ignore[arg-type]
+
+
+def test_catalog_analytics_maest_counts_validation_and_defaults() -> None:
+    from domain.entities.analytics import CatalogAnalytics
+
+    bare = CatalogAnalytics(
+        total_tracks=10,
+        total_embedded=8,
+        total_artists=3,
+        total_local=2,
+        total_itunes=8,
+        genres=(),
+        bpm_buckets=(),
+        sources=(),
+        top_keys=(),
+    )
+    assert bare.maest_embedded_count == 0
+    assert bare.maest_pending_count == 0
+
+    populated = CatalogAnalytics(
+        total_tracks=10,
+        total_embedded=8,
+        total_artists=3,
+        total_local=2,
+        total_itunes=8,
+        genres=(),
+        bpm_buckets=(),
+        sources=(),
+        top_keys=(),
+        maest_embedded_count=6,
+        maest_pending_count=4,
+    )
+    assert populated.maest_embedded_count == 6
+    assert populated.maest_pending_count == 4
+
+    for field in ("maest_embedded_count", "maest_pending_count"):
+        with pytest.raises(ValueError, match=field):
+            CatalogAnalytics(
+                total_tracks=1,
+                total_embedded=1,
+                total_artists=1,
+                total_local=0,
+                total_itunes=1,
+                genres=(),
+                bpm_buckets=(),
+                sources=(),
+                top_keys=(),
+                **{field: -1},
+            )
+        with pytest.raises(TypeError, match=field):
+            CatalogAnalytics(
+                total_tracks=1,
+                total_embedded=1,
+                total_artists=1,
+                total_local=0,
+                total_itunes=1,
+                genres=(),
+                bpm_buckets=(),
+                sources=(),
+                top_keys=(),
+                **{field: True},  # type: ignore[arg-type]
+            )
+
+
+def test_related_artist_candidate_provider_sources() -> None:
+    from domain.entities import RelatedArtistCandidate
+
+    bare = RelatedArtistCandidate(artist="Adriatique", priority_score=0.9)
+    assert bare.provider_sources == ()
+
+    multi = RelatedArtistCandidate(
+        artist="Adriatique",
+        priority_score=0.9,
+        provider_sources=["deezer", "lastfm"],  # type: ignore[arg-type]
+    )
+    assert multi.provider_sources == ("deezer", "lastfm")
+    assert isinstance(multi.provider_sources, tuple)
+
+    with pytest.raises(TypeError, match="provider_sources"):
+        RelatedArtistCandidate(
+            artist="Adriatique",
+            priority_score=0.9,
+            provider_sources="deezer",  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="provider_sources"):
+        RelatedArtistCandidate(
+            artist="Adriatique",
+            priority_score=0.9,
+            provider_sources=("deezer", 1),  # type: ignore[arg-type]
+        )
+
+
+
 

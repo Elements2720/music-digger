@@ -453,3 +453,215 @@ def test_pipeline_fix_domain_contracts_and_defaults() -> None:
     assert asyncio.run(DummyReadStore().resolve_local_only_index_ids()) == ()
     assert asyncio.run(DummyWriteStore().clear_local_path("track:1")) is False
 
+
+def test_maest_and_online_discovery_domain_contracts() -> None:
+    import asyncio
+    import dataclasses
+
+    from domain.entities import RelatedArtistCandidate, SeedArtist
+    from domain.interfaces import (
+        IArtistMbidCacheRepository,
+        IStyleEmbedder,
+        MaestTrackEmbedding,
+        StyleEmbeddingResult,
+    )
+    from domain.interfaces.repositories import (
+        IColabWorkTracker,
+        ITrackAnalyticsStore,
+        ITrackReadStore,
+        ITrackWriteStore,
+    )
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    vec = EmbeddingVector((0.2, 0.4, 0.6))
+
+    # StyleEmbeddingResult validation
+    style_res = StyleEmbeddingResult(
+        vector=vec,
+        style_tags=["Electronic---Techno"],  # type: ignore[arg-type]
+    )
+    assert style_res.vector == vec
+    assert style_res.style_tags == ("Electronic---Techno",)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        style_res.style_tags = ()  # type: ignore[misc]
+    with pytest.raises(TypeError, match="vector"):
+        StyleEmbeddingResult(vector=(0.1, 0.2), style_tags=())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="style_tags"):
+        StyleEmbeddingResult(vector=vec, style_tags="Techno")  # type: ignore[arg-type]
+
+    # IStyleEmbedder ABC
+    assert issubclass(IStyleEmbedder, ABC)
+    assert {
+        "model_id",
+        "embedding_dimension",
+        "embed_batch_with_styles",
+    } <= IStyleEmbedder.__abstractmethods__
+    with pytest.raises(TypeError):
+        IStyleEmbedder()  # type: ignore[abstract]
+
+    # MaestTrackEmbedding validation
+    item = MaestTrackEmbedding(
+        track_id="  itunes:42  ",
+        vector=vec,
+        style_tags=["Electronic---House"],  # type: ignore[arg-type]
+        bpm=126.0,
+        camelot_key=" 8A ",
+        genre=" House ",
+    )
+    assert item.track_id == "itunes:42"
+    assert item.vector == vec
+    assert item.style_tags == ("Electronic---House",)
+    assert item.bpm == 126.0
+    assert item.camelot_key == "8A"
+    assert item.genre == "House"
+    with pytest.raises(ValueError, match="track_id"):
+        MaestTrackEmbedding(track_id="  ", vector=vec)
+    with pytest.raises(TypeError, match="vector"):
+        MaestTrackEmbedding(track_id="t1", vector=(0.1, 0.2))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="style_tags"):
+        MaestTrackEmbedding(track_id="t1", vector=vec, style_tags="House")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="bpm"):
+        MaestTrackEmbedding(track_id="t1", vector=vec, bpm=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="camelot_key"):
+        MaestTrackEmbedding(track_id="t1", vector=vec, camelot_key="  ")
+    with pytest.raises(ValueError, match="genre"):
+        MaestTrackEmbedding(track_id="t1", vector=vec, genre="  ")
+
+    # IArtistMbidCacheRepository ABC
+    assert issubclass(IArtistMbidCacheRepository, ABC)
+    assert {"get", "put"} <= IArtistMbidCacheRepository.__abstractmethods__
+    with pytest.raises(TypeError):
+        IArtistMbidCacheRepository()  # type: ignore[abstract]
+
+    # New default non-abstract methods & signatures
+    for method in (
+        "get_maest_pending_ids",
+        "get_maest_vector_by_id",
+        "count_maest_embedded",
+        "count_maest_pending",
+        "find_similar_maest",
+    ):
+        assert hasattr(ITrackReadStore, method)
+        assert method not in ITrackReadStore.__abstractmethods__
+
+    assert hasattr(ITrackAnalyticsStore, "resolve_active_taste_model")
+    assert "resolve_active_taste_model" not in ITrackAnalyticsStore.__abstractmethods__
+
+    for method in ("upsert_maest_many", "reset_maest_embeddings"):
+        assert hasattr(ITrackWriteStore, method)
+        assert method not in ITrackWriteStore.__abstractmethods__
+
+    assert "list_related_artists_detailed" not in ISeedDiscovery.__abstractmethods__
+
+    for fn in (
+        ITrackAnalyticsStore.preview_index_queue,
+        ITrackAnalyticsStore.preview_index_queue_artist_tracks,
+    ):
+        sig = inspect.signature(fn)
+        assert "maest_backfill_only" in sig.parameters
+        assert sig.parameters["maest_backfill_only"].default is False
+
+    sig_outstanding = inspect.signature(IColabWorkTracker.list_outstanding_track_ids)
+    assert "engine" in sig_outstanding.parameters
+    assert sig_outstanding.parameters["engine"].default is None
+
+    sig_llm = inspect.signature(ILLMService.generate_seed_artists)
+    assert "reference_artists" in sig_llm.parameters
+    assert sig_llm.parameters["reference_artists"].default == ()
+
+    class DummyRead(ITrackReadStore):
+        async def get_by_id(self, track_id):
+            return None
+
+        async def get_by_external_id(self, source, external_id):
+            return None
+
+        async def get_many(self, track_ids):
+            return ()
+
+        async def find_similar(self, embedding, search_filter):
+            return ()
+
+        async def find_by_filter(self, search_filter):
+            return ()
+
+        async def search_tracks(self, query, limit=30):
+            return ()
+
+        async def get_heard_ids(self):
+            return frozenset()
+
+        async def count(self):
+            return 0
+
+        async def count_embedded(self):
+            return 0
+
+        async def list_unembedded(self, limit=100, *, max_failures=3):
+            return ()
+
+        async def list_embedded(self, limit=20, *, offset=0, features_first=False):
+            return ()
+
+        async def list_reindexable(self, limit=100, *, max_failures=3):
+            return ()
+
+    class DummyWrite(ITrackWriteStore):
+        async def upsert_many(self, tracks):
+            return 0
+
+        async def mark_heard(self, track_id):
+            return None
+
+        async def set_heard(self, track_id, heard):
+            return None
+
+        async def mark_index_failed(self, track_id):
+            return None
+
+        async def reset_embeddings(self):
+            return 0
+
+    class DummyAnalytics(ITrackAnalyticsStore):
+        pass
+
+    class DummyDiscovery(ISeedDiscovery):
+        async def discover(self, **kwargs):
+            return ()
+
+        async def list_related_artists(self, artist_name, *, limit=10):
+            return (
+                SeedArtist(
+                    name="Stephan Bodzin",
+                    priority_score=0.88,
+                    category="electronic",
+                    source="deezer-graph",
+                    external_id="99",
+                ),
+            )
+
+    from domain.entities.search import SearchFilter
+
+    read = DummyRead()
+    write = DummyWrite()
+    assert asyncio.run(read.get_maest_pending_ids()) == ()
+    assert asyncio.run(read.get_maest_vector_by_id("t1")) is None
+    assert asyncio.run(read.count_maest_embedded()) == 0
+    assert asyncio.run(read.count_maest_pending()) == 0
+    assert asyncio.run(read.find_similar_maest(vec, SearchFilter())) == ()
+    assert asyncio.run(DummyAnalytics().resolve_active_taste_model()) == "clap"
+    assert asyncio.run(write.upsert_maest_many((item,))) == 0
+    assert asyncio.run(write.reset_maest_embeddings()) == 0
+    assert asyncio.run(
+        DummyDiscovery().list_related_artists_detailed("Solomun", limit=15)
+    ) == (
+        RelatedArtistCandidate(
+            artist="Stephan Bodzin",
+            priority_score=0.88,
+            source="deezer-graph",
+            external_id="99",
+            provider_sources=("deezer-graph",),
+        ),
+    )
+
+

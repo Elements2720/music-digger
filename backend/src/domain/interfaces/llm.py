@@ -31,6 +31,7 @@ class ILLMService(ABC):
         genres: Sequence[str],
         count: int = 25,
         exclude_artists: Sequence[str] = (),
+        reference_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         """Generate crawl seeds weighted toward the requested genres.
 

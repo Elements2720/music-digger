@@ -7,6 +7,8 @@ from .audio_engine import (
     IFeatureExtractor,
     IFingerprinter,
     ISetDownloader,
+    IStyleEmbedder,
+    StyleEmbeddingResult,
 )
 from .catalog import ICatalogProvider, ISeedCrawler, ISeedDiscovery
 from .downloader import ITrackDownloader, TrackDownloadResult
@@ -15,6 +17,7 @@ from .llm import ILLMService
 from .local_library import ILocalLibraryScanner
 from .ml_algorithms import ISequenceOptimizer, ITracklistAligner
 from .repositories import (
+    IArtistMbidCacheRepository,
     IBlacklistRepository,
     ILikedArtistRepository,
     ILikedTrackRepository,
@@ -26,10 +29,12 @@ from .repositories import (
     ITrackReadStore,
     ITrackRepository,
     ITrackWriteStore,
+    MaestTrackEmbedding,
     TrackFeatureRepairResult,
 )
 
 __all__ = [
+    "IArtistMbidCacheRepository",
     "IAudioDecoder",
     "IAudioEmbedder",
     "IAudioSegmenter",
@@ -49,6 +54,7 @@ __all__ = [
     "ISequenceOptimizer",
     "ISetDownloader",
     "ISetRepository",
+    "IStyleEmbedder",
     "ITrackAnalyticsStore",
     "ITrackCleanupStore",
     "ITrackDownloader",
@@ -56,6 +62,8 @@ __all__ = [
     "ITrackRepository",
     "ITrackWriteStore",
     "ITracklistAligner",
+    "MaestTrackEmbedding",
+    "StyleEmbeddingResult",
     "TrackDownloadResult",
     "TrackFeatureRepairResult",
 ]

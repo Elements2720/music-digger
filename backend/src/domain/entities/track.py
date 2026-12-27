@@ -56,6 +56,8 @@ class Track:
     local_path: str | None = None
     is_embedded: bool = False
     embed_source: EmbedSource | None = None
+    maest_embedded: bool = False
+    style_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_str(self.id, "id"))
@@ -116,6 +118,17 @@ class Track:
                 f"embed_source must be one of {sorted(VALID_EMBED_SOURCES)} or None, "
                 f"got {self.embed_source!r}"
             )
+
+        object.__setattr__(
+            self,
+            "maest_embedded",
+            require_bool(self.maest_embedded, "maest_embedded"),
+        )
+        object.__setattr__(
+            self,
+            "style_tags",
+            freeze_tuple(self.style_tags, "style_tags", str),
+        )
 
     @property
     def track_id(self) -> str:

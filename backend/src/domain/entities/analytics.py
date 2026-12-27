@@ -251,6 +251,8 @@ class CatalogAnalytics:
     local_taste_count: int = 0
     local_upgrade_pending_count: int = 0
     liked_tracks_count: int = 0
+    maest_embedded_count: int = 0
+    maest_pending_count: int = 0
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -262,6 +264,8 @@ class CatalogAnalytics:
             "local_taste_count",
             "local_upgrade_pending_count",
             "liked_tracks_count",
+            "maest_embedded_count",
+            "maest_pending_count",
         ):
             val = require_int(getattr(self, field_name), field_name)
             if val < 0:
@@ -534,6 +538,7 @@ class RelatedArtistCandidate:
     in_catalog_tracks: int = 0
     seed_status: SeedStatus | None = None
     is_liked: bool = False
+    provider_sources: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))
@@ -563,6 +568,11 @@ class RelatedArtistCandidate:
                 f"seed_status must be one of {sorted(SEED_STATUSES)} or None"
             )
         object.__setattr__(self, "is_liked", require_bool(self.is_liked, "is_liked"))
+        object.__setattr__(
+            self,
+            "provider_sources",
+            freeze_tuple(self.provider_sources, "provider_sources", str),
+        )
 
     @property
     def name(self) -> str:

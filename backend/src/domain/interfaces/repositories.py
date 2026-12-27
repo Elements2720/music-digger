@@ -16,7 +16,14 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Literal
 
-from .._validation import normalize_artist_key, require_int
+from .._validation import (
+    freeze_tuple,
+    normalize_artist_key,
+    optional_str,
+    require_float,
+    require_int,
+    require_str,
+)
 from ..entities.analytics import (
     ArtistSummary,
     CatalogAnalytics,
@@ -72,6 +79,34 @@ class TrackFeatureRepairResult:
             object.__setattr__(self, field_name, value)
 
 
+@dataclass(frozen=True, slots=True)
+class MaestTrackEmbedding:
+    """One MAEST audio embedding and predicted style tags for persistence."""
+
+    track_id: str
+    vector: EmbeddingVector
+    style_tags: tuple[str, ...] = ()
+    bpm: float | None = None
+    camelot_key: str | None = None
+    genre: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "track_id", require_str(self.track_id, "track_id"))
+        if not isinstance(self.vector, EmbeddingVector):
+            raise TypeError("vector must be an EmbeddingVector")
+        object.__setattr__(
+            self,
+            "style_tags",
+            freeze_tuple(self.style_tags, "style_tags", str),
+        )
+        if self.bpm is not None:
+            object.__setattr__(self, "bpm", require_float(self.bpm, "bpm"))
+        object.__setattr__(
+            self, "camelot_key", optional_str(self.camelot_key, "camelot_key")
+        )
+        object.__setattr__(self, "genre", optional_str(self.genre, "genre"))
+
+
 class ITrackReadStore(ABC):
     """Read, search, vector lookup, and queue pagination over the local track catalog."""
 
@@ -98,6 +133,40 @@ class ITrackReadStore(ABC):
         search_filter: SearchFilter,
     ) -> Sequence[TrackMatch]:
         """Return the nearest catalog tracks, ordered by descending similarity."""
+
+    async def get_maest_pending_ids(
+        self,
+        *,
+        limit: int = 500,
+        max_failures: int = 3,
+        local_first: bool = True,
+    ) -> tuple[str, ...]:
+        """Return track IDs awaiting MAEST embeddings."""
+        del limit, max_failures, local_first
+        return ()
+
+    async def get_maest_vector_by_id(self, track_id: str) -> EmbeddingVector | None:
+        """Return the stored MAEST embedding for ``track_id``, if present."""
+        del track_id
+        return None
+
+    async def count_maest_embedded(self) -> int:
+        """Return the number of tracks that have a stored MAEST embedding."""
+        return 0
+
+    async def count_maest_pending(self, *, max_failures: int = 3) -> int:
+        """Return the number of tracks still pending MAEST embedding."""
+        del max_failures
+        return 0
+
+    async def find_similar_maest(
+        self,
+        embedding: EmbeddingVector,
+        search_filter: SearchFilter,
+    ) -> Sequence[TrackMatch]:
+        """Return nearest catalog tracks in the MAEST embedding space."""
+        del embedding, search_filter
+        return ()
 
     @abstractmethod
     async def find_by_filter(self, search_filter: SearchFilter) -> Sequence[Track]:
@@ -417,6 +486,15 @@ class ITrackWriteStore(ABC):
         the number of tracks that had embeddings.
         """
 
+    async def upsert_maest_many(self, items: Sequence[MaestTrackEmbedding]) -> int:
+        """Persist MAEST embeddings and predicted style tags, returning count written."""
+        del items
+        return 0
+
+    async def reset_maest_embeddings(self) -> int:
+        """Drop all stored MAEST embeddings, returning the count cleared."""
+        return 0
+
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
         """Ensure disk-backed vector index maintenance is scheduled or complete."""
         return False
@@ -441,6 +519,10 @@ class ITrackWriteStore(ABC):
 
 class ITrackAnalyticsStore(ABC):
     """Artist summaries, taste scoring, catalog analytics, and cache invalidation."""
+
+    async def resolve_active_taste_model(self) -> Literal["maest", "clap"]:
+        """Return the active embedding engine used for taste matching."""
+        return "clap"
 
     async def list_artists_summary(
         self,
@@ -621,6 +703,7 @@ class ITrackAnalyticsStore(ABC):
         max_failures: int = 3,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -639,6 +722,7 @@ class ITrackAnalyticsStore(ABC):
             max_failures,
             reindex,
             local_upgrade_only,
+            maest_backfill_only,
             artists,
             liked_only,
             prioritize_liked,
@@ -661,6 +745,7 @@ class ITrackAnalyticsStore(ABC):
         max_failures: int = 3,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -678,6 +763,7 @@ class ITrackAnalyticsStore(ABC):
             max_failures,
             reindex,
             local_upgrade_only,
+            maest_backfill_only,
             artists,
             liked_only,
             prioritize_liked,
@@ -1234,11 +1320,27 @@ class ColabExportSummary:
     updated_at: str
 
 
+class IArtistMbidCacheRepository(ABC):
+    """Persistence for cached MusicBrainz artist identifiers (positive and negative)."""
+
+    @abstractmethod
+    async def get(self, normalized_key: str) -> tuple[bool, str | None]:
+        """Return ``(hit, mbid_or_none)`` for ``normalized_key``."""
+
+    @abstractmethod
+    async def put(
+        self, normalized_key: str, artist_name: str, mbid: str | None
+    ) -> None:
+        """Store a MusicBrainz artist ID lookup result (``None`` for misses)."""
+
+
 class IColabWorkTracker(ABC):
     """Tracks outstanding Colab exports so cleanup/deletes never remove active work."""
 
     @abstractmethod
-    async def list_outstanding_track_ids(self) -> frozenset[str]:
+    async def list_outstanding_track_ids(
+        self, engine: Literal["clap", "maest"] | None = None
+    ) -> frozenset[str]:
         """Return all track IDs belonging to unresolved Colab exports (fail-closed)."""
 
     @abstractmethod

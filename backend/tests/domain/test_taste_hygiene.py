@@ -3,9 +3,12 @@ from __future__ import annotations
 import pytest
 
 from domain.taste_hygiene import (
+    MAX_SEEDS_PER_LIKED_ARTIST,
     MIN_CORE_TASTE_DURATION_SECONDS,
+    LikedArtistSeedCandidate,
     build_hygienic_artist_seed_weights,
     canonical_base_song_key,
+    cap_liked_artist_seed_tracks,
     compute_representative_artist_score,
     is_non_core_taste_variant,
 )
@@ -132,3 +135,100 @@ def test_build_hygienic_artist_seed_weights_falls_back_when_all_non_core() -> No
     assert set(weights.keys()) == {"t1", "t2"}
     assert weights["t1"] == pytest.approx(1.0)
     assert weights["t2"] == pytest.approx(1.0)
+
+
+def test_cap_liked_artist_seed_tracks_prefers_core_recency_and_tie_breaks() -> None:
+    import dataclasses
+
+    assert MAX_SEEDS_PER_LIKED_ARTIST == 12
+    assert cap_liked_artist_seed_tracks(()) == ()
+    assert cap_liked_artist_seed_tracks(
+        (LikedArtistSeedCandidate("t1", "Solomun", "Track 1"),),
+        max_per_artist=0,
+    ) == ()
+
+    sample = LikedArtistSeedCandidate(
+        track_id="  t1  ",
+        artist=" Solomun ",
+        title=" Track 1 ",
+        duration_seconds=240.0,
+        created_at=" 2026-12-01T00:00:00Z ",
+    )
+    assert sample.track_id == "t1"
+    assert sample.artist == "Solomun"
+    assert sample.title == "Track 1"
+    assert sample.created_at == "2026-12-01T00:00:00Z"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        sample.track_id = "other"  # type: ignore[misc]
+    with pytest.raises(ValueError, match="max_per_artist"):
+        cap_liked_artist_seed_tracks((sample,), max_per_artist=-1)
+    with pytest.raises(TypeError, match="max_per_artist"):
+        cap_liked_artist_seed_tracks((sample,), max_per_artist=True)  # type: ignore[arg-type]
+
+    candidates = [
+        # Non-core variant with newest timestamp should rank behind core tracks
+        LikedArtistSeedCandidate(
+            "nc-new", "SØNIN", "Track (Intro Edit)", 180.0, "2026-12-20T00:00:00Z"
+        ),
+        LikedArtistSeedCandidate(
+            "nc-short", "Sonin", "Stinger", 60.0, "2026-12-19T00:00:00Z"
+        ),
+        # Core tracks with timestamps (DESC), then without (track_id ASC)
+        LikedArtistSeedCandidate(
+            "c-old", "SONIN", "Core Old", 240.0, "2026-11-01T00:00:00Z"
+        ),
+        LikedArtistSeedCandidate(
+            "c-tie-b", "Sonin", "Core Tie B", 240.0, "2026-12-10T00:00:00Z"
+        ),
+        LikedArtistSeedCandidate(
+            "c-tie-a", "Sonin", "Core Tie A", 240.0, "2026-12-10T00:00:00Z"
+        ),
+        LikedArtistSeedCandidate(
+            "c-none-b", "Sonin", "Core None B", 240.0, None
+        ),
+        LikedArtistSeedCandidate(
+            "c-none-a", "Sonin", "Core None A", 240.0, None
+        ),
+        # Duplicate track id ignored
+        LikedArtistSeedCandidate(
+            "c-tie-a", "Sonin", "Core Tie A", 240.0, "2026-12-10T00:00:00Z"
+        ),
+        # Second artist capped independently
+        LikedArtistSeedCandidate(
+            "other-1", "Bicep", "Glue", 260.0, "2026-12-05T00:00:00Z"
+        ),
+        LikedArtistSeedCandidate(
+            "other-2", "Bicep", "Apricots", 240.0, "2026-12-06T00:00:00Z"
+        ),
+    ]
+
+    assert cap_liked_artist_seed_tracks(candidates, max_per_artist=4) == (
+        "c-tie-a",
+        "c-tie-b",
+        "c-old",
+        "c-none-a",
+        "other-2",
+        "other-1",
+    )
+
+    # Falls through to non-core tracks if cap exceeds core count
+    assert cap_liked_artist_seed_tracks(candidates, max_per_artist=6) == (
+        "c-tie-a",
+        "c-tie-b",
+        "c-old",
+        "c-none-a",
+        "c-none-b",
+        "nc-new",
+        "other-2",
+        "other-1",
+    )
+
+    # Default cap of 12 per artist
+    fifteen = [
+        LikedArtistSeedCandidate(f"t{i:02d}", "Artist", f"Song {i}", 240.0, None)
+        for i in range(15)
+    ]
+    capped = cap_liked_artist_seed_tracks(fifteen)
+    assert len(capped) == 12
+    assert capped == tuple(f"t{i:02d}" for i in range(12))
+

@@ -6,11 +6,19 @@ import math
 import re
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Final
 
-from ._validation import normalize_artist_key
+from ._validation import (
+    normalize_artist_key,
+    optional_str,
+    require_float,
+    require_int,
+    require_str,
+)
 
 MIN_CORE_TASTE_DURATION_SECONDS: Final[float] = 90.0
+MAX_SEEDS_PER_LIKED_ARTIST: Final[int] = 12
 
 _NON_CORE_TITLE_RE = re.compile(
     r"\b(?:"
@@ -164,10 +172,84 @@ def build_hygienic_artist_seed_weights(
     return {track_id: weight / counts[base_key] for track_id, base_key in keyed}
 
 
+@dataclass(frozen=True, slots=True)
+class LikedArtistSeedCandidate:
+    """Candidate track considered when capping seeds per liked artist."""
+
+    track_id: str
+    artist: str
+    title: str
+    duration_seconds: float | None = None
+    created_at: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "track_id", require_str(self.track_id, "track_id"))
+        object.__setattr__(self, "artist", require_str(self.artist, "artist"))
+        object.__setattr__(self, "title", require_str(self.title, "title"))
+        if self.duration_seconds is not None:
+            object.__setattr__(
+                self,
+                "duration_seconds",
+                require_float(self.duration_seconds, "duration_seconds"),
+            )
+        object.__setattr__(
+            self, "created_at", optional_str(self.created_at, "created_at")
+        )
+
+
+def cap_liked_artist_seed_tracks(
+    candidates: Sequence[LikedArtistSeedCandidate],
+    *,
+    max_per_artist: int = MAX_SEEDS_PER_LIKED_ARTIST,
+) -> tuple[str, ...]:
+    """Select up to ``max_per_artist`` seed tracks per liked artist deterministically.
+
+    Prefers core variants (``not is_non_core_taste_variant``), then orders by
+    ``created_at`` descending (missing timestamps last), with ``track_id``
+    ascending as the tie-breaker.
+    """
+    cap = require_int(max_per_artist, "max_per_artist")
+    if cap < 0:
+        raise ValueError("max_per_artist must be non-negative")
+    if cap == 0 or not candidates:
+        return ()
+
+    grouped: dict[str, list[LikedArtistSeedCandidate]] = {}
+    for candidate in candidates:
+        key = normalize_artist_key(candidate.artist)
+        grouped.setdefault(key, []).append(candidate)
+
+    selected: list[str] = []
+    for group in grouped.values():
+        ordered = sorted(group, key=lambda c: c.track_id)
+        ordered.sort(key=lambda c: c.created_at or "", reverse=True)
+        ordered.sort(
+            key=lambda c: (
+                1 if is_non_core_taste_variant(c.title, c.duration_seconds) else 0,
+                0 if c.created_at else 1,
+            )
+        )
+        seen_ids: set[str] = set()
+        taken = 0
+        for candidate in ordered:
+            if candidate.track_id in seen_ids:
+                continue
+            seen_ids.add(candidate.track_id)
+            selected.append(candidate.track_id)
+            taken += 1
+            if taken >= cap:
+                break
+
+    return tuple(selected)
+
+
 __all__ = [
+    "MAX_SEEDS_PER_LIKED_ARTIST",
     "MIN_CORE_TASTE_DURATION_SECONDS",
+    "LikedArtistSeedCandidate",
     "build_hygienic_artist_seed_weights",
     "canonical_base_song_key",
+    "cap_liked_artist_seed_tracks",
     "compute_representative_artist_score",
     "is_non_core_taste_variant",
 ]

@@ -17,6 +17,7 @@ from domain.audio_sampling import (
     compute_buffer_rms,
     compute_local_core_zones,
     decode_local_core_audio,
+    plan_uniform_core_window,
 )
 from domain.entities.track import AudioBuffer
 from domain.errors import AudioDecodeError, AudioFileMissingError
@@ -219,3 +220,40 @@ async def test_decode_local_core_audio_fails_fast_on_missing_file() -> None:
 
     assert exc_info.value is missing_err
     assert len(decoder.calls) == 1
+
+
+def test_plan_uniform_core_window_cases() -> None:
+    assert plan_uniform_core_window(None) == TimeRange(0.0, 30.0)
+    assert plan_uniform_core_window(None, window_seconds=20.0) == TimeRange(0.0, 20.0)
+    assert plan_uniform_core_window(None, window_seconds=0.5) == TimeRange(0.0, 1.0)
+    assert plan_uniform_core_window(0.4) == TimeRange(0.0, 1.0)
+    assert plan_uniform_core_window(25.0) == TimeRange(0.0, 25.0)
+    assert plan_uniform_core_window(30.0) == TimeRange(0.0, 30.0)
+    assert plan_uniform_core_window(240.0) == TimeRange(105.0, 135.0)
+    assert plan_uniform_core_window(240.0, center_ratio=0.0) == TimeRange(0.0, 30.0)
+    assert plan_uniform_core_window(240.0, center_ratio=1.0) == TimeRange(210.0, 240.0)
+    assert plan_uniform_core_window(240.0, window_seconds=20.0, center_ratio=0.25) == TimeRange(50.0, 70.0)
+
+
+@pytest.mark.parametrize(
+    ("duration", "window", "center_ratio"),
+    [
+        (120.0, 0.0, 0.5),
+        (120.0, -5.0, 0.5),
+        (120.0, float("nan"), 0.5),
+        (120.0, 30.0, -0.01),
+        (120.0, 30.0, 1.01),
+        (120.0, 30.0, float("inf")),
+        (0.0, 30.0, 0.5),
+        (-10.0, 30.0, 0.5),
+        (float("nan"), 30.0, 0.5),
+    ],
+)
+def test_plan_uniform_core_window_rejects_invalid_args(
+    duration: float,
+    window: float,
+    center_ratio: float,
+) -> None:
+    with pytest.raises(ValueError):
+        plan_uniform_core_window(duration, window_seconds=window, center_ratio=center_ratio)
+

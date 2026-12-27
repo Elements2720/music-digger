@@ -35,6 +35,37 @@ LOCAL_CORE_CENTERS: Final[tuple[float, float, float]] = (0.25, 0.50, 0.72)
 LOCAL_SAMPLE_RATE: Final[int] = 48_000
 
 
+def plan_uniform_core_window(
+    duration_seconds: float | None,
+    *,
+    window_seconds: float = 30.0,
+    center_ratio: float = 0.5,
+) -> TimeRange:
+    """Return a single centered window used uniformly for local and preview MAEST audio."""
+    window = require_float(window_seconds, "window_seconds")
+    if window <= 0.0:
+        raise ValueError("window_seconds must be positive")
+
+    ratio = require_float(center_ratio, "center_ratio")
+    if not 0.0 <= ratio <= 1.0:
+        raise ValueError("center_ratio must be between 0.0 and 1.0")
+
+    if duration_seconds is None:
+        return TimeRange(0.0, max(1.0, round(window, 3)))
+
+    duration = require_float(duration_seconds, "duration_seconds")
+    if duration <= 0.0:
+        raise ValueError("duration_seconds must be positive")
+
+    if duration <= window:
+        return TimeRange(0.0, max(1.0, round(duration, 3)))
+
+    raw_start = ratio * duration - 0.5 * window
+    start = round(max(0.0, min(raw_start, duration - window)), 3)
+    end = min(round(start + window, 3), duration)
+    return TimeRange(start, end)
+
+
 def compute_local_core_zones(
     duration_seconds: float | None,
     *,
@@ -194,4 +225,5 @@ __all__ = [
     "compute_buffer_rms",
     "compute_local_core_zones",
     "decode_local_core_audio",
+    "plan_uniform_core_window",
 ]
