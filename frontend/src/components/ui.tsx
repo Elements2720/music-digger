@@ -3,6 +3,7 @@ import { ExternalLink, Heart, Pause, Play } from "lucide-react";
 import { Slider, Tooltip } from "radix-ui";
 import { createContext, useContext, useEffect, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
 import { camelotColor, formatKeyLabel, keyTooltip } from "../lib/camelot";
 import { fmtBpm, hueOf, initials } from "../lib/format";
 import { setActiveQueryClient } from "../lib/queryClient";
@@ -363,7 +364,12 @@ export function DownloadButton({
   const enqueue = useDownloadActivityStore((s) => s.enqueue);
 
   if (track.has_local_file) {
-    return <LocalBadge has embedSource={track.embed_source} />;
+    return (
+      <LocalBadge
+        has
+        embedSource={track.muq_embed_source ?? track.embed_source}
+      />
+    );
   }
 
   const busy = status === "downloading" || status === "queued";
@@ -502,6 +508,8 @@ export interface TrackRowSelection {
   targets?: Track[];
 }
 
+export type TrackRowVariant = "row" | "compact" | "grid";
+
 export function TrackRow({
   track,
   queue,
@@ -511,6 +519,7 @@ export function TrackRow({
   showMatch,
   note,
   selection,
+  variant = "row",
   onDeleteTrack,
 }: {
   track: Track;
@@ -521,12 +530,15 @@ export function TrackRow({
   showMatch?: number | null;
   note?: ReactNode;
   selection?: TrackRowSelection;
+  variant?: TrackRowVariant;
   onDeleteTrack?: (trackId: string) => void;
 }) {
+  const navigate = useNavigate();
   const play = usePlayerStore((s) => s.play);
   const isCurrent = usePlayerStore((s) => s.current?.id === track.id);
   const isLiked = useIsTrackLiked(track);
   const styleTags = (track.style_tags ?? []).filter(Boolean).slice(0, 3);
+  const effectiveEmbedSource = track.muq_embed_source ?? track.embed_source;
 
   const menuTargets =
     selection?.selected && (selection.targets?.length ?? 0) > 1
@@ -559,6 +571,164 @@ export function TrackRow({
     play(track, queue);
   };
 
+  const styleTagsBlock =
+    styleTags.length > 0 ? (
+      <div className="mt-1 flex flex-wrap items-center gap-1 overflow-hidden">
+        {styleTags.map((tag) => (
+          <button
+            key={tag}
+            type="button"
+            title={tag}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate(`/dig?mode=vibe&style=${encodeURIComponent(tag)}`);
+            }}
+            className="pill max-w-[140px] cursor-pointer !px-1.5 !py-0 font-mono !text-[9px] text-ink-dim transition-colors hover:border-accent hover:text-heading"
+          >
+            <span className="truncate">{tag}</span>
+          </button>
+        ))}
+      </div>
+    ) : null;
+
+  const titleAndArtist = (
+    <>
+      <p
+        className={`line-clamp-3 break-words leading-snug sm:line-clamp-2 ${
+          variant === "compact" ? "text-xs sm:text-[13px]" : "text-[13px] sm:text-sm"
+        } ${isCurrent ? "text-accent" : "text-heading"}`}
+      >
+        {isLiked ? (
+          <Heart
+            size={11}
+            fill="currentColor"
+            aria-hidden="true"
+            className="mr-1.5 inline-block shrink-0 align-[-1px] text-accent"
+          />
+        ) : null}
+        {track.title}
+        {isLiked ? <span className="sr-only"> (liked)</span> : null}
+      </p>
+      <p className="line-clamp-3 break-words text-xs leading-snug text-ink-dim sm:line-clamp-2">
+        {track.artist}
+      </p>
+      {note ? (
+        <p className="font-num mt-0.5 text-[10px] leading-tight text-ink-faint">{note}</p>
+      ) : null}
+    </>
+  );
+
+  const mobileMeta = (
+    <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-num text-[10px] text-ink-faint md:hidden">
+      <span>{fmtBpm(track.bpm)} BPM</span>
+      {track.key ? (
+        <KeyPill k={track.key} className="!px-1.5 !py-0 !text-[9px]" />
+      ) : null}
+      {track.has_local_file ? (
+        <span
+          title={localBadgeTooltip(effectiveEmbedSource)}
+          style={{ color: "var(--color-ok)" }}
+        >
+          {localBadgeLabel(effectiveEmbedSource)}
+        </span>
+      ) : null}
+      {!track.is_embedded ? (
+        <span className="text-ink-faint">UNINDEXED</span>
+      ) : null}
+    </span>
+  );
+
+  if (variant === "grid") {
+    return (
+      <TrackContextMenu
+        track={track}
+        queue={queue}
+        targets={menuTargets}
+        onDeleteTrack={onDeleteTrack}
+      >
+        <div
+          onClick={handleRowClick}
+          className={`density-row group flex min-w-0 flex-col gap-2 rounded-card border border-line bg-panel/70 p-2.5 transition-colors ${
+            selection?.selected
+              ? "bg-accent/[0.08]"
+              : isCurrent
+                ? "bg-fill"
+                : "hover:bg-fill"
+          }`}
+        >
+          <div className="relative aspect-square min-w-0 overflow-hidden rounded-[6px] border border-line bg-panel-2">
+            <button
+              type="button"
+              onClick={handlePlayOrSelect}
+              className="block h-full w-full !border-0 !bg-transparent !p-0"
+              aria-label={`Play ${track.title} by ${track.artist}`}
+            >
+              <Artwork
+                track={track}
+                fluid
+                className="!h-full !w-full !rounded-none transition-transform duration-200 group-hover:scale-[1.03]"
+              />
+            </button>
+            {selection ? (
+              <input
+                type="checkbox"
+                checked={selection.selected}
+                onChange={(e) =>
+                  selection.onToggle(Boolean((e.nativeEvent as MouseEvent).shiftKey))
+                }
+                aria-label={`Select ${track.title}`}
+                className="absolute left-2 top-2 h-4 w-4 shrink-0 accent-accent"
+              />
+            ) : null}
+            {showMatch != null ? (
+              <div className="absolute right-2 top-2">
+                <TasteBadgeCompact percent={showMatch} />
+              </div>
+            ) : null}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={handlePlayOrSelect}
+              className="block w-full min-w-0 overflow-hidden text-left"
+            >
+              {titleAndArtist}
+            </button>
+            {styleTagsBlock}
+          </div>
+
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-num text-[10px] text-ink-faint">
+            <span>{fmtBpm(track.bpm)} BPM</span>
+            <KeyPill k={track.key} className="!px-1.5 !py-0 !text-[9px]" />
+            <LocalBadge has={track.has_local_file} embedSource={effectiveEmbedSource} />
+            {!track.is_embedded ? (
+              <span className="pill font-num !px-1.5 !py-0 !text-[9px] text-ink-faint">
+                UNINDEXED
+              </span>
+            ) : null}
+          </div>
+
+          <div className="track-actions flex min-w-0 items-center justify-end gap-1 border-t border-line pt-1.5">
+            {leading}
+            {trailing ? (
+              <span className="mr-auto flex items-center">{trailing}</span>
+            ) : null}
+            <ItunesLink track={track} />
+            <TrackActionsMenuButton
+              track={track}
+              queue={queue}
+              targets={menuTargets}
+              onDeleteTrack={onDeleteTrack}
+            />
+          </div>
+        </div>
+      </TrackContextMenu>
+    );
+  }
+
+  const isCompact = variant === "compact";
+
   return (
     <TrackContextMenu
       track={track}
@@ -568,7 +738,11 @@ export function TrackRow({
     >
       <div
         onClick={handleRowClick}
-        className={`density-row group flex flex-wrap items-center gap-2 border-b border-line px-2 py-2 transition-colors sm:gap-3 sm:px-3 ${
+        className={`density-row group flex flex-wrap items-center border-b border-line transition-colors ${
+          isCompact
+            ? "min-w-0 gap-2 px-2 py-1.5"
+            : "gap-2 px-2 py-2 sm:gap-3 sm:px-3"
+        } ${
           selection?.selected ? "bg-accent/[0.08]" : isCurrent ? "bg-fill" : "hover:bg-fill"
         }`}
       >
@@ -597,71 +771,30 @@ export function TrackRow({
         >
           <Artwork
             track={track}
-            size={40}
+            size={isCompact ? 32 : 40}
             className="!rounded-[3px] ring-1 ring-white/5 transition-transform duration-200 group-hover:scale-[1.03]"
           />
         </button>
-        <button
-          type="button"
-          onClick={handlePlayOrSelect}
-          className="min-w-[160px] flex-1 overflow-hidden text-left"
+        <div
+          className={`${
+            isCompact ? "min-w-0" : "min-w-[160px]"
+          } flex-1 overflow-hidden`}
         >
-          <p
-            className={`line-clamp-3 break-words text-[13px] leading-snug sm:line-clamp-2 sm:text-sm ${isCurrent ? "text-accent" : "text-heading"}`}
+          <button
+            type="button"
+            onClick={handlePlayOrSelect}
+            className="block w-full min-w-0 overflow-hidden text-left"
           >
-            {isLiked ? (
-              <Heart
-                size={11}
-                fill="currentColor"
-                aria-hidden="true"
-                className="mr-1.5 inline-block shrink-0 align-[-1px] text-accent"
-              />
-            ) : null}
-            {track.title}
-            {isLiked ? <span className="sr-only"> (liked)</span> : null}
-          </p>
-          <p className="line-clamp-3 break-words text-xs leading-snug text-ink-dim sm:line-clamp-2">
-            {track.artist}
-          </p>
-          {note ? (
-            <p className="font-num mt-0.5 text-[10px] leading-tight text-ink-faint">{note}</p>
-          ) : null}
-          {styleTags.length > 0 ? (
-            <span className="mt-1 flex flex-wrap items-center gap-1 overflow-hidden">
-              {styleTags.map((tag) => (
-                <span
-                  key={tag}
-                  title={tag}
-                  className="pill max-w-[140px] !px-1.5 !py-0 font-mono !text-[9px] text-ink-dim"
-                >
-                  <span className="truncate">{tag}</span>
-                </span>
-              ))}
-            </span>
-          ) : null}
-          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-num text-[10px] text-ink-faint md:hidden">
-            <span>{fmtBpm(track.bpm)} BPM</span>
-            {track.key ? (
-              <KeyPill k={track.key} className="!px-1.5 !py-0 !text-[9px]" />
-            ) : null}
-            {track.has_local_file ? (
-              <span
-                title={localBadgeTooltip(track.embed_source)}
-                style={{ color: "var(--color-ok)" }}
-              >
-                {localBadgeLabel(track.embed_source)}
-              </span>
-            ) : null}
-            {!track.is_embedded ? (
-              <span className="text-ink-faint">UNINDEXED</span>
-            ) : null}
-          </span>
-        </button>
+            {titleAndArtist}
+            {mobileMeta}
+          </button>
+          {styleTagsBlock}
+        </div>
         <div className="hidden shrink-0 items-center gap-2 md:flex">
           {showMatch != null ? <TasteBadge percent={showMatch} /> : null}
           <BpmPill bpm={track.bpm} />
           <KeyPill k={track.key} />
-          <LocalBadge has={track.has_local_file} embedSource={track.embed_source} />
+          <LocalBadge has={track.has_local_file} embedSource={effectiveEmbedSource} />
           {!track.is_embedded ? (
             <span className="pill font-num text-ink-faint">UNINDEXED</span>
           ) : null}
@@ -686,6 +819,68 @@ export function TrackRow({
         </div>
       </div>
     </TrackContextMenu>
+  );
+}
+
+// ------------------------------------------------------------ pagination
+
+export function PaginationBar({
+  page,
+  totalPages,
+  totalItems,
+  pageSize,
+  shownCount,
+  onPageChange,
+  disabled = false,
+}: {
+  page: number;
+  totalPages: number;
+  totalItems: number;
+  pageSize: number;
+  shownCount: number;
+  onPageChange: (nextPage: number) => void;
+  disabled?: boolean;
+}) {
+  const safeTotalPages = Math.max(1, totalPages);
+  const safePage = Math.min(safeTotalPages, Math.max(1, page));
+  const start =
+    totalItems === 0 || shownCount === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const end =
+    totalItems === 0 || shownCount === 0
+      ? 0
+      : Math.min(totalItems, start + shownCount - 1);
+  const prevDisabled = disabled || safePage <= 1;
+  const nextDisabled = disabled || safePage >= safeTotalPages;
+  return (
+    <nav
+      aria-label="Pagination"
+      className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2"
+    >
+      <span className="font-num text-[11px] text-ink-dim">
+        Showing {start}–{end} of {totalItems.toLocaleString()}
+      </span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className="btn min-h-9 px-3 font-mono text-[10px]"
+          disabled={prevDisabled}
+          onClick={() => onPageChange(safePage - 1)}
+        >
+          &lt; PREV
+        </button>
+        <span className="font-num text-[11px] text-heading">
+          Page {safePage} / {safeTotalPages}
+        </span>
+        <button
+          type="button"
+          className="btn min-h-9 px-3 font-mono text-[10px]"
+          disabled={nextDisabled}
+          onClick={() => onPageChange(safePage + 1)}
+        >
+          NEXT &gt;
+        </button>
+      </div>
+    </nav>
   );
 }
 

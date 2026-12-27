@@ -41,6 +41,9 @@ function previewTrackToPlayable(item: ArtistPreviewTrack): Track {
     is_embedded: false,
     embed_source: null,
     maest_embedded: false,
+    muq_mulan_embedded: false,
+    muq_large_embedded: false,
+    muq_embed_source: null,
     style_tags: [],
   };
 }

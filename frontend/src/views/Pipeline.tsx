@@ -101,7 +101,7 @@ export function PipelineView() {
     () => useSettingsStore.getState().autoReindexOnDownload,
   );
 
-  const [pilotEngine, setPilotEngine] = useState<"clap" | "maest">("clap");
+  const [pilotEngine, setPilotEngine] = useState<"muq" | "maest" | "all">("muq");
   const [pilotLimitInput, setPilotLimitInput] = useState("20000");
   const [pilotBatchSizeInput, setPilotBatchSizeInput] = useState("1000");
   const [pilotBusy, setPilotBusy] = useState<"export" | "import" | null>(null);
@@ -136,6 +136,7 @@ export function PipelineView() {
   const untrustedPending = statsQuery.data?.seeds?.untrusted_pending ?? 0;
   const localUpgradePending = analyticsQuery.data?.local_upgrade_pending_count ?? 0;
   const maestPendingCount = analyticsQuery.data?.maest_pending_count ?? 0;
+  const muqPendingCount = analyticsQuery.data?.muq_pending_count ?? 0;
   const pilotStatus = pilotStatusQuery.data ?? null;
   const eligiblePending = pilotStatus?.eligible_pending ?? 0;
   const pilotExports: PilotExportSummary[] = pilotExportsQuery.data?.exports ?? [];
@@ -249,10 +250,17 @@ export function PipelineView() {
     nextValue: string | number | boolean,
   ) => {
     const resetAllowMissing = key === "electronic_only" && !Boolean(nextValue);
+    const triggersBackfillClear =
+      (key === "artists" && String(nextValue ?? "").trim() !== "") ||
+      ((key === "liked_only" ||
+        key === "prioritize_liked" ||
+        key === "local_upgrade_only" ||
+        key === "reindex") &&
+        Boolean(nextValue));
     const clearBackfill =
-      key === "artists" &&
-      String(nextValue ?? "").trim() !== "" &&
-      Boolean(indexValues.maest_backfill_only);
+      triggersBackfillClear &&
+      (Boolean(indexValues.maest_backfill_only) ||
+        Boolean(indexValues.muq_backfill_only));
     const nextTurbo =
       key === "turbo" ? Boolean(nextValue) : Boolean(indexValues.turbo);
     setIndexValues((v) => {
@@ -268,6 +276,7 @@ export function PipelineView() {
           ...v,
           [key]: nextValue,
           maest_backfill_only: false,
+          muq_backfill_only: false,
         };
       }
       return { ...v, [key]: nextValue };
@@ -284,6 +293,7 @@ export function PipelineView() {
       }
       if (clearBackfill) {
         next.delete("maest_backfill_only");
+        next.delete("muq_backfill_only");
       }
       if (key === "turbo") {
         for (const managedKey of TURBO_MANAGED_KEYS) {
@@ -518,6 +528,7 @@ export function PipelineView() {
         untrustedPending={untrustedPending}
         eligiblePending={eligiblePending}
         localUpgradePending={localUpgradePending}
+        muqPendingCount={muqPendingCount}
         addStage={
           <AddMusicStage
             active={active}
@@ -552,6 +563,7 @@ export function PipelineView() {
             pendingSeeds={pendingSeeds}
             localUpgradePending={localUpgradePending}
             maestPendingCount={maestPendingCount}
+            muqPendingCount={muqPendingCount}
             indexPreview={indexPreviewQuery.data}
             indexPreviewFetching={indexPreviewQuery.isFetching}
             indexPreviewError={indexPreviewQuery.error}

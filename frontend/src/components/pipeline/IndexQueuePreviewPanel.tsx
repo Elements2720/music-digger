@@ -580,7 +580,8 @@ export function IndexQueuePreviewPanel({
   const showEmbeddedPill = Boolean(
     debouncedPreviewPayload.reindex ||
       debouncedPreviewPayload.local_upgrade_only ||
-      debouncedPreviewPayload.maest_backfill_only,
+      debouncedPreviewPayload.maest_backfill_only ||
+      debouncedPreviewPayload.muq_backfill_only,
   );
 
   const pageTrackIds = useMemo(() => pageTracks.map((t) => t.id), [pageTracks]);
@@ -1044,7 +1045,7 @@ export function IndexQueuePreviewPanel({
                                   {track.local_path ? (
                                     <LocalBadge
                                       has={true}
-                                      embedSource={track.embed_source}
+                                      embedSource={track.muq_embed_source ?? track.embed_source}
                                     />
                                   ) : null}
                                   {failureCount > 0 ? (

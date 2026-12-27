@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
   JOBS,
+  TURBO_DEFAULTS,
   applyIndexPreset,
   buildArtistFetchJobParams,
   buildIndexPreviewPayload,
@@ -45,7 +46,7 @@ test("turbo with deliberately edited hardware fields sends explicit overrides", 
   assert.equal("download_concurrency" in params, false);
 });
 
-test("non-turbo index emits default field values as before", () => {
+test("non-turbo index omits blank GPU batch_size default and TURBO_DEFAULTS sets batch_size to 8", () => {
   const values = defaultValuesForSpec(indexSpec);
   const params = buildJobParams(indexSpec, values, new Set());
 
@@ -53,7 +54,14 @@ test("non-turbo index emits default field values as before", () => {
   assert.equal(params.cpu_workers, 6);
   assert.equal(params.track_batch_size, 16);
   assert.equal(params.download_concurrency, 16);
-  assert.equal(params.batch_size, "auto");
+  assert.equal("batch_size" in params, false);
+  assert.equal(values.batch_size, "");
+  assert.equal(TURBO_DEFAULTS.batch_size, "8");
+  assert.equal(indexSpec.desc.toLowerCase().includes("clap"), false);
+  assert.equal(
+    indexSpec.fields.find((f) => f.key === "turbo")!.label.includes("AUTO WINDOWS"),
+    false,
+  );
 });
 
 test("Artists Hub fetchArtistJobParams defaults electronic_only to true and preserves commas", () => {
@@ -138,7 +146,7 @@ test("4 mutually-exclusive index presets update prioritize_liked, liked_only, lo
 
 test("formatHardwareSummary renders concise summary vs TURBO", () => {
   const defaults = defaultValuesForSpec(indexSpec);
-  assert.equal(formatHardwareSummary(defaults), "Auto GPU · 6 CPU · Batch 16");
+  assert.equal(formatHardwareSummary(defaults), "Default GPU · 6 CPU · Batch 16");
   assert.equal(
     formatHardwareSummary({
       ...defaults,
@@ -261,4 +269,43 @@ test("maest-backfill preset clears artists, enforces mutual exclusion, and propa
 
   const cleared = applyIndexPreset(backfilled, "all-pending");
   assert.equal(cleared.maest_backfill_only, false);
+  assert.equal(cleared.muq_backfill_only, false);
+});
+
+test("muq-backfill preset clears reindex, maest_backfill_only, artists, and all other presets clear muq_backfill_only", () => {
+  const base = {
+    ...defaultValuesForSpec(indexSpec),
+    artists: "Solomun",
+    liked_only: true,
+    prioritize_liked: true,
+    local_upgrade_only: true,
+    maest_backfill_only: true,
+    reindex: true,
+    limit: 200,
+  };
+  const muqBackfilled = applyIndexPreset(base, "muq-backfill");
+  assert.equal(muqBackfilled.muq_backfill_only, true);
+  assert.equal(muqBackfilled.maest_backfill_only, false);
+  assert.equal(muqBackfilled.reindex, false);
+  assert.equal(muqBackfilled.liked_only, false);
+  assert.equal(muqBackfilled.prioritize_liked, false);
+  assert.equal(muqBackfilled.local_upgrade_only, false);
+  assert.equal(muqBackfilled.artists, "");
+  assert.equal(muqBackfilled.limit, 0);
+  assert.equal(deriveIndexPreset(muqBackfilled), "muq-backfill");
+
+  const preview = buildIndexPreviewPayload(muqBackfilled);
+  assert.equal(preview.muq_backfill_only, true);
+  assert.equal(preview.maest_backfill_only, false);
+  assert.equal(preview.limit, 0);
+
+  for (const other of [
+    "liked-first",
+    "liked-only",
+    "upgrade-local",
+    "maest-backfill",
+    "all-pending",
+  ] as const) {
+    assert.equal(applyIndexPreset(muqBackfilled, other).muq_backfill_only, false);
+  }
 });

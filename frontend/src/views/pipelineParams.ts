@@ -25,7 +25,7 @@ export const JOBS: JobSpec[] = [
   {
     kind: "index",
     label: "index — embed pending previews",
-    desc: "Decode previews, extract BPM/key, embed with CLAP into LanceDB.",
+    desc: "Decode audio (24 kHz), extract BPM/key, embed with MuQ-MuLan + MuQ-large + Discogs-MAEST into LanceDB.",
     fields: [
       // Intentionally defaults to 0 (ALL) in the /pipeline UI, vs 500 in CLI/API
       // (job_schemas.py, pipeline_commands.py) to guard against accidental huge un-scoped runs.
@@ -54,10 +54,10 @@ export const JOBS: JobSpec[] = [
       },
       {
         key: "batch_size",
-        label: "CLAP WINDOW BATCH ('auto' OR INT)",
+        label: "GPU BATCH SIZE (BLANK = DEFAULT, OR INT)",
         type: "text",
-        default_: "auto",
-        placeholder: "auto or positive int",
+        default_: "",
+        placeholder: "default (8 / 4) or positive int",
       },
       {
         key: "cpu_workers",
@@ -77,7 +77,7 @@ export const JOBS: JobSpec[] = [
       },
       {
         key: "turbo",
-        label: "TURBO MODE — 8 WORKERS · AUTO WINDOWS · BATCH 32 · 24 DOWNLOADS",
+        label: "TURBO MODE — 8 WORKERS · BATCH 32 · GPU 8 · 24 DOWNLOADS",
         type: "checkbox",
         default_: false,
       },
@@ -117,6 +117,12 @@ export const JOBS: JobSpec[] = [
       {
         key: "maest_backfill_only",
         label: "DISCOGS-MAEST BACKFILL ONLY",
+        type: "checkbox",
+        default_: false,
+      },
+      {
+        key: "muq_backfill_only",
+        label: "OPENMUQ BACKFILL ONLY",
         type: "checkbox",
         default_: false,
       },
@@ -382,7 +388,7 @@ export const TURBO_MANAGED_KEYS = new Set([
 
 export const TURBO_DEFAULTS: Readonly<Record<string, string>> = {
   cpu_workers: "8",
-  batch_size: "auto",
+  batch_size: "8",
   track_batch_size: "32",
   download_concurrency: "24",
 };
@@ -400,7 +406,7 @@ export function defaultValuesForSpec(
  *
  * When ``turbo`` is checked on ``index``, untouched default hardware fields are
  * omitted so backend Turbo defaults (8 workers, 24 downloads, 32 tracks/batch,
- * auto windows) take effect, while deliberately edited fields still override.
+ * GPU batch size 8) take effect, while deliberately edited fields still override.
  * Array-valued ``artists`` / ``terms`` / ``track_ids`` preserve comma-containing
  * entries verbatim.
  */
@@ -430,12 +436,7 @@ export function buildJobParams(
       if (s) {
         if (f.key === "batch_size") {
           const parsed = Number(s);
-          params[f.key] =
-            s.toLowerCase() === "auto"
-              ? "auto"
-              : Number.isInteger(parsed)
-                ? parsed
-                : s;
+          params[f.key] = Number.isInteger(parsed) ? parsed : s;
         } else {
           params[f.key] = LIST_PARAM_KEYS.has(f.key)
             ? s
@@ -481,6 +482,7 @@ export type IndexPreset =
   | "liked-only"
   | "upgrade-local"
   | "maest-backfill"
+  | "muq-backfill"
   | "all-pending";
 
 export const COLAB_NOTEBOOK_PATH = "notebooks/digdeeper_colab_index_pilot.ipynb";
@@ -488,6 +490,7 @@ export const COLAB_NOTEBOOK_PATH = "notebooks/digdeeper_colab_index_pilot.ipynb"
 export function deriveIndexPreset(
   values: Record<string, string | number | boolean>,
 ): IndexPreset {
+  if (Boolean(values.muq_backfill_only)) return "muq-backfill";
   if (Boolean(values.maest_backfill_only)) return "maest-backfill";
   if (Boolean(values.local_upgrade_only)) return "upgrade-local";
   if (Boolean(values.liked_only)) return "liked-only";
@@ -506,6 +509,7 @@ export function applyIndexPreset(
       liked_only: false,
       local_upgrade_only: false,
       maest_backfill_only: false,
+      muq_backfill_only: false,
     };
   }
   if (preset === "liked-only") {
@@ -515,6 +519,7 @@ export function applyIndexPreset(
       liked_only: true,
       local_upgrade_only: false,
       maest_backfill_only: false,
+      muq_backfill_only: false,
     };
   }
   if (preset === "upgrade-local") {
@@ -524,6 +529,7 @@ export function applyIndexPreset(
       liked_only: false,
       local_upgrade_only: true,
       maest_backfill_only: false,
+      muq_backfill_only: false,
       limit: 0,
     };
   }
@@ -534,6 +540,20 @@ export function applyIndexPreset(
       liked_only: false,
       local_upgrade_only: false,
       maest_backfill_only: true,
+      muq_backfill_only: false,
+      reindex: false,
+      artists: "",
+      limit: 0,
+    };
+  }
+  if (preset === "muq-backfill") {
+    return {
+      ...values,
+      prioritize_liked: false,
+      liked_only: false,
+      local_upgrade_only: false,
+      maest_backfill_only: false,
+      muq_backfill_only: true,
       reindex: false,
       artists: "",
       limit: 0,
@@ -545,6 +565,7 @@ export function applyIndexPreset(
     liked_only: false,
     local_upgrade_only: false,
     maest_backfill_only: false,
+    muq_backfill_only: false,
   };
 }
 
@@ -562,11 +583,8 @@ export function formatHardwareSummary(
     }
     return hasOverride ? "TURBO · Custom" : "TURBO";
   }
-  const rawBatch = String(values.batch_size ?? "auto").trim();
-  const gpuLabel =
-    rawBatch === "" || rawBatch.toLowerCase() === "auto"
-      ? "Auto GPU"
-      : `GPU ${rawBatch}`;
+  const rawBatch = String(values.batch_size ?? "").trim();
+  const gpuLabel = rawBatch === "" ? "Default GPU" : `GPU ${rawBatch}`;
   const cpuWorkers = String(values.cpu_workers ?? "6").trim() || "6";
   const trackBatchSize = String(values.track_batch_size ?? "16").trim() || "16";
   return `${gpuLabel} · ${cpuWorkers} CPU · Batch ${trackBatchSize}`;
@@ -600,6 +618,7 @@ export function buildIndexPreviewPayload(
     prioritize_liked: Boolean(values.prioritize_liked),
     local_upgrade_only: Boolean(values.local_upgrade_only),
     maest_backfill_only: Boolean(values.maest_backfill_only),
+    muq_backfill_only: Boolean(values.muq_backfill_only),
     min_year: parsedMinYear,
     electronic_only: electronicOnly,
     allow_missing_genre: electronicOnly

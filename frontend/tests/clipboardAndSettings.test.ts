@@ -84,6 +84,9 @@ function makeTrack(id: string, overrides: Partial<Track> = {}): Track {
     is_embedded: false,
     embed_source: null,
     maest_embedded: false,
+    muq_mulan_embedded: false,
+    muq_large_embedded: false,
+    muq_embed_source: null,
     style_tags: [],
     ...overrides,
   };
@@ -311,7 +314,7 @@ test("copyTextToClipboard uses navigator.clipboard.writeText and falls back to d
   assert.equal(document.querySelector("textarea"), null);
 });
 
-test("SettingsView updates copyTrackFormat store value when clicking format chips", async () => {
+test("SettingsView updates copyTrackFormat, digPageSize, and digViewStyle chips", async () => {
   const user = userEvent.setup();
   globalThis.fetch = (async () =>
     new Response(
@@ -319,6 +322,9 @@ test("SettingsView updates copyTrackFormat store value when clicking format chip
         lastfm_configured: false,
         maest_model_id: "discogs-maest-30s-pw-129e-519l",
         maest_taste_min_coverage: 0.9,
+        muq_mulan_model_id: "OpenMuQ/MuQ-MuLan-large",
+        muq_large_model_id: "OpenMuQ/MuQ-large-msd-iter",
+        active_taste_model: "maest",
       }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     )) as typeof fetch;
@@ -335,9 +341,23 @@ test("SettingsView updates copyTrackFormat store value when clicking format chip
 
   await user.click(screen.getByRole("button", { name: "Artist - Title" }));
   assert.equal(useSettingsStore.getState().copyTrackFormat, "artist-title");
+
+  const digSizeGroup = screen.getByRole("group", { name: "Dig page size" });
+  const digSize75 = Array.from(digSizeGroup.querySelectorAll("button")).find(
+    (b) => b.textContent?.trim() === "75",
+  )!;
+  await user.click(digSize75);
+  assert.equal(useSettingsStore.getState().digPageSize, 75);
+
+  const digStyleGroup = screen.getByRole("group", { name: "Dig view style" });
+  const gridBtn = Array.from(digStyleGroup.querySelectorAll("button")).find(
+    (b) => b.textContent?.trim() === "Grid",
+  )!;
+  await user.click(gridBtn);
+  assert.equal(useSettingsStore.getState().digViewStyle, "grid");
 });
 
-test("SettingsView displays read-only Last.fm API Key status, MAEST model ID, and coverage gate", async () => {
+test("SettingsView displays read-only Last.fm API Key status, 3-model IDs with dims/FP32, and coverage gate", async () => {
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.includes("/api/stats/capabilities")) {
@@ -346,6 +366,9 @@ test("SettingsView displays read-only Last.fm API Key status, MAEST model ID, an
           lastfm_configured: true,
           maest_model_id: "discogs-maest-30s-pw-129e-519l",
           maest_taste_min_coverage: 0.9,
+          muq_mulan_model_id: "OpenMuQ/MuQ-MuLan-large",
+          muq_large_model_id: "OpenMuQ/MuQ-large-msd-iter",
+          active_taste_model: "maest",
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -358,6 +381,11 @@ test("SettingsView displays read-only Last.fm API Key status, MAEST model ID, an
 
   await screen.findByText("Configured");
   assert.ok(screen.getByText("discogs-maest-30s-pw-129e-519l"));
+  assert.ok(screen.getByText("519d · FP32"));
+  assert.ok(screen.getByText("OpenMuQ/MuQ-large-msd-iter"));
+  assert.ok(screen.getByText("1024d · FP32"));
+  assert.ok(screen.getByText("OpenMuQ/MuQ-MuLan-large"));
+  assert.ok(screen.getByText("512d · FP32"));
   assert.ok(screen.getByText("90%"));
   const capSection = screen.getByTestId("capabilities-section");
   assert.equal(capSection.querySelector("input"), null);
@@ -370,6 +398,9 @@ test("SettingsView displays read-only Last.fm API Key status, MAEST model ID, an
         lastfm_configured: false,
         maest_model_id: "discogs-maest-30s-pw-129e-519l",
         maest_taste_min_coverage: 0.9,
+        muq_mulan_model_id: "OpenMuQ/MuQ-MuLan-large",
+        muq_large_model_id: "OpenMuQ/MuQ-large-msd-iter",
+        active_taste_model: "maest",
       }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     )) as typeof fetch;

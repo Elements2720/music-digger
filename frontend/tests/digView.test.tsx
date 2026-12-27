@@ -338,6 +338,9 @@ test("DigView Match Track displays active model pill (Discogs-MAEST) and TrackRo
     is_embedded: true,
     embed_source: null,
     maest_embedded: true,
+    muq_mulan_embedded: false,
+    muq_large_embedded: false,
+    muq_embed_source: null,
     style_tags: ["Techno", "Hard Techno"],
   };
   const matchTrack = {

@@ -63,6 +63,9 @@ function makeTrack(overrides: Partial<Track> = {}): Track {
     local_path: overrides.local_path ?? null,
     embed_source: overrides.embed_source ?? null,
     maest_embedded: overrides.maest_embedded ?? false,
+    muq_mulan_embedded: overrides.muq_mulan_embedded ?? false,
+    muq_large_embedded: overrides.muq_large_embedded ?? false,
+    muq_embed_source: overrides.muq_embed_source ?? null,
     style_tags: overrides.style_tags ?? [],
   };
 }
@@ -1110,5 +1113,43 @@ describe("IndexQueuePreviewPanel", () => {
     await user.type(searchInput, "fail");
     await screen.findByText(/Artist search failed/i);
     assert.equal(screen.queryByText(/No queued artists match/i), null);
+  });
+
+  test("muq_backfill_only enables EMBEDDED pill and LocalBadge reads muq_embed_source over embed_source", async () => {
+    const user = userEvent.setup();
+    installFetchMock({
+      onArtistTracks: () =>
+        jsonResponse({
+          artist: "Solomun",
+          total: 1,
+          tracks: [
+            makeTrack({
+              id: "t-muq-hd",
+              artist: "Solomun",
+              title: "MuQ Upgraded",
+              local_path: "D:/Music/muq.flac",
+              has_local_file: true,
+              is_embedded: true,
+              embed_source: "preview",
+              muq_embed_source: "local_core",
+            }),
+          ],
+          index_failure_counts: {},
+          catalog_track_count: 1,
+          embedded_track_count: 1,
+          local_track_count: 1,
+          is_liked: false,
+        }),
+    });
+
+    renderPanel({
+      debouncedPreviewPayload: { ...DEFAULT_PAYLOAD, muq_backfill_only: true },
+    });
+
+    await user.click(screen.getByRole("button", { name: /INSPECT QUEUE/i }));
+    await screen.findByText("MuQ Upgraded");
+    const card = screen.getByTestId("index-queue-preview");
+    assert.ok(within(card).getByText("EMBEDDED"));
+    assert.ok(within(card).getByText("LOCAL HD"));
   });
 });

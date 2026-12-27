@@ -3,10 +3,15 @@ import { test } from "vitest";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
   DEFAULT_ARTISTS_PER_PAGE,
+  DEFAULT_DIG_PAGE_SIZE,
+  DEFAULT_DIG_VIEW_STYLE,
+  DIG_PAGE_SIZE_OPTIONS,
   DIG_SORTS,
+  DIG_VIEW_STYLES,
   KEY_MATCH_MODES,
   KEY_NOTATIONS,
   MAX_KEY_DISTANCE_OPTIONS,
+  SETTINGS_STORE_VERSION,
   isMaxKeyDistance,
   legacyHarmonicModeToDistance,
   migrateSettings,
@@ -208,4 +213,51 @@ test("autoReindexOnDownload defaults to true and round-trips through JSON import
 
   useSettingsStore.getState().importJson(exported);
   assert.equal(useSettingsStore.getState().autoReindexOnDownload, false);
+});
+
+test("SETTINGS_STORE_VERSION is 3 and digPageSize / digViewStyle preserve v2 migration identity, re-exports, and validation", async () => {
+  localStorage.clear();
+  assert.equal(SETTINGS_STORE_VERSION, 3);
+  assert.deepEqual([...DIG_PAGE_SIZE_OPTIONS], [25, 50, 75]);
+  assert.equal(DEFAULT_DIG_PAGE_SIZE, 50);
+  assert.deepEqual([...DIG_VIEW_STYLES], ["row", "compact", "grid"]);
+  assert.equal(DEFAULT_DIG_VIEW_STYLE, "row");
+
+  const v2State = { maxKeyDistance: 2, artistsPerPage: 75 };
+  assert.equal(migrateSettings(v2State, 2), v2State);
+
+  const { SettingsSchema } = await import("../src/stores/settingsHelpers.ts");
+  const fromV2 = SettingsSchema.parse(v2State);
+  assert.equal(fromV2.digPageSize, 50);
+  assert.equal(fromV2.digViewStyle, "row");
+  assert.equal(fromV2.artistsPerPage, 75);
+
+  const invalid = SettingsSchema.parse({ digPageSize: 100, digViewStyle: "masonry" });
+  assert.equal(invalid.digPageSize, 50);
+  assert.equal(invalid.digViewStyle, "row");
+
+  const storeMod = await import("../src/stores/settingsStore.ts");
+  assert.deepEqual([...storeMod.DIG_PAGE_SIZE_OPTIONS], [25, 50, 75]);
+  assert.equal(storeMod.DEFAULT_DIG_PAGE_SIZE, 50);
+  assert.deepEqual([...storeMod.DIG_VIEW_STYLES], ["row", "compact", "grid"]);
+  assert.equal(storeMod.DEFAULT_DIG_VIEW_STYLE, "row");
+
+  storeMod.useSettingsStore.getState().resetToDefaults();
+  storeMod.useSettingsStore.getState().update({ digPageSize: 75, digViewStyle: "grid" });
+  const exported = storeMod.useSettingsStore.getState().exportJson();
+  const parsedExport = JSON.parse(exported) as {
+    version: number;
+    settings: Record<string, unknown>;
+  };
+  assert.equal(parsedExport.version, 3);
+  assert.equal(parsedExport.settings.digPageSize, 75);
+  assert.equal(parsedExport.settings.digViewStyle, "grid");
+
+  storeMod.useSettingsStore.getState().resetToDefaults();
+  assert.equal(storeMod.useSettingsStore.getState().digPageSize, 50);
+  assert.equal(storeMod.useSettingsStore.getState().digViewStyle, "row");
+
+  storeMod.useSettingsStore.getState().importJson(exported);
+  assert.equal(storeMod.useSettingsStore.getState().digPageSize, 75);
+  assert.equal(storeMod.useSettingsStore.getState().digViewStyle, "grid");
 });

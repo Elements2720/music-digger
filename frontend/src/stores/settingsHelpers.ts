@@ -5,6 +5,14 @@ export const ARTISTS_PER_PAGE_OPTIONS = [25, 50, 75, 100, 150, 200] as const;
 export type ArtistsPerPage = (typeof ARTISTS_PER_PAGE_OPTIONS)[number];
 export const DEFAULT_ARTISTS_PER_PAGE: ArtistsPerPage = 50;
 
+export const DIG_PAGE_SIZE_OPTIONS = [25, 50, 75] as const;
+export type DigPageSize = (typeof DIG_PAGE_SIZE_OPTIONS)[number];
+export const DEFAULT_DIG_PAGE_SIZE: DigPageSize = 50;
+
+export const DIG_VIEW_STYLES = ["row", "compact", "grid"] as const;
+export type DigViewStyle = (typeof DIG_VIEW_STYLES)[number];
+export const DEFAULT_DIG_VIEW_STYLE: DigViewStyle = "row";
+
 export const KEY_NOTATIONS = ["camelot", "musical"] as const satisfies readonly KeyNotation[];
 export const DEFAULT_KEY_NOTATION: KeyNotation = "camelot";
 
@@ -52,6 +60,8 @@ const clampInt = (min: number, max: number) =>
   z.number().transform((v) => Math.round(Math.min(max, Math.max(min, v))));
 
 const ArtistsPerPageField = z.literal(ARTISTS_PER_PAGE_OPTIONS);
+const DigPageSizeField = z.literal(DIG_PAGE_SIZE_OPTIONS);
+const DigViewStyleField = z.enum(DIG_VIEW_STYLES);
 const DigSortField = z.enum(DIG_SORTS);
 const MaxKeyDistanceField = z.literal(MAX_KEY_DISTANCE_OPTIONS);
 
@@ -75,7 +85,7 @@ export function legacyHarmonicModeToDistance(value: unknown): MaxKeyDistance | n
 }
 
 /** Version of the persisted settings store; bump together with `migrateSettings`. */
-export const SETTINGS_STORE_VERSION = 2;
+export const SETTINGS_STORE_VERSION = 3;
 
 /** Upgrade a persisted settings object written by an older store version. */
 export function migrateSettings(persisted: unknown, version: number): unknown {
@@ -175,6 +185,8 @@ export const SettingsFieldSchemas = {
   rowDensity: z.enum(ROW_DENSITIES),
   copyTrackFormat: z.enum(COPY_TRACK_FORMATS),
   artistsPerPage: ArtistsPerPageField,
+  digPageSize: DigPageSizeField,
+  digViewStyle: DigViewStyleField,
   defaultCrateOpen: z.boolean(),
   m3u8PathMode: z.enum(M3U8_PATH_MODES),
   m3u8PathPrefix: z.string().transform((s) => s.slice(0, 80)),
@@ -209,6 +221,8 @@ export const DEFAULT_SETTINGS = {
   rowDensity: "cozy" as RowDensity,
   copyTrackFormat: DEFAULT_COPY_TRACK_FORMAT,
   artistsPerPage: DEFAULT_ARTISTS_PER_PAGE,
+  digPageSize: DEFAULT_DIG_PAGE_SIZE,
+  digViewStyle: DEFAULT_DIG_VIEW_STYLE,
   defaultCrateOpen: false,
   m3u8PathMode: "file-url" as M3u8PathMode,
   m3u8PathPrefix: "/music",
@@ -272,6 +286,12 @@ const RawSettingsObjectSchema = z.object({
   ),
   artistsPerPage: SettingsFieldSchemas.artistsPerPage.catch(
     DEFAULT_SETTINGS.artistsPerPage,
+  ),
+  digPageSize: SettingsFieldSchemas.digPageSize.catch(
+    DEFAULT_SETTINGS.digPageSize,
+  ),
+  digViewStyle: SettingsFieldSchemas.digViewStyle.catch(
+    DEFAULT_SETTINGS.digViewStyle,
   ),
   defaultCrateOpen: SettingsFieldSchemas.defaultCrateOpen.catch(
     DEFAULT_SETTINGS.defaultCrateOpen,

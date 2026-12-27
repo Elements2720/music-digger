@@ -44,6 +44,9 @@ function makeTrack(id: string, overrides: Partial<Track> = {}): Track {
     is_embedded: false,
     embed_source: null,
     maest_embedded: false,
+    muq_mulan_embedded: false,
+    muq_large_embedded: false,
+    muq_embed_source: null,
     style_tags: [],
     ...overrides,
   };
@@ -190,8 +193,11 @@ test("download completion flips Vibe Search row ↓ DL -> LOCAL, preserves Taste
   const initialTaste: TasteRankingResponse = {
     matches: [{ ...remoteTrack, taste_percent: 91.5 }],
     total: 1,
+    total_available: 1,
+    offset: 0,
+    limit: 50,
     mode: "both",
-    active_taste_model: "clap",
+    active_taste_model: "muq_mulan",
   };
   qc.setQueryData(["taste-ranking", "both"], initialTaste);
 

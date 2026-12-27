@@ -61,6 +61,7 @@ export function IndexAudioStage({
   pendingSeeds,
   localUpgradePending,
   maestPendingCount,
+  muqPendingCount,
   indexPreview,
   indexPreviewFetching,
   indexPreviewError,
@@ -109,13 +110,14 @@ export function IndexAudioStage({
   pendingSeeds: number;
   localUpgradePending: number;
   maestPendingCount: number;
+  muqPendingCount: number;
   indexPreview: IndexQueuePreviewResponse | undefined;
   indexPreviewFetching: boolean;
   indexPreviewError: unknown;
   debouncedPreviewPayload: IndexQueuePreviewPayload;
   pilotStatus: PilotStatusResponse | null;
   pilotExports: readonly PilotExportSummary[];
-  pilotEngine: "clap" | "maest";
+  pilotEngine: "muq" | "maest" | "all";
   pilotLimitInput: string;
   pilotBatchSizeInput: string;
   pilotBusy: "export" | "import" | null;
@@ -131,7 +133,7 @@ export function IndexAudioStage({
   diskWriteMibPerS: number | null;
   diskWriteLabel: string | null;
   discardPending: boolean;
-  onPilotEngineChange: (next: "clap" | "maest") => void;
+  onPilotEngineChange: (next: "muq" | "maest" | "all") => void;
   onPilotLimitChange: (next: string) => void;
   onPilotLimitBlur: () => void;
   onPilotBatchSizeChange: (next: string) => void;
@@ -174,12 +176,16 @@ export function IndexAudioStage({
 
   const hardwareSummary = formatHardwareSummary(values, dirtyKeys);
   const maestPending = pilotStatus?.maest_pending ?? null;
+  const muqColabPending = pilotStatus?.muq_colab_pending ?? null;
+  const allPending = pilotStatus?.all_pending ?? null;
   const selectedEnginePending =
     pilotStatus == null
       ? null
       : pilotEngine === "maest"
         ? (pilotStatus.maest_pending ?? 0)
-        : pilotStatus.eligible_pending;
+        : pilotEngine === "all"
+          ? (pilotStatus.all_pending ?? 0)
+          : (pilotStatus.muq_colab_pending ?? 0);
   const colabExportDisabled =
     pilotBusy !== null || selectedEnginePending === 0;
 
@@ -291,6 +297,22 @@ export function IndexAudioStage({
               </button>
               <button
                 type="button"
+                disabled={muqPendingCount === 0}
+                title="Local MuQ backfill includes local_path HD tracks; Colab engine='muq' exports preview-only tracks."
+                className={`btn min-h-11 px-3 font-mono text-[10px] ${
+                  activePreset === "muq-backfill"
+                    ? "pill-active"
+                    : muqPendingCount > 0
+                      ? "btn-accent"
+                      : ""
+                }`}
+                aria-pressed={activePreset === "muq-backfill"}
+                onClick={() => onSelectPreset("muq-backfill")}
+              >
+                Backfill MuQ Audio ({fmtCount(muqPendingCount)})
+              </button>
+              <button
+                type="button"
                 className={`btn min-h-11 px-3 font-mono text-[10px] ${
                   activePreset === "all-pending" ? "pill-active" : ""
                 }`}
@@ -396,7 +418,7 @@ export function IndexAudioStage({
                     onChange={(e) => onUpdateField("turbo", e.target.checked)}
                     className="h-4 w-4 shrink-0 accent-accent"
                   />
-                  <span>TURBO MODE — 8 workers · Auto windows · Batch 32 · 24 downloads</span>
+                  <span>TURBO MODE — 8 workers · Batch 32 · GPU 8 · 24 downloads</span>
                 </label>
                 {turboEnabled ? (
                   <p
@@ -430,20 +452,20 @@ export function IndexAudioStage({
                   </div>
                   <div className="flex flex-col gap-1">
                     <label
-                      htmlFor="pipeline-clap-batch"
+                      htmlFor="pipeline-gpu-batch"
                       className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-dim"
                     >
-                      CLAP window batch
+                      GPU batch size
                     </label>
                     <input
-                      id="pipeline-clap-batch"
+                      id="pipeline-gpu-batch"
                       type="text"
                       placeholder={hardwarePlaceholder(
                         "batch_size",
-                        "auto or positive int",
+                        "default (8 / 4) or positive int",
                       )}
                       className="input min-h-11 text-xs"
-                      value={hardwareInputValue("batch_size", "auto")}
+                      value={hardwareInputValue("batch_size", "")}
                       onChange={(e) => onUpdateField("batch_size", e.target.value)}
                     />
                   </div>
@@ -608,24 +630,37 @@ export function IndexAudioStage({
                 >
                   <button
                     type="button"
-                    className="min-h-11 flex-1 sm:min-h-8"
-                    aria-pressed={pilotEngine === "clap"}
-                    onClick={() => onPilotEngineChange("clap")}
+                    className="min-h-11 flex-1 whitespace-nowrap px-2 text-[10px] sm:min-h-8"
+                    aria-pressed={pilotEngine === "muq"}
+                    onClick={() => onPilotEngineChange("muq")}
                   >
-                    CLAP
+                    MuQ (L4)
                   </button>
                   <button
                     type="button"
-                    className="min-h-11 flex-1 sm:min-h-8"
+                    className="min-h-11 flex-1 whitespace-nowrap px-2 text-[10px] sm:min-h-8"
                     aria-pressed={pilotEngine === "maest"}
                     onClick={() => onPilotEngineChange("maest")}
                   >
                     Discogs-MAEST
                   </button>
+                  <button
+                    type="button"
+                    className="min-h-11 flex-1 whitespace-nowrap px-2 text-[10px] sm:min-h-8"
+                    aria-pressed={pilotEngine === "all"}
+                    onClick={() => onPilotEngineChange("all")}
+                  >
+                    All 3 Models
+                  </button>
                 </div>
               </div>
               <div className="flex flex-wrap gap-1">
-                {["T4", "3h", "4 decoders", pilotEngine === "maest" ? "FP32 Mel · FP16 ViT" : "Auto GPU"].map((badge) => (
+                {(pilotEngine === "maest"
+                  ? ["L4 / T4", "16 kHz", "FP32 Mel · FP16 ViT"]
+                  : pilotEngine === "all"
+                    ? ["L4 / T4", "24 kHz", "3 Models + BPM/Key"]
+                    : ["L4 / T4", "24 kHz", "FP32 MuQ + MuLan"]
+                ).map((badge) => (
                   <span key={badge} className="pill !text-[9px] text-ink-dim">
                     {badge}
                   </span>
@@ -683,7 +718,9 @@ export function IndexAudioStage({
                 <p className="text-xs text-ink-faint">
                   {pilotEngine === "maest"
                     ? "All eligible tracks already have Discogs-MAEST embeddings."
-                    : "All eligible tracks are already embedded."}
+                    : pilotEngine === "all"
+                      ? "All eligible preview tracks already have all 3 model embeddings."
+                      : "All eligible preview tracks already have MuQ embeddings."}
                 </p>
               ) : null}
             </div>
@@ -723,10 +760,20 @@ export function IndexAudioStage({
                 </span>
               </div>
               {pilotStatus ? (
-                <p className="font-num text-[10px] text-ink-dim">
-                  MAEST: {fmtCount(pilotStatus.maest_embedded ?? 0)} embedded ·{" "}
-                  {fmtCount(maestPending ?? 0)} pending
-                </p>
+                <div className="flex flex-col gap-0.5 font-num text-[10px] text-ink-dim">
+                  <p>
+                    MAEST: {fmtCount(pilotStatus.maest_embedded ?? 0)} embedded ·{" "}
+                    {fmtCount(maestPending ?? 0)} pending
+                  </p>
+                  <p>
+                    MuQ-MuLan: {fmtCount(pilotStatus.muq_mulan_embedded ?? 0)} ·{" "}
+                    MuQ-large: {fmtCount(pilotStatus.muq_large_embedded ?? 0)}
+                  </p>
+                  <p>
+                    Colab all pending: {fmtCount(allPending ?? 0)} · MuQ Colab:{" "}
+                    {fmtCount(muqColabPending ?? 0)}
+                  </p>
+                </div>
               ) : null}
               <p className="text-xs leading-relaxed text-ink-dim">
                 Select the results ZIP/JSON downloaded from Colab. Existing LOCAL HD embeddings are never downgraded.
@@ -754,8 +801,18 @@ export function IndexAudioStage({
               </p>
               <ul className="divide-y divide-line">
                 {pilotExports.map((exp) => {
-                  const isMaest = exp.engine === "maest";
-                  const engineLabel = isMaest ? "MAEST" : "CLAP";
+                  const isActiveEngine =
+                    exp.engine === "muq" ||
+                    exp.engine === "maest" ||
+                    exp.engine === "all";
+                  const engineLabel =
+                    exp.engine === "maest"
+                      ? "MAEST"
+                      : exp.engine === "muq"
+                        ? "MUQ"
+                        : exp.engine === "all"
+                          ? "ALL"
+                          : "CLAP";
                   return (
                     <li
                       key={exp.export_id}
@@ -765,7 +822,7 @@ export function IndexAudioStage({
                         <span
                           className="pill !px-1.5 !py-0 font-mono !text-[9px]"
                           style={
-                            isMaest
+                            isActiveEngine
                               ? {
                                   color: "var(--color-accent)",
                                   borderColor:

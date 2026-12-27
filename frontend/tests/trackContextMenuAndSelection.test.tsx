@@ -11,11 +11,11 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { Toaster } from "sonner";
 import { afterEach, beforeEach, test } from "vitest";
 import { TrackSelectionBar } from "../src/components/TrackContextMenu.tsx";
-import { AppTooltipProvider, TrackRow } from "../src/components/ui.tsx";
+import { AppTooltipProvider, PaginationBar, TrackRow } from "../src/components/ui.tsx";
 import { setActiveQueryClient } from "../src/lib/queryClient.ts";
 import { useTrackSelection } from "../src/lib/useTrackSelection.ts";
 import { useCrateStore } from "../src/stores/crateStore.ts";
@@ -55,6 +55,9 @@ function makeTrack(id: string, overrides: Partial<Track> = {}): Track {
     is_embedded: false,
     embed_source: null,
     maest_embedded: false,
+    muq_mulan_embedded: false,
+    muq_large_embedded: false,
+    muq_embed_source: null,
     style_tags: [],
     ...overrides,
   };
@@ -745,4 +748,117 @@ test("TrackContextMenu and TrackSelectionBar expose Like track / Unlike track si
   // Now both unliked -> context menu shows Like 2 tracks
   fireEvent.contextMenu(row1, { clientX: 60, clientY: 60 });
   assert.ok(await screen.findByRole("menuitem", { name: /Like 2 tracks/i }));
+});
+
+test("TrackRow variants (row/compact/grid) have zero nested buttons, clickable style pills navigate without playing, min-w-0, and LocalBadge prefers muq_embed_source", async () => {
+  const user = userEvent.setup();
+  const track = makeTrack("st-1", {
+    title: "Acid Dawn",
+    artist: "Dax J",
+    has_local_file: true,
+    local_path: "D:/Music/acid.flac",
+    is_embedded: true,
+    embed_source: "preview",
+    muq_embed_source: "local_core",
+    style_tags: ["Psy-Trance", "Hard Techno", "Acid", "Hidden"],
+  });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+  usePlayerStore.setState({ current: null, queue: [], playing: false });
+
+  for (const variant of ["row", "compact", "grid"] as const) {
+    cleanup();
+    const navigated: string[] = [];
+    function DigProbe() {
+      const loc = useLocation();
+      return (
+        <div data-testid="dig-probe">
+          {loc.pathname}
+          {loc.search}
+        </div>
+      );
+    }
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <AppTooltipProvider>
+          <MemoryRouter initialEntries={["/library"]}>
+            <Routes>
+              <Route path="/library" element={<TrackRow track={track} variant={variant} />} />
+              <Route path="/dig" element={<DigProbe />} />
+            </Routes>
+          </MemoryRouter>
+        </AppTooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    assert.equal(
+      container.querySelector("button button"),
+      null,
+      `Expected zero nested <button> in TrackRow variant=${variant}`,
+    );
+    assert.ok(
+      screen.getAllByText("LOCAL HD").length >= 1,
+      `Expected LOCAL HD from muq_embed_source in variant=${variant}`,
+    );
+    if (variant === "compact" || variant === "grid") {
+      assert.equal(
+        container.querySelector('[class*="min-w-[160px]"]'),
+        null,
+        `Expected no min-w-[160px] in TrackRow variant=${variant}`,
+      );
+      assert.ok(
+        container.querySelector(".min-w-0"),
+        `Expected min-w-0 in TrackRow variant=${variant}`,
+      );
+    }
+
+    const styleBtn = screen.getByRole("button", { name: "Psy-Trance" });
+    assert.equal(screen.queryByRole("button", { name: "Hidden" }), null);
+    await user.click(styleBtn);
+    assert.equal(usePlayerStore.getState().current, null);
+    const probe = await screen.findByTestId("dig-probe");
+    assert.equal(probe.textContent, "/dig?mode=vibe&style=Psy-Trance");
+    navigated.push("ok");
+    assert.equal(navigated.length, 1);
+  }
+});
+
+test("PaginationBar displays range, Page X / Y, disables boundary buttons, and invokes onPageChange", async () => {
+  const user = userEvent.setup();
+  const calls: number[] = [];
+  const { rerender } = render(
+    <PaginationBar
+      page={1}
+      totalPages={4}
+      totalItems={180}
+      pageSize={50}
+      shownCount={50}
+      onPageChange={(next) => calls.push(next)}
+    />,
+  );
+
+  assert.ok(screen.getByText(/Showing 1–50 of 180/));
+  assert.ok(screen.getByText("Page 1 / 4"));
+  assert.equal((screen.getByRole("button", { name: /PREV/i }) as HTMLButtonElement).disabled, true);
+  assert.equal((screen.getByRole("button", { name: /NEXT/i }) as HTMLButtonElement).disabled, false);
+
+  await user.click(screen.getByRole("button", { name: /NEXT/i }));
+  assert.deepEqual(calls, [2]);
+
+  rerender(
+    <PaginationBar
+      page={4}
+      totalPages={4}
+      totalItems={180}
+      pageSize={50}
+      shownCount={30}
+      onPageChange={(next) => calls.push(next)}
+    />,
+  );
+  assert.ok(screen.getByText(/Showing 151–180 of 180/));
+  assert.ok(screen.getByText("Page 4 / 4"));
+  assert.equal((screen.getByRole("button", { name: /PREV/i }) as HTMLButtonElement).disabled, false);
+  assert.equal((screen.getByRole("button", { name: /NEXT/i }) as HTMLButtonElement).disabled, true);
+  await user.click(screen.getByRole("button", { name: /PREV/i }));
+  assert.deepEqual(calls, [2, 3]);
 });

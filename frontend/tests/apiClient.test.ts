@@ -143,7 +143,8 @@ test("importColabResults sends multipart FormData without hardcoded JSON/octet-s
   );
 });
 
-test("exportColabBundle and exportPlannedSetM3u8 handle binary blob and plaintext responses", async () => {
+test("exportColabBundle and exportPlannedSetM3u8 handle binary blob and plaintext responses with strict X-Pilot-Engine", async () => {
+  let seenEngineHeader = "muq";
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = toRequest(input, init);
     if (req.url.includes("/api/pilot/export")) {
@@ -153,6 +154,7 @@ test("exportColabBundle and exportPlannedSetM3u8 handle binary blob and plaintex
           "Content-Type": "application/zip",
           "X-Pilot-Selected-Count": "125",
           "X-Pilot-Batch-Count": "2",
+          ...(seenEngineHeader ? { "X-Pilot-Engine": seenEngineHeader } : {}),
         },
       });
     }
@@ -165,11 +167,55 @@ test("exportColabBundle and exportPlannedSetM3u8 handle binary blob and plaintex
   const exported = await api.exportColabBundle({ total_limit: 500, batch_size: 250 });
   assert.equal(exported.selectedCount, 125);
   assert.equal(exported.batchCount, 2);
+  assert.equal(exported.engine, "muq");
   assert.equal(exported.filename, "digdeeper_colab_upload.zip");
   assert.equal(exported.blob.size, 4);
 
+  seenEngineHeader = "all";
+  assert.equal((await api.exportColabBundle({ engine: "all" })).engine, "all");
+
+  seenEngineHeader = "clap";
+  await assert.rejects(
+    () => api.exportColabBundle(),
+    (err: unknown) => err instanceof ApiError && /Unexpected X-Pilot-Engine/i.test(err.message),
+  );
+
+  seenEngineHeader = "";
+  await assert.rejects(
+    () => api.exportColabBundle(),
+    (err: unknown) => err instanceof ApiError && /Unexpected X-Pilot-Engine/i.test(err.message),
+  );
+
   const m3u8 = await api.exportPlannedSetM3u8(7);
   assert.ok(m3u8.startsWith("#EXTM3U\n"));
+});
+
+test("api.styles and api.resetEmbeddings send expected query parameters", async () => {
+  const calls: Array<{ method: string; url: string; body: string }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const body = req.method === "POST" ? await req.clone().text() : "";
+    calls.push({ method: req.method, url: req.url, body });
+    if (req.url.includes("/api/catalog/styles")) {
+      return new Response(
+        JSON.stringify({ styles: [{ style: "Techno", track_count: 10 }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ deleted_tracks: 0 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const stylesRes = await api.styles(50);
+  assert.equal(stylesRes.styles[0]?.style, "Techno");
+  await api.resetEmbeddings(true, "muq");
+
+  assert.ok(calls[0].url.includes("/api/catalog/styles?limit=50"));
+  assert.equal(calls[1].method, "POST");
+  assert.ok(calls[1].url.includes("/api/reset-embeddings?engine=muq"));
+  assert.deepEqual(JSON.parse(calls[1].body), { confirm: true });
 });
 
 test("Wave 2C previewArtist, discoverRelatedArtists, previewIndexQueue, and tasteRanking params match OpenAPI routes", async () => {

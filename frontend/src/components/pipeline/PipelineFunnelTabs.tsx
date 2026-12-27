@@ -10,6 +10,7 @@ export function PipelineFunnelTabs({
   untrustedPending,
   eligiblePending,
   localUpgradePending,
+  muqPendingCount = 0,
   addStage,
   fetchStage,
   indexStage,
@@ -20,6 +21,7 @@ export function PipelineFunnelTabs({
   untrustedPending: number;
   eligiblePending: number;
   localUpgradePending: number;
+  muqPendingCount?: number;
   addStage: ReactNode;
   fetchStage: ReactNode;
   indexStage: ReactNode;
@@ -111,6 +113,11 @@ export function PipelineFunnelTabs({
             </span>
             <span className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] font-normal tracking-normal normal-case text-ink-faint">
               <span className="font-num">{fmtCount(eligiblePending)} pending</span>
+              {eligiblePending === 0 && muqPendingCount > 0 ? (
+                <span className="pill font-num !px-1.5 !py-0 !text-[9px] pill-active">
+                  {fmtCount(muqPendingCount)} MuQ pending
+                </span>
+              ) : null}
               {localUpgradePending > 0 ? (
                 <span className="pill font-num !px-1.5 !py-0 !text-[9px] pill-active">
                   {fmtCount(localUpgradePending)} local HD

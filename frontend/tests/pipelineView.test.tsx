@@ -135,7 +135,11 @@ function installMockFetch(opts: MockOptions = {}) {
     if (url.includes("/api/pilot/export") && method === "POST") {
       exportUrls.push(url);
       if (opts.onExportColab) return opts.onExportColab(url);
-      const engine = url.includes("engine=maest") ? "maest" : "clap";
+      const engine = url.includes("engine=maest")
+        ? "maest"
+        : url.includes("engine=all")
+          ? "all"
+          : "muq";
       return new Response(new Blob(["zip"], { type: "application/zip" }), {
         status: 200,
         headers: {
@@ -440,13 +444,13 @@ test("Hardware & Filters places TURBO MODE above 4 hardware inputs and resets al
 
   const turboCheckbox = screen.getByLabelText(/TURBO MODE/i);
   const trackBatchInput = screen.getByLabelText(/TRACK BATCH SIZE/i);
-  const clapBatchInput = screen.getByLabelText(/CLAP WINDOW BATCH/i);
+  const gpuBatchInput = screen.getByLabelText(/GPU BATCH SIZE/i);
   const cpuWorkersInput = screen.getByLabelText(/CPU WORKERS/i);
   const dlConcurrencyInput = screen.getByLabelText(/DOWNLOAD CONCURRENCY/i);
 
   for (const input of [
     trackBatchInput,
-    clapBatchInput,
+    gpuBatchInput,
     cpuWorkersInput,
     dlConcurrencyInput,
   ]) {
@@ -539,11 +543,14 @@ test("Funnel tab switching works across Stages 1, 2, and 3 and Stage 2 links to 
   await screen.findByTestId("index-queue-preview");
 });
 
-test("Google Colab (T4) mode disables EXPORT when eligible_pending=0, shows notebook copy card, and borders IMPORT button", async () => {
+test("Google Colab (T4) mode disables EXPORT when muq_colab_pending=0, shows notebook copy card, and borders IMPORT button", async () => {
   const user = userEvent.setup();
   installMockFetch({
     pilotStatus: {
       eligible_pending: 0,
+      muq_colab_pending: 0,
+      muq_pending: 181,
+      all_pending: 0,
       embedded_tracks: 150,
       total_tracks: 150,
       failed_tracks: 0,
@@ -558,7 +565,7 @@ test("Google Colab (T4) mode disables EXPORT when eligible_pending=0, shows note
     "pilot-export-btn",
   )) as HTMLButtonElement;
   assert.equal(exportBtn.disabled, true);
-  assert.ok(screen.getByText(/All eligible tracks are already embedded/i));
+  assert.ok(screen.getByText(/All eligible preview tracks already have MuQ embeddings/i));
   assert.ok(
     screen.getByText(/notebooks\/digdeeper_colab_index_pilot\.ipynb/i),
   );
@@ -1038,7 +1045,7 @@ test("Stage 1 shows destination badges, splits liked/local seed toggles, and enf
   assert.ok(within(artistSection).getByText("Seeds → Stage 2"));
 });
 
-test("Stage 3 displays Turbo placeholders (8/auto/32/24), enforces max bounds, and clears indexDirtyKeys on reset to default", async () => {
+test("Stage 3 displays Turbo placeholders (8/32/24), enforces max bounds, and clears indexDirtyKeys on reset to default", async () => {
   const user = userEvent.setup();
   const { startJobCalls } = installMockFetch();
   renderPipeline();
@@ -1047,12 +1054,14 @@ test("Stage 3 displays Turbo placeholders (8/auto/32/24), enforces max bounds, a
   await user.click(screen.getByText(/Hardware & Filters/i));
 
   const trackBatchInput = screen.getByLabelText(/Track batch size/i) as HTMLInputElement;
-  const clapBatchInput = screen.getByLabelText(/CLAP window batch/i) as HTMLInputElement;
+  const gpuBatchInput = screen.getByLabelText(/GPU batch size/i) as HTMLInputElement;
   const cpuWorkersInput = screen.getByLabelText(/CPU workers/i) as HTMLInputElement;
   const dlConcurrencyInput = screen.getByLabelText(
     /Download concurrency/i,
   ) as HTMLInputElement;
 
+  assert.equal(gpuBatchInput.id, "pipeline-gpu-batch");
+  assert.equal(gpuBatchInput.placeholder, "default (8 / 4) or positive int");
   assert.equal(trackBatchInput.max, "512");
   assert.equal(cpuWorkersInput.max, "64");
   assert.equal(dlConcurrencyInput.max, "128");
@@ -1061,8 +1070,8 @@ test("Stage 3 displays Turbo placeholders (8/auto/32/24), enforces max bounds, a
 
   assert.equal(trackBatchInput.value, "");
   assert.equal(trackBatchInput.placeholder, "32");
-  assert.equal(clapBatchInput.value, "");
-  assert.equal(clapBatchInput.placeholder, "auto");
+  assert.equal(gpuBatchInput.value, "");
+  assert.equal(gpuBatchInput.placeholder, "8");
   assert.equal(cpuWorkersInput.value, "");
   assert.equal(cpuWorkersInput.placeholder, "8");
   assert.equal(dlConcurrencyInput.value, "");
@@ -1314,7 +1323,7 @@ test("Backfill Discogs Styles (N) preset disables at 0, clears artists, and disp
   assert.equal(startJobCalls[0]!.params.local_upgrade_only, false);
 });
 
-test("Colab T4 engine toggle passes engine=maest on export, displays MAEST counts, and renders engine badges in exports list", async () => {
+test("Colab 3-way engine toggle binds muq_colab_pending/all_pending, exports muq/maest/all, displays per-model counts, and renders badges", async () => {
   const user = userEvent.setup();
   const origCreateObj = URL.createObjectURL;
   const origRevokeObj = URL.revokeObjectURL;
@@ -1323,17 +1332,33 @@ test("Colab T4 engine toggle passes engine=maest on export, displays MAEST count
 
   const { exportUrls } = installMockFetch({
     pilotStatus: {
-      eligible_pending: 0,
-      embedded_tracks: 150,
-      total_tracks: 150,
+      eligible_pending: 1,
+      embedded_tracks: 18227,
+      total_tracks: 18228,
       active_job: false,
       maest_pending: 42,
       maest_embedded: 108,
+      muq_pending: 18227,
+      muq_colab_pending: 18046,
+      muq_mulan_embedded: 181,
+      muq_large_embedded: 180,
+      all_pending: 18046,
     },
     pilotExports: {
       exports: [
         {
-          export_id: "exp-maest-0001",
+          export_id: "exp-muq-0001",
+          status: "active",
+          total_selected: 18046,
+          resolved_tracks: 0,
+          pending_tracks: 18046,
+          error_tracks: 0,
+          created_at: "2026-12-27T01:00:00Z",
+          updated_at: "2026-12-27T01:05:00Z",
+          engine: "muq",
+        },
+        {
+          export_id: "exp-maest-0002",
           status: "active",
           total_selected: 42,
           resolved_tracks: 10,
@@ -1344,7 +1369,18 @@ test("Colab T4 engine toggle passes engine=maest on export, displays MAEST count
           engine: "maest",
         },
         {
-          export_id: "exp-clap-0002",
+          export_id: "exp-all-0003",
+          status: "completed",
+          total_selected: 10,
+          resolved_tracks: 10,
+          pending_tracks: 0,
+          error_tracks: 0,
+          created_at: "2026-12-26T12:00:00Z",
+          updated_at: "2026-12-26T13:00:00Z",
+          engine: "all",
+        },
+        {
+          export_id: "exp-clap-0004",
           status: "completed",
           total_selected: 100,
           resolved_tracks: 100,
@@ -1366,31 +1402,146 @@ test("Colab T4 engine toggle passes engine=maest on export, displays MAEST count
     const exportBtn = (await screen.findByTestId(
       "pilot-export-btn",
     )) as HTMLButtonElement;
-    assert.equal(exportBtn.disabled, true);
+    // Default engine is "muq", bound to muq_colab_pending (18,046), NOT muq_pending (18,227)
+    assert.equal(exportBtn.disabled, false);
+    assert.match(document.body.textContent ?? "", /18,046\s*pending/);
+    assert.match(document.body.textContent ?? "", /24 kHz/);
+    assert.match(document.body.textContent ?? "", /L4/);
 
-    assert.match(document.body.textContent ?? "", /108/);
-    assert.match(document.body.textContent ?? "", /42/);
+    // Step 3 per-model counts
+    assert.match(document.body.textContent ?? "", /MAEST:\s*108\s*embedded/i);
+    assert.match(document.body.textContent ?? "", /MuQ-MuLan:\s*181/i);
+    assert.match(document.body.textContent ?? "", /MuQ-large:\s*180/i);
 
-    const engineGroup = screen.getByRole("group", { name: /Colab embedding engine/i });
-    await user.click(within(engineGroup).getByRole("button", { name: /Discogs-MAEST/i }));
-
-    await waitFor(() => {
-      assert.equal(exportBtn.disabled, false);
-    });
     await user.click(exportBtn);
-
     await waitFor(() => {
       assert.equal(exportUrls.length, 1);
     });
-    assert.ok(exportUrls[0]!.includes("engine=maest"), `expected engine=maest in ${exportUrls[0]}`);
+    assert.ok(exportUrls[0]!.includes("engine=muq"), `expected engine=muq in ${exportUrls[0]}`);
+
+    const engineGroup = screen.getByRole("group", { name: /Colab embedding engine/i });
+    await user.click(within(engineGroup).getByRole("button", { name: /Discogs-MAEST/i }));
+    await user.click(exportBtn);
+    await waitFor(() => {
+      assert.equal(exportUrls.length, 2);
+    });
+    assert.ok(exportUrls[1]!.includes("engine=maest"), `expected engine=maest in ${exportUrls[1]}`);
+
+    await user.click(within(engineGroup).getByRole("button", { name: /All 3 Models/i }));
+    await user.click(exportBtn);
+    await waitFor(() => {
+      assert.equal(exportUrls.length, 3);
+    });
+    assert.ok(exportUrls[2]!.includes("engine=all"), `expected engine=all in ${exportUrls[2]}`);
 
     const exportsList = screen.getByTestId("pilot-exports-list");
+    assert.ok(within(exportsList).getByText("MUQ"));
     assert.ok(within(exportsList).getByText("MAEST"));
+    assert.ok(within(exportsList).getByText("ALL"));
     assert.ok(within(exportsList).getByText("CLAP"));
   } finally {
     URL.createObjectURL = origCreateObj;
     URL.revokeObjectURL = origRevokeObj;
   }
+});
+
+test("Backfill MuQ Audio uses muq_pending_count, Stage 3 surfaces it when eligible_pending=0, and clearBackfill clears BOTH backfill flags on all 5 conflict fields", async () => {
+  const user = userEvent.setup();
+  const { startJobCalls } = installMockFetch({
+    pilotStatus: {
+      eligible_pending: 0,
+      muq_colab_pending: 18046,
+      muq_pending: 18227,
+      all_pending: 18046,
+      embedded_tracks: 18227,
+      total_tracks: 18228,
+      active_job: false,
+      maest_pending: 14,
+      maest_embedded: 18213,
+      muq_mulan_embedded: 0,
+      muq_large_embedded: 0,
+    },
+    analytics: {
+      total_embedded: 18227,
+      total_artists: 100,
+      local_upgrade_pending_count: 0,
+      maest_embedded_count: 18213,
+      maest_pending_count: 14,
+      muq_mulan_embedded_count: 0,
+      muq_large_embedded_count: 0,
+      muq_pending_count: 18227,
+      liked_tracks_count: 1,
+      bpm_buckets: [],
+      genres: [],
+      sources: [],
+      top_keys: [],
+    },
+  });
+
+  renderPipeline();
+
+  const stage3Tab = await screen.findByRole("tab", { name: /3\.\s*INDEX AUDIO/i });
+  await waitFor(() => {
+    assert.match(stage3Tab.textContent ?? "", /18,227\s*MuQ/i);
+  });
+
+  const muqBtn = (await screen.findByRole("button", {
+    name: /Backfill MuQ Audio \(18,227\)/i,
+  })) as HTMLButtonElement;
+  const maestBtn = screen.getByRole("button", {
+    name: /Backfill Discogs Styles \(14\)/i,
+  }) as HTMLButtonElement;
+  assert.equal(muqBtn.disabled, false);
+
+  await user.click(screen.getByText(/Hardware & Filters/i));
+  const artistsInput = screen.getByLabelText(/Target Artists/i) as HTMLInputElement;
+  const reindexBox = screen.getByLabelText(/Re-index already-embedded/i) as HTMLInputElement;
+
+  // Test all 5 conflict fields clear muq_backfill_only
+  await user.click(muqBtn);
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "true");
+  await user.type(artistsInput, "Solomun");
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "false");
+
+  await user.click(muqBtn);
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "true");
+  await user.click(reindexBox);
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "false");
+
+  // Uncheck reindex so re-enabling preset works cleanly, then test remaining 3 conflict checkboxes
+  await user.click(reindexBox);
+  await user.click(muqBtn);
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "true");
+  await user.click(screen.getByRole("button", { name: /Liked Only/i }));
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "false");
+
+  await user.click(muqBtn);
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "true");
+  await user.click(screen.getByRole("button", { name: /Liked First/i }));
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "false");
+
+  await user.click(muqBtn);
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "true");
+  await user.click(screen.getByRole("button", { name: /Upgrade Local Audio/i }));
+  assert.equal(muqBtn.getAttribute("aria-pressed"), "false");
+
+  // Also verify maest_backfill_only clears on reindex
+  await user.click(maestBtn);
+  assert.equal(maestBtn.getAttribute("aria-pressed"), "true");
+  await user.click(reindexBox);
+  assert.equal(maestBtn.getAttribute("aria-pressed"), "false");
+  await user.click(reindexBox);
+
+  // Dispatch muq_backfill_only=true
+  await user.click(muqBtn);
+  await user.click(screen.getByRole("button", { name: /START INDEXING/i }));
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 1);
+  });
+  assert.equal(startJobCalls[0]!.params.muq_backfill_only, true);
+  assert.equal(startJobCalls[0]!.params.maest_backfill_only, false);
+  assert.equal(startJobCalls[0]!.params.reindex, false);
+  assert.equal(startJobCalls[0]!.params.limit, 0);
 });
 
 test("IndexQueuePreviewPanel renders style_tags pills on preview rows when present", async () => {
@@ -1434,13 +1585,16 @@ test("IndexQueuePreviewPanel renders style_tags pills on preview rows when prese
           artwork_url: null,
           store_url: null,
           source: "itunes",
-          local_path: null,
-          has_local_file: false,
+          local_path: "D:/Music/pulse.flac",
+          has_local_file: true,
           is_heard: false,
           is_liked: false,
           is_embedded: true,
           embed_source: "preview",
           maest_embedded: true,
+          muq_mulan_embedded: false,
+          muq_large_embedded: false,
+          muq_embed_source: "local_core",
           style_tags: ["Electronic---Techno", "Electronic---Minimal", "Electronic---Deep House", "Electronic---Trance"],
         },
       ],
@@ -1455,4 +1609,5 @@ test("IndexQueuePreviewPanel renders style_tags pills on preview rows when prese
   assert.ok(within(preview).getByText("Electronic---Minimal"));
   assert.ok(within(preview).getByText("Electronic---Deep House"));
   assert.equal(within(preview).queryByText("Electronic---Trance"), null);
+  assert.ok(within(preview).getByText("LOCAL HD"));
 });

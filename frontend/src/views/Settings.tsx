@@ -16,6 +16,7 @@ import { api } from "../api/client";
 import { ConsoleSlider } from "../components/ui";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
+  DIG_PAGE_SIZE_OPTIONS,
   PROFILE_LIMITS,
   useActiveProfile,
   useSettingsStore,
@@ -24,6 +25,8 @@ import type {
   AccentTheme,
   ArtistsPerPage,
   CopyTrackFormat,
+  DigPageSize,
+  DigViewStyle,
   RowDensity,
   TasteMode,
 } from "../stores/settingsStore";
@@ -775,6 +778,35 @@ export function SettingsView() {
               onChange={(v) => settings.update({ artistsPerPage: v })}
             />
           </Field>
+          <Field
+            label="Dig page size"
+            hint="Number of results per page in Dig For You and Catalog Filter (and Vibe Search limit)."
+          >
+            <Chips<DigPageSize>
+              label="Dig page size"
+              value={settings.digPageSize}
+              options={DIG_PAGE_SIZE_OPTIONS.map((n: DigPageSize) => ({
+                value: n,
+                label: String(n),
+              }))}
+              onChange={(v) => settings.update({ digPageSize: v })}
+            />
+          </Field>
+          <Field
+            label="Dig view style"
+            hint="Layout density for tracks shown in Dig results."
+          >
+            <Chips<DigViewStyle>
+              label="Dig view style"
+              value={settings.digViewStyle}
+              options={[
+                { value: "row", label: "Row" },
+                { value: "compact", label: "Compact" },
+                { value: "grid", label: "Grid" },
+              ]}
+              onChange={(v) => settings.update({ digViewStyle: v })}
+            />
+          </Field>
           <Field label="Open Set Crate on load" hint="Keep the crate drawer ready while digging.">
             <Toggle
               label="Open Set Crate on load"
@@ -865,12 +897,43 @@ export function SettingsView() {
               </span>
             </Field>
             <Field
-              label="MAEST Model"
-              hint="Discogs-MAEST 519-style embedding checkpoint (local inference runs in strict FP32)."
+              label="Discogs-MAEST"
+              hint="Discogs-MAEST 519-style embedding checkpoint for taste & sub-genre matching."
             >
-              <code className="max-w-full break-all rounded-console border border-line bg-panel-2/60 px-2.5 py-1 font-mono text-[11px] text-heading">
-                {capabilities?.maest_model_id ?? "—"}
-              </code>
+              <div className="flex flex-wrap items-center justify-start gap-2 sm:justify-end">
+                <code className="max-w-full break-all rounded-console border border-line bg-panel-2/60 px-2.5 py-1 font-mono text-[11px] text-heading">
+                  {capabilities?.maest_model_id ?? "—"}
+                </code>
+                <span className="pill font-mono text-[10px] text-ink-dim">
+                  519d · FP32
+                </span>
+              </div>
+            </Field>
+            <Field
+              label="MuQ-large"
+              hint="Acoustic texture and timbre checkpoint for Match a Track 3-model fusion."
+            >
+              <div className="flex flex-wrap items-center justify-start gap-2 sm:justify-end">
+                <code className="max-w-full break-all rounded-console border border-line bg-panel-2/60 px-2.5 py-1 font-mono text-[11px] text-heading">
+                  {capabilities?.muq_large_model_id ?? "—"}
+                </code>
+                <span className="pill font-mono text-[10px] text-ink-dim">
+                  1024d · FP32
+                </span>
+              </div>
+            </Field>
+            <Field
+              label="MuQ-MuLan"
+              hint="Audio-text joint checkpoint for Vibe Search, DJ set analysis & Set Builder."
+            >
+              <div className="flex flex-wrap items-center justify-start gap-2 sm:justify-end">
+                <code className="max-w-full break-all rounded-console border border-line bg-panel-2/60 px-2.5 py-1 font-mono text-[11px] text-heading">
+                  {capabilities?.muq_mulan_model_id ?? "—"}
+                </code>
+                <span className="pill font-mono text-[10px] text-ink-dim">
+                  512d · FP32
+                </span>
+              </div>
             </Field>
             <Field
               label="MAEST taste coverage gate"
