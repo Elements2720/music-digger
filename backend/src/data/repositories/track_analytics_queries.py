@@ -232,11 +232,12 @@ class TrackAnalyticsQueriesMixin:
                     artist, non_core = meta
                     accum.setdefault(artist, []).append((pct, non_core))
 
+        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
         for start in range(0, len(names), 900):
             chunk = names[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
-                f"SELECT id, artist, title, duration_sec FROM tracks WHERE is_embedded = 1 AND artist IN ({placeholders}) AND {_NOT_BLACKLISTED_SQL}",
+                f"SELECT id, artist, title, duration_sec FROM tracks WHERE {embedded_col} = 1 AND artist IN ({placeholders}) AND {_NOT_BLACKLISTED_SQL}",
                 tuple(chunk),
             )
             for row in rows:
@@ -525,8 +526,10 @@ class TrackAnalyticsQueriesMixin:
             if k
         )
 
+        engine, vec_store = await self._resolve_taste_backend()
+        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
         embedded_rows = await self._sqlite.fetchall(
-            f"SELECT id, artist, title, duration_sec FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+            f"SELECT id, artist, title, duration_sec FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
         seed_groups: dict[str, list[tuple[str, str, str, float | None]]] = {}
         non_seed_rows: list[tuple[str, str, bool]] = []
@@ -558,7 +561,6 @@ class TrackAnalyticsQueriesMixin:
         if not seed_ids:
             return (0, ())
 
-        _engine, vec_store = await self._resolve_taste_backend()
         vec_map = await vec_store.fetch_seed_vectors(seed_ids, batch_size=500)
         present_vecs: list[tuple[float, ...]] = []
         present_weights: list[float] = []
@@ -611,16 +613,16 @@ class TrackAnalyticsQueriesMixin:
             SELECT
                 artist,
                 COUNT(*) AS track_count,
-                SUM(is_embedded) AS embedded_count,
-                MIN(CASE WHEN is_embedded = 1 THEN bpm END) AS bpm_min,
-                MAX(CASE WHEN is_embedded = 1 THEN bpm END) AS bpm_max,
+                SUM({embedded_col}) AS embedded_count,
+                MIN(CASE WHEN {embedded_col} = 1 THEN bpm END) AS bpm_min,
+                MAX(CASE WHEN {embedded_col} = 1 THEN bpm END) AS bpm_max,
                 MIN(release_year) AS year_min,
                 MAX(release_year) AS year_max,
                 GROUP_CONCAT(genre, char(31)) AS genres_concat
             FROM tracks
             WHERE {_NOT_BLACKLISTED_SQL}
             GROUP BY artist
-            HAVING SUM(is_embedded) > 0
+            HAVING SUM({embedded_col}) > 0
             """
         )
 

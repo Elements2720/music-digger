@@ -5532,3 +5532,174 @@ async def test_maest_backfill_only_queue_preview(
         await sqlite.close()
 
 
+async def test_maest_only_track_consistent_across_all_taste_endpoints_and_seed_cap(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "cohort.db")
+    clap_vecs = LanceDBClient(
+        tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION
+    )
+    await sqlite.connect()
+    await clap_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, clap_vecs, maest_vectors=maest_vecs)
+        # 10 CLAP-embedded tracks + 1 MAEST-only candidate track (is_embedded=0, maest_embedded=1)
+        clap_tracks = [
+            _track(
+                f"itunes:d{i}",
+                title=f"Dual {i}",
+                artist="Seed Artist" if i == 0 else f"Dual Artist {i}",
+                embedding=_clap_axis(0),
+            )
+            for i in range(10)
+        ]
+        maest_only = _track(
+            "itunes:maest_only",
+            title="MAEST Only Anthem",
+            artist="MAEST Only Artist",
+        )
+        await repo.upsert_many([*clap_tracks, maest_only])
+
+        # Embed 9/10 CLAP tracks (== 0.90 -> engine="maest") plus the MAEST-only track
+        await repo.upsert_maest_many(
+            [
+                *[
+                    MaestTrackEmbedding(
+                        track_id=f"itunes:d{i}",
+                        vector=_maest_axis(0 if i == 0 else 5),
+                    )
+                    for i in range(9)
+                ],
+                MaestTrackEmbedding(
+                    track_id="itunes:maest_only",
+                    vector=_maest_axis(0),
+                ),
+            ]
+        )
+        assert await repo.resolve_active_taste_model() == "maest"
+
+        liked = frozenset({"seed artist"})
+        ranking = await repo.get_track_taste_ranking(mode="liked", liked_artist_keys=liked)
+        assert "itunes:maest_only" in ranking
+
+        approx = await repo.find_taste_matches(
+            mode="liked", liked_artist_keys=liked, approx=True, limit=20
+        )
+        assert "itunes:maest_only" in {tid for tid, _score in approx}
+
+        with_counts, _ = await repo.get_artist_taste_scores_with_counts(
+            mode="liked", liked_artist_keys=liked
+        )
+        assert "MAEST Only Artist" in with_counts
+        assert with_counts["MAEST Only Artist"][1] == 1
+
+        for_artists = await repo.get_artist_taste_scores_for_artists(
+            ["MAEST Only Artist"], mode="liked", liked_artist_keys=liked
+        )
+        assert "MAEST Only Artist" in for_artists
+
+        repo._taste_scores_cache.clear()
+        for_artists_cold = await repo.get_artist_taste_scores_for_artists(
+            ["MAEST Only Artist"], mode="liked", liked_artist_keys=liked
+        )
+        assert "MAEST Only Artist" in for_artists_cold
+
+        used, sim_artists = await repo.find_similar_artists_by_seed_keys(liked, limit=10)
+        assert used == 1
+        assert sim_artists and sim_artists[0].artist == "MAEST Only Artist"
+        assert sim_artists[0].embedded_count == 1
+    finally:
+        await maest_vecs.close()
+        await clap_vecs.close()
+        await sqlite.close()
+
+
+async def test_maest_select_taste_seeds_skips_clap_only_newest_12_tracks(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "cap_maest.db")
+    clap_vecs = LanceDBClient(
+        tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION
+    )
+    await sqlite.connect()
+    await clap_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, clap_vecs, maest_vectors=maest_vecs)
+        # 2 older dual-embedded tracks + 12 newer CLAP-only tracks (no maest_embedded)
+        tracks = [
+            _track(
+                f"itunes:old_{i}",
+                title=f"Old {i}",
+                artist="Transition DJ",
+                duration_seconds=240.0,
+                embedding=_clap_axis(0),
+            )
+            for i in range(2)
+        ] + [
+            _track(
+                f"itunes:new_{i:02d}",
+                title=f"New {i}",
+                artist="Transition DJ",
+                duration_seconds=240.0,
+                embedding=_clap_axis(1),
+            )
+            for i in range(12)
+        ]
+        await repo.upsert_many(tracks)
+        for i in range(2):
+            await sqlite.execute(
+                "UPDATE tracks SET created_at = ? WHERE id = ?",
+                (f"2025-01-0{i + 1} 00:00:00", f"itunes:old_{i}"),
+            )
+        # Also include whitespace-only created_at on one older track to confirm strip coercion
+        await sqlite.execute(
+            "UPDATE tracks SET created_at = '   ' WHERE id = 'itunes:old_0'"
+        )
+        for i in range(12):
+            await sqlite.execute(
+                "UPDATE tracks SET created_at = ? WHERE id = ?",
+                (f"2026-02-{i + 1:02d} 00:00:00", f"itunes:new_{i:02d}"),
+            )
+
+        await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(track_id="itunes:old_0", vector=_maest_axis(0)),
+                MaestTrackEmbedding(track_id="itunes:old_1", vector=_maest_axis(0)),
+            ]
+        )
+
+        # In CLAP mode, the 12 newer tracks win the cap.
+        clap_ids, _cw, _ca, _ce = await repo._select_taste_seeds(
+            mode="liked",
+            liked_artist_keys=frozenset({"transition dj"}),
+            engine="clap",
+        )
+        assert set(clap_ids) == {f"itunes:new_{i:02d}" for i in range(12)}
+
+        # In MAEST mode, only maest_embedded=1 rows are eligible, so older dual-embedded seeds are kept.
+        maest_ids, _mw, _ma, _me = await repo._select_taste_seeds(
+            mode="liked",
+            liked_artist_keys=frozenset({"transition dj"}),
+            engine="maest",
+        )
+        assert set(maest_ids) == {"itunes:old_0", "itunes:old_1"}
+    finally:
+        await maest_vecs.close()
+        await clap_vecs.close()
+        await sqlite.close()
+
+

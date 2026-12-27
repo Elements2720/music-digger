@@ -2241,12 +2241,14 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         local_weight: float = 1.0,
         liked_track_weight: float = 3.0,
         seed_artist: str | None = None,
+        engine: Literal["maest", "clap"] = "clap",
     ) -> tuple[list[str], list[float], list[str], list[bool]]:
         """Pick positive-weight non-blacklisted embedded seeds, weights, artists, and cap-exempt flags."""
+        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
         if seed_artist is not None and seed_artist.strip():
             target_artist = normalize_artist_key(seed_artist.strip())
             embedded_rows = await self._sqlite.fetchall(
-                f"SELECT id, artist, title, duration_sec FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+                f"SELECT id, artist, title, duration_sec FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
             )
             artist_rows: list[tuple[str, str, str, float | None]] = []
             for r in embedded_rows:
@@ -2289,7 +2291,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             if local_weight <= 0.0:
                 return [], [], [], []
             local_rows = await self._sqlite.fetchall(
-                f"SELECT id, artist FROM tracks WHERE is_embedded = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL}"
+                f"SELECT id, artist FROM tracks WHERE {embedded_col} = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL}"
             )
             s_ids = [str(r["id"]) for r in local_rows]
             s_weights = [float(local_weight)] * len(s_ids)
@@ -2304,7 +2306,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             if not has_liked_artists and not has_liked_tracks:
                 return [], [], [], []
             embedded_rows = await self._sqlite.fetchall(
-                f"SELECT id, artist, title, duration_sec, created_at FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+                f"SELECT id, artist, title, duration_sec, created_at FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
             )
             liked_artist_weights: dict[str, float] = {}
             if has_liked_artists:
@@ -2328,7 +2330,11 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                                 artist=art,
                                 title=title,
                                 duration_seconds=dur,
-                                created_at=r["created_at"] or None,
+                                created_at=(
+                                    (str(r["created_at"]).strip() or None)
+                                    if r["created_at"] is not None
+                                    else None
+                                ),
                             )
                         )
                 for ak, group_rows in groups.items():
@@ -2366,7 +2372,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
         # "both": accumulate local_weight + hygienic liked_weight/C + exempt liked_track_weight.
         embedded_rows = await self._sqlite.fetchall(
-            f"SELECT id, artist, title, duration_sec, source, local_path, created_at FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+            f"SELECT id, artist, title, duration_sec, source, local_path, created_at FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
         liked_artist_weights = {}
         if has_liked_artists:
@@ -2390,7 +2396,11 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                             artist=art,
                             title=title,
                             duration_seconds=dur,
-                            created_at=r["created_at"] or None,
+                            created_at=(
+                                (str(r["created_at"]).strip() or None)
+                                if r["created_at"] is not None
+                                else None
+                            ),
                         )
                     )
             for ak, group_rows in groups.items():
@@ -2478,6 +2488,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 local_weight=local_weight,
                 liked_track_weight=liked_track_weight,
                 seed_artist=seed_artist,
+                engine=engine,
             )
         )
         if not seed_ids:
@@ -2564,9 +2575,11 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             raise ValueError("diversity must be >= 0")
 
         if _engine is None or _vec_store is None:
+            await self._sync_catalog_revision()
             engine, vec_store = await self._resolve_taste_backend()
         else:
             engine, vec_store = _engine, _vec_store
+        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
 
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
@@ -2585,7 +2598,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if profile.is_empty:
             return {}
 
-        clauses = ["is_embedded = 1", _NOT_BLACKLISTED_SQL]
+        clauses = [f"{embedded_col} = 1", _NOT_BLACKLISTED_SQL]
         params: list[Any] = []
         if genre is not None and genre.strip():
             clauses.append("LOWER(genre) = LOWER(?)")
@@ -2721,6 +2734,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if limit <= 0:
             return ()
 
+        await self._sync_catalog_revision()
         engine, vec_store = await self._resolve_taste_backend()
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
@@ -2947,8 +2961,9 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 self._taste_scores_with_counts_cache[cache_key] = result
             return result
 
+        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
         embedded_rows = await self._sqlite.fetchall(
-            f"SELECT id, artist, title, duration_sec FROM tracks WHERE is_embedded = 1 AND {_NOT_BLACKLISTED_SQL}"
+            f"SELECT id, artist, title, duration_sec FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
         artist_pairs_accum: dict[str, list[tuple[float, bool]]] = {}
         for r in embedded_rows:
