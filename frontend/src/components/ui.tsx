@@ -288,11 +288,11 @@ export function TasteBadgeCompact({ percent, className }: { percent: number; cla
   );
 }
 
-function localBadgeLabel(embedSource?: Track["embed_source"]): string {
+export function localBadgeLabel(embedSource?: Track["embed_source"]): string {
   return embedSource === "local_core" ? "LOCAL HD" : "LOCAL";
 }
 
-function localBadgeTooltip(embedSource?: Track["embed_source"]): string {
+export function localBadgeTooltip(embedSource?: Track["embed_source"]): string {
   if (embedSource === "local_core") {
     return "Embedded from 3-zone 90s local core audio";
   }
@@ -832,6 +832,8 @@ export function PaginationBar({
   shownCount,
   onPageChange,
   disabled = false,
+  compact = false,
+  ariaLabel = "Pagination",
 }: {
   page: number;
   totalPages: number;
@@ -840,6 +842,8 @@ export function PaginationBar({
   shownCount: number;
   onPageChange: (nextPage: number) => void;
   disabled?: boolean;
+  compact?: boolean;
+  ariaLabel?: string;
 }) {
   const safeTotalPages = Math.max(1, totalPages);
   const safePage = Math.min(safeTotalPages, Math.max(1, page));
@@ -851,9 +855,44 @@ export function PaginationBar({
       : Math.min(totalItems, start + shownCount - 1);
   const prevDisabled = disabled || safePage <= 1;
   const nextDisabled = disabled || safePage >= safeTotalPages;
+  if (compact) {
+    return (
+      <nav
+        aria-label={ariaLabel}
+        className="mt-2 border-t border-line px-1 py-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-num text-[10px]">
+          <span className="text-ink-dim">
+            {start}–{end} / {totalItems.toLocaleString()}
+          </span>
+          <span className="text-heading">
+            Page {safePage} / {safeTotalPages}
+          </span>
+        </div>
+        <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            className="btn min-h-8 px-2 font-mono text-[10px]"
+            disabled={prevDisabled}
+            onClick={() => onPageChange(safePage - 1)}
+          >
+            &lt; PREV
+          </button>
+          <button
+            type="button"
+            className="btn min-h-8 px-2 font-mono text-[10px]"
+            disabled={nextDisabled}
+            onClick={() => onPageChange(safePage + 1)}
+          >
+            NEXT &gt;
+          </button>
+        </div>
+      </nav>
+    );
+  }
   return (
     <nav
-      aria-label="Pagination"
+      aria-label={ariaLabel}
       className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2"
     >
       <span className="font-num text-[11px] text-ink-dim">

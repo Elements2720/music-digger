@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, test } from "vitest";
@@ -50,7 +50,12 @@ function makeDigTrack(id: string, overrides: Record<string, unknown> = {}) {
 afterEach(() => {
   cleanup();
   useDigTrailStore.setState({ seeds: [], activeId: null, source: "recent" });
-  useSettingsStore.setState({ digPageSize: 50, digViewStyle: "row" });
+  useSettingsStore.setState({
+    digPageSize: 50,
+    digViewStyle: "row",
+    digSeedsPageSize: 40,
+    digSeedsViewStyle: "row",
+  });
   globalThis.fetch = originalFetch;
 });
 
@@ -792,4 +797,283 @@ test("DigView re-hydrates when navigating to ?mode=vibe&style=Psy-Trance while m
     assert.equal(search.includes("bpm_min="), false);
     assert.equal(search.includes("bpm_max="), false);
   });
+});
+
+test("DigSeedPanel paginates LOCAL independently from digPageSize and does not leak placeholderData across tabs", async () => {
+  const filterUrls: string[] = [];
+  const tasteUrls: string[] = [];
+  let resolveTaste!: (res: Response) => void;
+  const tasteDeferred = new Promise<Response>((resolve) => {
+    resolveTaste = resolve;
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(JSON.stringify({ styles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/catalog/filter")) {
+      filterUrls.push(url);
+      const parsed = new URL(url, "http://127.0.0.1");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      const limit = Number(parsed.searchParams.get("limit") ?? "40");
+      const count = Math.max(0, Math.min(limit, 181 - offset));
+      const tracks = Array.from({ length: count }, (_, i) =>
+        makeDigTrack(`loc-${offset + i + 1}`, {
+          title: `Local Seed ${offset + i + 1}`,
+          source: "local",
+          has_local_file: true,
+          muq_embed_source: "local_core",
+        }),
+      );
+      return new Response(
+        JSON.stringify({ tracks, total: 181, offset, limit }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/catalog/taste-ranking")) {
+      tasteUrls.push(url);
+      return tasteDeferred;
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  useSettingsStore.setState({ digPageSize: 75, digSeedsPageSize: 40, digSeedsViewStyle: "row" });
+  useDigTrailStore.setState({ seeds: [], activeId: null, source: "local" });
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=match");
+
+  await waitFor(() => {
+    assert.ok(filterUrls.some((u) => u.includes("limit=40") && u.includes("offset=0")));
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Local Seed 1"));
+  });
+
+  const aside = screen.getByRole("complementary", { name: "Dig seeds" });
+  assert.ok(within(aside).getByText("181"));
+
+  const nav = screen.getByRole("navigation", { name: "Dig seeds pagination" });
+  assert.ok(within(nav).getByText("Page 1 / 5"));
+  assert.ok(within(nav).getByText("1–40 / 181"));
+
+  await user.click(within(nav).getByRole("button", { name: /NEXT/i }));
+  await waitFor(() => {
+    assert.ok(filterUrls.some((u) => u.includes("limit=40") && u.includes("offset=40")));
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Local Seed 41"));
+    assert.ok(
+      within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByText(
+        "Page 2 / 5",
+      ),
+    );
+  });
+
+  await user.click(screen.getByRole("tab", { name: "Show taste seeds" }));
+  await waitFor(() => {
+    assert.ok(tasteUrls.some((u) => u.includes("limit=40") && u.includes("offset=0")));
+  });
+  assert.equal(screen.queryByText("Local Seed 41"), null);
+  assert.equal(within(aside).queryByText("181"), null);
+  assert.ok(within(aside).getByText("—"));
+
+  resolveTaste(
+    new Response(
+      JSON.stringify({
+        matches: [makeDigTrack("t-1", { title: "Taste Seed 1" })],
+        total: 1,
+        total_available: 120,
+        offset: 0,
+        limit: 40,
+        mode: "both",
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+
+  await waitFor(() => {
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Taste Seed 1"));
+    assert.ok(within(aside).getByText("120"));
+    assert.ok(
+      within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByText(
+        "Page 1 / 3",
+      ),
+    );
+  });
+});
+
+test("DigSeedPanel clamps server-backed page when catalog shrinks below current page", async () => {
+  const filterOffsets: number[] = [];
+  let shrunk = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(JSON.stringify({ styles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/catalog/filter")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      filterOffsets.push(offset);
+      const total = shrunk ? 160 : 161;
+      const count = Math.max(0, Math.min(40, total - offset));
+      const tracks = Array.from({ length: count }, (_, i) =>
+        makeDigTrack(`sh-${offset + i + 1}`, { title: `Shrink Track ${offset + i + 1}` }),
+      );
+      return new Response(
+        JSON.stringify({ tracks, total, offset, limit: 40 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  useSettingsStore.setState({ digSeedsPageSize: 40, digSeedsViewStyle: "row" });
+  useDigTrailStore.setState({ seeds: [], activeId: null, source: "local" });
+
+  const user = userEvent.setup();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <AppTooltipProvider>
+        <MemoryRouter initialEntries={["/dig?mode=match"]}>
+          <DigView />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() =>
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Shrink Track 1")),
+  );
+  for (let i = 0; i < 4; i += 1) {
+    await user.click(
+      within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByRole(
+        "button",
+        { name: /NEXT/i },
+      ),
+    );
+  }
+  await waitFor(() =>
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Shrink Track 161")),
+  );
+
+  shrunk = true;
+  await client.invalidateQueries({ queryKey: ["tracks", "dig-seeds"] });
+
+  await waitFor(() => {
+    assert.ok(filterOffsets.includes(120));
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Shrink Track 121"));
+    assert.ok(
+      within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByText(
+        "Page 4 / 4",
+      ),
+    );
+  });
+});
+
+test("DigSeedPanel paginates RECENT client-side and clamps back to page 1 when last page-2 seed is removed", async () => {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ styles: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  const seeds = Array.from({ length: 21 }, (_, i) =>
+    makeDigTrack(`rec-${i + 1}`, { title: `Recent Seed ${i + 1}` }),
+  );
+  useSettingsStore.setState({ digSeedsPageSize: 20, digSeedsViewStyle: "row" });
+  useDigTrailStore.setState({ seeds, activeId: null, source: "recent" });
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=match");
+
+  const listEl = screen.getByTestId("dig-seeds-list");
+  assert.equal(within(listEl).getAllByRole("listitem").length, 20);
+  const nav = screen.getByRole("navigation", { name: "Dig seeds pagination" });
+  assert.ok(within(nav).getByText("Page 1 / 2"));
+
+  await user.click(within(nav).getByRole("button", { name: /NEXT/i }));
+  await waitFor(() => {
+    assert.equal(within(screen.getByTestId("dig-seeds-list")).getAllByRole("listitem").length, 1);
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Recent Seed 21"));
+  });
+
+  await user.click(
+    within(screen.getByTestId("dig-seeds-list")).getByRole("button", {
+      name: "Remove Recent Seed 21 from dig trail",
+    }),
+  );
+
+  await waitFor(() => {
+    assert.equal(within(screen.getByTestId("dig-seeds-list")).getAllByRole("listitem").length, 20);
+    assert.equal(screen.queryByRole("navigation", { name: "Dig seeds pagination" }), null);
+  });
+});
+
+test("DigSeedPanel supports row, compact, and grid view styles with LOCAL HD badge and zero nested buttons", async () => {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ styles: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  const seeds = [
+    makeDigTrack("hd-1", {
+      title: "Core Cut",
+      artist: "HD Artist",
+      has_local_file: true,
+      embed_source: "preview",
+      muq_embed_source: "local_core",
+    }),
+    makeDigTrack("prev-1", {
+      title: "Preview Cut",
+      artist: "Prev Artist",
+      has_local_file: true,
+      embed_source: "preview",
+      muq_embed_source: "preview",
+    }),
+  ];
+
+  // row
+  useSettingsStore.setState({ digSeedsPageSize: 40, digSeedsViewStyle: "row" });
+  useDigTrailStore.setState({ seeds, activeId: null, source: "recent" });
+  renderDig("/dig?mode=match");
+  const rowList = screen.getByTestId("dig-seeds-list");
+  assert.ok(within(rowList).getByText("LOCAL HD"));
+  assert.ok(within(rowList).getByText("LOCAL"));
+  assert.equal(rowList.querySelectorAll("button button").length, 0);
+  cleanup();
+
+  // compact
+  useSettingsStore.setState({ digSeedsPageSize: 40, digSeedsViewStyle: "compact" });
+  useDigTrailStore.setState({ seeds, activeId: null, source: "recent" });
+  renderDig("/dig?mode=match");
+  const compactList = screen.getByTestId("dig-seeds-list");
+  assert.equal(compactList.querySelectorAll("button button").length, 0);
+  assert.equal(within(compactList).queryByText("LOCAL HD"), null);
+  assert.ok(compactList.textContent?.includes("Core Cut"));
+  assert.ok(compactList.textContent?.includes("HD Artist"));
+  const compactImg = compactList.querySelector("[style*='width: 24px']");
+  assert.ok(compactImg, "compact mode should render 24px artwork");
+  cleanup();
+
+  // grid
+  useSettingsStore.setState({ digSeedsPageSize: 40, digSeedsViewStyle: "grid" });
+  useDigTrailStore.setState({ seeds, activeId: null, source: "recent" });
+  renderDig("/dig?mode=match");
+  const grid = screen.getByTestId("dig-seeds-grid");
+  assert.ok(grid.className.includes("grid-cols-2"));
+  assert.ok(within(grid).getByText("LOCAL HD"));
+  assert.ok(within(grid).getByText("LOCAL"));
+  assert.equal(grid.querySelector("[style*='width: 40px']"), null);
+  assert.equal(grid.querySelectorAll("button button").length, 0);
+  const removeBtn = within(grid).getByRole("button", {
+    name: "Remove Core Cut from dig trail",
+  });
+  assert.ok(removeBtn.className.includes("opacity-85"));
 });
