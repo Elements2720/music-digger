@@ -317,3 +317,94 @@ async def test_container_wires_blacklist_repository_into_crawl_itunes_seeds(
         )
 
 
+def test_settings_muq_defaults_validation_and_ignores_legacy_clap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in (
+        "MUQ_MULAN_MODEL_ID",
+        "MUQ_MULAN_MODEL_REVISION",
+        "MUQ_MULAN_BATCH_SIZE",
+        "MUQ_LARGE_MODEL_ID",
+        "MUQ_LARGE_MODEL_REVISION",
+        "MUQ_LARGE_BATCH_SIZE",
+        "MUQ_DOMAIN_CENTER_MIN_SAMPLES",
+        "GPU_SEQUENTIAL_OFFLOAD_VRAM_GB",
+        "CLAP_MODEL_ID",
+        "CLAP_BATCH_SIZE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "CLAP_MODEL_ID=laion/clap-htsat-unfused",
+                "CLAP_BATCH_SIZE=auto",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = Settings.from_env(tmp_path)
+    assert settings.muq_mulan_model_id == "OpenMuQ/MuQ-MuLan-large"
+    assert (
+        settings.muq_mulan_model_revision
+        == "2e01c796b71dca71b45251384c04cd7b237c9020"
+    )
+    assert settings.muq_mulan_batch_size == 8
+    assert settings.muq_large_model_id == "OpenMuQ/MuQ-large-msd-iter"
+    assert (
+        settings.muq_large_model_revision
+        == "0562a57814f6f8bbd9fdea0a25921a2fce1a841a"
+    )
+    assert settings.muq_large_batch_size == 4
+    assert settings.muq_domain_center_min_samples == 16
+    assert settings.gpu_sequential_offload_vram_gb == 12.0
+
+    assert hasattr(settings, "clap_model_id") is False
+    assert hasattr(settings, "clap_batch_size") is False
+    assert "clap_model_id" not in Settings.model_fields
+    assert "clap_batch_size" not in Settings.model_fields
+
+    # Clamping checks
+    monkeypatch.setenv("MUQ_MULAN_BATCH_SIZE", "0")
+    monkeypatch.setenv("MUQ_LARGE_BATCH_SIZE", "-4")
+    monkeypatch.setenv("MUQ_DOMAIN_CENTER_MIN_SAMPLES", "1")
+    monkeypatch.setenv("GPU_SEQUENTIAL_OFFLOAD_VRAM_GB", "0")
+    clamped = Settings.from_env(tmp_path)
+    assert clamped.muq_mulan_batch_size == 1
+    assert clamped.muq_large_batch_size == 1
+    assert clamped.muq_domain_center_min_samples == 2
+    assert clamped.gpu_sequential_offload_vram_gb == 0.0
+
+    monkeypatch.setenv("MUQ_DOMAIN_CENTER_MIN_SAMPLES", "-5")
+    assert Settings.from_env(tmp_path).muq_domain_center_min_samples == 2
+
+    # Env override check (including legacy CLAP env vars ignored)
+    monkeypatch.setenv("CLAP_MODEL_ID", "legacy/clap")
+    monkeypatch.setenv("CLAP_BATCH_SIZE", "64")
+    monkeypatch.setenv("MUQ_MULAN_MODEL_ID", "custom/mulan")
+    monkeypatch.setenv("MUQ_MULAN_MODEL_REVISION", "deadbeef")
+    monkeypatch.setenv("MUQ_MULAN_BATCH_SIZE", "12")
+    monkeypatch.setenv("MUQ_LARGE_MODEL_ID", "custom/large")
+    monkeypatch.setenv("MUQ_LARGE_MODEL_REVISION", "cafebabe")
+    monkeypatch.setenv("MUQ_LARGE_BATCH_SIZE", "6")
+    monkeypatch.setenv("MUQ_DOMAIN_CENTER_MIN_SAMPLES", "32")
+    monkeypatch.setenv("GPU_SEQUENTIAL_OFFLOAD_VRAM_GB", "16.5")
+    overridden = Settings.from_env(tmp_path)
+    assert overridden.muq_mulan_model_id == "custom/mulan"
+    assert overridden.muq_mulan_model_revision == "deadbeef"
+    assert overridden.muq_mulan_batch_size == 12
+    assert overridden.muq_large_model_id == "custom/large"
+    assert overridden.muq_large_model_revision == "cafebabe"
+    assert overridden.muq_large_batch_size == 6
+    assert overridden.muq_domain_center_min_samples == 32
+    assert overridden.gpu_sequential_offload_vram_gb == 16.5
+    assert hasattr(overridden, "clap_model_id") is False
+    assert hasattr(overridden, "clap_batch_size") is False
+
+    # Reject negative, NaN, and Inf for gpu_sequential_offload_vram_gb
+    for bad_vram in ("-0.1", "-12", "nan", "inf", "-inf"):
+        monkeypatch.setenv("GPU_SEQUENTIAL_OFFLOAD_VRAM_GB", bad_vram)
+        with pytest.raises(ValueError):
+            Settings.from_env(tmp_path)

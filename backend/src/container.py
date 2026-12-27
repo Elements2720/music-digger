@@ -176,8 +176,14 @@ class Settings(BaseSettings):
     deezer_timeout_seconds: float = 30.0
     seed_crawl_max_depth: int = Field(default=2, ge=0)
     device: str = "cuda"
-    clap_model_id: str = "laion/clap-htsat-unfused"
-    clap_batch_size: int | Literal["auto"] = "auto"
+    muq_mulan_model_id: str = "OpenMuQ/MuQ-MuLan-large"
+    muq_mulan_model_revision: str = "2e01c796b71dca71b45251384c04cd7b237c9020"
+    muq_mulan_batch_size: int = 8
+    muq_large_model_id: str = "OpenMuQ/MuQ-large-msd-iter"
+    muq_large_model_revision: str = "0562a57814f6f8bbd9fdea0a25921a2fce1a841a"
+    muq_large_batch_size: int = 4
+    muq_domain_center_min_samples: int = 16
+    gpu_sequential_offload_vram_gb: float = 12.0
     maest_model_id: str = "discogs-maest-30s-pw-129e-519l"
     maest_model_sha256: str = (
         "d6044e642b6ae295ee1164cc52b33ac663e247f03b4b100a0af1a5edfab18cdb"
@@ -332,24 +338,14 @@ class Settings(BaseSettings):
             )
         return max(0.1, min(8.0, value))
 
-    @field_validator("clap_batch_size", mode="before")
+    @field_validator("gpu_sequential_offload_vram_gb")
     @classmethod
-    def _parse_clap_batch_size(cls, value: Any) -> int | Literal["auto"]:
-        if value is None:
-            return "auto"
-        if isinstance(value, int) and not isinstance(value, bool):
-            return max(1, value)
-        raw = str(value).strip().lower()
-        if not raw or raw == "auto":
-            return "auto"
-        try:
-            return max(1, int(raw))
-        except ValueError:
-            LOGGER.warning(
-                "Invalid CLAP_BATCH_SIZE=%r; falling back to 'auto'",
-                raw,
+    def _validate_non_negative_finite_vram(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(
+                f"gpu_sequential_offload_vram_gb must be a finite number >= 0, got {value!r}"
             )
-            return "auto"
+        return value
 
     @field_validator(
         "cpu_workers",
@@ -357,10 +353,17 @@ class Settings(BaseSettings):
         "index_queue_maxsize",
         "track_batch_size",
         "maest_batch_size",
+        "muq_mulan_batch_size",
+        "muq_large_batch_size",
     )
     @classmethod
     def _clamp_at_least_one(cls, value: int) -> int:
         return max(1, value)
+
+    @field_validator("muq_domain_center_min_samples")
+    @classmethod
+    def _clamp_at_least_two(cls, value: int) -> int:
+        return max(2, value)
 
     @field_validator("maest_style_top_k")
     @classmethod
