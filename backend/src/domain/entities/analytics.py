@@ -123,6 +123,7 @@ class ArtistSummary:
     scored_track_count: int = 0
     unknown_year_count: int = 0
     unknown_genre_count: int = 0
+    fallback_artwork_track_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artist", require_str(self.artist, "artist"))
@@ -181,6 +182,11 @@ class ArtistSummary:
         if unk_genre < 0:
             raise ValueError("unknown_genre_count must be non-negative")
         object.__setattr__(self, "unknown_genre_count", unk_genre)
+        object.__setattr__(
+            self,
+            "fallback_artwork_track_id",
+            optional_str(self.fallback_artwork_track_id, "fallback_artwork_track_id"),
+        )
 
 
 @dataclass(frozen=True, slots=True)

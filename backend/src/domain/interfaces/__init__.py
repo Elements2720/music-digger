@@ -14,7 +14,12 @@ from .catalog import ICatalogProvider, ISeedCrawler, ISeedDiscovery
 from .downloader import ITrackDownloader, TrackDownloadResult
 from .hardware import IHardwareProbe
 from .llm import ILLMService
-from .local_library import ILocalLibraryScanner
+from .local_library import (
+    ALLOWED_ARTWORK_MEDIA_TYPES,
+    EmbeddedArtwork,
+    ILocalArtworkReader,
+    ILocalLibraryScanner,
+)
 from .ml_algorithms import ISequenceOptimizer, ITracklistAligner
 from .repositories import (
     IArtistMbidCacheRepository,
@@ -35,6 +40,8 @@ from .repositories import (
 )
 
 __all__ = [
+    "ALLOWED_ARTWORK_MEDIA_TYPES",
+    "EmbeddedArtwork",
     "IArtistMbidCacheRepository",
     "IAudioDecoder",
     "IAudioEmbedder",
@@ -47,6 +54,7 @@ __all__ = [
     "ILLMService",
     "ILikedArtistRepository",
     "ILikedTrackRepository",
+    "ILocalArtworkReader",
     "ILocalLibraryScanner",
     "IPlannedSetRepository",
     "ISeedCrawler",
