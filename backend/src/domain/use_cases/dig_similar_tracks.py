@@ -372,6 +372,7 @@ class DigSimilarTracks:
         seen_per_artist: dict[str, int] = {}
         picked: list[tuple[TrackMatch, SimilarityModel]] = []
         for match, mode in candidates:
+            song_key = ""
             if dedupe_versions:
                 song_key = canonical_base_song_key(match.track.artist, match.track.title)
                 if song_key == ref_song_key or song_key in seen_songs:
@@ -382,9 +383,7 @@ class DigSimilarTracks:
                     continue
                 seen_per_artist[artist_key] = seen_per_artist.get(artist_key, 0) + 1
             if dedupe_versions:
-                seen_songs.add(
-                    canonical_base_song_key(match.track.artist, match.track.title)
-                )
+                seen_songs.add(song_key)
             picked.append((match, mode))
             if len(picked) >= limit:
                 break

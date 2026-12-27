@@ -1378,7 +1378,11 @@ class IndexCatalog:
                     if self._acoustic_embedder is not None:
                         if self._sequential_gpu_offload:
                             _offload_embedder(self._audio_embedder)
-                        large_vecs = self._acoustic_embedder.embed_batch(bufs)
+                        try:
+                            large_vecs = self._acoustic_embedder.embed_batch(bufs)
+                        finally:
+                            if self._sequential_gpu_offload:
+                                _offload_embedder(self._acoustic_embedder)
                     return (mulan_vecs, large_vecs)
 
                 t_emb0 = clock()
@@ -1406,6 +1410,27 @@ class IndexCatalog:
                 if stop_event.is_set():
                     maest_buffers.clear()
                     break
+
+                if len(mulan_embeddings) != len(tracks):
+                    expected = len(tracks)
+                    got = len(mulan_embeddings)
+                    tracks.clear()
+                    maest_buffers.clear()
+                    embed_sources.clear()
+                    err = RuntimeError(
+                        f"embedder returned {got} vectors for {expected} items"
+                    )
+                    abort_run(f"Audio embedding batch failed: {err}", err)
+                if large_embeddings is not None and len(large_embeddings) != len(tracks):
+                    expected = len(tracks)
+                    got = len(large_embeddings)
+                    tracks.clear()
+                    maest_buffers.clear()
+                    embed_sources.clear()
+                    err = RuntimeError(
+                        f"acoustic_embedder returned {got} vectors for {expected} items"
+                    )
+                    abort_run(f"Audio embedding batch failed: {err}", err)
 
                 canonical_ids = await _resolve_batch_canonical_ids(
                     self._track_repository, tracks
@@ -1470,14 +1495,14 @@ class IndexCatalog:
                     and not muq_backfill_only
                     and not stop_event.is_set()
                 ):
-                    if self._sequential_gpu_offload:
-                        offload_target = (
-                            self._acoustic_embedder
-                            if self._acoustic_embedder is not None
-                            else self._audio_embedder
-                        )
+                    if (
+                        self._sequential_gpu_offload
+                        and self._acoustic_embedder is None
+                    ):
                         await asyncio.wrap_future(
-                            embed_executor.submit(_offload_embedder, offload_target)
+                            embed_executor.submit(
+                                _offload_embedder, self._audio_embedder
+                            )
                         )
                     try:
                         await run_maest_batch(

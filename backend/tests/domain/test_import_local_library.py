@@ -916,3 +916,101 @@ async def test_import_local_library_3model_persistence_24k_skip_flags_and_offloa
     assert events.index("offload_large") < events.index("run_maest")
     assert events[-3:] == ["offload_large", "offload_maest", "offload_mulan"]
 
+
+@pytest.mark.parametrize("case", ["no_style", "empty_selected_maest"])
+@pytest.mark.asyncio
+async def test_import_local_library_multi_batch_offloads_acoustic_without_maest(
+    case: str,
+) -> None:
+    from domain.errors import AudioDecodeError
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+
+    events: list[str] = []
+
+    class RecordingDecoder(FakeDecoder):
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: TimeRange,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            if case == "empty_selected_maest" and sample_rate == 16_000:
+                raise AudioDecodeError("no dedicated maest clip")
+            return AudioBuffer(pcm_bytes=b"\x00" * 48, sample_rate=sample_rate)
+
+    class RecordingEmbedder(IAudioEmbedder):
+        def __init__(self, tag: str, dim: int) -> None:
+            self.tag = tag
+            self._model_id = f"fake-{tag}"
+            self._dim = dim
+
+        @property
+        def model_id(self) -> str:
+            return self._model_id
+
+        @property
+        def embedding_dimension(self) -> int:
+            return self._dim
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return EmbeddingVector(
+                values=(1.0,) + (0.0,) * (self._dim - 1), dimension=self._dim
+            )
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            events.append(f"run_{self.tag}")
+            return [self.embed(a) for a in audios]
+
+        def offload_to_cpu(self) -> None:
+            events.append(f"offload_{self.tag}")
+
+    class StubStyleEmbedder(IStyleEmbedder):
+        model_id = "fake-maest"
+        embedding_dimension = 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            events.append("run_maest")
+            return []
+
+        def offload_to_cpu(self) -> None:
+            events.append("offload_maest")
+
+    # Short 60s tracks -> non-3-zone -> triggers dedicated 16 kHz MAEST decode
+    tracks = [
+        Track(
+            id=f"local:mb{i}",
+            title=f"Multi {i}",
+            artist="Artist",
+            duration_seconds=60.0,
+            source="local",
+            local_path=f"/music/mb{i}.flac",
+        )
+        for i in (1, 2)
+    ]
+    repo = FakeTrackRepo()
+    use_case = ImportLocalLibrary(
+        scanner=FakeScanner(tracks),
+        audio_decoder=RecordingDecoder(),
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=RecordingEmbedder("mulan", 2),
+        acoustic_embedder=RecordingEmbedder("large", 3),
+        style_embedder=StubStyleEmbedder() if case == "empty_selected_maest" else None,
+        sequential_gpu_offload=True,
+        track_repository=repo,
+        seed_repository=FakeSeedRepo(),
+        cpu_workers=1,
+    )
+
+    res = await use_case.execute("/music", batch_size=1, seed_artists=False)
+
+    assert res.imported == 2
+    first_large = events.index("run_large")
+    second_mulan = events.index("run_mulan", events.index("run_mulan") + 1)
+    assert "offload_large" in events[first_large:second_mulan], (
+        f"Expected offload_large between batch 1 run_large and batch 2 run_mulan, got {events}"
+    )
+

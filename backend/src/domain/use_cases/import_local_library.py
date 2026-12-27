@@ -460,7 +460,11 @@ class ImportLocalLibrary:
                 if self._acoustic_embedder is not None:
                     if self._sequential_gpu_offload:
                         _offload_embedder(self._audio_embedder)
-                    large_vecs = self._acoustic_embedder.embed_batch(bufs)
+                    try:
+                        large_vecs = self._acoustic_embedder.embed_batch(bufs)
+                    finally:
+                        if self._sequential_gpu_offload:
+                            _offload_embedder(self._acoustic_embedder)
                 return (mulan_vecs, large_vecs)
 
             mulan_vectors, large_vectors = await asyncio.to_thread(
@@ -545,13 +549,13 @@ class ImportLocalLibrary:
                     seen_maest.add(canonical_id)
                     selected_maest.append((canonical_id, meta_track, buf))
                 if selected_maest:
-                    if self._sequential_gpu_offload:
-                        offload_target = (
-                            self._acoustic_embedder
-                            if self._acoustic_embedder is not None
-                            else self._audio_embedder
+                    if (
+                        self._sequential_gpu_offload
+                        and self._acoustic_embedder is None
+                    ):
+                        await asyncio.to_thread(
+                            _offload_embedder, self._audio_embedder
                         )
-                        await asyncio.to_thread(_offload_embedder, offload_target)
                     style_bufs: list[AudioBuffer] | None = [
                         item[2] for item in selected_maest
                     ]

@@ -3140,4 +3140,93 @@ async def test_local_upgrade_only_checks_all_configured_models_and_offloads_in_f
     assert events[-3:] == ["offload_large", "offload_maest", "offload_mulan"]
 
 
+@pytest.mark.parametrize("mode", ["muq_backfill", "no_style"])
+async def test_multi_batch_sequential_offload_unloads_acoustic_before_next_batch(
+    mode: str,
+) -> None:
+    events: list[str] = []
+
+    class RecordingEmbedder(IAudioEmbedder):
+        def __init__(self, tag: str, dim: int) -> None:
+            self.tag = tag
+            self._model_id = f"fake-{tag}"
+            self._dim = dim
+
+        @property
+        def model_id(self) -> str:
+            return self._model_id
+
+        @property
+        def embedding_dimension(self) -> int:
+            return self._dim
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return EmbeddingVector(
+                values=(1.0,) + (0.0,) * (self._dim - 1), dimension=self._dim
+            )
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            events.append(f"run_{self.tag}")
+            return [self.embed(a) for a in audios]
+
+        def offload_to_cpu(self) -> None:
+            events.append(f"offload_{self.tag}")
+
+    repo = FakeTrackRepository([make_track(1), make_track(2)])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=RecordingEmbedder("mulan", 2),
+        acoustic_embedder=RecordingEmbedder("large", 3),
+        style_embedder=None,
+        sequential_gpu_offload=True,
+        cpu_executor=InlineExecutor(),
+        decode_workers=1,
+        cpu_workers=1,
+    )
+    res = await uc.execute(
+        batch_size=1,
+        muq_backfill_only=(mode == "muq_backfill"),
+    )
+    assert res.processed == 2
+    # Must offload MuQ-large strictly BEFORE batch 2 starts MuQ-MuLan!
+    first_large = events.index("run_large")
+    second_mulan = events.index("run_mulan", events.index("run_mulan") + 1)
+    assert "offload_large" in events[first_large:second_mulan], (
+        f"Expected offload_large between batch 1 run_large and batch 2 run_mulan, got {events}"
+    )
+
+
+async def test_index_catalog_aborts_on_large_embedding_length_mismatch() -> None:
+    from domain.errors import IndexRunAbortedError
+
+    class ShortAcousticEmbedder(IAudioEmbedder):
+        @property
+        def model_id(self) -> str:
+            return "short-large"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 3
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3)
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            return []  # deliberately wrong length
+
+    repo = FakeTrackRepository([make_track(1)])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        acoustic_embedder=ShortAcousticEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+    with pytest.raises(IndexRunAbortedError, match="acoustic_embedder"):
+        await uc.execute(batch_size=1)
+
+
 
