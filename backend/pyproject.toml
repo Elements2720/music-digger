@@ -14,6 +14,7 @@ dependencies = [
     "json-repair>=0.35",
     "lancedb>=0.41.0",
     "librosa>=0.11.0",
+    "maest-infer>=0.2.0",
     "mutagen>=1.47",
     "networkx>=3.3",
     "numpy>=1.26",
@@ -38,6 +39,7 @@ dependencies = [
     "tenacity>=9.0",
     "threadpoolctl>=3.5",
     "torch>=2.6.0",
+    "torchaudio>=2.6.0",
     "transformers>=4.45",
     "typer>=0.29.2",
     "uvicorn>=0.30",
@@ -72,6 +74,7 @@ package = true
 # Without this pin uv would install the CPU-only wheel on Windows.
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu124" }]
+torchaudio = [{ index = "pytorch-cu124" }]
 
 [[tool.uv.index]]
 name = "pytorch-cu124"
