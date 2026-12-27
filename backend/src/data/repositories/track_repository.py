@@ -17,9 +17,11 @@ from typing import Any, Literal
 
 from cachetools import TTLCache
 
+from domain.audio_sampling import VALID_EMBED_SOURCES, EmbedSource
 from domain.entities.analytics import (
     CatalogAnalytics,
     GenreStat,
+    StyleStat,
 )
 from domain.entities.dj_set import TrackMatch
 from domain.entities.search import SearchFilter
@@ -31,8 +33,10 @@ from domain.interfaces.repositories import (
     IBlacklistRepository,
     ITrackRepository,
     MaestTrackEmbedding,
+    MuqTrackEmbedding,
     TrackFeatureRepairResult,
 )
+from domain.similarity_math import DomainMeans
 from domain.taste_hygiene import (
     MAX_SEEDS_PER_LIKED_ARTIST,
     LikedArtistSeedCandidate,
@@ -43,7 +47,10 @@ from domain.taste_hygiene import (
 )
 from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 
-from ..datasources.local.lancedb_client import LanceDBClient
+from ..datasources.local.lancedb_client import (
+    RERANK_MAX_CANDIDATES,
+    LanceDBClient,
+)
 from ..datasources.local.sqlite_client import SQLiteClient
 from ..mappers.track_mapper import row_to_track, track_to_row, track_to_vector_row
 from ..ml.taste_engine import SklearnTasteEngine, TasteProfile
@@ -57,6 +64,14 @@ from .track_analytics_queries import TrackAnalyticsQueriesMixin
 LOGGER = logging.getLogger(__name__)
 _MAX_INLINE_HEARD_IDS = 256
 _HAS_LOCAL_SQL = "(source = 'local' OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+_STYLE_TAGS_JSON_EACH_SQL = (
+    "json_each("
+    "CASE WHEN json_valid(tracks.style_tags) "
+    "THEN CASE WHEN json_type(tracks.style_tags) = 'array' "
+    "THEN tracks.style_tags ELSE '[]' END "
+    "ELSE '[]' END"
+    ") je"
+)
 _NOT_BLACKLISTED_SQL = (
     "NOT EXISTS ("
     "SELECT 1 FROM blacklist AS bl "
@@ -75,13 +90,25 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _prefer_embed_source(
+    current: EmbedSource | None,
+    incoming: EmbedSource | None,
+) -> EmbedSource | None:
+    if current == "local_core" or incoming == "local_core":
+        return "local_core"
+    if current == "local_segment" or incoming == "local_segment":
+        return "local_segment"
+    return incoming if incoming is not None else current
+
+
 @dataclass(slots=True)
 class _StagedVectorItem:
     resolved_track: Track
     final_row: dict[str, Any]
     staged_row: dict[str, Any]
     upsert_sql: str
-    was_embedded: bool
+    was_muq_embedded: bool
+    other_models_embedded: bool
     prior_meta: dict[str, Any] | None
 
 _UPSERT_SQL = """
@@ -89,9 +116,9 @@ INSERT INTO tracks (
     id, itunes_track_id, title, artist, normalized_key, album, genre,
     duration_sec, release_year, preview_url, artwork_url, store_url, bpm,
     camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path,
-    embed_source
+    embed_source, muq_mulan_embedded, muq_embed_source
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     itunes_track_id = excluded.itunes_track_id,
     title = excluded.title,
@@ -108,6 +135,8 @@ ON CONFLICT(id) DO UPDATE SET
     camelot_key = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded = MAX(tracks.is_embedded, excluded.is_embedded),
     embed_source = CASE WHEN tracks.embed_source = 'local_core' AND excluded.embed_source = 'preview' THEN 'local_core' ELSE COALESCE(excluded.embed_source, tracks.embed_source) END,
+    muq_mulan_embedded = MAX(tracks.muq_mulan_embedded, excluded.muq_mulan_embedded),
+    muq_embed_source = CASE WHEN tracks.muq_embed_source = 'local_core' AND excluded.muq_embed_source = 'preview' THEN 'local_core' ELSE COALESCE(excluded.muq_embed_source, tracks.muq_embed_source) END,
     is_heard = MAX(tracks.is_heard, excluded.is_heard),
     source = excluded.source,
     external_id = excluded.external_id,
@@ -121,9 +150,9 @@ INSERT INTO tracks (
     id, itunes_track_id, title, artist, normalized_key, album, genre,
     duration_sec, release_year, preview_url, artwork_url, store_url, bpm,
     camelot_key, is_embedded, is_heard, source, external_id, isrc, local_path,
-    embed_source
+    embed_source, muq_mulan_embedded, muq_embed_source
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     local_path   = COALESCE(excluded.local_path, tracks.local_path),
     duration_sec = COALESCE(excluded.duration_sec, tracks.duration_sec),
@@ -134,6 +163,8 @@ ON CONFLICT(id) DO UPDATE SET
     camelot_key  = COALESCE(excluded.camelot_key, NULLIF(TRIM(tracks.camelot_key), '')),
     is_embedded  = MAX(tracks.is_embedded, excluded.is_embedded),
     embed_source = CASE WHEN tracks.embed_source = 'local_core' AND excluded.embed_source = 'preview' THEN 'local_core' ELSE COALESCE(excluded.embed_source, tracks.embed_source) END,
+    muq_mulan_embedded = MAX(tracks.muq_mulan_embedded, excluded.muq_mulan_embedded),
+    muq_embed_source = CASE WHEN tracks.muq_embed_source = 'local_core' AND excluded.muq_embed_source = 'preview' THEN 'local_core' ELSE COALESCE(excluded.muq_embed_source, tracks.muq_embed_source) END,
     is_heard     = MAX(tracks.is_heard, excluded.is_heard),
     updated_at   = CURRENT_TIMESTAMP
 """
@@ -147,21 +178,32 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
     def __init__(
         self,
         sqlite: SQLiteClient,
-        vectors: LanceDBClient,
+        muq_mulan_vectors: LanceDBClient | None = None,
         blacklist: IBlacklistRepository | None = None,
         maest_vectors: LanceDBClient | None = None,
         maest_taste_min_coverage: float = 0.90,
+        *,
+        muq_large_vectors: LanceDBClient | None = None,
+        muq_domain_center_min_samples: int = 16,
     ) -> None:
         if (
             not math.isfinite(maest_taste_min_coverage)
             or not (0.0 <= maest_taste_min_coverage <= 1.0)
         ):
             raise ValueError("maest_taste_min_coverage must be in [0.0, 1.0]")
+        if (
+            isinstance(muq_domain_center_min_samples, bool)
+            or not isinstance(muq_domain_center_min_samples, int)
+            or muq_domain_center_min_samples < 1
+        ):
+            raise ValueError("muq_domain_center_min_samples must be an int >= 1")
         self._sqlite = sqlite
-        self._vectors = vectors
+        self._vectors = muq_mulan_vectors
         self._blacklist = blacklist
         self._maest_vectors = maest_vectors
+        self._muq_large_vectors = muq_large_vectors
         self._maest_taste_min_coverage = float(maest_taste_min_coverage)
+        self._muq_domain_center_min_samples = muq_domain_center_min_samples
         self._taste_engine = SklearnTasteEngine()
         self._taste_scores_cache: TTLCache[
             tuple[str, str, frozenset[str], frozenset[str], float],
@@ -175,23 +217,40 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             tuple[str, str, frozenset[str], frozenset[str], float, float, float, str],
             TasteProfile,
         ] = TTLCache(maxsize=64, ttl=300.0, timer=_monotonic_timer)
+        self._track_taste_ranking_cache: TTLCache[
+            tuple[Any, ...],
+            tuple[tuple[str, float], ...],
+        ] = TTLCache(maxsize=16, ttl=120.0, timer=_monotonic_timer)
         self._analytics_cache: TTLCache[str, CatalogAnalytics] = TTLCache(
             maxsize=4, ttl=300.0, timer=_monotonic_timer
         )
         self._genres_cache: TTLCache[str, tuple[GenreStat, ...]] = TTLCache(
             maxsize=4, ttl=300.0, timer=_monotonic_timer
         )
+        self._styles_cache: TTLCache[str, tuple[StyleStat, ...]] = TTLCache(
+            maxsize=4, ttl=300.0, timer=_monotonic_timer
+        )
         self._cache_epoch: int = 0
+        self._vector_epoch: int = 0
+        self._muq_mulan_domain_means_cache: tuple[int, DomainMeans | None] | None = None
+        self._muq_large_domain_means_cache: tuple[int, DomainMeans | None] | None = None
         self._seen_catalog_revision: int = -1
         self._seen_liked_tracks_revision: int = -1
+
+    def _bump_vector_epoch(self) -> None:
+        self._vector_epoch += 1
+        self._muq_mulan_domain_means_cache = None
+        self._muq_large_domain_means_cache = None
 
     def _invalidate_taste_cache(self) -> None:
         self._cache_epoch += 1
         self._taste_scores_cache.clear()
         self._taste_scores_with_counts_cache.clear()
         self._taste_profile_cache.clear()
+        self._track_taste_ranking_cache.clear()
         self._analytics_cache.clear()
         self._genres_cache.clear()
+        self._styles_cache.clear()
 
     def invalidate_liked_tracks_cache(self) -> None:
         self._invalidate_taste_cache()
@@ -199,6 +258,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
     def invalidate_all_caches(self) -> None:
         self._invalidate_taste_cache()
+        self._bump_vector_epoch()
         self._seen_catalog_revision = -1
         self._seen_liked_tracks_revision = -1
 
@@ -219,13 +279,16 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if cat_changed or liked_changed:
             self._invalidate_taste_cache()
             if cat_changed:
-                refresh_fn = getattr(self._vectors, "refresh", None)
-                if callable(refresh_fn):
-                    await refresh_fn()
-                if self._maest_vectors is not None:
-                    maest_refresh_fn = getattr(self._maest_vectors, "refresh", None)
-                    if callable(maest_refresh_fn):
-                        await maest_refresh_fn()
+                self._bump_vector_epoch()
+                for store in (
+                    self._vectors,
+                    self._muq_large_vectors,
+                    self._maest_vectors,
+                ):
+                    if store is not None:
+                        refresh_fn = getattr(store, "refresh", None)
+                        if callable(refresh_fn):
+                            await refresh_fn()
             self._seen_catalog_revision = cat_rev
             self._seen_liked_tracks_revision = liked_rev
 
@@ -259,10 +322,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             prev_rev=self._seen_catalog_revision
         )
 
-    async def resolve_active_taste_model(self) -> Literal["maest", "clap"]:
-        """Return ``'maest'`` only when wired and dual-embedded coverage meets threshold."""
+    async def resolve_active_taste_model(self) -> Literal["maest", "muq_mulan"]:
+        """Return ``'maest'`` only when wired and embedded coverage meets threshold."""
         if self._maest_vectors is None:
-            return "clap"
+            return "muq_mulan"
         row = await self._sqlite.fetchone(
             """
             SELECT
@@ -273,29 +336,29 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             """
         )
         if row is None:
-            return "clap"
+            return "muq_mulan"
         embedded_total = int(row["embedded_total"] or 0)
         if embedded_total <= 0:
-            return "clap"
+            return "muq_mulan"
         both_count = int(row["both_count"] or 0)
         if (both_count / embedded_total) >= self._maest_taste_min_coverage:
             return "maest"
-        return "clap"
+        return "muq_mulan"
 
     async def _resolve_taste_backend(
         self,
-    ) -> tuple[Literal["maest", "clap"], LanceDBClient]:
+    ) -> tuple[Literal["maest", "muq_mulan"], LanceDBClient | None]:
         engine = await self.resolve_active_taste_model()
         if engine == "maest" and self._maest_vectors is not None:
             return ("maest", self._maest_vectors)
-        return ("clap", self._vectors)
+        return ("muq_mulan", self._vectors)
 
     async def ensure_vector_index(self, *, wait: bool = False) -> bool:
-        clap_ok = await self._vectors.ensure_index_up_to_date(wait=wait)
-        if self._maest_vectors is None:
-            return clap_ok
-        maest_ok = await self._maest_vectors.ensure_index_up_to_date(wait=wait)
-        return clap_ok or maest_ok
+        results: list[bool] = []
+        for store in (self._vectors, self._muq_large_vectors, self._maest_vectors):
+            if store is not None:
+                results.append(await store.ensure_index_up_to_date(wait=wait))
+        return any(results)
 
     async def _filter_blacklisted(self, tracks: Sequence[Track]) -> Sequence[Track]:
         if self._blacklist is None:
@@ -319,6 +382,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         vec_store: LanceDBClient | None = None,
     ) -> None:
         target = vec_store if vec_store is not None else self._vectors
+        if target is None:
+            return
         errors: list[tuple[str, BaseException]] = []
         if fresh_ids:
             try:
@@ -381,7 +446,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             chunk = unique_ids[start : start + 500]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
-                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
+                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND muq_mulan_embedded = 1",
                 tuple(chunk),
             )
             committed += len(rows)
@@ -394,6 +459,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         vec_store: LanceDBClient | None = None,
     ) -> int:
         target = vec_store if vec_store is not None else self._vectors
+        if target is None:
+            raise RuntimeError("MuQ-MuLan vector store is not configured")
         upsert_task = asyncio.create_task(target.upsert_many(rows))
         try:
             return await asyncio.shield(upsert_task)
@@ -410,6 +477,11 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         self,
         vector_entries: Sequence[tuple[Track, dict[str, Any], dict[str, Any] | None]],
     ) -> None:
+        if self._vectors is None:
+            raise RuntimeError("MuQ-MuLan vector store is not configured")
+        include_embed_source = bool(
+            getattr(self._vectors, "include_embed_source", False)
+        )
         fresh_ids = [
             t.id for t, _, prior_row in vector_entries if prior_row is None
         ]
@@ -419,7 +491,16 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
         try:
             await self._shield_vector_upsert(
-                [track_to_vector_row(t) for t, _, _ in vector_entries]
+                [
+                    track_to_vector_row(
+                        t,
+                        include_embed_source=include_embed_source,
+                        default_embed_source=(
+                            "local_core" if t.local_path else "preview"
+                        ),
+                    )
+                    for t, _, _ in vector_entries
+                ]
             )
         except BaseException as write_exc:
             await self._await_rollback(fresh_ids, prior_rows, write_exc)
@@ -438,10 +519,18 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         try:
             async with self._sqlite.transaction(**tx_kwargs) as connection:
                 for entry_track, final_row, _ in vector_entries:
+                    emb_src = final_row.get("embed_source") or final_row.get(
+                        "muq_embed_source"
+                    )
+                    muq_src = final_row.get("muq_embed_source") or final_row.get(
+                        "embed_source"
+                    )
                     await connection.execute(
                         """
                         UPDATE tracks
                         SET is_embedded = 1,
+                            muq_mulan_embedded = 1,
+                            muq_embed_source = CASE WHEN muq_embed_source = 'local_core' AND ? = 'preview' THEN 'local_core' ELSE COALESCE(?, muq_embed_source) END,
                             embed_source = CASE WHEN embed_source = 'local_core' AND ? = 'preview' THEN 'local_core' ELSE COALESCE(?, embed_source) END,
                             bpm = COALESCE(?, NULLIF(bpm, '')),
                             camelot_key = COALESCE(?, NULLIF(TRIM(camelot_key), '')),
@@ -451,8 +540,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         WHERE id = ?
                         """,
                         (
-                            final_row.get("embed_source"),
-                            final_row.get("embed_source"),
+                            muq_src,
+                            muq_src,
+                            emb_src,
+                            emb_src,
                             final_row["bpm"],
                             final_row["camelot_key"],
                             final_row["genre"],
@@ -522,13 +613,23 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 final_row = dict(row)
                 if canon_id in pending_vectors:
                     prev_item = pending_vectors[canon_id]
-                    was_embedded = prev_item.was_embedded
+                    was_muq_embedded = prev_item.was_muq_embedded
+                    other_models_embedded = prev_item.other_models_embedded
                     prior_meta = prev_item.prior_meta
                     staged_row = dict(row)
-                    staged_row["is_embedded"] = 1 if was_embedded else 0
+                    staged_row["is_embedded"] = (
+                        1 if (was_muq_embedded or other_models_embedded) else 0
+                    )
+                    staged_row["muq_mulan_embedded"] = 1 if was_muq_embedded else 0
                     staged_row["embed_source"] = (
                         prior_meta["embed_source"]
-                        if was_embedded and prior_meta is not None
+                        if (was_muq_embedded or other_models_embedded)
+                        and prior_meta is not None
+                        else None
+                    )
+                    staged_row["muq_embed_source"] = (
+                        prior_meta["muq_embed_source"]
+                        if was_muq_embedded and prior_meta is not None
                         else None
                     )
                     if prior_meta is not None:
@@ -563,31 +664,62 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         resolved_track = replace(
                             resolved_track, embed_source=prev_embed_source
                         )
+                    prev_muq_source = prev_item.final_row.get("muq_embed_source")
+                    if (
+                        final_row.get("muq_embed_source") is None
+                        and prev_muq_source is not None
+                    ):
+                        final_row["muq_embed_source"] = prev_muq_source
+                        resolved_track = replace(
+                            resolved_track, muq_embed_source=prev_muq_source
+                        )
+                    elif prev_muq_source == "local_core":
+                        final_row["muq_embed_source"] = "local_core"
+                        resolved_track = replace(
+                            resolved_track, muq_embed_source="local_core"
+                        )
                 else:
                     async with connection.execute(
-                        "SELECT is_embedded, bpm, camelot_key, genre, embed_source FROM tracks WHERE id = ?",
+                        "SELECT is_embedded, maest_embedded, muq_mulan_embedded, muq_large_embedded, "
+                        "bpm, camelot_key, genre, embed_source, muq_embed_source FROM tracks WHERE id = ?",
                         (canon_id,),
                     ) as cursor:
                         existing_row = await cursor.fetchone()
-                    was_embedded = (
-                        bool(existing_row["is_embedded"])
+                    was_muq_embedded = (
+                        bool(existing_row["muq_mulan_embedded"])
+                        if existing_row is not None
+                        else False
+                    )
+                    other_models_embedded = (
+                        bool(existing_row["maest_embedded"])
+                        or bool(existing_row["muq_large_embedded"])
                         if existing_row is not None
                         else False
                     )
                     prior_meta = None
                     staged_row = dict(row)
-                    staged_row["is_embedded"] = 1 if was_embedded else 0
+                    staged_row["is_embedded"] = (
+                        1 if (was_muq_embedded or other_models_embedded) else 0
+                    )
+                    staged_row["muq_mulan_embedded"] = 1 if was_muq_embedded else 0
                     staged_row["embed_source"] = (
                         existing_row["embed_source"]
-                        if was_embedded and existing_row is not None
+                        if (was_muq_embedded or other_models_embedded)
+                        and existing_row is not None
                         else None
                     )
-                    if was_embedded and existing_row is not None:
+                    staged_row["muq_embed_source"] = (
+                        existing_row["muq_embed_source"]
+                        if was_muq_embedded and existing_row is not None
+                        else None
+                    )
+                    if (was_muq_embedded or other_models_embedded) and existing_row is not None:
                         prior_meta = {
                             "bpm": existing_row["bpm"],
                             "camelot_key": existing_row["camelot_key"],
                             "genre": existing_row["genre"],
                             "embed_source": existing_row["embed_source"],
+                            "muq_embed_source": existing_row["muq_embed_source"],
                         }
                         staged_row["bpm"] = existing_row["bpm"]
                         staged_row["camelot_key"] = existing_row["camelot_key"]
@@ -624,40 +756,63 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     final_row=final_row,
                     staged_row=staged_row,
                     upsert_sql=upsert_sql,
-                    was_embedded=was_embedded,
+                    was_muq_embedded=was_muq_embedded,
+                    other_models_embedded=other_models_embedded,
                     prior_meta=prior_meta,
                 )
 
             if pending_vectors:
-                was_embedded_ids = [
-                    cid for cid, item in pending_vectors.items() if item.was_embedded
+                if self._vectors is None:
+                    raise RuntimeError("MuQ-MuLan vector store is not configured")
+                include_embed_source = bool(
+                    getattr(self._vectors, "include_embed_source", False)
+                )
+                was_muq_ids = [
+                    cid for cid, item in pending_vectors.items() if item.was_muq_embedded
                 ]
                 prior_vectors = (
-                    await self._vectors.get_vectors(was_embedded_ids)
-                    if was_embedded_ids
+                    await self._vectors.get_vectors(was_muq_ids)
+                    if was_muq_ids
                     else {}
                 )
                 for cid, item in pending_vectors.items():
-                    if item.was_embedded and cid in prior_vectors:
+                    if item.was_muq_embedded and cid in prior_vectors:
                         assert item.prior_meta is not None
-                        prior_row = {
+                        prior_row: dict[str, Any] = {
                             "id": cid,
                             "bpm": item.prior_meta["bpm"],
                             "camelot_key": item.prior_meta["camelot_key"],
                             "genre": item.prior_meta["genre"],
                             "vector": list(prior_vectors[cid]),
                         }
+                        if include_embed_source:
+                            prior_row["embed_source"] = (
+                                item.prior_meta["muq_embed_source"]
+                                or item.prior_meta["embed_source"]
+                                or (
+                                    "local_core"
+                                    if item.resolved_track.local_path
+                                    else "preview"
+                                )
+                            )
                         vector_entries.append(
                             (item.resolved_track, item.final_row, prior_row)
                         )
                     else:
-                        if item.was_embedded:
+                        if item.was_muq_embedded:
                             self.LOGGER.warning(
-                                "Track %s had is_embedded=1 in SQLite but vector is missing from LanceDB; self-healing as fresh vector write",
+                                "Track %s had muq_mulan_embedded=1 in SQLite but vector is missing from LanceDB; self-healing as fresh vector write",
                                 cid,
                             )
                             await connection.execute(
-                                "UPDATE tracks SET is_embedded = 0, embed_source = NULL WHERE id = ?",
+                                """
+                                UPDATE tracks
+                                SET muq_mulan_embedded = 0,
+                                    muq_embed_source = CASE WHEN muq_large_embedded = 1 THEN muq_embed_source ELSE NULL END,
+                                    is_embedded = CASE WHEN maest_embedded = 1 OR muq_large_embedded = 1 THEN 1 ELSE 0 END,
+                                    embed_source = CASE WHEN maest_embedded = 1 OR muq_large_embedded = 1 THEN embed_source ELSE NULL END
+                                WHERE id = ?
+                                """,
                                 (cid,),
                             )
                         vector_entries.append(
@@ -666,6 +821,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
         if vector_entries:
             await self._commit_vectors_atomically(vector_entries)
+            self._bump_vector_epoch()
 
         self._invalidate_taste_cache()
         await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
@@ -679,7 +835,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if row is None:
             return None
         track = row_to_track(row)
-        if row["is_embedded"]:
+        if row["muq_mulan_embedded"] and self._vectors is not None:
             await self._sync_catalog_revision()
             vector = await self._vectors.get_vector(track_id)
             if vector is not None:
@@ -694,6 +850,21 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         )
         return row_to_track(row) if row is not None else None
 
+    async def _adopt_metadata_revision(
+        self,
+        before: int | None,
+        after: int | None,
+        changed: int,
+    ) -> None:
+        if (
+            changed > 0
+            and before is not None
+            and after is not None
+            and self._seen_catalog_revision == before
+            and after == before + changed
+        ):
+            self._seen_catalog_revision = after
+
     async def set_local_path(self, track_id: str, local_path: str) -> None:
         """Persist ``local_path`` via SQLite-only update without touching LanceDB."""
         cleaned_id = track_id.strip()
@@ -702,16 +873,23 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         cleaned_path = local_path.strip()
         if not cleaned_path:
             raise ValueError("local_path must be a non-empty string")
-        await self._sqlite.execute(
-            """
-            UPDATE tracks
-            SET local_path = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (cleaned_path, cleaned_id),
-        )
-        # SQLite trigger trg_tracks_rev_upd advances cache_revisions('catalog');
-        # only invalidate local taste cache without triggering vectors.refresh().
+        before: int | None = None
+        after: int | None = None
+        changed = 0
+        async with self._sqlite.transaction() as connection:
+            before = await self._catalog_revision_on(connection)
+            cursor = await connection.execute(
+                """
+                UPDATE tracks
+                SET local_path = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (cleaned_path, cleaned_id),
+            )
+            changed = int(cursor.rowcount or 0)
+            after = await self._catalog_revision_on(connection)
+        await self._adopt_metadata_revision(before, after, changed)
+        # Invalidate local taste cache without bumping _vector_epoch or calling vectors.refresh().
         self._invalidate_taste_cache()
 
     async def clear_local_path(self, track_id: str) -> bool:
@@ -719,7 +897,11 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         cleaned_id = track_id.strip()
         if not cleaned_id:
             return False
+        before: int | None = None
+        after: int | None = None
+        changed = 0
         async with self._sqlite.transaction() as connection:
+            before = await self._catalog_revision_on(connection)
             cursor = await connection.execute(
                 """
                 UPDATE tracks
@@ -728,10 +910,12 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 """,
                 (cleaned_id,),
             )
-            changed = int(cursor.rowcount or 0) > 0
-        if changed:
+            changed = int(cursor.rowcount or 0)
+            after = await self._catalog_revision_on(connection)
+        await self._adopt_metadata_revision(before, after, changed)
+        if changed > 0:
             self._invalidate_taste_cache()
-        return changed
+        return changed > 0
 
     async def get_by_external_id(self, source: str, external_id: str) -> Track | None:
         row = await self._sqlite.fetchone(
@@ -840,6 +1024,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -878,7 +1063,9 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             )
             if not reindex:
                 clauses.append(
-                    "(is_embedded = 0 OR embed_source IS NULL OR embed_source != 'local_core')"
+                    "(muq_mulan_embedded = 0 OR muq_large_embedded = 0 "
+                    "OR maest_embedded = 0 OR muq_embed_source IS NULL "
+                    "OR muq_embed_source != 'local_core')"
                 )
             clauses.extend(
                 (
@@ -890,6 +1077,16 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             clauses.extend(
                 (
                     "maest_embedded = 0",
+                    "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
+                    "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))",
+                    "index_failures < ?",
+                    _NOT_BLACKLISTED_SQL,
+                )
+            )
+        elif muq_backfill_only:
+            clauses.extend(
+                (
+                    "(muq_mulan_embedded = 0 OR muq_large_embedded = 0)",
                     "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
                     "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))",
                     "index_failures < ?",
@@ -1070,18 +1267,19 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             search_filter.min_year is not None
             or search_filter.max_year is not None
             or search_filter.genres
+            or search_filter.style_filter is not None
             or search_filter.exclude_heard
             or search_filter.has_local is not None
             or search_filter.source_filter is not None
         )
         vector_limit = (
-            min(1000, max(search_filter.limit * 8, 200))
+            min(RERANK_MAX_CANDIDATES, max(search_filter.limit * 8, 200))
             if needs_post_filter
             else search_filter.limit
         )
         if search_filter.exclude_heard and len(heard_ids) > _MAX_INLINE_HEARD_IDS:
             vector_limit = min(
-                3000,
+                RERANK_MAX_CANDIDATES,
                 max(vector_limit, search_filter.limit + len(heard_ids)),
             )
         vector_matches = await vec_store.search(
@@ -1113,8 +1311,32 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         embedding: EmbeddingVector,
         search_filter: SearchFilter,
     ) -> Sequence[TrackMatch]:
+        if self._vectors is None:
+            return ()
         return await self._find_similar_in_store(
             self._vectors, embedding, search_filter
+        )
+
+    async def find_similar_muq_mulan(
+        self,
+        embedding: EmbeddingVector,
+        search_filter: SearchFilter,
+    ) -> Sequence[TrackMatch]:
+        if self._vectors is None:
+            return ()
+        return await self._find_similar_in_store(
+            self._vectors, embedding, search_filter
+        )
+
+    async def find_similar_muq_large(
+        self,
+        embedding: EmbeddingVector,
+        search_filter: SearchFilter,
+    ) -> Sequence[TrackMatch]:
+        if self._muq_large_vectors is None:
+            return ()
+        return await self._find_similar_in_store(
+            self._muq_large_vectors, embedding, search_filter
         )
 
     async def find_similar_maest(
@@ -1127,6 +1349,567 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         return await self._find_similar_in_store(
             self._maest_vectors, embedding, search_filter
         )
+
+    async def get_muq_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        local_first: bool = True,
+        exclude_local_path: bool = False,
+    ) -> tuple[str, ...]:
+        if limit <= 0:
+            return ()
+        clauses = [
+            "(muq_mulan_embedded = 0 OR muq_large_embedded = 0)",
+            "index_failures < ?",
+            _NOT_BLACKLISTED_SQL,
+        ]
+        if exclude_local_path:
+            clauses.extend(
+                (
+                    "source != 'local'",
+                    "(local_path IS NULL OR TRIM(local_path) = '')",
+                    "preview_url IS NOT NULL",
+                    "TRIM(preview_url) != ''",
+                )
+            )
+            order_by = "created_at, id"
+        else:
+            clauses.append(
+                "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
+                "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+            )
+            order_by = (
+                f"CASE WHEN {_HAS_LOCAL_SQL} THEN 0 ELSE 1 END, created_at, id"
+                if local_first
+                else "created_at, id"
+            )
+        rows = await self._sqlite.fetchall(
+            f"""
+            SELECT id FROM tracks
+            WHERE {' AND '.join(clauses)}
+            ORDER BY {order_by}
+            LIMIT ?
+            """,
+            (max_failures, limit),
+        )
+        return tuple(str(r["id"]) for r in rows)
+
+    async def count_muq_pending(
+        self,
+        max_failures: int = 3,
+        exclude_local_path: bool = False,
+    ) -> int:
+        clauses = [
+            "(muq_mulan_embedded = 0 OR muq_large_embedded = 0)",
+            "index_failures < ?",
+            _NOT_BLACKLISTED_SQL,
+        ]
+        if exclude_local_path:
+            clauses.extend(
+                (
+                    "source != 'local'",
+                    "(local_path IS NULL OR TRIM(local_path) = '')",
+                    "preview_url IS NOT NULL",
+                    "TRIM(preview_url) != ''",
+                )
+            )
+        else:
+            clauses.append(
+                "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
+                "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+            )
+        row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) AS total FROM tracks WHERE {' AND '.join(clauses)}",
+            (max_failures,),
+        )
+        return int(row["total"]) if row is not None else 0
+
+    async def count_muq_mulan_embedded(self) -> int:
+        row = await self._sqlite.fetchone(
+            "SELECT COUNT(*) AS total FROM tracks WHERE muq_mulan_embedded = 1"
+        )
+        return int(row["total"]) if row is not None else 0
+
+    async def count_muq_large_embedded(self) -> int:
+        row = await self._sqlite.fetchone(
+            "SELECT COUNT(*) AS total FROM tracks WHERE muq_large_embedded = 1"
+        )
+        return int(row["total"]) if row is not None else 0
+
+    async def get_all_models_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        *,
+        exclude_local_path: bool = True,
+    ) -> tuple[str, ...]:
+        if limit <= 0:
+            return ()
+        clauses = [
+            "(muq_mulan_embedded = 0 OR muq_large_embedded = 0 OR maest_embedded = 0)",
+            "index_failures < ?",
+            _NOT_BLACKLISTED_SQL,
+        ]
+        if exclude_local_path:
+            clauses.extend(
+                (
+                    "source != 'local'",
+                    "(local_path IS NULL OR TRIM(local_path) = '')",
+                    "preview_url IS NOT NULL",
+                    "TRIM(preview_url) != ''",
+                )
+            )
+        else:
+            clauses.append(
+                "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
+                "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+            )
+        rows = await self._sqlite.fetchall(
+            f"""
+            SELECT id FROM tracks
+            WHERE {' AND '.join(clauses)}
+            ORDER BY created_at, id
+            LIMIT ?
+            """,
+            (max_failures, limit),
+        )
+        return tuple(str(r["id"]) for r in rows)
+
+    async def count_all_models_pending(
+        self,
+        max_failures: int = 3,
+        *,
+        exclude_local_path: bool = True,
+    ) -> int:
+        clauses = [
+            "(muq_mulan_embedded = 0 OR muq_large_embedded = 0 OR maest_embedded = 0)",
+            "index_failures < ?",
+            _NOT_BLACKLISTED_SQL,
+        ]
+        if exclude_local_path:
+            clauses.extend(
+                (
+                    "source != 'local'",
+                    "(local_path IS NULL OR TRIM(local_path) = '')",
+                    "preview_url IS NOT NULL",
+                    "TRIM(preview_url) != ''",
+                )
+            )
+        else:
+            clauses.append(
+                "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
+                "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+            )
+        row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) AS total FROM tracks WHERE {' AND '.join(clauses)}",
+            (max_failures,),
+        )
+        return int(row["total"]) if row is not None else 0
+
+    async def get_muq_mulan_vector_by_id(
+        self, track_id: str
+    ) -> EmbeddingVector | None:
+        if self._vectors is None:
+            return None
+        await self._sync_catalog_revision()
+        vector = await self._vectors.get_vector(track_id)
+        return EmbeddingVector(values=vector) if vector is not None else None
+
+    async def get_muq_large_vector_by_id(
+        self, track_id: str
+    ) -> EmbeddingVector | None:
+        if self._muq_large_vectors is None:
+            return None
+        await self._sync_catalog_revision()
+        vector = await self._muq_large_vectors.get_vector(track_id)
+        return EmbeddingVector(values=vector) if vector is not None else None
+
+    async def get_muq_mulan_vectors_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, tuple[EmbeddingVector, EmbedSource | None]]:
+        if not track_ids or self._vectors is None:
+            return {}
+        await self._sync_catalog_revision()
+        raw = await self._vectors.fetch_vectors_with_sources(track_ids)
+        return {
+            tid: (
+                EmbeddingVector(values=vec),
+                src if src in VALID_EMBED_SOURCES else None,  # type: ignore[misc]
+            )
+            for tid, (vec, src) in raw.items()
+        }
+
+    async def get_muq_large_vectors_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, tuple[EmbeddingVector, EmbedSource | None]]:
+        if not track_ids or self._muq_large_vectors is None:
+            return {}
+        await self._sync_catalog_revision()
+        raw = await self._muq_large_vectors.fetch_vectors_with_sources(track_ids)
+        return {
+            tid: (
+                EmbeddingVector(values=vec),
+                src if src in VALID_EMBED_SOURCES else None,  # type: ignore[misc]
+            )
+            for tid, (vec, src) in raw.items()
+        }
+
+    async def get_maest_vectors_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, EmbeddingVector]:
+        if not track_ids or self._maest_vectors is None:
+            return {}
+        await self._sync_catalog_revision()
+        raw = await self._maest_vectors.fetch_seed_vectors(track_ids)
+        return {tid: EmbeddingVector(values=vec) for tid, vec in raw.items()}
+
+    async def get_muq_mulan_domain_means(self) -> DomainMeans | None:
+        await self._sync_catalog_revision()
+        if self._vectors is None:
+            return None
+        epoch = self._vector_epoch
+        cached = self._muq_mulan_domain_means_cache
+        if cached is not None and cached[0] == epoch:
+            return cached[1]
+        snap = await self._vectors.compute_domain_means()
+        means = (
+            DomainMeans(
+                preview_mean=snap.preview_mean,
+                local_mean=snap.local_mean,
+                global_mean=snap.global_mean,
+                preview_count=snap.preview_count,
+                local_count=snap.local_count,
+                min_samples=self._muq_domain_center_min_samples,
+            )
+            if snap is not None
+            else None
+        )
+        if epoch == self._vector_epoch:
+            self._muq_mulan_domain_means_cache = (epoch, means)
+        return means
+
+    async def get_muq_large_domain_means(self) -> DomainMeans | None:
+        await self._sync_catalog_revision()
+        if self._muq_large_vectors is None:
+            return None
+        epoch = self._vector_epoch
+        cached = self._muq_large_domain_means_cache
+        if cached is not None and cached[0] == epoch:
+            return cached[1]
+        snap = await self._muq_large_vectors.compute_domain_means()
+        means = (
+            DomainMeans(
+                preview_mean=snap.preview_mean,
+                local_mean=snap.local_mean,
+                global_mean=snap.global_mean,
+                preview_count=snap.preview_count,
+                local_count=snap.local_count,
+                min_samples=self._muq_domain_center_min_samples,
+            )
+            if snap is not None
+            else None
+        )
+        if epoch == self._vector_epoch:
+            self._muq_large_domain_means_cache = (epoch, means)
+        return means
+
+    async def upsert_muq_many(self, items: Sequence[MuqTrackEmbedding]) -> int:
+        if not items:
+            return 0
+        if any(item.mulan_vector is not None for item in items) and self._vectors is None:
+            raise RuntimeError("MuQ-MuLan vector store is not configured")
+        if (
+            any(item.large_vector is not None for item in items)
+            and self._muq_large_vectors is None
+        ):
+            raise RuntimeError("MuQ-large vector store is not configured")
+
+        await self._sync_catalog_revision()
+        prev_rev = self._seen_catalog_revision
+
+        deduped: dict[str, MuqTrackEmbedding] = {}
+        for item in items:
+            prev = deduped.get(item.track_id)
+            if prev is None:
+                deduped[item.track_id] = item
+            else:
+                merged_source = _prefer_embed_source(
+                    prev.embed_source, item.embed_source
+                )
+                deduped[item.track_id] = MuqTrackEmbedding(
+                    track_id=item.track_id,
+                    mulan_vector=(
+                        item.mulan_vector
+                        if item.mulan_vector is not None
+                        else prev.mulan_vector
+                    ),
+                    large_vector=(
+                        item.large_vector
+                        if item.large_vector is not None
+                        else prev.large_vector
+                    ),
+                    embed_source=merged_source or item.embed_source,
+                    bpm=item.bpm if item.bpm is not None else prev.bpm,
+                    camelot_key=(
+                        item.camelot_key
+                        if item.camelot_key is not None
+                        else prev.camelot_key
+                    ),
+                    genre=item.genre if item.genre is not None else prev.genre,
+                )
+
+        wanted_ids = list(deduped.keys())
+        existing_meta: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(wanted_ids), 900):
+            chunk = wanted_ids[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT id, bpm, camelot_key, genre,
+                       muq_mulan_embedded, muq_large_embedded,
+                       muq_embed_source, embed_source
+                FROM tracks
+                WHERE id IN ({placeholders})
+                """,
+                tuple(chunk),
+            )
+            for r in rows:
+                existing_meta[str(r["id"])] = {
+                    "bpm": r["bpm"],
+                    "camelot_key": r["camelot_key"],
+                    "genre": r["genre"],
+                    "muq_mulan_embedded": bool(r["muq_mulan_embedded"]),
+                    "muq_large_embedded": bool(r["muq_large_embedded"]),
+                    "muq_embed_source": r["muq_embed_source"],
+                    "embed_source": r["embed_source"],
+                }
+
+        resolved_items = [
+            (tid, deduped[tid], existing_meta[tid])
+            for tid in wanted_ids
+            if tid in existing_meta
+        ]
+        if not resolved_items:
+            return 0
+
+        mulan_prior_ids = [
+            tid
+            for tid, item, meta in resolved_items
+            if item.mulan_vector is not None and meta["muq_mulan_embedded"]
+        ]
+        large_prior_ids = [
+            tid
+            for tid, item, meta in resolved_items
+            if item.large_vector is not None and meta["muq_large_embedded"]
+        ]
+        mulan_prior_vecs = (
+            await self._vectors.get_vectors(mulan_prior_ids)
+            if mulan_prior_ids and self._vectors is not None
+            else {}
+        )
+        large_prior_vecs = (
+            await self._muq_large_vectors.get_vectors(large_prior_ids)
+            if large_prior_ids and self._muq_large_vectors is not None
+            else {}
+        )
+        mulan_include_source = bool(
+            getattr(self._vectors, "include_embed_source", False)
+        )
+        large_include_source = bool(
+            getattr(self._muq_large_vectors, "include_embed_source", False)
+        )
+
+        mulan_rows: list[dict[str, Any]] = []
+        mulan_fresh_ids: list[str] = []
+        mulan_prior_rows: list[dict[str, Any]] = []
+        large_rows: list[dict[str, Any]] = []
+        large_fresh_ids: list[str] = []
+        large_prior_rows: list[dict[str, Any]] = []
+        sqlite_params: list[tuple[Any, ...]] = []
+
+        for tid, item, meta in resolved_items:
+            bpm_val = item.bpm if item.bpm is not None else meta["bpm"]
+            key_val = (
+                item.camelot_key
+                if item.camelot_key is not None
+                else meta["camelot_key"]
+            )
+            genre_val = item.genre if item.genre is not None else meta["genre"]
+            effective_src = (
+                "local_core"
+                if meta["muq_embed_source"] == "local_core"
+                else item.embed_source
+            )
+            if item.mulan_vector is not None:
+                if meta["muq_mulan_embedded"] and tid in mulan_prior_vecs:
+                    prior_row: dict[str, Any] = {
+                        "id": tid,
+                        "bpm": meta["bpm"],
+                        "camelot_key": meta["camelot_key"],
+                        "genre": meta["genre"],
+                        "vector": list(mulan_prior_vecs[tid]),
+                    }
+                    if mulan_include_source:
+                        prior_row["embed_source"] = (
+                            meta["muq_embed_source"]
+                            or meta["embed_source"]
+                            or item.embed_source
+                        )
+                    mulan_prior_rows.append(prior_row)
+                else:
+                    mulan_fresh_ids.append(tid)
+                mulan_rows.append(
+                    {
+                        "id": tid,
+                        "bpm": bpm_val,
+                        "camelot_key": key_val,
+                        "genre": genre_val,
+                        "vector": list(item.mulan_vector.values),
+                        "embed_source": effective_src,
+                    }
+                )
+            if item.large_vector is not None:
+                if meta["muq_large_embedded"] and tid in large_prior_vecs:
+                    prior_row = {
+                        "id": tid,
+                        "bpm": meta["bpm"],
+                        "camelot_key": meta["camelot_key"],
+                        "genre": meta["genre"],
+                        "vector": list(large_prior_vecs[tid]),
+                    }
+                    if large_include_source:
+                        prior_row["embed_source"] = (
+                            meta["muq_embed_source"]
+                            or meta["embed_source"]
+                            or item.embed_source
+                        )
+                    large_prior_rows.append(prior_row)
+                else:
+                    large_fresh_ids.append(tid)
+                large_rows.append(
+                    {
+                        "id": tid,
+                        "bpm": bpm_val,
+                        "camelot_key": key_val,
+                        "genre": genre_val,
+                        "vector": list(item.large_vector.values),
+                        "embed_source": effective_src,
+                    }
+                )
+            sqlite_params.append(
+                (
+                    1 if item.mulan_vector is not None else 0,
+                    1 if item.large_vector is not None else 0,
+                    item.embed_source,
+                    item.embed_source,
+                    item.bpm,
+                    item.camelot_key,
+                    item.genre,
+                    tid,
+                )
+            )
+
+        if mulan_rows and self._vectors is not None:
+            try:
+                await self._shield_vector_upsert(mulan_rows, vec_store=self._vectors)
+            except BaseException as write_exc:
+                await self._await_rollback(
+                    mulan_fresh_ids,
+                    mulan_prior_rows,
+                    write_exc,
+                    vec_store=self._vectors,
+                )
+
+        if large_rows and self._muq_large_vectors is not None:
+            try:
+                await self._shield_vector_upsert(
+                    large_rows, vec_store=self._muq_large_vectors
+                )
+            except BaseException as write_exc:
+                try:
+                    await self._await_rollback(
+                        large_fresh_ids,
+                        large_prior_rows,
+                        write_exc,
+                        vec_store=self._muq_large_vectors,
+                    )
+                finally:
+                    if mulan_rows and self._vectors is not None:
+                        await self._rollback_vector_write(
+                            mulan_fresh_ids,
+                            mulan_prior_rows,
+                            vec_store=self._vectors,
+                        )
+
+        tx_outcome: dict[str, bool] = {"committed": False}
+        tx_kwargs: dict[str, Any] = {}
+        try:
+            import inspect
+
+            if "outcome" in inspect.signature(self._sqlite.transaction).parameters:
+                tx_kwargs["outcome"] = tx_outcome
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            async with self._sqlite.transaction(**tx_kwargs) as connection:
+                await connection.executemany(
+                    """
+                    UPDATE tracks
+                    SET is_embedded = 1,
+                        muq_mulan_embedded = CASE WHEN ? = 1 THEN 1 ELSE muq_mulan_embedded END,
+                        muq_large_embedded = CASE WHEN ? = 1 THEN 1 ELSE muq_large_embedded END,
+                        muq_embed_source = CASE
+                            WHEN muq_embed_source = 'local_core' THEN 'local_core'
+                            ELSE COALESCE(?, muq_embed_source)
+                        END,
+                        embed_source = CASE
+                            WHEN embed_source = 'local_core' THEN 'local_core'
+                            ELSE COALESCE(?, embed_source)
+                        END,
+                        bpm = COALESCE(?, NULLIF(bpm, '')),
+                        camelot_key = COALESCE(?, NULLIF(TRIM(camelot_key), '')),
+                        genre = COALESCE(?, genre),
+                        index_failures = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    sqlite_params,
+                )
+        except BaseException as tx_exc:
+            if not tx_outcome["committed"]:
+                rollback_errors: list[BaseException] = []
+                if large_rows and self._muq_large_vectors is not None:
+                    try:
+                        await self._await_rollback(
+                            large_fresh_ids,
+                            large_prior_rows,
+                            tx_exc,
+                            vec_store=self._muq_large_vectors,
+                        )
+                    except BaseException as rb_exc:
+                        if rb_exc is not tx_exc:
+                            rollback_errors.append(rb_exc)
+                if mulan_rows and self._vectors is not None:
+                    try:
+                        await self._await_rollback(
+                            mulan_fresh_ids,
+                            mulan_prior_rows,
+                            tx_exc,
+                            vec_store=self._vectors,
+                        )
+                    except BaseException as rb_exc:
+                        if rb_exc is not tx_exc:
+                            rollback_errors.append(rb_exc)
+                if rollback_errors:
+                    raise rollback_errors[0] from tx_exc
+            raise
+
+        self._bump_vector_epoch()
+        self._invalidate_taste_cache()
+        await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
+        return len(resolved_items)
 
     async def get_maest_pending_ids(
         self,
@@ -1299,7 +2082,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 await connection.executemany(
                     """
                     UPDATE tracks
-                    SET maest_embedded = 1,
+                    SET is_embedded = 1,
+                        maest_embedded = 1,
                         style_tags = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
@@ -1316,31 +2100,16 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 )
             raise
 
+        self._bump_vector_epoch()
         self._invalidate_taste_cache()
         await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
         return len(resolved_items)
 
     async def reset_maest_embeddings(self) -> int:
-        if self._maest_vectors is None:
-            return 0
-        await self._sync_catalog_revision()
-        prev_rev = self._seen_catalog_revision
-        cleared = await self.count_maest_embedded()
-        await self._maest_vectors.clear_all()
-        await self._sqlite.execute(
-            """
-            UPDATE tracks
-            SET maest_embedded = 0,
-                style_tags = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE maest_embedded = 1 OR style_tags IS NOT NULL
-            """
-        )
-        self._invalidate_taste_cache()
-        await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
-        return cleared
+        return await self.reset_embeddings(engine="maest")
 
-    async def find_by_filter(self, search_filter: SearchFilter) -> Sequence[Track]:
+    @staticmethod
+    def _build_filter_where(search_filter: SearchFilter) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
         if search_filter.bpm_min is not None:
@@ -1371,6 +2140,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         elif search_filter.genre_filter is not None:
             clauses.append("LOWER(genre) = LOWER(?)")
             parameters.append(search_filter.genre_filter)
+        if search_filter.style_filter is not None:
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM {_STYLE_TAGS_JSON_EACH_SQL} "
+                "WHERE je.type = 'text' AND TRIM(je.value) != '' "
+                "AND LOWER(TRIM(je.value)) = LOWER(?))"
+            )
+            parameters.append(search_filter.style_filter)
         if search_filter.has_local is True:
             clauses.append("(local_path IS NOT NULL AND local_path != '')")
         elif search_filter.has_local is False:
@@ -1378,19 +2154,42 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         if search_filter.source_filter is not None:
             clauses.append("LOWER(source) = LOWER(?)")
             parameters.append(search_filter.source_filter)
-
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        parameters.append(search_filter.limit)
+        return where, parameters
+
+    async def find_by_filter_page(
+        self,
+        search_filter: SearchFilter,
+        *,
+        offset: int = 0,
+    ) -> Sequence[Track]:
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            raise TypeError("offset must be an int")
+        if offset < 0:
+            raise ValueError("offset must not be negative")
+        where, parameters = self._build_filter_where(search_filter)
+        parameters.extend((search_filter.limit, offset))
         rows = await self._sqlite.fetchall(
             f"""
             SELECT * FROM tracks
             {where}
             ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
             tuple(parameters),
         )
         return tuple(row_to_track(row) for row in rows)
+
+    async def count_by_filter(self, search_filter: SearchFilter) -> int:
+        where, parameters = self._build_filter_where(search_filter)
+        row = await self._sqlite.fetchone(
+            f"SELECT COUNT(*) AS total FROM tracks {where}",
+            tuple(parameters),
+        )
+        return int(row["total"]) if row is not None else 0
+
+    async def find_by_filter(self, search_filter: SearchFilter) -> Sequence[Track]:
+        return await self.find_by_filter_page(search_filter, offset=0)
 
     async def search_tracks(self, query: str, limit: int = 30) -> Sequence[Track]:
         if limit <= 0:
@@ -1489,14 +2288,9 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             )
             changed = int(cursor.rowcount or 0)
             after = await self._catalog_revision_on(connection)
-        if (
-            changed > 0
-            and before is not None
-            and after is not None
-            and self._seen_catalog_revision == before
-            and after == before + changed
-        ):
-            self._seen_catalog_revision = after
+        await self._adopt_metadata_revision(before, after, changed)
+        if changed > 0:
+            self._track_taste_ranking_cache.clear()
 
     @staticmethod
     async def _catalog_revision_on(connection: Any) -> int | None:
@@ -1607,7 +2401,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             chunk = unique_ids[start : start + 500]
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
-                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND is_embedded = 1",
+                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND muq_mulan_embedded = 1",
                 tuple(chunk),
             )
             embedded.update(str(row["id"]) for row in rows)
@@ -1625,6 +2419,72 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             placeholders = ", ".join("?" for _ in chunk)
             rows = await self._sqlite.fetchall(
                 f"SELECT local_path FROM tracks WHERE local_path IN ({placeholders}) AND is_embedded = 1",
+                tuple(chunk),
+            )
+            embedded.update(
+                str(row["local_path"]) for row in rows if row["local_path"] is not None
+            )
+        return frozenset(embedded)
+
+    async def get_fully_embedded_ids(
+        self,
+        track_ids: Sequence[str],
+        *,
+        require_local_core: bool = False,
+        require_maest: bool = True,
+        require_muq_large: bool = True,
+    ) -> frozenset[str]:
+        if not track_ids:
+            return frozenset()
+        unique_ids = list(dict.fromkeys(tid for tid in track_ids if tid))
+        if not unique_ids:
+            return frozenset()
+        extra = ["muq_mulan_embedded = 1"]
+        if require_muq_large:
+            extra.append("muq_large_embedded = 1")
+        if require_maest:
+            extra.append("maest_embedded = 1")
+        if require_local_core:
+            extra.append("muq_embed_source = 'local_core'")
+        cond = " AND ".join(extra)
+        embedded: set[str] = set()
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT id FROM tracks WHERE id IN ({placeholders}) AND {cond}",
+                tuple(chunk),
+            )
+            embedded.update(str(row["id"]) for row in rows)
+        return frozenset(embedded)
+
+    async def get_fully_embedded_local_paths(
+        self,
+        local_paths: Collection[str],
+        *,
+        require_local_core: bool = False,
+        require_maest: bool = True,
+        require_muq_large: bool = True,
+    ) -> frozenset[str]:
+        if not local_paths:
+            return frozenset()
+        unique_paths = list(dict.fromkeys(p for p in local_paths if p))
+        if not unique_paths:
+            return frozenset()
+        extra = ["muq_mulan_embedded = 1"]
+        if require_muq_large:
+            extra.append("muq_large_embedded = 1")
+        if require_maest:
+            extra.append("maest_embedded = 1")
+        if require_local_core:
+            extra.append("muq_embed_source = 'local_core'")
+        cond = " AND ".join(extra)
+        embedded: set[str] = set()
+        for start in range(0, len(unique_paths), 400):
+            chunk = unique_paths[start : start + 400]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"SELECT local_path FROM tracks WHERE local_path IN ({placeholders}) AND {cond}",
                 tuple(chunk),
             )
             embedded.update(
@@ -1835,14 +2695,22 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         return tuple(row_to_track(row) for row in rows)
 
     async def mark_index_failed(self, track_id: str) -> None:
-        await self._sqlite.execute(
-            """
-            UPDATE tracks
-            SET index_failures = index_failures + 1, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (track_id,),
-        )
+        before: int | None = None
+        after: int | None = None
+        changed = 0
+        async with self._sqlite.transaction() as connection:
+            before = await self._catalog_revision_on(connection)
+            cursor = await connection.execute(
+                """
+                UPDATE tracks
+                SET index_failures = index_failures + 1, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (track_id,),
+            )
+            changed = int(cursor.rowcount or 0)
+            after = await self._catalog_revision_on(connection)
+        await self._adopt_metadata_revision(before, after, changed)
 
     async def list_reindexable(
         self,
@@ -1866,23 +2734,89 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         )
         return tuple(row_to_track(row) for row in rows)
 
-    async def reset_embeddings(self) -> int:
+    async def reset_embeddings(
+        self,
+        engine: Literal["all", "maest", "muq"] = "all",
+    ) -> int:
+        if engine not in ("all", "maest", "muq"):
+            raise ValueError(
+                f"engine must be 'all', 'maest', or 'muq', got {engine!r}"
+            )
         await self._sync_catalog_revision()
         prev_rev = self._seen_catalog_revision
-        cleared = await self.count_embedded()
-        await self._vectors.clear_all()
-        await self._sqlite.execute(
-            """
-            UPDATE tracks
-            SET is_embedded = 0,
-                embed_source = NULL,
-                bpm = CASE WHEN source = 'local' THEN bpm ELSE NULL END,
-                camelot_key = CASE WHEN source = 'local' THEN camelot_key ELSE NULL END,
-                index_failures = 0,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE is_embedded = 1 OR embed_source IS NOT NULL OR index_failures != 0
-            """
-        )
+        if engine == "maest":
+            if self._maest_vectors is None:
+                return 0
+            cleared = await self.count_maest_embedded()
+            await self._maest_vectors.clear_all()
+            await self._sqlite.execute(
+                """
+                UPDATE tracks
+                SET maest_embedded = 0,
+                    style_tags = NULL,
+                    is_embedded = CASE WHEN muq_mulan_embedded = 1 OR muq_large_embedded = 1 THEN 1 ELSE 0 END,
+                    embed_source = CASE WHEN muq_mulan_embedded = 1 OR muq_large_embedded = 1 THEN embed_source ELSE NULL END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE maest_embedded = 1 OR style_tags IS NOT NULL
+                """
+            )
+        elif engine == "muq":
+            row = await self._sqlite.fetchone(
+                "SELECT COUNT(*) AS total FROM tracks WHERE muq_mulan_embedded = 1 OR muq_large_embedded = 1"
+            )
+            cleared = int(row["total"] or 0) if row is not None else 0
+            if self._vectors is not None:
+                await self._vectors.clear_all()
+            if self._muq_large_vectors is not None:
+                await self._muq_large_vectors.clear_all()
+            await self._sqlite.execute(
+                """
+                UPDATE tracks
+                SET muq_mulan_embedded = 0,
+                    muq_large_embedded = 0,
+                    muq_embed_source = NULL,
+                    is_embedded = maest_embedded,
+                    embed_source = CASE WHEN maest_embedded = 1 THEN embed_source ELSE NULL END,
+                    bpm = CASE WHEN source = 'local' OR maest_embedded = 1 THEN bpm ELSE NULL END,
+                    camelot_key = CASE WHEN source = 'local' OR maest_embedded = 1 THEN camelot_key ELSE NULL END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE muq_mulan_embedded = 1 OR muq_large_embedded = 1 OR muq_embed_source IS NOT NULL
+                """
+            )
+        else:
+            cleared = await self.count_embedded()
+            for store in (
+                self._vectors,
+                self._muq_large_vectors,
+                self._maest_vectors,
+            ):
+                if store is not None:
+                    await store.clear_all()
+            await self._sqlite.execute(
+                """
+                UPDATE tracks
+                SET is_embedded = 0,
+                    maest_embedded = 0,
+                    muq_mulan_embedded = 0,
+                    muq_large_embedded = 0,
+                    embed_source = NULL,
+                    muq_embed_source = NULL,
+                    style_tags = NULL,
+                    bpm = CASE WHEN source = 'local' THEN bpm ELSE NULL END,
+                    camelot_key = CASE WHEN source = 'local' THEN camelot_key ELSE NULL END,
+                    index_failures = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE is_embedded = 1
+                   OR maest_embedded = 1
+                   OR muq_mulan_embedded = 1
+                   OR muq_large_embedded = 1
+                   OR embed_source IS NOT NULL
+                   OR muq_embed_source IS NOT NULL
+                   OR style_tags IS NOT NULL
+                   OR index_failures != 0
+                """
+            )
+        self._bump_vector_epoch()
         self._invalidate_taste_cache()
         await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
         return cleared
@@ -1987,9 +2921,33 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             scanned += len(rows)
             last_id = str(rows[-1]["id"])
             batch_ids = [str(row["id"]) for row in rows]
-            lance_meta = await self._vectors.get_track_metadata(
-                batch_ids, batch_size=batch_size
-            )
+            lance_meta: dict[str, tuple[Any, Any]] = {}
+            for store in (
+                self._vectors,
+                self._muq_large_vectors,
+                self._maest_vectors,
+            ):
+                if store is None:
+                    continue
+                store_meta = await store.get_track_metadata(
+                    batch_ids, batch_size=batch_size
+                )
+                for tid, pair in store_meta.items():
+                    prev = lance_meta.get(tid)
+                    if prev is None:
+                        lance_meta[tid] = pair
+                    else:
+                        bpm_val = (
+                            prev[0]
+                            if self._validate_lancedb_bpm(prev[0]) is not None
+                            else pair[0]
+                        )
+                        key_val = (
+                            prev[1]
+                            if self._validate_lancedb_key(prev[1]) is not None
+                            else pair[1]
+                        )
+                        lance_meta[tid] = (bpm_val, key_val)
 
             if not apply:
                 for row in rows:
@@ -2129,9 +3087,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 tuple(chunk),
             )
             total_deleted += cursor.rowcount or 0
-        await self._vectors.delete_ids(track_ids)
-        if self._maest_vectors is not None:
-            await self._maest_vectors.delete_ids(track_ids)
+        for store in (self._vectors, self._muq_large_vectors, self._maest_vectors):
+            if store is not None:
+                await store.delete_ids(track_ids)
+        self._bump_vector_epoch()
         self._invalidate_taste_cache()
         await self._adopt_or_bump_catalog_revision(prev_rev=prev_rev)
         return total_deleted
@@ -2166,6 +3125,9 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         sql = (
             f"DELETE FROM tracks WHERE {clause} "
             "AND is_embedded = 0 "
+            "AND maest_embedded = 0 "
+            "AND muq_mulan_embedded = 0 "
+            "AND muq_large_embedded = 0 "
             "AND (local_path IS NULL OR TRIM(local_path) = '') "
             "AND is_heard = 0 "
             "AND id NOT IN (SELECT track_id FROM planned_set_tracks)"
@@ -2241,10 +3203,10 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         local_weight: float = 1.0,
         liked_track_weight: float = 3.0,
         seed_artist: str | None = None,
-        engine: Literal["maest", "clap"] = "clap",
+        engine: Literal["maest", "muq_mulan"] = "muq_mulan",
     ) -> tuple[list[str], list[float], list[str], list[bool]]:
         """Pick positive-weight non-blacklisted embedded seeds, weights, artists, and cap-exempt flags."""
-        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
+        embedded_col = "maest_embedded" if engine == "maest" else "muq_mulan_embedded"
         if seed_artist is not None and seed_artist.strip():
             target_artist = normalize_artist_key(seed_artist.strip())
             embedded_rows = await self._sqlite.fetchall(
@@ -2451,7 +3413,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         local_weight: float = 1.0,
         liked_track_weight: float = 3.0,
         seed_artist: str | None = None,
-        _engine: Literal["maest", "clap"] | None = None,
+        _engine: Literal["maest", "muq_mulan"] | None = None,
         _vec_store: LanceDBClient | None = None,
     ) -> TasteProfile:
         """Return cached multi-cluster ``TasteProfile`` fitted via ``SklearnTasteEngine``."""
@@ -2460,6 +3422,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             engine, vec_store = await self._resolve_taste_backend()
         else:
             engine, vec_store = _engine, _vec_store
+        if vec_store is None:
+            return TasteProfile(clusters=(), seed_count=0)
         clean_seed_artist = seed_artist.strip() if seed_artist else ""
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
@@ -2544,6 +3508,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
@@ -2556,7 +3521,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         seed_artist: str | None = None,
         exclude_liked_artists: bool = False,
         diversity: float = 0.0,
-        _engine: Literal["maest", "clap"] | None = None,
+        _engine: Literal["maest", "muq_mulan"] | None = None,
         _vec_store: LanceDBClient | None = None,
     ) -> dict[str, float]:
         """Rank embedded catalog tracks against the multi-cluster taste profile."""
@@ -2579,11 +3544,48 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             engine, vec_store = await self._resolve_taste_backend()
         else:
             engine, vec_store = _engine, _vec_store
-        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
+        if vec_store is None:
+            return {}
+        embedded_col = "maest_embedded" if engine == "maest" else "muq_mulan_embedded"
 
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
         )
+        clean_genre = genre.strip() if genre and genre.strip() else None
+        clean_style = (
+            style_filter.strip() if style_filter and style_filter.strip() else None
+        )
+        clean_source = source.strip() if source and source.strip() else None
+        clean_seed_artist = (
+            normalize_artist_key(seed_artist.strip())
+            if seed_artist and seed_artist.strip()
+            else ""
+        )
+        epoch = self._cache_epoch
+        ranking_cache_key = (
+            engine,
+            mode,
+            frozenset(liked_artist_keys),
+            liked_track_norm,
+            clean_genre.casefold() if clean_genre else None,
+            clean_style.casefold() if clean_style else None,
+            clean_source.casefold() if clean_source else None,
+            float(liked_weight),
+            float(local_weight),
+            float(liked_track_weight),
+            int(max_per_artist),
+            bool(hide_heard),
+            bool(exclude_local),
+            float(bpm_min) if bpm_min is not None else None,
+            float(bpm_max) if bpm_max is not None else None,
+            clean_seed_artist,
+            bool(exclude_liked_artists),
+            float(diversity),
+        )
+        cached_ranking = self._track_taste_ranking_cache.get(ranking_cache_key)
+        if cached_ranking is not None:
+            return dict(cached_ranking)
+
         profile = await self._get_or_compute_taste_clusters(
             mode=mode,
             liked_artist_keys=liked_artist_keys,
@@ -2600,12 +3602,19 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
         clauses = [f"{embedded_col} = 1", _NOT_BLACKLISTED_SQL]
         params: list[Any] = []
-        if genre is not None and genre.strip():
+        if clean_genre is not None:
             clauses.append("LOWER(genre) = LOWER(?)")
-            params.append(genre.strip())
-        if source is not None and source.strip():
+            params.append(clean_genre)
+        if clean_style is not None:
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM {_STYLE_TAGS_JSON_EACH_SQL} "
+                "WHERE je.type = 'text' AND TRIM(je.value) != '' "
+                "AND LOWER(TRIM(je.value)) = LOWER(?))"
+            )
+            params.append(clean_style)
+        if clean_source is not None:
             clauses.append("source = ?")
-            params.append(source.strip())
+            params.append(clean_source)
         if bpm_min is not None:
             clauses.append("bpm IS NOT NULL AND bpm >= ?")
             params.append(bpm_min)
@@ -2682,18 +3691,21 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             )
 
         if max_per_artist <= 0:
-            return ranked
-
-        # Preserve ranked insertion order (MMR order when diversity > 0, descending score when 0)
-        seen_per_artist: dict[str, int] = {}
-        capped: dict[str, float] = {}
-        for tid, pct in ranked.items():
-            artist_key = normalize_artist_key(artist_by_tid.get(tid, ""))
-            if seen_per_artist.get(artist_key, 0) >= max_per_artist:
-                continue
-            seen_per_artist[artist_key] = seen_per_artist.get(artist_key, 0) + 1
-            capped[tid] = pct
-        return capped
+            result = ranked
+        else:
+            # Preserve ranked insertion order (MMR order when diversity > 0, descending score when 0)
+            seen_per_artist: dict[str, int] = {}
+            capped: dict[str, float] = {}
+            for tid, pct in ranked.items():
+                artist_key = normalize_artist_key(artist_by_tid.get(tid, ""))
+                if seen_per_artist.get(artist_key, 0) >= max_per_artist:
+                    continue
+                seen_per_artist[artist_key] = seen_per_artist.get(artist_key, 0) + 1
+                capped[tid] = pct
+            result = capped
+        if epoch == self._cache_epoch:
+            self._track_taste_ranking_cache[ranking_cache_key] = tuple(result.items())
+        return result
 
     async def find_taste_matches(
         self,
@@ -2702,6 +3714,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
@@ -2736,8 +3749,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
 
         await self._sync_catalog_revision()
         engine, vec_store = await self._resolve_taste_backend()
+        if vec_store is None:
+            return ()
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
+        )
+        clean_style = (
+            style_filter.strip() if style_filter and style_filter.strip() else None
         )
         if not approx:
             scores = await self.get_track_taste_ranking(
@@ -2745,6 +3763,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 liked_artist_keys=liked_artist_keys,
                 liked_track_ids=liked_track_norm,
                 genre=genre,
+                style_filter=clean_style,
                 source=source,
                 liked_weight=liked_weight,
                 local_weight=local_weight,
@@ -2786,6 +3805,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             bpm_min=bpm_min,
             bpm_max=bpm_max,
             genre_filter=clean_genre,
+            style_filter=clean_style,
             exclude_heard=hide_heard,
             source_filter=clean_source,
         )
@@ -2810,6 +3830,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         )
         needs_post_filter = bool(
             clean_genre
+            or clean_style
             or clean_source
             or hide_heard
             or exclude_local
@@ -2821,11 +3842,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             or diversity > 0.0
         )
         candidate_limit = (
-            min(1000, max(limit * 8, 200)) if needs_post_filter else limit
+            min(RERANK_MAX_CANDIDATES, max(limit * 8, 200))
+            if needs_post_filter
+            else limit
         )
         if hide_heard and len(heard_ids) > _MAX_INLINE_HEARD_IDS:
             candidate_limit = min(
-                3000, max(limit * 8, 200) + len(heard_ids)
+                RERANK_MAX_CANDIDATES, max(limit * 8, 200) + len(heard_ids)
             )
 
         per_cluster_maps: list[dict[str, float]] = []
@@ -2908,7 +3931,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         liked_track_weight: float = 3.0,
-        _engine: Literal["maest", "clap"] | None = None,
+        _engine: Literal["maest", "muq_mulan"] | None = None,
         _vec_store: LanceDBClient | None = None,
     ) -> tuple[dict[str, tuple[float, int]], int]:
         """Compute top-50% representative taste match AND kept-track count per artist."""
@@ -2919,6 +3942,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             engine, vec_store = await self._resolve_taste_backend()
         else:
             engine, vec_store = _engine, _vec_store
+        if vec_store is None:
+            return ({}, 0)
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
         )
@@ -2961,7 +3986,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                 self._taste_scores_with_counts_cache[cache_key] = result
             return result
 
-        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
+        embedded_col = "maest_embedded" if engine == "maest" else "muq_mulan_embedded"
         embedded_rows = await self._sqlite.fetchall(
             f"SELECT id, artist, title, duration_sec FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
@@ -3128,6 +4153,8 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             row["isrc"],
             row.get("local_path"),
             row.get("embed_source"),
+            row.get("muq_mulan_embedded", 0),
+            row.get("muq_embed_source"),
         )
 
     @staticmethod

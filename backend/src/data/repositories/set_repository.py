@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
 
 from domain.entities.dj_set import DJSet, SetMatch
 from domain.interfaces.repositories import ISetRepository
@@ -23,9 +24,10 @@ LOGGER = logging.getLogger(__name__)
 
 _SET_UPSERT_SQL = """
 INSERT INTO dj_sets (
-    id, title, source_url, duration_sec, artist, thumbnail_url, bpm_min, bpm_max
+    id, title, source_url, duration_sec, artist, thumbnail_url, bpm_min, bpm_max,
+    embedding_model
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
     title = excluded.title,
     source_url = excluded.source_url,
@@ -34,6 +36,7 @@ ON CONFLICT(id) DO UPDATE SET
     thumbnail_url = excluded.thumbnail_url,
     bpm_min = excluded.bpm_min,
     bpm_max = excluded.bpm_max,
+    embedding_model = excluded.embedding_model,
     updated_at = CURRENT_TIMESTAMP
 """
 
@@ -56,6 +59,14 @@ class HybridSetRepository(ISetRepository):
 
     async def save(self, dj_set: DJSet) -> None:
         """Insert or replace a DJ set, its passages, and its set vector."""
+        if dj_set.embedding_model != "muq_mulan" and (
+            dj_set.embedding is not None
+            or any(passage.embedding is not None for passage in dj_set.passages)
+        ):
+            raise ValueError(
+                "Refusing to persist embeddings for unsupported set "
+                f"embedding_model={dj_set.embedding_model!r}"
+            )
         async with self._sqlite.transaction() as connection:
             row = set_to_row(dj_set)
             await connection.execute(
@@ -69,6 +80,7 @@ class HybridSetRepository(ISetRepository):
                     row["thumbnail_url"],
                     row["bpm_min"],
                     row["bpm_max"],
+                    row["embedding_model"],
                 ),
             )
             # Replace the passage block wholesale so re-analysis is idempotent.
@@ -113,7 +125,15 @@ class HybridSetRepository(ISetRepository):
             (set_id,),
         )
         passages = tuple(row_to_passage(passage_row) for passage_row in passage_rows)
-        if dj_set.embedding is None:
+        if dj_set.embedding_model != "muq_mulan":
+            passages = tuple(
+                replace(passage, embedding=None)
+                if passage.embedding is not None
+                else passage
+                for passage in passages
+            )
+            dj_set = replace(dj_set, embedding=None)
+        elif dj_set.embedding is None:
             vector = await self._vectors.get_vector(set_id)
             if vector is not None:
                 dj_set = dj_set.with_embedding(EmbeddingVector(values=vector))
@@ -129,6 +149,7 @@ class HybridSetRepository(ISetRepository):
             bpm_max=dj_set.bpm_max,
             embedding=dj_set.embedding,
             passages=passages,
+            embedding_model=dj_set.embedding_model,
         )
 
     async def list_all(self, limit: int = 20) -> Sequence[DJSet]:
@@ -154,7 +175,8 @@ class HybridSetRepository(ISetRepository):
                 "DELETE FROM set_passages WHERE set_id = ?", (set_id,)
             )
             await connection.execute("DELETE FROM dj_sets WHERE id = ?", (set_id,))
-        await self._vectors.delete_ids([set_id])
+        if found.embedding_model == "muq_mulan":
+            await self._vectors.delete_ids([set_id])
         return True
 
     async def count(self) -> int:
@@ -173,7 +195,7 @@ class HybridSetRepository(ISetRepository):
         matches: list[SetMatch] = []
         for vector_match in vector_matches:
             found = await self.get_by_id(vector_match.track_id)
-            if found is None:
+            if found is None or found.embedding_model != "muq_mulan":
                 continue
             matches.append(
                 SetMatch(dj_set=found, similarity_score=vector_match.similarity)

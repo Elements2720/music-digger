@@ -3481,7 +3481,7 @@ async def test_ttl_cache_cold_start_hit_upsert_no_post_refresh_tx2_coalesce_and_
         _ = await cold_repo.get_artist_taste_scores(
             mode="both", liked_artist_keys=liked_set
         )
-        assert ("clap", "both", liked_set, frozenset(), 3.0) in cold_repo._taste_scores_cache
+        assert ("muq_mulan", "both", liked_set, frozenset(), 3.0) in cold_repo._taste_scores_cache
 
         # Synced repo must NOT call vectors.refresh() after its own upsert_many,
         # and tx2 must preserve existing bpm/camelot_key via COALESCE when reindexing with None
@@ -4115,8 +4115,8 @@ async def test_liked_tracks_dual_revision_sync_and_cache_keys(
             liked_track_weight=0.0,
         )
         assert s_w3["Artist B"] > s_w0["Artist B"]
-        assert ("clap", "liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 3.0) in repo._taste_scores_cache
-        assert ("clap", "liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 0.0) in repo._taste_scores_cache
+        assert ("muq_mulan", "liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 3.0) in repo._taste_scores_cache
+        assert ("muq_mulan", "liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 0.0) in repo._taste_scores_cache
         warm_w3 = repo._get_warm_artist_taste_scores(
             mode="liked",
             liked_artist_keys=frozenset({"artist a"}),
@@ -4449,7 +4449,7 @@ async def test_local_upgrade_queue_analytics_parity_and_reindex_local_only(
                 preview_url=None,
                 local_path="/m/upg_unemb.flac",
             ),
-            # Excluded: already local_core
+            # Excluded: already 3-model local_core
             _track(
                 "local:already_core",
                 title="Already Core",
@@ -4494,6 +4494,10 @@ async def test_local_upgrade_queue_analytics_parity_and_reindex_local_only(
     )
     await repository._sqlite.execute(
         "UPDATE tracks SET local_path = '   ' WHERE id = 'itunes:blank_path'"
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET muq_mulan_embedded = 1, muq_large_embedded = 1, maest_embedded = 1, muq_embed_source = 'local_core' "
+        "WHERE id = 'local:already_core'"
     )
     for _ in range(3):
         await repository.mark_index_failed("local:failed_out")
@@ -5035,6 +5039,10 @@ async def test_preview_index_queue_artist_tracks_local_upgrade_and_reindex_modes
             "UPDATE tracks SET created_at = ? WHERE id = ?",
             (f"2026-02-01T00:00:0{idx}Z", tid),
         )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET muq_mulan_embedded = 1, muq_large_embedded = 1, maest_embedded = 1, muq_embed_source = 'local_core' "
+        "WHERE id = 'local:core'"
+    )
     liked_keys = frozenset({normalize_artist_key("RÜFÜS DU SOL")})
 
     # local_upgrade_only returns lu1 and lu2 only, with full catalog stats (4 total, 2 embedded, 3 local)
@@ -5122,12 +5130,15 @@ def _clap_axis(axis: int, dim: int = 512, mix_axis: int | None = None, mix: floa
 async def test_maest_upsert_reset_mapper_analytics_and_dual_delete(
     tmp_path,
 ) -> None:
-    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
     from data.mappers.track_mapper import row_to_track
     from domain.interfaces.repositories import MaestTrackEmbedding
 
     sqlite = SQLiteClient(tmp_path / "maest.db")
-    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION)
+    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=MUQ_MULAN_DIMENSION)
     maest_vecs = LanceDBClient(tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION)
     await sqlite.connect()
     await clap_vecs.connect()
@@ -5305,30 +5316,33 @@ async def test_maest_upsert_reset_mapper_analytics_and_dual_delete(
 async def test_maest_coverage_gate_taste_routing_and_engine_cache_keys(
     tmp_path,
 ) -> None:
-    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
     from domain.interfaces.repositories import MaestTrackEmbedding
 
     sqlite = SQLiteClient(tmp_path / "gate.db")
-    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION)
+    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=MUQ_MULAN_DIMENSION)
     maest_vecs = LanceDBClient(tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION)
     await sqlite.connect()
     await clap_vecs.connect()
     await maest_vecs.connect()
     try:
         unwired = HybridTrackRepository(sqlite, clap_vecs)
-        assert await unwired.resolve_active_taste_model() == "clap"
+        assert await unwired.resolve_active_taste_model() == "muq_mulan"
 
         repo = HybridTrackRepository(sqlite, clap_vecs, maest_vectors=maest_vecs)
-        # Empty catalog -> clap
-        assert await repo.resolve_active_taste_model() == "clap"
+        # Empty catalog -> muq_mulan
+        assert await repo.resolve_active_taste_model() == "muq_mulan"
 
-        # 10 CLAP-embedded tracks (seed=0..9) + 5 MAEST-only tracks (must NOT inflate numerator!)
+        # 10 MuQ-MuLan-embedded tracks (seed=0..9) + 5 MAEST-only tracks (v7 marks is_embedded=1 on them)
         tracks = [
             _track(
                 f"itunes:c{i}",
                 title=f"Track {i}",
                 artist=f"Artist {i}",
-                # In CLAP, c1 aligns closely with c0 while c2 is orthogonal.
+                # In MuQ-MuLan, c1 aligns closely with c0 while c2 is orthogonal.
                 embedding=(
                     _clap_axis(0)
                     if i == 0
@@ -5343,7 +5357,7 @@ async def test_maest_coverage_gate_taste_routing_and_engine_cache_keys(
         ]
         await repo.upsert_many([*tracks, *maest_only])
 
-        # Embed 8 of 10 CLAP tracks + all 5 MAEST-only tracks => 8/10 = 0.80 (< 0.90), NOT 13/10!
+        # Embed 8 of 10 MuQ tracks + all 5 MAEST-only tracks => v7: 13/15 = 0.8667 (< 0.90)
         await repo.upsert_maest_many(
             [
                 *[
@@ -5365,16 +5379,16 @@ async def test_maest_coverage_gate_taste_routing_and_engine_cache_keys(
                 ],
             ]
         )
-        assert await repo.resolve_active_taste_model() == "clap"
+        assert await repo.resolve_active_taste_model() == "muq_mulan"
         liked = frozenset({"artist 0"})
 
-        clap_scores, _ = await repo.get_artist_taste_scores(mode="liked", liked_artist_keys=liked)
-        assert clap_scores["Artist 1"] > clap_scores["Artist 2"]
-        assert any(k[0] == "clap" for k in repo._taste_scores_cache)
-        assert any(k[0] == "clap" for k in repo._taste_scores_with_counts_cache)
-        assert any(k[0] == "clap" for k in repo._taste_profile_cache)
+        muq_scores, _ = await repo.get_artist_taste_scores(mode="liked", liked_artist_keys=liked)
+        assert muq_scores["Artist 1"] > muq_scores["Artist 2"]
+        assert any(k[0] == "muq_mulan" for k in repo._taste_scores_cache)
+        assert any(k[0] == "muq_mulan" for k in repo._taste_scores_with_counts_cache)
+        assert any(k[0] == "muq_mulan" for k in repo._taste_profile_cache)
 
-        # Embed 9th CLAP track => 9/10 == 0.90 -> switches to MAEST
+        # Embed 9th MuQ track => v7: 14/15 = 0.9333 (>= 0.90) -> switches to MAEST
         await repo.upsert_maest_many(
             [
                 MaestTrackEmbedding(
@@ -5495,11 +5509,14 @@ async def test_select_taste_seeds_caps_liked_artist_at_12_and_coerces_empty_crea
 async def test_maest_backfill_only_queue_preview(
     tmp_path,
 ) -> None:
-    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
     from domain.interfaces.repositories import MaestTrackEmbedding
 
     sqlite = SQLiteClient(tmp_path / "queue.db")
-    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION)
+    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=MUQ_MULAN_DIMENSION)
     maest_vecs = LanceDBClient(tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION)
     await sqlite.connect()
     await clap_vecs.connect()
@@ -5551,12 +5568,15 @@ async def test_maest_backfill_only_queue_preview(
 async def test_maest_only_track_consistent_across_all_taste_endpoints_and_seed_cap(
     tmp_path,
 ) -> None:
-    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
     from domain.interfaces.repositories import MaestTrackEmbedding
 
     sqlite = SQLiteClient(tmp_path / "cohort.db")
     clap_vecs = LanceDBClient(
-        tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION
+        tmp_path / "clap_db", table_name="track_vectors", vector_dimension=MUQ_MULAN_DIMENSION
     )
     maest_vecs = LanceDBClient(
         tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION
@@ -5640,12 +5660,15 @@ async def test_maest_only_track_consistent_across_all_taste_endpoints_and_seed_c
 async def test_maest_select_taste_seeds_skips_clap_only_newest_12_tracks(
     tmp_path,
 ) -> None:
-    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
     from domain.interfaces.repositories import MaestTrackEmbedding
 
     sqlite = SQLiteClient(tmp_path / "cap_maest.db")
     clap_vecs = LanceDBClient(
-        tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION
+        tmp_path / "clap_db", table_name="track_vectors", vector_dimension=MUQ_MULAN_DIMENSION
     )
     maest_vecs = LanceDBClient(
         tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION
@@ -5698,13 +5721,13 @@ async def test_maest_select_taste_seeds_skips_clap_only_newest_12_tracks(
             ]
         )
 
-        # In CLAP mode, the 12 newer tracks win the cap.
-        clap_ids, _cw, _ca, _ce = await repo._select_taste_seeds(
+        # In MuQ-MuLan mode, the 12 newer tracks win the cap.
+        muq_ids, _cw, _ca, _ce = await repo._select_taste_seeds(
             mode="liked",
             liked_artist_keys=frozenset({"transition dj"}),
-            engine="clap",
+            engine="muq_mulan",
         )
-        assert set(clap_ids) == {f"itunes:new_{i:02d}" for i in range(12)}
+        assert set(muq_ids) == {f"itunes:new_{i:02d}" for i in range(12)}
 
         # In MAEST mode, only maest_embedded=1 rows are eligible, so older dual-embedded seeds are kept.
         maest_ids, _mw, _ma, _me = await repo._select_taste_seeds(
@@ -5716,6 +5739,848 @@ async def test_maest_select_taste_seeds_skips_clap_only_newest_12_tracks(
     finally:
         await maest_vecs.close()
         await clap_vecs.close()
+        await sqlite.close()
+
+
+def _muq_large_axis(axis: int, dim: int = 1024) -> EmbeddingVector:
+    vals = [0.0] * dim
+    vals[axis % dim] = 1.0
+    return EmbeddingVector(values=tuple(vals), dimension=dim)
+
+
+def test_track_mapper_muq_fields_and_vector_row_embed_source() -> None:
+    from data.mappers.track_mapper import row_to_track, track_to_vector_row
+
+    row = {
+        "id": "itunes:m1",
+        "title": "Mapped",
+        "artist": "DJ Map",
+        "source": "itunes",
+        "external_id": "m1",
+        "itunes_track_id": "m1",
+        "duration_sec": 210.0,
+        "bpm": 128.0,
+        "camelot_key": "8A",
+        "genre": "Techno",
+        "release_year": 2024,
+        "preview_url": "https://example.test/m1.m4a",
+        "artwork_url": None,
+        "album": None,
+        "store_url": None,
+        "isrc": None,
+        "local_path": "/music/m1.flac",
+        "is_embedded": 1,
+        "embed_source": "preview",
+        "maest_embedded": 1,
+        "style_tags": '["Electronic---Techno"]',
+        "muq_mulan_embedded": 1,
+        "muq_large_embedded": 1,
+        "muq_embed_source": "local_core",
+    }
+    mapped = row_to_track(row)
+    assert mapped.muq_mulan_embedded is True
+    assert mapped.muq_large_embedded is True
+    assert mapped.muq_embed_source == "local_core"
+
+    track_with_vec = _track(
+        "itunes:m2",
+        title="Vec",
+        artist="DJ Map",
+        embedding=_clap_axis(0),
+        embed_source="preview",
+    )
+    default_row = track_to_vector_row(track_with_vec)
+    assert "embed_source" not in default_row
+
+    with_source = track_to_vector_row(
+        track_with_vec,
+        include_embed_source=True,
+        default_embed_source="local_core",
+    )
+    assert with_source["embed_source"] == "preview"
+
+    no_source_track = _track(
+        "itunes:m3",
+        title="NoSrc",
+        artist="DJ Map",
+        embedding=_clap_axis(1),
+    )
+    defaulted = track_to_vector_row(
+        no_source_track,
+        include_embed_source=True,
+        default_embed_source="local_core",
+    )
+    assert defaulted["embed_source"] == "local_core"
+
+
+async def test_muq_none_vector_store_guards(tmp_path) -> None:
+    sqlite = SQLiteClient(tmp_path / "none_vecs.db")
+    await sqlite.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, None)
+        assert await repo.resolve_active_taste_model() == "muq_mulan"
+        assert await repo.upsert_many([_track("itunes:meta", title="Meta", artist="Art")]) == 1
+        loaded = await repo.get_by_id("itunes:meta")
+        assert loaded is not None and loaded.id == "itunes:meta"
+        assert await repo.find_similar(_clap_axis(0), SearchFilter(limit=5)) == ()
+        assert await repo.find_similar_muq_mulan(_clap_axis(0), SearchFilter(limit=5)) == ()
+        assert await repo.find_similar_muq_large(_muq_large_axis(0), SearchFilter(limit=5)) == ()
+        assert await repo.get_muq_mulan_vector_by_id("itunes:meta") is None
+        assert await repo.get_muq_large_vector_by_id("itunes:meta") is None
+        assert await repo.get_muq_mulan_vectors_by_ids(["itunes:meta"]) == {}
+        assert await repo.get_muq_large_vectors_by_ids(["itunes:meta"]) == {}
+        assert await repo.get_maest_vectors_by_ids(["itunes:meta"]) == {}
+        assert await repo.get_muq_mulan_domain_means() is None
+        assert await repo.get_muq_large_domain_means() is None
+        assert await repo.get_embeddings_map(["itunes:meta"]) == {}
+        assert await repo.ensure_vector_index(wait=False) is False
+        assert await repo.delete_by_ids(["itunes:meta"]) == 1
+        assert await repo.delete_vectors_by_ids(["itunes:meta"]) == 1
+    finally:
+        await sqlite.close()
+
+
+async def test_upsert_muq_many_partial_preservation_rollback_and_local_core_protection(
+    tmp_path,
+) -> None:
+    import contextlib
+
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MaestTrackEmbedding, MuqTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "muq_upsert.db")
+    mulan_vecs = LanceDBClient(
+        tmp_path / "muq_mulan_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    large_vecs = LanceDBClient(
+        tmp_path / "muq_large_db",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
+    await sqlite.connect()
+    await mulan_vecs.connect()
+    await large_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(
+            sqlite,
+            mulan_vecs,
+            maest_vectors=maest_vecs,
+            muq_large_vectors=large_vecs,
+            muq_domain_center_min_samples=2,
+        )
+        await repo.upsert_many(
+            [
+                _track(
+                    "local:1",
+                    title="Local One",
+                    artist="DJ L",
+                    source="local",
+                    local_path="/m/l1.flac",
+                    genre="Techno",
+                ),
+                _track("itunes:2", title="Remote Two", artist="DJ R", genre="House"),
+                _track("itunes:3", title="Rollback Three", artist="DJ B", genre="Minimal"),
+            ]
+        )
+        # Mark local:1 MAEST-embedded first; mark itunes:2 with 3 failures
+        await repo.upsert_maest_many(
+            [MaestTrackEmbedding(track_id="local:1", vector=_maest_axis(0), style_tags=("Techno",))]
+        )
+        for _ in range(3):
+            await repo.mark_index_failed("itunes:2")
+
+        epoch_before = repo._vector_epoch
+        # Partial write: only mulan_vector for local:1 with local_core
+        assert (
+            await repo.upsert_muq_many(
+                [
+                    MuqTrackEmbedding(
+                        track_id="local:1",
+                        mulan_vector=_clap_axis(0),
+                        embed_source="local_core",
+                        bpm=128.0,
+                        camelot_key="8A",
+                    )
+                ]
+            )
+            == 1
+        )
+        assert repo._vector_epoch > epoch_before
+
+        # Second partial write: only large_vector with 'preview' MUST preserve muq_mulan_embedded=1
+        # AND protect local_core on BOTH muq_embed_source and embed_source!
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(
+                    track_id="local:1",
+                    large_vector=_muq_large_axis(0),
+                    embed_source="preview",
+                ),
+                MuqTrackEmbedding(
+                    track_id="itunes:2",
+                    mulan_vector=_clap_axis(1),
+                    large_vector=_muq_large_axis(1),
+                    embed_source="preview",
+                ),
+            ]
+        )
+        t1 = await repo.get_by_id("local:1")
+        assert t1 is not None
+        assert t1.is_embedded is True
+        assert t1.muq_mulan_embedded is True
+        assert t1.muq_large_embedded is True
+        assert t1.muq_embed_source == "local_core"
+        assert t1.embed_source == "local_core"
+        assert t1.maest_embedded is True
+        assert t1.bpm == BPM(128.0)
+        assert t1.key == CamelotKey("8A")
+
+        row2 = await sqlite.fetchone(
+            "SELECT is_embedded, index_failures, muq_mulan_embedded, muq_large_embedded, muq_embed_source, embed_source "
+            "FROM tracks WHERE id = 'itunes:2'"
+        )
+        assert row2 is not None
+        assert (
+            row2["is_embedded"],
+            row2["index_failures"],
+            row2["muq_mulan_embedded"],
+            row2["muq_large_embedded"],
+            row2["muq_embed_source"],
+            row2["embed_source"],
+        ) == (1, 0, 1, 1, "preview", "preview")
+
+        # Partial preservation when mulan_vector is None on already-embedded track
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(
+                    track_id="itunes:2",
+                    mulan_vector=None,
+                    large_vector=_muq_large_axis(2),
+                    embed_source="local_core",
+                )
+            ]
+        )
+        row2_after = await sqlite.fetchone(
+            "SELECT muq_mulan_embedded, muq_large_embedded, muq_embed_source, embed_source FROM tracks WHERE id = 'itunes:2'"
+        )
+        assert row2_after is not None
+        assert row2_after["muq_mulan_embedded"] == 1
+        assert row2_after["muq_large_embedded"] == 1
+        assert row2_after["muq_embed_source"] == "local_core"
+        assert row2_after["embed_source"] == "local_core"
+
+        # Rollback on SQLite failure rolls back BOTH MuQ stores
+        real_tx = sqlite.transaction
+
+        @contextlib.asynccontextmanager
+        async def fail_tx(*, outcome=None):  # type: ignore[no-untyped-def]
+            if outcome is not None:
+                outcome["committed"] = False
+            raise RuntimeError("sqlite fail")
+            yield  # pragma: no cover
+
+        sqlite.transaction = fail_tx  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="sqlite fail"):
+                await repo.upsert_muq_many(
+                    [
+                        MuqTrackEmbedding(
+                            track_id="itunes:3",
+                            mulan_vector=_clap_axis(3),
+                            large_vector=_muq_large_axis(3),
+                            embed_source="preview",
+                        )
+                    ]
+                )
+        finally:
+            sqlite.transaction = real_tx  # type: ignore[method-assign]
+
+        assert await mulan_vecs.get_vector("itunes:3") is None
+        assert await large_vecs.get_vector("itunes:3") is None
+        row3 = await sqlite.fetchone(
+            "SELECT is_embedded, muq_mulan_embedded, muq_large_embedded FROM tracks WHERE id = 'itunes:3'"
+        )
+        assert row3 is not None
+        assert (row3["is_embedded"], row3["muq_mulan_embedded"], row3["muq_large_embedded"]) == (
+            0,
+            0,
+            0,
+        )
+
+        # Fully embedded helpers + pending counters + vector lookups + embeddings map
+        assert await repo.get_fully_embedded_ids(["local:1", "itunes:2", "itunes:3"]) == frozenset(
+            {"local:1"}
+        )
+        assert await repo.get_fully_embedded_ids(
+            ["local:1", "itunes:2"], require_maest=False, require_local_core=True
+        ) == frozenset({"local:1", "itunes:2"})
+        assert await repo.get_fully_embedded_local_paths(
+            ["/m/l1.flac"], require_local_core=True, require_maest=True, require_muq_large=True
+        ) == frozenset({"/m/l1.flac"})
+        assert await repo.count_muq_mulan_embedded() == 2
+        assert await repo.count_muq_large_embedded() == 2
+        assert await repo.count_muq_pending() == 1
+        assert await repo.get_muq_pending_ids() == ("itunes:3",)
+        assert await repo.count_all_models_pending(exclude_local_path=True) == 2
+        assert set(await repo.get_all_models_pending_ids(exclude_local_path=True)) == {
+            "itunes:2",
+            "itunes:3",
+        }
+        mulan_map = await repo.get_muq_mulan_vectors_by_ids(["local:1", "itunes:2"])
+        assert mulan_map["local:1"][0].dimension == MUQ_MULAN_DIMENSION
+        assert mulan_map["local:1"][1] == "local_core"
+        large_map = await repo.get_muq_large_vectors_by_ids(["local:1"])
+        assert large_map["local:1"][0].dimension == MUQ_LARGE_DIMENSION
+        maest_map = await repo.get_maest_vectors_by_ids(["local:1"])
+        assert maest_map["local:1"].dimension == MAEST_DIMENSION
+        assert (await repo.get_embeddings_map(["local:1"]))["local:1"].dimension == MUQ_MULAN_DIMENSION
+        assert [h.track.id for h in await repo.find_similar_muq_mulan(_clap_axis(0), SearchFilter(limit=2))] == [
+            "local:1",
+            "itunes:2",
+        ]
+        assert [
+            h.track.id
+            for h in await repo.find_similar_muq_large(_muq_large_axis(0), SearchFilter(limit=2))
+        ] == ["local:1", "itunes:2"]
+
+        # Scoped reset_embeddings(engine="muq" | "maest" | "all")
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(
+                    track_id="itunes:3",
+                    mulan_vector=_clap_axis(3),
+                    large_vector=_muq_large_axis(3),
+                    embed_source="preview",
+                )
+            ]
+        )
+        cleared_muq = await repo.reset_embeddings(engine="muq")
+        assert cleared_muq == 3
+        assert await mulan_vecs.count() == 0
+        assert await large_vecs.count() == 0
+        # local:1 keeps is_embedded=1 because maest_embedded=1; itunes:2 drops to is_embedded=0
+        r1 = await sqlite.fetchone(
+            "SELECT is_embedded, maest_embedded, muq_mulan_embedded, muq_large_embedded, muq_embed_source, style_tags "
+            "FROM tracks WHERE id = 'local:1'"
+        )
+        r2 = await sqlite.fetchone(
+            "SELECT is_embedded, maest_embedded, muq_mulan_embedded, muq_large_embedded, muq_embed_source "
+            "FROM tracks WHERE id = 'itunes:2'"
+        )
+        assert r1 is not None
+        assert (
+            r1["is_embedded"],
+            r1["maest_embedded"],
+            r1["muq_mulan_embedded"],
+            r1["muq_large_embedded"],
+            r1["muq_embed_source"],
+        ) == (1, 1, 0, 0, None)
+        assert r1["style_tags"] is not None
+        assert r2 is not None
+        assert (
+            r2["is_embedded"],
+            r2["maest_embedded"],
+            r2["muq_mulan_embedded"],
+            r2["muq_large_embedded"],
+            r2["muq_embed_source"],
+        ) == (0, 0, 0, 0, None)
+
+        # delete_unembedded_by_artist protects maest_embedded=1 track
+        assert await repo.delete_unembedded_by_artist("DJ L") == 0
+        # reset_embeddings(engine="maest") clears local:1 to is_embedded=0 because no MuQ left
+        assert await repo.reset_maest_embeddings() == 1
+        r1_after_maest = await sqlite.fetchone(
+            "SELECT is_embedded, maest_embedded, style_tags FROM tracks WHERE id = 'local:1'"
+        )
+        assert r1_after_maest is not None
+        assert (
+            r1_after_maest["is_embedded"],
+            r1_after_maest["maest_embedded"],
+            r1_after_maest["style_tags"],
+        ) == (0, 0, None)
+    finally:
+        await maest_vecs.close()
+        await large_vecs.close()
+        await mulan_vecs.close()
+        await sqlite.close()
+
+
+async def test_upsert_many_self_heal_preserves_maest_is_embedded_and_get_by_id_skips_vectors(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "self_heal_maest.db")
+    mulan_vecs = LanceDBClient(
+        tmp_path / "muq_mulan_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
+    await sqlite.connect()
+    await mulan_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, mulan_vecs, maest_vectors=maest_vecs)
+        await repo.upsert_many(
+            [
+                _track(
+                    "itunes:mh1",
+                    title="Dual Track",
+                    artist="DJ MH",
+                    local_path="/m/mh1.flac",
+                    embedding=_clap_axis(0),
+                    embed_source="local_core",
+                ),
+                _track("itunes:maest_only", title="Maest Only", artist="DJ MO"),
+            ]
+        )
+        await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(track_id="itunes:mh1", vector=_maest_axis(0)),
+                MaestTrackEmbedding(track_id="itunes:maest_only", vector=_maest_axis(1)),
+            ]
+        )
+
+        # get_by_id skips mulan_vecs when is_embedded=1, maest_embedded=1, muq_mulan_embedded=0
+        called_ids: list[str] = []
+        orig_get_vec = mulan_vecs.get_vector
+
+        async def spy_get_vec(tid: str):  # type: ignore[no-untyped-def]
+            called_ids.append(tid)
+            return await orig_get_vec(tid)
+
+        mulan_vecs.get_vector = spy_get_vec  # type: ignore[method-assign]
+        try:
+            mo = await repo.get_by_id("itunes:maest_only")
+            assert mo is not None and mo.maest_embedded is True and mo.is_embedded is True
+            assert called_ids == []
+        finally:
+            mulan_vecs.get_vector = orig_get_vec  # type: ignore[method-assign]
+
+        # Delete mulan vector so SQLite muq_mulan_embedded=1 is desynced while maest_embedded=1
+        await mulan_vecs.delete_ids(["itunes:mh1"])
+
+        import contextlib
+
+        real_tx = sqlite.transaction
+        tx_calls = 0
+
+        @contextlib.asynccontextmanager
+        async def fail_tx2(*, outcome=None):  # type: ignore[no-untyped-def]
+            nonlocal tx_calls
+            tx_calls += 1
+            if tx_calls == 2:
+                if outcome is not None:
+                    outcome["committed"] = False
+                raise RuntimeError("tx2 boom")
+            async with real_tx(outcome=outcome) as conn:
+                yield conn
+
+        sqlite.transaction = fail_tx2  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="tx2 boom"):
+                await repo.upsert_many(
+                    [
+                        _track(
+                            "itunes:mh1",
+                            title="Dual Track",
+                            artist="DJ MH",
+                            local_path="/m/mh1.flac",
+                            embedding=_clap_axis(2),
+                            embed_source="preview",
+                        )
+                    ]
+                )
+        finally:
+            sqlite.transaction = real_tx  # type: ignore[method-assign]
+
+        row = await sqlite.fetchone(
+            "SELECT is_embedded, embed_source, muq_mulan_embedded, muq_embed_source, maest_embedded FROM tracks WHERE id = 'itunes:mh1'"
+        )
+        assert row is not None
+        assert row["muq_mulan_embedded"] == 0
+        assert row["muq_embed_source"] is None
+        # MUST NOT clear is_embedded or embed_source while maest_embedded=1
+        assert row["is_embedded"] == 1
+        assert row["embed_source"] == "local_core"
+        assert row["maest_embedded"] == 1
+    finally:
+        await maest_vecs.close()
+        await mulan_vecs.close()
+        await sqlite.close()
+
+
+async def test_metadata_writes_domain_mean_epoch_and_taste_ranking_cache(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MuqTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "caches.db")
+    mulan_vecs = LanceDBClient(
+        tmp_path / "muq_mulan_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    large_vecs = LanceDBClient(
+        tmp_path / "muq_large_db",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
+    await sqlite.connect()
+    await mulan_vecs.connect()
+    await large_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(
+            sqlite,
+            mulan_vecs,
+            maest_vectors=maest_vecs,
+            muq_large_vectors=large_vecs,
+            muq_domain_center_min_samples=2,
+        )
+        await repo.upsert_many(
+            [
+                _track("itunes:c1", title="C1", artist="DJ A"),
+                _track("itunes:c2", title="C2", artist="DJ B"),
+                _track("local:c3", title="C3", artist="DJ C", source="local", local_path="/m/c3.flac"),
+                _track("local:c4", title="C4", artist="DJ D", source="local", local_path="/m/c4.flac"),
+            ]
+        )
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(track_id="itunes:c1", mulan_vector=_clap_axis(0), large_vector=_muq_large_axis(0), embed_source="preview"),
+                MuqTrackEmbedding(track_id="itunes:c2", mulan_vector=_clap_axis(1), large_vector=_muq_large_axis(1), embed_source="preview"),
+                MuqTrackEmbedding(track_id="local:c3", mulan_vector=_clap_axis(2), large_vector=_muq_large_axis(2), embed_source="local_core"),
+                MuqTrackEmbedding(track_id="local:c4", mulan_vector=_clap_axis(3), large_vector=_muq_large_axis(3), embed_source="local_core"),
+            ]
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET style_tags = ? WHERE id IN ('itunes:c1', 'itunes:c2')",
+            ('["Techno"]',),
+        )
+        repo.invalidate_all_caches()
+
+        means1 = await repo.get_muq_mulan_domain_means()
+        large_means1 = await repo.get_muq_large_domain_means()
+        assert means1 is not None and means1.preview_count == 2 and means1.local_count == 2
+        assert large_means1 is not None
+        epoch_after_means = repo._vector_epoch
+
+        # Warm taste scores, styles, and ranking cache
+        scores, _ = await repo.get_artist_taste_scores(mode="local")
+        styles = await repo.get_top_styles(limit=10)
+        ranking = await repo.get_track_taste_ranking(mode="local", style_filter="techno", diversity=0.3)
+        assert scores and styles and ranking
+        assert len(repo._track_taste_ranking_cache) == 1
+        assert len(repo._styles_cache) == 1
+
+        # set_heard clears ONLY _track_taste_ranking_cache, NOT _taste_scores_cache, _styles_cache, or _vector_epoch
+        await repo.set_heard("itunes:c1", True)
+        assert repo._vector_epoch == epoch_after_means
+        assert len(repo._track_taste_ranking_cache) == 0
+        assert len(repo._taste_scores_cache) > 0
+        assert len(repo._styles_cache) == 1
+        assert await repo.get_muq_mulan_domain_means() is means1
+
+        # Re-warm ranking cache then test set_local_path / clear_local_path / mark_index_failed
+        await repo.get_track_taste_ranking(mode="local", style_filter="techno", diversity=0.3)
+        await repo.mark_index_failed("itunes:c2")
+        assert repo._vector_epoch == epoch_after_means
+        assert len(repo._track_taste_ranking_cache) == 1
+
+        await repo.set_local_path("itunes:c1", "/dl/c1.m4a")
+        assert repo._vector_epoch == epoch_after_means
+        assert len(repo._taste_scores_cache) == 0
+        assert await repo.get_muq_mulan_domain_means() is means1
+
+        await repo.get_artist_taste_scores(mode="local")
+        assert await repo.clear_local_path("itunes:c1") is True
+        assert repo._vector_epoch == epoch_after_means
+        assert len(repo._taste_scores_cache) == 0
+
+        # delete_vectors_by_ids removes from ALL 3 stores and bumps _vector_epoch
+        await repo.delete_vectors_by_ids(["itunes:c2"])
+        assert repo._vector_epoch > epoch_after_means
+        assert await mulan_vecs.get_vector("itunes:c2") is None
+        assert await large_vecs.get_vector("itunes:c2") is None
+    finally:
+        await maest_vecs.close()
+        await large_vecs.close()
+        await mulan_vecs.close()
+        await sqlite.close()
+
+
+async def test_guarded_styles_filter_pagination_artists_summary_and_approx_style(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MuqTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "styles.db")
+    mulan_vecs = LanceDBClient(
+        tmp_path / "muq_mulan_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    large_vecs = LanceDBClient(
+        tmp_path / "muq_large_db",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
+    await sqlite.connect()
+    await mulan_vecs.connect()
+    await large_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(
+            sqlite, mulan_vecs, maest_vectors=maest_vecs, muq_large_vectors=large_vecs
+        )
+        await repo.upsert_many(
+            [
+                _track("itunes:s1", title="Psy 1", artist="Artist Alpha"),
+                _track("itunes:s2", title="House 1", artist="Artist Alpha"),
+                _track("itunes:s3", title="Psy 2", artist="Artist Beta"),
+                _track("itunes:bad_json", title="Bad JSON", artist="Artist Bad"),
+                _track("itunes:obj_json", title="Obj JSON", artist="Artist Bad"),
+                _track("local:lu_only", title="Need MuQ", artist="Artist Local", source="local", local_path="/m/lu.flac"),
+            ]
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET style_tags = ? WHERE id IN ('itunes:s1', 'itunes:s3')",
+            ('["Psy-Trance", "  ", 42, "psy-trance"]',),
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET style_tags = ? WHERE id = 'itunes:s2'",
+            ('["Deep House"]',),
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET style_tags = '{not-json' WHERE id = 'itunes:bad_json'"
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET style_tags = '{\"a\": 1}' WHERE id = 'itunes:obj_json'"
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET is_embedded = 1, maest_embedded = 1, embed_source = 'local_core' WHERE id = 'local:lu_only'"
+        )
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(track_id="itunes:s1", mulan_vector=_clap_axis(0), embed_source="preview"),
+                MuqTrackEmbedding(track_id="itunes:s2", mulan_vector=_clap_axis(1), embed_source="preview"),
+                MuqTrackEmbedding(track_id="itunes:s3", mulan_vector=_clap_axis(0), embed_source="preview"),
+            ]
+        )
+        repo.invalidate_all_caches()
+
+        # find_by_filter_page + count_by_filter share guarded style_tags predicate
+        sf = SearchFilter(style_filter="psy-trance", limit=1)
+        assert await repo.count_by_filter(sf) == 2
+        p0 = await repo.find_by_filter_page(sf, offset=0)
+        p1 = await repo.find_by_filter_page(sf, offset=1)
+        assert [t.id for t in p0] == ["itunes:s1"]
+        assert [t.id for t in p1] == ["itunes:s3"]
+
+        # get_top_styles deduplicates per track and survives malformed/object JSON
+        top_styles = await repo.get_top_styles(limit=10)
+        assert [(s.style, s.track_count) for s in top_styles] == [
+            ("Psy-Trance", 2),
+            ("Deep House", 1),
+        ]
+
+        # CatalogAnalytics includes styles + muq_* counts + local_upgrade_pending_count for MAEST-only local_core
+        analytics = await repo.get_catalog_analytics()
+        assert [(s.style, s.track_count) for s in analytics.styles] == [
+            ("Psy-Trance", 2),
+            ("Deep House", 1),
+        ]
+        assert analytics.muq_mulan_embedded_count == 3
+        assert analytics.muq_large_embedded_count == 0
+        assert analytics.local_upgrade_pending_count == 1
+        assert analytics.muq_pending_count == 6
+
+        # list_artists_summary(style=...) preserves full-artist track_count (Artist Alpha has 2 tracks total!)
+        artists, total = await repo.list_artists_summary(
+            style="psy-trance", include_taste=False, include_artwork=False
+        )
+        assert total == 2
+        by_name = {a.artist: a for a in artists}
+        assert set(by_name.keys()) == {"Artist Alpha", "Artist Beta"}
+        assert by_name["Artist Alpha"].track_count == 2
+
+        # find_taste_matches(approx=True, style_filter=...) and muq_backfill_only preview
+        approx_hits = await repo.find_taste_matches(
+            mode="liked",
+            liked_artist_keys=frozenset({"artist beta"}),
+            style_filter="psy-trance",
+            approx=True,
+            limit=10,
+        )
+        assert {tid for tid, _ in approx_hits} == {"itunes:s1", "itunes:s3"}
+
+        muq_preview = await repo.preview_index_queue(muq_backfill_only=True, limit=50)
+        assert muq_preview.total_tracks == 6
+        muq_artist_q = await repo.preview_index_queue_artist_tracks(
+            artist="Artist Local", muq_backfill_only=True, limit=50
+        )
+        assert [t.id for t in muq_artist_q.tracks] == ["local:lu_only"]
+        upgrade_ids = await repo.resolve_index_candidate_ids(
+            local_upgrade_only=True, limit=50
+        )
+        assert upgrade_ids == ("local:lu_only",)
+    finally:
+        await maest_vecs.close()
+        await large_vecs.close()
+        await mulan_vecs.close()
+        await sqlite.close()
+
+
+async def test_multi_store_repair_missing_audio_features_and_taste_fallback_col(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MaestTrackEmbedding, MuqTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "repair_multi.db")
+    mulan_vecs = LanceDBClient(
+        tmp_path / "muq_mulan_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    large_vecs = LanceDBClient(
+        tmp_path / "muq_large_db",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
+    maest_vecs = LanceDBClient(
+        tmp_path / "maest_db",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
+    await sqlite.connect()
+    await mulan_vecs.connect()
+    await large_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(
+            sqlite, mulan_vecs, maest_vectors=maest_vecs, muq_large_vectors=large_vecs
+        )
+        await repo.upsert_many(
+            [
+                _track("itunes:r1", title="Rep", artist="DJ Rep"),
+                _track("itunes:seed", title="Seed", artist="DJ Seed"),
+                _track("itunes:maest_only", title="MO", artist="DJ MO"),
+            ]
+        )
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(
+                    track_id="itunes:r1",
+                    mulan_vector=_clap_axis(0),
+                    large_vector=_muq_large_axis(0),
+                    embed_source="preview",
+                    bpm=126.0,
+                ),
+                MuqTrackEmbedding(
+                    track_id="itunes:seed",
+                    mulan_vector=_clap_axis(1),
+                    embed_source="preview",
+                ),
+            ]
+        )
+        await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(
+                    track_id="itunes:r1",
+                    vector=_maest_axis(0),
+                    camelot_key="9A",
+                ),
+                MaestTrackEmbedding(
+                    track_id="itunes:maest_only",
+                    vector=_maest_axis(1),
+                ),
+            ]
+        )
+        # Clear SQLite BPM/key to test multi-store merge recovery
+        await sqlite.execute(
+            "UPDATE tracks SET bpm = NULL, camelot_key = NULL WHERE id = 'itunes:r1'"
+        )
+        rep = await repo.repair_missing_audio_features(apply=True, batch_size=10)
+        assert rep.repaired == 1
+        assert rep.bpm_filled == 1
+        assert rep.key_filled == 1
+        r1 = await repo.get_metadata_by_id("itunes:r1")
+        assert r1 is not None and r1.bpm == BPM(126.0) and r1.key == CamelotKey("9A")
+
+        # Coverage is 2/3 (< 0.90) -> taste engine falls back to muq_mulan and MUST use muq_mulan_embedded,
+        # NOT is_embedded (so maest_only is excluded from seed selection & candidate counts)
+        assert await repo.resolve_active_taste_model() == "muq_mulan"
+        s_ids, _, _, _ = await repo._select_taste_seeds(
+            mode="liked",
+            liked_artist_keys=frozenset({"dj mo", "dj seed"}),
+            engine="muq_mulan",
+        )
+        assert s_ids == ["itunes:seed"]
+        used, sim_artists = await repo.find_similar_artists_by_seed_keys(
+            frozenset({"dj seed"}), limit=10
+        )
+        assert used == 1
+        assert all(m.artist != "DJ MO" for m in sim_artists)
+    finally:
+        await maest_vecs.close()
+        await large_vecs.close()
+        await mulan_vecs.close()
         await sqlite.close()
 
 

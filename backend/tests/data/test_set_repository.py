@@ -243,3 +243,127 @@ async def test_list_all_respects_limit(
 
     assert len(await hybrid.list_all(limit=1)) == 1
     assert await hybrid.list_all(limit=0) == ()
+
+
+async def test_set_embedding_model_round_trip_and_clap_legacy_guards(
+    tmp_path,
+) -> None:
+    sqlite = SQLiteClient(tmp_path / "sets_v7.db")
+    vectors = LanceDBClient(
+        tmp_path / "set_lancedb",
+        table_name="set_muq_mulan_vectors",
+        schema=SET_VECTOR_SCHEMA,
+        vector_dimension=_DIMENSION,
+    )
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridSetRepository(sqlite, vectors)
+
+        # Save refuses embedding_model='clap' with non-null set embedding or passage embedding
+        with pytest.raises(ValueError, match="clap"):
+            await repo.save(
+                _set(
+                    "bad-set-vec",
+                    embedding=_vector(0.0),
+                    embedding_model="clap",
+                )
+            )
+        with pytest.raises(ValueError, match="clap"):
+            await repo.save(
+                _set(
+                    "bad-passage-vec",
+                    passages=(_passage(0.0, embedding=_vector(0.0)),),
+                    embedding_model="clap",
+                )
+            )
+
+        # Metadata-only legacy 'clap' set saves cleanly
+        await repo.save(
+            _set(
+                "legacy-clap",
+                passages=(_passage(0.0, embedding=None),),
+                embedding=None,
+                embedding_model="clap",
+            )
+        )
+        # Inject a stale BLOB and matching LanceDB vector to prove get_by_id/delete/find_similar skip them
+        await sqlite.execute(
+            "UPDATE set_passages SET embedding = ? WHERE set_id = 'legacy-clap'",
+            (b"\x00\x3c" * _DIMENSION,),
+        )
+        await vectors.upsert_many(
+            [
+                {
+                    "id": "legacy-clap",
+                    "bpm_min": 126.0,
+                    "bpm_max": 132.0,
+                    "vector": list(_vector(0.0).values),
+                }
+            ]
+        )
+
+        get_vec_calls: list[str] = []
+        del_ids_calls: list[list[str]] = []
+        orig_get_vector = vectors.get_vector
+        orig_delete_ids = vectors.delete_ids
+
+        async def spy_get_vector(sid: str):  # type: ignore[no-untyped-def]
+            get_vec_calls.append(sid)
+            return await orig_get_vector(sid)
+
+        async def spy_delete_ids(ids):  # type: ignore[no-untyped-def]
+            del_ids_calls.append(list(ids))
+            return await orig_delete_ids(ids)
+
+        vectors.get_vector = spy_get_vector  # type: ignore[method-assign]
+        vectors.delete_ids = spy_delete_ids  # type: ignore[method-assign]
+        try:
+            loaded_legacy = await repo.get_by_id("legacy-clap")
+            assert loaded_legacy is not None
+            assert loaded_legacy.embedding_model == "clap"
+            assert loaded_legacy.embedding is None
+            assert len(loaded_legacy.passages) == 1
+            assert loaded_legacy.passages[0].embedding is None
+            assert loaded_legacy.passages[0].exact_id_title == "ID Track"
+            assert get_vec_calls == []
+
+            # find_similar_sets skips legacy 'clap' row
+            await repo.save(
+                _set(
+                    "muq-set",
+                    passages=(_passage(0.0, embedding=_vector(1.0)),),
+                    embedding=_vector(1.0),
+                    embedding_model="muq_mulan",
+                )
+            )
+            similar = await repo.find_similar_sets(_vector(0.0), limit=5)
+            assert [m.dj_set.id for m in similar] == ["muq-set"]
+
+            # Re-saving legacy-clap as muq_mulan updates dj_sets.embedding_model
+            await repo.save(
+                _set(
+                    "legacy-clap",
+                    passages=(_passage(0.0, embedding=_vector(2.0)),),
+                    embedding=_vector(2.0),
+                    embedding_model="muq_mulan",
+                )
+            )
+            upgraded = await repo.get_by_id("legacy-clap")
+            assert upgraded is not None
+            assert upgraded.embedding_model == "muq_mulan"
+            assert upgraded.embedding is not None
+            assert upgraded.passages[0].embedding is not None
+
+            # Delete skips LanceDB delete_ids on legacy 'clap' sets
+            await repo.save(
+                _set("legacy-del", passages=(_passage(0.0),), embedding_model="clap")
+            )
+            assert await repo.delete("legacy-del") is True
+            assert del_ids_calls == []
+        finally:
+            vectors.get_vector = orig_get_vector  # type: ignore[method-assign]
+            vectors.delete_ids = orig_delete_ids  # type: ignore[method-assign]
+    finally:
+        await vectors.close()
+        await sqlite.close()

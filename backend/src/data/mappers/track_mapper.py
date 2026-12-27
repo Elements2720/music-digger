@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from domain.audio_sampling import EmbedSource
 from domain.entities.track import Track
 
 from ..normalization import normalize_artist_title
@@ -34,6 +35,13 @@ def track_to_row(track: Track) -> dict[str, Any]:
         "isrc": track.isrc,
         "local_path": track.local_path,
         "embed_source": track.embed_source if track.embedding is not None else None,
+        "muq_mulan_embedded": 1 if track.embedding is not None else 0,
+        "muq_large_embedded": 0,
+        "muq_embed_source": (
+            (track.muq_embed_source or track.embed_source)
+            if track.embedding is not None
+            else None
+        ),
     }
 
 
@@ -97,17 +105,30 @@ def row_to_track(row: Mapping[str, Any]) -> Track:
         embed_source=_none_if_blank(_row_field(row, "embed_source")),
         maest_embedded=bool(_row_field(row, "maest_embedded")),
         style_tags=_parse_style_tags(_row_field(row, "style_tags")),
+        muq_mulan_embedded=bool(_row_field(row, "muq_mulan_embedded")),
+        muq_large_embedded=bool(_row_field(row, "muq_large_embedded")),
+        muq_embed_source=_none_if_blank(_row_field(row, "muq_embed_source")),
     )
 
 
-def track_to_vector_row(track: Track) -> dict[str, Any]:
+def track_to_vector_row(
+    track: Track,
+    *,
+    include_embed_source: bool = False,
+    default_embed_source: EmbedSource | None = None,
+) -> dict[str, Any]:
     """Return the LanceDB row for a track that already has an embedding."""
     if track.embedding is None:
         raise ValueError("track has no embedding")
-    return {
+    row: dict[str, Any] = {
         "id": track.id,
         "bpm": track.bpm.value if track.bpm is not None else None,
         "camelot_key": track.key.notation if track.key is not None else None,
         "genre": track.genre,
         "vector": list(track.embedding.values),
     }
+    if include_embed_source:
+        row["embed_source"] = (
+            track.muq_embed_source or track.embed_source or default_embed_source
+        )
+    return row

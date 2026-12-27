@@ -19,6 +19,7 @@ from domain.entities.analytics import (
     KeyStat,
     SimilarArtistMatch,
     SourceStat,
+    StyleStat,
 )
 from domain.genres import genre_matches_token_or_family
 from domain.interfaces.repositories import CleanupTrackRef
@@ -33,6 +34,14 @@ from ..normalization import normalize_artist_key
 
 LOGGER = logging.getLogger(__name__)
 _HAS_LOCAL_SQL = "(source = 'local' OR (local_path IS NOT NULL AND TRIM(local_path) != ''))"
+_STYLE_TAGS_JSON_EACH_SQL = (
+    "json_each("
+    "CASE WHEN json_valid(tracks.style_tags) "
+    "THEN CASE WHEN json_type(tracks.style_tags) = 'array' "
+    "THEN tracks.style_tags ELSE '[]' END "
+    "ELSE '[]' END"
+    ") je"
+)
 _NOT_BLACKLISTED_SQL = (
     "NOT EXISTS ("
     "SELECT 1 FROM blacklist AS bl "
@@ -132,9 +141,14 @@ class TrackAnalyticsQueriesMixin:
     async def delete_vectors_by_ids(self, track_ids: Sequence[str]) -> int:
         if not track_ids:
             return 0
-        await self._vectors.delete_ids(track_ids)
+        if self._vectors is not None:
+            await self._vectors.delete_ids(track_ids)
+        if self._muq_large_vectors is not None:
+            await self._muq_large_vectors.delete_ids(track_ids)
         if self._maest_vectors is not None:
             await self._maest_vectors.delete_ids(track_ids)
+        self._bump_vector_epoch()
+        self._invalidate_taste_cache()
         return len(track_ids)
 
     async def get_cleanup_track_refs_by_ids(
@@ -179,6 +193,8 @@ class TrackAnalyticsQueriesMixin:
             return {}
 
         engine, vec_store = await self._resolve_taste_backend()
+        if vec_store is None:
+            return {}
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
         )
@@ -232,7 +248,7 @@ class TrackAnalyticsQueriesMixin:
                     artist, non_core = meta
                     accum.setdefault(artist, []).append((pct, non_core))
 
-        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
+        embedded_col = "maest_embedded" if engine == "maest" else "muq_mulan_embedded"
         for start in range(0, len(names), 900):
             chunk = names[start : start + 900]
             placeholders = ", ".join("?" for _ in chunk)
@@ -303,6 +319,7 @@ class TrackAnalyticsQueriesMixin:
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -326,6 +343,7 @@ class TrackAnalyticsQueriesMixin:
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
             maest_backfill_only=maest_backfill_only,
+            muq_backfill_only=muq_backfill_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -422,6 +440,7 @@ class TrackAnalyticsQueriesMixin:
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -449,6 +468,7 @@ class TrackAnalyticsQueriesMixin:
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
             maest_backfill_only=maest_backfill_only,
+            muq_backfill_only=muq_backfill_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -527,7 +547,9 @@ class TrackAnalyticsQueriesMixin:
         )
 
         engine, vec_store = await self._resolve_taste_backend()
-        embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
+        if vec_store is None:
+            return (0, ())
+        embedded_col = "maest_embedded" if engine == "maest" else "muq_mulan_embedded"
         embedded_rows = await self._sqlite.fetchall(
             f"SELECT id, artist, title, duration_sec FROM tracks WHERE {embedded_col} = 1 AND {_NOT_BLACKLISTED_SQL}"
         )
@@ -666,8 +688,8 @@ class TrackAnalyticsQueriesMixin:
     async def get_embeddings_map(
         self, track_ids: Sequence[str]
     ) -> dict[str, EmbeddingVector]:
-        """Fetch vectors for track IDs and return mapping of track_id to EmbeddingVector."""
-        if not track_ids:
+        """Fetch MuQ-MuLan vectors for track IDs and return mapping of track_id to EmbeddingVector."""
+        if not track_ids or self._vectors is None:
             return {}
         vectors_map = await self._vectors.get_vectors(track_ids)
         return {
@@ -868,7 +890,7 @@ class TrackAnalyticsQueriesMixin:
         liked_artist_keys: frozenset[str],
         liked_track_ids: frozenset[str] = frozenset(),
         liked_track_weight: float = 3.0,
-        engine: Literal["maest", "clap"] = "clap",
+        engine: Literal["maest", "muq_mulan"] = "muq_mulan",
     ) -> dict[str, float]:
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
@@ -892,6 +914,7 @@ class TrackAnalyticsQueriesMixin:
         genre: str | None = None,
         genres: Sequence[str] = (),
         genre_mode: Literal["any", "only", "none"] = "any",
+        style: str | None = None,
         source: str | None = None,
         min_year: int | None = None,
         max_year: int | None = None,
@@ -939,6 +962,14 @@ class TrackAnalyticsQueriesMixin:
             max_year=max_year,
             include_unknown_year=include_unknown_year,
         )
+        clean_style = style.strip() if style and style.strip() else None
+        if clean_style is not None:
+            having_clauses.append(
+                f"MAX(CASE WHEN EXISTS (SELECT 1 FROM {_STYLE_TAGS_JSON_EACH_SQL} "
+                "WHERE je.type = 'text' AND TRIM(je.value) != '' "
+                "AND LOWER(TRIM(je.value)) = LOWER(?)) THEN 1 ELSE 0 END) = 1"
+            )
+            having_params.append(clean_style)
         where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         having = f"HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
         all_params = [*where_params, *having_params]
@@ -1240,6 +1271,36 @@ class TrackAnalyticsQueriesMixin:
             self._genres_cache["top_genres"] = genres
         return genres[:limit]
 
+    async def get_top_styles(self, limit: int = 100) -> Sequence[StyleStat]:
+        if limit <= 0:
+            return ()
+        await self._sync_catalog_revision()
+        epoch = self._cache_epoch
+        cached = self._styles_cache.get("top_styles")
+        if cached is not None:
+            return cached[:limit]
+
+        style_rows = await self._sqlite.fetchall(
+            f"""
+            SELECT TRIM(je.value) AS style, COUNT(DISTINCT tracks.id) AS track_count
+            FROM tracks, {_STYLE_TAGS_JSON_EACH_SQL}
+            WHERE je.type = 'text' AND TRIM(je.value) != ''
+            GROUP BY style COLLATE NOCASE
+            ORDER BY track_count DESC, style COLLATE NOCASE ASC
+            LIMIT 500
+            """
+        )
+        styles = tuple(
+            StyleStat(
+                style=str(r["style"]),
+                track_count=int(r["track_count"] or 0),
+            )
+            for r in style_rows
+        )
+        if epoch == self._cache_epoch:
+            self._styles_cache["top_styles"] = styles
+        return styles[:limit]
+
     async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
         await self._sync_catalog_revision()
         return self._analytics_cache.get("catalog")
@@ -1278,13 +1339,34 @@ class TrackAnalyticsQueriesMixin:
                     CASE
                         WHEN local_path IS NOT NULL
                          AND TRIM(local_path) != ''
-                         AND (is_embedded = 0 OR embed_source IS NULL OR embed_source != 'local_core')
+                         AND (
+                             muq_mulan_embedded = 0
+                             OR muq_large_embedded = 0
+                             OR maest_embedded = 0
+                             OR muq_embed_source IS NULL
+                             OR muq_embed_source != 'local_core'
+                         )
                          AND index_failures < 3
                          AND {_NOT_BLACKLISTED_SQL}
                         THEN 1
                         ELSE 0
                     END
-                ) AS local_upgrade_pending_count
+                ) AS local_upgrade_pending_count,
+                SUM(CASE WHEN muq_mulan_embedded = 1 THEN 1 ELSE 0 END) AS muq_mulan_embedded_count,
+                SUM(CASE WHEN muq_large_embedded = 1 THEN 1 ELSE 0 END) AS muq_large_embedded_count,
+                SUM(
+                    CASE
+                        WHEN (muq_mulan_embedded = 0 OR muq_large_embedded = 0)
+                         AND index_failures < 3
+                         AND (
+                             (preview_url IS NOT NULL AND TRIM(preview_url) != '')
+                             OR (local_path IS NOT NULL AND TRIM(local_path) != '')
+                         )
+                         AND {_NOT_BLACKLISTED_SQL}
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS muq_pending_count
             FROM tracks
             """
         )
@@ -1299,6 +1381,13 @@ class TrackAnalyticsQueriesMixin:
         local_upgrade_pending_count = (
             int(row["local_upgrade_pending_count"] or 0) if row else 0
         )
+        muq_mulan_embedded_count = (
+            int(row["muq_mulan_embedded_count"] or 0) if row else 0
+        )
+        muq_large_embedded_count = (
+            int(row["muq_large_embedded_count"] or 0) if row else 0
+        )
+        muq_pending_count = int(row["muq_pending_count"] or 0) if row else 0
 
         liked_row = await self._sqlite.fetchone(
             "SELECT COUNT(*) AS liked_tracks_count FROM liked_tracks"
@@ -1308,6 +1397,7 @@ class TrackAnalyticsQueriesMixin:
         )
 
         genres = tuple(await self.get_top_genres(limit=20))
+        styles = tuple(await self.get_top_styles(limit=30))
 
         bpm_rows = await self._sqlite.fetchall(
             """
@@ -1388,6 +1478,10 @@ class TrackAnalyticsQueriesMixin:
             liked_tracks_count=liked_tracks_count,
             maest_embedded_count=maest_embedded_count,
             maest_pending_count=maest_pending_count,
+            styles=styles,
+            muq_mulan_embedded_count=muq_mulan_embedded_count,
+            muq_large_embedded_count=muq_large_embedded_count,
+            muq_pending_count=muq_pending_count,
             genres=genres,
             bpm_buckets=bpm_buckets,
             sources=sources,

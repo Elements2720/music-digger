@@ -1,7 +1,7 @@
 """Mapping between ``DJSet``/``Passage`` entities and SQLite/LanceDB rows.
 
 Passage embeddings are stored as little-endian float16 BLOBs (1 KB per
-512-dim vector) via :mod:`struct` — dense, exact round-trips, and no
+512-dim MuQ-MuLan vector) via :mod:`struct` — dense, exact round-trips, and no
 third-party imports needed in the mapper.
 """
 
@@ -37,6 +37,13 @@ def blob_to_embedding(blob: bytes) -> EmbeddingVector | None:
     return EmbeddingVector(values=values)
 
 
+def _row_field(row: Mapping[str, Any], key: str) -> Any:
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
+
+
 def set_to_row(dj_set: DJSet) -> dict[str, Any]:
     """Return the ``dj_sets`` column values for a set."""
     return {
@@ -48,11 +55,18 @@ def set_to_row(dj_set: DJSet) -> dict[str, Any]:
         "thumbnail_url": dj_set.thumbnail_url,
         "bpm_min": dj_set.bpm_min.value if dj_set.bpm_min is not None else None,
         "bpm_max": dj_set.bpm_max.value if dj_set.bpm_max is not None else None,
+        "embedding_model": dj_set.embedding_model,
     }
 
 
 def row_to_set(row: Mapping[str, Any]) -> DJSet:
     """Build a domain set (without passages) from a SQLite row."""
+    raw_model = _row_field(row, "embedding_model")
+    model = (
+        str(raw_model).strip()
+        if isinstance(raw_model, str) and raw_model.strip()
+        else "clap"
+    )
     return DJSet(
         id=row["id"],
         title=row["title"],
@@ -62,6 +76,7 @@ def row_to_set(row: Mapping[str, Any]) -> DJSet:
         thumbnail_url=row["thumbnail_url"],
         bpm_min=row["bpm_min"],
         bpm_max=row["bpm_max"],
+        embedding_model=model,  # type: ignore[arg-type]
     )
 
 
@@ -107,7 +122,7 @@ def row_to_passage(row: Mapping[str, Any]) -> Passage:
 
 
 def set_to_vector_row(dj_set: DJSet) -> dict[str, Any]:
-    """Return the ``set_vectors`` LanceDB row for an embedded set."""
+    """Return the ``set_muq_mulan_vectors`` LanceDB row for an embedded set."""
     if dj_set.embedding is None:
         raise ValueError(f"set {dj_set.id!r} has no embedding")
     return {
