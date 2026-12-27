@@ -815,6 +815,7 @@ class TrackAnalyticsQueriesMixin:
         liked_artist_keys: frozenset[str],
         artwork_url: str | None,
         scored_counts: Mapping[str, int] | None = None,
+        fallback_artwork_track_id: str | None = None,
     ) -> ArtistSummary:
         artist_name = str(row["artist"])
         norm_key = normalize_artist_key(artist_name)
@@ -845,6 +846,7 @@ class TrackAnalyticsQueriesMixin:
             else 0,
             artwork_url=artwork_url,
             is_liked=norm_key in liked_artist_keys,
+            fallback_artwork_track_id=fallback_artwork_track_id,
         )
 
     async def _lookup_artist_artwork(
@@ -882,6 +884,41 @@ class TrackAnalyticsQueriesMixin:
                     str(row["artwork_url"]) if row["artwork_url"] else None
                 )
         return artworks
+
+    async def _lookup_artist_local_artwork_fallback(
+        self, artist_names: Sequence[str]
+    ) -> dict[str, str]:
+        unique_names = list(dict.fromkeys(n for n in artist_names if n))
+        if not unique_names:
+            return {}
+        fallbacks: dict[str, str] = {}
+        for start in range(0, len(unique_names), 900):
+            chunk = unique_names[start : start + 900]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = await self._sqlite.fetchall(
+                f"""
+                SELECT artist, id
+                FROM (
+                    SELECT
+                        artist,
+                        id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY artist
+                            ORDER BY updated_at DESC, id DESC
+                        ) AS rn
+                    FROM tracks
+                    WHERE artist IN ({placeholders})
+                      AND local_path IS NOT NULL
+                      AND TRIM(local_path) != ''
+                )
+                WHERE rn = 1
+                """,
+                tuple(chunk),
+            )
+            for row in rows:
+                if row["id"]:
+                    fallbacks[str(row["artist"])] = str(row["id"])
+        return fallbacks
 
     def _get_warm_artist_taste_scores(
         self,
@@ -1114,6 +1151,12 @@ class TrackAnalyticsQueriesMixin:
             if include_artwork and page_artists
             else {}
         )
+        missing_art = [name for name in page_artists if not artworks.get(name)]
+        fallback_art = (
+            await self._lookup_artist_local_artwork_fallback(missing_art)
+            if include_artwork and missing_art
+            else {}
+        )
         summaries = tuple(
             self._row_to_artist_summary(
                 row,
@@ -1121,6 +1164,11 @@ class TrackAnalyticsQueriesMixin:
                 liked_artist_keys=liked_artist_keys,
                 artwork_url=artworks.get(str(row["artist"])),
                 scored_counts=scored_counts,
+                fallback_artwork_track_id=(
+                    None
+                    if artworks.get(str(row["artist"]))
+                    else fallback_art.get(str(row["artist"]))
+                ),
             )
             for row in rows
         )
@@ -1228,6 +1276,12 @@ class TrackAnalyticsQueriesMixin:
             if include_artwork and present_names
             else {}
         )
+        missing_art = [name for name in present_names if not artworks.get(name)]
+        fallback_art = (
+            await self._lookup_artist_local_artwork_fallback(missing_art)
+            if include_artwork and missing_art
+            else {}
+        )
         summaries = tuple(
             self._row_to_artist_summary(
                 rows_by_artist[name],
@@ -1235,6 +1289,9 @@ class TrackAnalyticsQueriesMixin:
                 liked_artist_keys=liked_artist_keys,
                 artwork_url=artworks.get(name),
                 scored_counts=scored_counts,
+                fallback_artwork_track_id=(
+                    None if artworks.get(name) else fallback_art.get(name)
+                ),
             )
             for name in present_names
         )

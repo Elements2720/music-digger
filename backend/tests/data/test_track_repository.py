@@ -6856,4 +6856,125 @@ async def test_count_muq_any_embedded_counts_disjoint_half_embedded(tmp_path) ->
         await sqlite.close()
 
 
+async def test_list_artists_summary_local_artwork_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sqlite = SQLiteClient(tmp_path / "app.db")
+    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=8)
+    await sqlite.connect()
+    await vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, vectors)
+        await repo.upsert_many(
+            [
+                _track(
+                    "itunes:r1",
+                    title="Remote Cut",
+                    artist="Remote DJ",
+                    source="itunes",
+                    artwork_url="https://art.test/r1.jpg",
+                    local_path="C:/music/r1.m4a",
+                    embedding=_axis_vector(0, 0.9),
+                ),
+                _track(
+                    "local:z_old",
+                    title="Old Cut",
+                    artist="Local Only DJ",
+                    source="local",
+                    artwork_url=None,
+                    local_path="C:/music/l1.flac",
+                    embedding=_axis_vector(0, 0.8),
+                ),
+                _track(
+                    "local:a_new",
+                    title="New Cut",
+                    artist="Local Only DJ",
+                    source="local",
+                    artwork_url=None,
+                    local_path="C:/music/l2.m4a",
+                    embedding=_axis_vector(0, 0.85),
+                ),
+                _track(
+                    "local:z_nolocal",
+                    title="No Local Cut",
+                    artist="Local Only DJ",
+                    source="local",
+                    artwork_url=None,
+                    local_path=None,
+                    embedding=_axis_vector(0, 0.7),
+                ),
+                _track(
+                    "itunes:n1",
+                    title="Artless Cut",
+                    artist="Artless DJ",
+                    source="itunes",
+                    artwork_url=None,
+                    local_path=None,
+                    embedding=_axis_vector(0, 0.6),
+                ),
+            ]
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET updated_at = '2026-01-01 00:00:00' WHERE id = ?",
+            ("local:z_old",),
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET updated_at = '2026-12-01 00:00:00' WHERE id = ?",
+            ("local:a_new",),
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET updated_at = '2026-12-28 00:00:00' WHERE id = ?",
+            ("local:z_nolocal",),
+        )
+
+        # Fallback helper must batch via fetchall (never loop fetchone per artist)
+        async def fail_fetchone(*_a: object, **_kw: object) -> None:
+            raise AssertionError(
+                "_lookup_artist_local_artwork_fallback must not loop fetchone per artist"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sqlite, "fetchone", fail_fetchone)
+            fallback_map = await repo._lookup_artist_local_artwork_fallback(
+                ["Local Only DJ", "Artless DJ"]
+            )
+        assert fallback_map == {"Local Only DJ": "local:a_new"}
+
+        # list_artists_summary(include_artwork=True)
+        summaries, _ = await repo.list_artists_summary(
+            limit=20, include_artwork=True, include_taste=False
+        )
+        by_name = {s.artist: s for s in summaries}
+        assert by_name["Remote DJ"].artwork_url == "https://art.test/r1.jpg"
+        assert by_name["Remote DJ"].fallback_artwork_track_id is None
+        assert by_name["Local Only DJ"].artwork_url is None
+        assert by_name["Local Only DJ"].fallback_artwork_track_id == "local:a_new"
+        assert by_name["Artless DJ"].artwork_url is None
+        assert by_name["Artless DJ"].fallback_artwork_track_id is None
+
+        # list_artists_summary_by_names(include_artwork=True)
+        named, _ = await repo.list_artists_summary_by_names(
+            ["Remote DJ", "Local Only DJ", "Artless DJ"], include_artwork=True
+        )
+        named_by = {s.artist: s for s in named}
+        assert named_by["Remote DJ"].artwork_url == "https://art.test/r1.jpg"
+        assert named_by["Remote DJ"].fallback_artwork_track_id is None
+        assert named_by["Local Only DJ"].artwork_url is None
+        assert named_by["Local Only DJ"].fallback_artwork_track_id == "local:a_new"
+        assert named_by["Artless DJ"].artwork_url is None
+        assert named_by["Artless DJ"].fallback_artwork_track_id is None
+
+        # include_artwork=False leaves both None
+        no_art, _ = await repo.list_artists_summary(
+            limit=20, include_artwork=False, include_taste=False
+        )
+        no_art_by = {s.artist: s for s in no_art}
+        assert no_art_by["Local Only DJ"].artwork_url is None
+        assert no_art_by["Local Only DJ"].fallback_artwork_track_id is None
+    finally:
+        await vectors.close()
+        await sqlite.close()
+
+
+
 
