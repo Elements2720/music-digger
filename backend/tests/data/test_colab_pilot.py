@@ -1202,8 +1202,8 @@ async def test_one_bundle_single_model_load_checkpoint_time_cutoff_and_auto_impo
     }
     run_cell_src = src_by_id["run_worker"]
     assert "SESSION_HOURS = 3.0" in run_cell_src
-    assert "DECODE_WORKERS = 4" in run_cell_src
-    assert "TRACK_BATCH_SIZE = 16" in run_cell_src
+    assert "DECODE_WORKERS = 'auto'" in run_cell_src
+    assert "TRACK_BATCH_SIZE = 'auto'" in run_cell_src
     assert "CLAP_BATCH_SIZE = 'auto'" in run_cell_src
     assert "CHECKPOINT_DOWNLOAD_MINUTES = 45.0" in run_cell_src
     assert "home quota" in run_cell_src
@@ -3356,6 +3356,187 @@ async def test_maest_snapshot_exporter_and_importer(tmp_path: Path) -> None:
         assert row_101 == ('["Seed Style"]',)
     finally:
         conn.close()
+
+
+def test_auto_maest_vram_and_runtime_tuning_tiers() -> None:
+    from data.colab_pilot.worker import (
+        _resolve_auto_maest_batch_size,
+        _resolve_auto_runtime_tuning,
+    )
+
+    gib = 1024**3
+    # L4 / A100 / H100 (>= 20 GiB)
+    assert _resolve_auto_maest_batch_size(24 * gib) == 64
+    assert _resolve_auto_runtime_tuning(
+        engine="maest",
+        vram_bytes=24 * gib,
+        cpu_count=12,
+        decode_workers="auto",
+        track_batch_size="auto",
+    ) == (32, 12, 64)
+    # T4 (~16 GiB)
+    assert _resolve_auto_maest_batch_size(15 * gib) == 32
+    assert _resolve_auto_runtime_tuning(
+        engine="maest",
+        vram_bytes=15 * gib,
+        cpu_count=2,
+        decode_workers="auto",
+        track_batch_size="auto",
+    ) == (16, 4, 32)
+    # Smaller GPU (< 12 GiB) or unknown VRAM
+    assert _resolve_auto_maest_batch_size(6 * gib) == 16
+    assert _resolve_auto_maest_batch_size(None) == 16
+    assert _resolve_auto_runtime_tuning(
+        engine="maest",
+        vram_bytes=8 * gib,
+        cpu_count=8,
+        decode_workers="auto",
+        track_batch_size="auto",
+    ) == (12, 8, 16)
+    # CLAP auto stays unchanged
+    assert _resolve_auto_runtime_tuning(
+        engine="clap",
+        vram_bytes=24 * gib,
+        cpu_count=12,
+        decode_workers="auto",
+        track_batch_size="auto",
+    ) == (4, 4, 16)
+    # Explicit ints are honored verbatim
+    assert _resolve_auto_runtime_tuning(
+        engine="maest",
+        vram_bytes=24 * gib,
+        cpu_count=12,
+        decode_workers=10,
+        track_batch_size=24,
+    ) == (10, 10, 24)
+
+
+def test_worker_maest_embedder_auto_scales_to_64_on_l4_and_backs_off_on_oom() -> None:
+    import torch
+
+    from data.colab_pilot.worker import (
+        MAEST_EMBEDDING_DIMENSION,
+        MAEST_SAMPLE_RATE,
+        WorkerAudioBuffer,
+        WorkerMaestEmbedder,
+    )
+
+    seen_chunks: list[int] = []
+
+    class _L4FakeMaest:
+        labels = tuple(f"Electronic---Style {i}" for i in range(MAEST_EMBEDDING_DIMENSION))
+        melspectrogram = None
+        distilled_type = "mean"
+
+        def init_melspectrogram(self) -> None:
+            self.melspectrogram = object()
+
+        def eval(self) -> _L4FakeMaest:
+            return self
+
+        def to(self, _device: object) -> _L4FakeMaest:
+            return self
+
+        def __call__(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            bs = int(inputs.shape[0])
+            seen_chunks.append(bs)
+            if bs > 32:
+                raise torch.cuda.OutOfMemoryError("simulated OOM above 32")
+            logits = torch.zeros((bs, MAEST_EMBEDDING_DIMENSION), dtype=torch.float32)
+            logits[:, 0] = 2.0
+            return logits, torch.zeros((bs, 768), dtype=torch.float32)
+
+    embedder = WorkerMaestEmbedder(
+        device="cpu",
+        batch_size="auto",
+        require_gpu=False,
+        model_factory=_L4FakeMaest,
+        cuda_available=True,
+        gpu_vram_bytes=24 * 1024**3,
+    )
+    embedder.ensure_loaded()
+    assert embedder._working_batch_size == 64
+    stats = embedder.stats()
+    assert stats["batch_size_initial"] == 64
+    assert stats["gpu_vram_gb"] == 24.0
+
+    # Use real CPU tensors; monkeypatch empty_cache only if unavailable.
+    pcm = (b"\x00\x00\x00\x00") * MAEST_SAMPLE_RATE
+    audios = [WorkerAudioBuffer(pcm_bytes=pcm, sample_rate=MAEST_SAMPLE_RATE) for _ in range(64)]
+    outputs = embedder.embed_batch(audios)
+    assert len(outputs) == 64
+    assert seen_chunks[0] == 64
+    assert seen_chunks[1:] == [32, 32]
+    assert embedder._working_batch_size == 32
+
+
+@pytest.mark.asyncio
+async def test_preview_decoder_releases_download_slot_before_retry_sleep_and_decouples_ffmpeg() -> None:
+    import httpx
+
+    from data.colab_pilot.worker import PreviewDecoder
+
+    first_sleep_entered = asyncio.Event()
+    release_first_sleep = asyncio.Event()
+    second_download_done = asyncio.Event()
+    calls: dict[str, int] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        key = str(request.url)
+        calls[key] = calls.get(key, 0) + 1
+        if "retry-me" in key and calls[key] == 1:
+            return httpx.Response(503, content=b"busy")
+        if "fast-ok" in key:
+            second_download_done.set()
+        return httpx.Response(200, content=b"mp3data")
+
+    async def fake_sleep(_seconds: float) -> None:
+        first_sleep_entered.set()
+        await release_first_sleep.wait()
+
+    active_ffmpeg = 0
+    max_ffmpeg = 0
+
+    async def fake_ffmpeg(_bin: str, _args: list[str], _payload: bytes) -> bytes:
+        nonlocal active_ffmpeg, max_ffmpeg
+        active_ffmpeg += 1
+        max_ffmpeg = max(max_ffmpeg, active_ffmpeg)
+        await asyncio.sleep(0.03)
+        active_ffmpeg -= 1
+        return b"\x00\x00\x00\x00" * 16
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # 1) Retry sleep MUST release the single download slot so fast-ok proceeds immediately.
+        dec_retry = PreviewDecoder(
+            http_client=client,
+            download_concurrency=1,
+            ffmpeg_concurrency=2,
+            max_retries=1,
+            process_runner=fake_ffmpeg,
+            sleep=fake_sleep,
+        )
+        t1 = asyncio.create_task(dec_retry.decode_url("https://audio-ssl.itunes.apple.com/retry-me.m4a"))
+        await asyncio.wait_for(first_sleep_entered.wait(), timeout=2.0)
+        t2 = asyncio.create_task(dec_retry.decode_url("https://audio-ssl.itunes.apple.com/fast-ok.m4a"))
+        await asyncio.wait_for(second_download_done.wait(), timeout=2.0)
+        release_first_sleep.set()
+        await asyncio.gather(t1, t2)
+
+        # 2) ffmpeg_concurrency=2 caps concurrent ffmpeg calls independently of download_concurrency=6.
+        dec_cap = PreviewDecoder(
+            http_client=client,
+            download_concurrency=6,
+            ffmpeg_concurrency=2,
+            process_runner=fake_ffmpeg,
+            sleep=fake_sleep,
+        )
+        await asyncio.gather(
+            *(
+                dec_cap.decode_url(f"https://audio-ssl.itunes.apple.com/track-{i}.m4a")
+                for i in range(6)
+            )
+        )
+        assert max_ffmpeg == 2
 
 
 

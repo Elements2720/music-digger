@@ -68,6 +68,54 @@ MAEST_CLIP_SAMPLES = 480_000
 MAEST_MIN_STYLE_PROB = 0.15
 MAEST_TOP_K_STYLES = 5
 DEFAULT_MAEST_BATCH_SIZE = 16
+_GIB = 1024**3
+
+
+def _resolve_auto_maest_batch_size(vram_bytes: int | None) -> int:
+    """Select an initial MAEST GPU batch size matched to assigned VRAM."""
+    if vram_bytes is None or vram_bytes <= 0:
+        return DEFAULT_MAEST_BATCH_SIZE
+    if vram_bytes >= 20 * _GIB:
+        return 64
+    if vram_bytes >= 12 * _GIB:
+        return 32
+    return DEFAULT_MAEST_BATCH_SIZE
+
+
+def _resolve_auto_runtime_tuning(
+    *,
+    engine: Literal["clap", "maest"],
+    vram_bytes: int | None,
+    cpu_count: int | None,
+    decode_workers: int | Literal["auto"],
+    track_batch_size: int | Literal["auto"],
+) -> tuple[int, int, int]:
+    """Return ``(decode_workers, ffmpeg_workers, track_batch_size)``."""
+    decode_is_auto = isinstance(decode_workers, str) and decode_workers.strip().lower() == "auto"
+    batch_is_auto = (
+        isinstance(track_batch_size, str) and track_batch_size.strip().lower() == "auto"
+    )
+    if engine == "maest":
+        if vram_bytes is not None and vram_bytes >= 20 * _GIB:
+            auto_decode, auto_track_bs = 32, 64
+        elif vram_bytes is not None and vram_bytes >= 12 * _GIB:
+            auto_decode, auto_track_bs = 16, 32
+        else:
+            auto_decode, auto_track_bs = 12, 16
+        resolved_decode = auto_decode if decode_is_auto else max(1, int(decode_workers))
+        resolved_track_bs = (
+            auto_track_bs if batch_is_auto else max(1, int(track_batch_size))
+        )
+        resolved_ffmpeg = (
+            max(4, min(16, cpu_count or 4, resolved_decode))
+            if decode_is_auto
+            else resolved_decode
+        )
+        return resolved_decode, resolved_ffmpeg, resolved_track_bs
+
+    resolved_decode = 4 if decode_is_auto else max(1, int(decode_workers))
+    resolved_track_bs = 16 if batch_is_auto else max(1, int(track_batch_size))
+    return resolved_decode, resolved_decode, resolved_track_bs
 _MAX_PAYLOAD_BYTES = 33_554_432
 _MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -570,6 +618,7 @@ class PreviewDecoder:
         sample_rate: int = CLAP_SAMPLE_RATE,
         channels: int = CLAP_CHANNELS,
         download_concurrency: int = 16,
+        ffmpeg_concurrency: int | None = None,
         max_retries: int = 2,
         ffmpeg_timeout_seconds: float = 60.0,
         max_payload_bytes: int = _MAX_PAYLOAD_BYTES,
@@ -580,7 +629,10 @@ class PreviewDecoder:
         self._ffmpeg_bin = ffmpeg_bin
         self._sample_rate = sample_rate
         self._channels = channels
-        self._semaphore = asyncio.Semaphore(download_concurrency)
+        self._download_semaphore = asyncio.Semaphore(download_concurrency)
+        self._ffmpeg_semaphore = asyncio.Semaphore(
+            ffmpeg_concurrency if ffmpeg_concurrency is not None else download_concurrency
+        )
         self._max_retries = max_retries
         self._ffmpeg_timeout = ffmpeg_timeout_seconds
         self._max_payload_bytes = max_payload_bytes
@@ -588,27 +640,27 @@ class PreviewDecoder:
         self._sleep: SleepFn = sleep or asyncio.sleep
 
     async def decode_url(self, url: str) -> WorkerAudioBuffer:
-        async with self._semaphore:
-            payload = await self._download(url)
-            args = [
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-threads",
-                "1",
-                "-i",
-                "pipe:0",
-                "-vn",
-                "-f",
-                "f32le",
-                "-acodec",
-                "pcm_f32le",
-                "-ac",
-                str(self._channels),
-                "-ar",
-                str(self._sample_rate),
-                "pipe:1",
-            ]
+        payload = await self._download(url)
+        args = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ac",
+            str(self._channels),
+            "-ar",
+            str(self._sample_rate),
+            "pipe:1",
+        ]
+        async with self._ffmpeg_semaphore:
             pcm = await self._runner(self._ffmpeg_bin, args, payload)
         frame_bytes = 4 * self._channels
         remainder = len(pcm) % frame_bytes
@@ -630,52 +682,53 @@ class PreviewDecoder:
         attempt = 0
         while True:
             try:
-                current_url = url
-                for hop in range(max_redirects + 1):
-                    async with self._http.stream(
-                        "GET", current_url, follow_redirects=False
-                    ) as response:
-                        if response.status_code in (301, 302, 303, 307, 308):
-                            if hop >= max_redirects:
-                                raise RuntimeError(
-                                    f"too many preview redirects (>{max_redirects})"
-                                )
-                            location = (response.headers.get("location") or "").strip()
-                            if not location:
-                                raise RuntimeError("preview redirect missing Location header")
-                            next_url = urljoin(current_url, location)
-                            if not is_public_https_url(next_url):
-                                raise RuntimeError(
-                                    f"blocked non-public preview redirect target: {next_url}"
-                                )
-                            current_url = next_url
-                            continue
-
-                        if response.status_code == 404:
-                            raise RuntimeError("preview not found (404)")
-                        response.raise_for_status()
-
-                        cl_header = response.headers.get("content-length")
-                        if cl_header is not None:
-                            with contextlib.suppress(ValueError):
-                                if int(cl_header) > self._max_payload_bytes:
+                async with self._download_semaphore:
+                    current_url = url
+                    for hop in range(max_redirects + 1):
+                        async with self._http.stream(
+                            "GET", current_url, follow_redirects=False
+                        ) as response:
+                            if response.status_code in (301, 302, 303, 307, 308):
+                                if hop >= max_redirects:
                                     raise RuntimeError(
-                                        f"preview payload too large ({cl_header} bytes)"
+                                        f"too many preview redirects (>{max_redirects})"
                                     )
-
-                        buf = bytearray()
-                        async for chunk in response.aiter_bytes():
-                            if not chunk:
+                                location = (response.headers.get("location") or "").strip()
+                                if not location:
+                                    raise RuntimeError("preview redirect missing Location header")
+                                next_url = urljoin(current_url, location)
+                                if not is_public_https_url(next_url):
+                                    raise RuntimeError(
+                                        f"blocked non-public preview redirect target: {next_url}"
+                                    )
+                                current_url = next_url
                                 continue
-                            buf.extend(chunk)
-                            if len(buf) > self._max_payload_bytes:
-                                raise RuntimeError(
-                                    f"preview payload too large ({len(buf)} bytes)"
-                                )
-                        if not buf:
-                            raise RuntimeError("empty preview payload")
-                        return bytes(buf)
-                raise RuntimeError(f"too many preview redirects (>{max_redirects})")
+
+                            if response.status_code == 404:
+                                raise RuntimeError("preview not found (404)")
+                            response.raise_for_status()
+
+                            cl_header = response.headers.get("content-length")
+                            if cl_header is not None:
+                                with contextlib.suppress(ValueError):
+                                    if int(cl_header) > self._max_payload_bytes:
+                                        raise RuntimeError(
+                                            f"preview payload too large ({cl_header} bytes)"
+                                        )
+
+                            buf = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                if not chunk:
+                                    continue
+                                buf.extend(chunk)
+                                if len(buf) > self._max_payload_bytes:
+                                    raise RuntimeError(
+                                        f"preview payload too large ({len(buf)} bytes)"
+                                    )
+                            if not buf:
+                                raise RuntimeError("empty preview payload")
+                            return bytes(buf)
+                    raise RuntimeError(f"too many preview redirects (>{max_redirects})")
             except (
                 httpx.TimeoutException,
                 httpx.TransportError,
@@ -695,6 +748,7 @@ class PreviewDecoder:
                     ) from exc
                 attempt += 1
                 backoff = min(2.0**attempt, 8.0)
+                # Semaphore is already released so retrying tracks never stall other slots.
                 await self._sleep(backoff)
 
     async def _run_ffmpeg(
@@ -1320,12 +1374,16 @@ class WorkerMaestEmbedder:
         require_gpu: bool = True,
         model_factory: Any | None = None,
         cuda_available: bool | None = None,
+        gpu_vram_bytes: int | None = None,
     ) -> None:
         self._model_id = model_id
         self._expected_sha256 = expected_sha256
         self._requested_device = device
+        self._batch_size_auto = batch_size == "auto"
         self._batch_size = (
-            DEFAULT_MAEST_BATCH_SIZE if batch_size == "auto" else max(1, int(batch_size))
+            _resolve_auto_maest_batch_size(gpu_vram_bytes)
+            if self._batch_size_auto
+            else max(1, int(batch_size))
         )
         self._working_batch_size = self._batch_size
         self._min_style_prob = min_style_prob
@@ -1333,6 +1391,7 @@ class WorkerMaestEmbedder:
         self._require_gpu = require_gpu
         self._model_factory = model_factory
         self._cuda_available = cuda_available
+        self._gpu_vram_bytes = gpu_vram_bytes
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._torch: Any | None = None
@@ -1381,9 +1440,17 @@ class WorkerMaestEmbedder:
             if cuda_ready and self._cuda_available is None:
                 self._gpu_name = torch.cuda.get_device_name(0)
                 self._cuda_version = str(getattr(torch.version, "cuda", None))
+                if self._gpu_vram_bytes is None:
+                    with contextlib.suppress(Exception):
+                        self._gpu_vram_bytes = int(
+                            torch.cuda.get_device_properties(0).total_memory
+                        )
             elif cuda_ready:
                 self._gpu_name = "mock-cuda-gpu"
                 self._cuda_version = str(getattr(torch.version, "cuda", "mock"))
+            if self._batch_size_auto:
+                self._batch_size = _resolve_auto_maest_batch_size(self._gpu_vram_bytes)
+                self._working_batch_size = self._batch_size
 
             if self._model_factory is not None:
                 model = self._model_factory()
@@ -1436,6 +1503,13 @@ class WorkerMaestEmbedder:
                 "device_resolved": resolved_type,
                 "cuda_available": self._cuda_ready_at_load,
                 "gpu_name": self._gpu_name,
+                "gpu_vram_bytes": self._gpu_vram_bytes,
+                "gpu_vram_gb": (
+                    round(self._gpu_vram_bytes / _GIB, 1)
+                    if self._gpu_vram_bytes
+                    else None
+                ),
+                "batch_size_initial": self._batch_size,
                 "cuda_version": self._cuda_version,
                 "cpu_fallback": bool(
                     self._cpu_fallbacks > 0
@@ -1657,11 +1731,11 @@ async def _process_manifest_with_runtime(
             progress_callback(done, ok_n, err_n)
 
     fetch_queue: asyncio.Queue[object] = asyncio.Queue(
-        maxsize=max(32, decode_workers)
+        maxsize=max(64, decode_workers * 2)
     )
     decode_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=queue_maxsize)
     embed_queue: asyncio.Queue[object] = asyncio.Queue(
-        maxsize=max(track_batch_size, queue_maxsize)
+        maxsize=max(track_batch_size * 2, queue_maxsize)
     )
     loop = asyncio.get_running_loop()
 
@@ -2190,8 +2264,8 @@ async def run_bundle(
     model_revision: str | None = None,
     device: str = "cuda",
     batch_size: int | Literal["auto"] = "auto",
-    track_batch_size: int = 16,
-    decode_workers: int = 4,
+    track_batch_size: int | Literal["auto"] = "auto",
+    decode_workers: int | Literal["auto"] = "auto",
     cpu_workers: int | None = None,
     queue_maxsize: int = 64,
     require_gpu: bool = True,
@@ -2279,15 +2353,42 @@ async def run_bundle(
         else model_load_seconds
     )
 
+    embed_init_stats = embedder.stats()
+    gpu_vram_bytes = embed_init_stats.get("gpu_vram_bytes")
+    gpu_vram_gb = embed_init_stats.get("gpu_vram_gb")
+    cpu_count = os.cpu_count()
+    resolved_decode_workers, resolved_ffmpeg_workers, resolved_track_batch_size = (
+        _resolve_auto_runtime_tuning(
+            engine=resolved_engine,
+            vram_bytes=gpu_vram_bytes,
+            cpu_count=cpu_count,
+            decode_workers=decode_workers,
+            track_batch_size=track_batch_size,
+        )
+    )
+    print(
+        f"[worker] engine={resolved_engine} gpu={embed_init_stats.get('gpu_name')} "
+        f"vram_gb={gpu_vram_gb} cpus={cpu_count} | "
+        f"decode_workers={resolved_decode_workers} ffmpeg_workers={resolved_ffmpeg_workers} "
+        f"track_batch_size={resolved_track_batch_size} "
+        f"gpu_batch_size={embed_init_stats.get('batch_size_initial', batch_size)}",
+        flush=True,
+    )
+
     owns_http = http_client is None
     client = http_client or httpx.AsyncClient(
         timeout=httpx.Timeout(30.0),
+        limits=httpx.Limits(
+            max_connections=max(64, resolved_decode_workers * 2),
+            max_keepalive_connections=max(32, resolved_decode_workers),
+        ),
         headers={"User-Agent": "DigDeeperLocal/0.1"},
     )
     decoder = PreviewDecoder(
         http_client=client,
         sample_rate=MAEST_SAMPLE_RATE if is_maest else CLAP_SAMPLE_RATE,
-        download_concurrency=decode_workers,
+        download_concurrency=resolved_decode_workers,
+        ffmpeg_concurrency=resolved_ffmpeg_workers,
         process_runner=process_runner,
     )
     owns_executor = (not is_maest) and (cpu_executor is None)
@@ -2375,8 +2476,8 @@ async def run_bundle(
                 model_id=effective_model_id,
                 model_revision=effective_model_revision,
                 provider=provider,
-                track_batch_size=track_batch_size,
-                decode_workers=decode_workers,
+                track_batch_size=resolved_track_batch_size,
+                decode_workers=resolved_decode_workers,
                 cpu_workers=effective_cpu_workers,
                 queue_maxsize=queue_maxsize,
                 model_load_seconds=model_load_seconds,
@@ -2445,11 +2546,13 @@ async def run_bundle(
     final_summary = {
         "engine": resolved_engine,
         "gpu_name": embedder.stats()["gpu_name"],
+        "gpu_vram_gb": gpu_vram_gb,
         "cpu_fallback": embedder.stats()["cpu_fallback"],
         "model_id": effective_model_id,
         "model_revision": effective_model_revision,
-        "decode_workers": decode_workers,
-        "track_batch_size": track_batch_size,
+        "decode_workers": resolved_decode_workers,
+        "ffmpeg_workers": resolved_ffmpeg_workers,
+        "track_batch_size": resolved_track_batch_size,
         "batch_size": batch_size,
         "batches_completed": len(batch_results),
         "batches_total": len(batches),
@@ -2487,8 +2590,8 @@ def main() -> int:
     parser.add_argument("--model-revision", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--batch-size", type=str, default="auto")
-    parser.add_argument("--track-batch-size", type=int, default=16)
-    parser.add_argument("--decode-workers", type=int, default=4)
+    parser.add_argument("--track-batch-size", type=str, default="auto")
+    parser.add_argument("--decode-workers", type=str, default="auto")
     parser.add_argument("--cpu-workers", type=int, default=None)
     parser.add_argument("--max-hours", type=float, default=3.0)
     parser.add_argument("--stop-reserve-minutes", type=float, default=10.0)
@@ -2497,11 +2600,12 @@ def main() -> int:
     parser.add_argument("--upload-seconds", type=float, default=None)
     args = parser.parse_args()
 
-    batch_size: int | Literal["auto"]
-    if args.batch_size.strip().lower() == "auto":
-        batch_size = "auto"
-    else:
-        batch_size = max(1, int(args.batch_size))
+    def _parse_int_or_auto(raw: str) -> int | Literal["auto"]:
+        return "auto" if str(raw).strip().lower() == "auto" else max(1, int(raw))
+
+    batch_size = _parse_int_or_auto(args.batch_size)
+    track_batch_size = _parse_int_or_auto(args.track_batch_size)
+    decode_workers = _parse_int_or_auto(args.decode_workers)
 
     if args.output.suffix.lower() == ".zip" or args.manifest.suffix.lower() == ".zip":
         last_print = [0.0]
@@ -2528,8 +2632,8 @@ def main() -> int:
                 model_revision=args.model_revision,
                 device=args.device,
                 batch_size=batch_size,
-                track_batch_size=args.track_batch_size,
-                decode_workers=args.decode_workers,
+                track_batch_size=track_batch_size,
+                decode_workers=decode_workers,
                 cpu_workers=args.cpu_workers,
                 require_gpu=not args.allow_cpu,
                 max_runtime_seconds=args.max_hours * 3600.0,
@@ -2563,8 +2667,8 @@ def main() -> int:
             model_revision=args.model_revision,
             device=args.device,
             batch_size=batch_size,
-            track_batch_size=args.track_batch_size,
-            decode_workers=args.decode_workers,
+            track_batch_size=track_batch_size if isinstance(track_batch_size, int) else 16,
+            decode_workers=decode_workers if isinstance(decode_workers, int) else 4,
             cpu_workers=args.cpu_workers,
             require_gpu=not args.allow_cpu,
             setup_and_model_load_seconds=args.setup_seconds,
