@@ -347,6 +347,8 @@ test("terminal catalog jobs (including seed-crawl and seed-itunes) invalidate fu
       "index-queue-preview",
       "liked-tracks",
       "seeds",
+      "styles",
+      "capabilities",
     ];
 
     for (const [idx, kind] of ["seed-crawl", "seed-llm", "seed-itunes"].entries()) {

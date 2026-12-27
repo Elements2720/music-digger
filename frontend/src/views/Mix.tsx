@@ -386,7 +386,23 @@ export function MixView() {
                       aria-hidden
                     />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm text-heading">{s.title}</span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="truncate text-sm text-heading">{s.title}</span>
+                        {s.embedding_model === "clap" ? (
+                          <span
+                            data-testid="legacy-clap-badge"
+                            className="pill shrink-0 !px-1.5 !py-0 font-mono !text-[9px]"
+                            style={{
+                              color: "var(--color-warn)",
+                              borderColor:
+                                "color-mix(in srgb, var(--color-warn) 45%, transparent)",
+                            }}
+                            title="Analyzed with legacy CLAP embeddings — re-analyze with MuQ-MuLan"
+                          >
+                            CLAP
+                          </span>
+                        ) : null}
+                      </span>
                       <span className="font-num block text-[11px] text-ink-dim">
                         {s.artist || "unknown"} · {s.passage_count} passages
                         {s.bpm_min != null && s.bpm_max != null
@@ -415,7 +431,22 @@ export function MixView() {
                   ← BACK
                 </button>
                 <div className="min-w-0 flex-1">
-                  <h2 className="truncate text-lg font-semibold text-heading">{selected.title}</h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="truncate text-lg font-semibold text-heading">{selected.title}</h2>
+                    {selected.embedding_model === "clap" ? (
+                      <span
+                        data-testid="legacy-clap-badge"
+                        className="pill shrink-0 !px-2 !py-0.5 font-mono !text-[9px]"
+                        style={{
+                          color: "var(--color-warn)",
+                          borderColor:
+                            "color-mix(in srgb, var(--color-warn) 45%, transparent)",
+                        }}
+                      >
+                        CLAP
+                      </span>
+                    ) : null}
+                  </div>
                   <p className="font-num text-[11px] text-ink-dim">
                     {selected.artist || "unknown artist"} · {selected.passage_count} passages ·{" "}
                     {fmtClock(selected.duration_seconds)}
@@ -438,6 +469,39 @@ export function MixView() {
                   DIG
                 </Link>
               </div>
+
+              {selected.embedding_model === "clap" ? (
+                <div
+                  role="status"
+                  data-testid="legacy-clap-banner"
+                  className="panel flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"
+                  style={{
+                    borderColor:
+                      "color-mix(in srgb, var(--color-warn) 45%, transparent)",
+                    background:
+                      "color-mix(in srgb, var(--color-warn) 8%, transparent)",
+                  }}
+                >
+                  <p className="min-w-0 flex-1 text-xs text-ink">
+                    Analyzed with legacy <span className="font-mono font-semibold">CLAP</span>{" "}
+                    embeddings — re-analyze with{" "}
+                    <span className="font-mono font-semibold">MuQ-MuLan</span> to enable
+                    similar tracks and similar sets.
+                  </p>
+                  {selected.source_url ? (
+                    <button
+                      type="button"
+                      className="btn !min-h-0 px-2.5 py-1 font-mono text-[10px]"
+                      onClick={() => {
+                        setSource(selected.source_url ?? "");
+                        setShowAnalyze(true);
+                      }}
+                    >
+                      RE-ANALYZE
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div
                 role="tablist"

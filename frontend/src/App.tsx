@@ -204,6 +204,8 @@ const CATALOG_INVALIDATION_KEYS = [
   ["seeds"],
   ["staging"],
   ["genres"],
+  ["styles"],
+  ["capabilities"],
   ["similar-artists"],
   ["artist-live-preview"],
   ["discover-related"],

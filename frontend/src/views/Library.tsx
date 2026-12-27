@@ -473,6 +473,7 @@ function ArtistsHub({
   const [selected, setSelected] = useState<ArtistSummary | null>(null);
   const [selectionCleanupOpen, setSelectionCleanupOpen] = useState(false);
   const [genre, setGenre] = useState("");
+  const [style, setStyle] = useState("");
   const [source, setSource] = useState("");
   const [minYear, setMinYear] = useState("");
   const [sort, setSort] = useState("tracks_desc");
@@ -490,18 +491,44 @@ function ArtistsHub({
     setJumpInput("1");
   };
 
+  const stylesQuery = useQuery({
+    queryKey: ["styles"],
+    queryFn: ({ signal }) => api.styles(200, { signal }),
+  });
+  const styles = useMemo(
+    () =>
+      (Array.isArray(stylesQuery.data?.styles) ? stylesQuery.data.styles : []).map(
+        (s) => s.style,
+      ),
+    [stylesQuery.data],
+  );
+  const hasStyles = styles.length > 0;
+
+  const genresQuery = useQuery({
+    queryKey: ["genres"],
+    queryFn: ({ signal }) => api.genres(50, { signal }),
+  });
+  const genres = useMemo(
+    () =>
+      (Array.isArray(genresQuery.data?.genres) ? genresQuery.data.genres : []).map(
+        (g) => g.genre,
+      ),
+    [genresQuery.data],
+  );
+
   const filterState = useMemo(
     () => ({
       q,
       likedOnly,
-      genre,
+      genre: hasStyles ? "" : genre,
+      style: hasStyles ? style : "",
       source,
       minYear,
       sort,
       tasteMode,
       artistsPerPage,
     }),
-    [artistsPerPage, genre, likedOnly, minYear, q, sort, source, tasteMode],
+    [artistsPerPage, genre, hasStyles, likedOnly, minYear, q, sort, source, style, tasteMode],
   );
 
   const {
@@ -526,6 +553,7 @@ function ArtistsHub({
         q: debouncedFilters.q || undefined,
         liked_only: debouncedFilters.likedOnly || undefined,
         genre: debouncedFilters.genre || undefined,
+        style: debouncedFilters.style || undefined,
         source: debouncedFilters.source || undefined,
         min_year: debouncedFilters.minYear
           ? Number(debouncedFilters.minYear)
@@ -590,15 +618,6 @@ function ArtistsHub({
         : row,
     );
   }, [badgesQuery.data?.scores, rawRows]);
-
-  const genresQuery = useQuery({
-    queryKey: ["genres"],
-    queryFn: ({ signal }) => api.genres(50, { signal }),
-  });
-  const genres = useMemo(
-    () => (genresQuery.data?.genres ?? []).map((g) => g.genre),
-    [genresQuery.data?.genres],
-  );
 
   const similarQuery = useQuery({
     queryKey: ["similar-artists"],
@@ -808,22 +827,41 @@ function ArtistsHub({
             <option value="itunes">ITUNES</option>
             <option value="local">LOCAL</option>
           </select>
-          <select
-            className="input w-full sm:!w-auto sm:max-w-[170px]"
-            value={genre}
-            onChange={(e) => {
-              setGenre(e.target.value);
-              resetToFirstPage();
-            }}
-            aria-label="Genre filter"
-          >
-            <option value="">ALL GENRES</option>
-            {genres.map((g) => (
-              <option key={g} value={g}>
-                {g.toUpperCase()}
-              </option>
-            ))}
-          </select>
+          {hasStyles ? (
+            <select
+              className="input w-full sm:!w-auto sm:max-w-[190px]"
+              value={style}
+              onChange={(e) => {
+                setStyle(e.target.value);
+                resetToFirstPage();
+              }}
+              aria-label="Style filter"
+            >
+              <option value="">ALL STYLES</option>
+              {styles.map((s) => (
+                <option key={s} value={s}>
+                  {s.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              className="input w-full sm:!w-auto sm:max-w-[170px]"
+              value={genre}
+              onChange={(e) => {
+                setGenre(e.target.value);
+                resetToFirstPage();
+              }}
+              aria-label="Genre filter"
+            >
+              <option value="">ALL GENRES</option>
+              {genres.map((g) => (
+                <option key={g} value={g}>
+                  {g.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          )}
           <input
             className="input w-full sm:!w-[112px]"
             type="number"
@@ -907,7 +945,7 @@ function ArtistsHub({
             onClick={() =>
               onOpenCleanup({
                 likedOnly,
-                genre: genre || undefined,
+                genre: hasStyles ? undefined : genre || undefined,
                 source: source || undefined,
                 minYear: minYear || undefined,
               })

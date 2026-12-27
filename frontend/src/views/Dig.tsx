@@ -3,7 +3,7 @@ import { Compass, Disc3, Search, Sparkles, X, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 import { ArtistPreviewModal } from "../components/ArtistPreviewModal";
 import { DigSeedPanel } from "../components/DigSeedPanel";
 import { SeedCard } from "../components/SeedCard";
@@ -12,6 +12,7 @@ import {
   EmptyState,
   ErrorState,
   Loading,
+  PaginationBar,
   PanelHead,
   TrackRow,
 } from "../components/ui";
@@ -25,9 +26,10 @@ import { useDigTrailStore } from "../stores/digTrailStore";
 import { useJobsStore } from "../stores/jobsStore";
 import { sanitizeDigSort } from "../stores/settingsHelpers";
 import { useActiveProfile, useSettingsStore } from "../stores/settingsStore";
-import type { Track } from "../types/apiTypes";
+import type { DigResponse, Track } from "../types/apiTypes";
 
 type SubMode = "match" | "foryou" | "vibe";
+type SimilarityModel = DigResponse["similarity_model"];
 
 type SubmittedVibeRequest =
   | {
@@ -37,6 +39,7 @@ type SubmittedVibeRequest =
       max: number | null;
       key: string;
       genre: string;
+      style: string;
       excludeHeard: boolean;
     }
   | {
@@ -45,13 +48,14 @@ type SubmittedVibeRequest =
       max: number | null;
       key: string;
       genre: string;
+      style: string;
       src: string;
     };
 
 const MODES: { id: SubMode; label: string; hint: string }[] = [
   { id: "match", label: "MATCH A TRACK", hint: "Find tracks like a seed track" },
   { id: "foryou", label: "FOR YOU", hint: "Taste-ranked from your local catalog" },
-  { id: "vibe", label: "VIBE & CATALOG", hint: "CLAP text search + filters" },
+  { id: "vibe", label: "VIBE & CATALOG", hint: "MuQ-MuLan text search + filters" },
 ];
 
 const TASTE_MODES: { id: "both" | "local" | "liked"; label: string }[] = [
@@ -89,33 +93,74 @@ function providerBadges(sources: readonly string[] | undefined): string[] {
   return labels;
 }
 
+const MODEL_PILL_META: Record<
+  SimilarityModel,
+  { label: string; title: string; accent: boolean }
+> = {
+  hybrid_3model: {
+    label: "MAEST + MuQ + MuLan",
+    title: "Ranked with 40% Discogs-MAEST + 30% MuQ-large + 30% MuQ-MuLan + SoftBPM",
+    accent: true,
+  },
+  hybrid_maest_mulan: {
+    label: "MAEST + MuLan",
+    title: "Ranked with 50% Discogs-MAEST + 50% MuQ-MuLan + SoftBPM",
+    accent: true,
+  },
+  hybrid_maest_large: {
+    label: "MAEST + MuQ",
+    title: "Ranked with 50% Discogs-MAEST + 50% MuQ-large + SoftBPM",
+    accent: true,
+  },
+  maest: {
+    label: "Discogs-MAEST",
+    title: "Ranked with Discogs-MAEST 519-style probability embeddings",
+    accent: true,
+  },
+  muq_mulan: {
+    label: "MuQ-MuLan",
+    title: "Ranked with OpenMuQ MuQ-MuLan 512d audio/text embeddings",
+    accent: false,
+  },
+  muq_large: {
+    label: "MuQ-large",
+    title: "Ranked with OpenMuQ MuQ-large 1024d acoustic embeddings",
+    accent: false,
+  },
+};
+
+function formatDigError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.status === 409) {
+    return "GPU busy indexing/analyzing — retry once complete";
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+const DIG_GRID_CLASS = "grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 lg:grid-cols-3";
+
 function ActiveModelPill({
   model,
   testId,
 }: {
-  model: "maest" | "clap";
+  model: SimilarityModel;
   testId: string;
 }) {
-  const isMaest = model === "maest";
+  const meta = MODEL_PILL_META[model];
   return (
     <span
       data-testid={testId}
       className="pill !px-2 !py-0.5 font-mono !text-[9px]"
       style={
-        isMaest
+        meta.accent
           ? {
               color: "var(--color-accent)",
               borderColor: "color-mix(in srgb, var(--color-accent) 45%, transparent)",
             }
           : undefined
       }
-      title={
-        isMaest
-          ? "Ranked with Discogs-MAEST 519-style probability embeddings"
-          : "Ranked with CLAP audio embeddings"
-      }
+      title={meta.title}
     >
-      {isMaest ? "Discogs-MAEST" : "CLAP"}
+      {meta.label}
     </span>
   );
 }
@@ -132,6 +177,7 @@ export function DigView() {
   const camelotParam = params.get("camelot")?.trim() ?? "";
   const bpmMinParam = params.get("bpm_min")?.trim() ?? "";
   const bpmMaxParam = params.get("bpm_max")?.trim() ?? "";
+  const styleParam = params.get("style")?.trim() ?? "";
 
   // match-a-track
   const seeds = useDigTrailStore((s) => s.seeds);
@@ -152,6 +198,19 @@ export function DigView() {
   const keyMatchMode = useSettingsStore((s) => s.keyMatchMode);
   const includeUnknownKeys = useSettingsStore((s) => s.includeUnknownKeys);
   const keyNotation = useSettingsStore((s) => s.keyNotation);
+  const digPageSize = useSettingsStore((s) => s.digPageSize);
+  const digViewStyle = useSettingsStore((s) => s.digViewStyle);
+  const listEstimateSize = digViewStyle === "compact" ? 42 : 60;
+
+  const stylesQuery = useQuery({
+    queryKey: ["styles"],
+    queryFn: ({ signal }) => api.styles(200, { signal }),
+  });
+  const catalogStyles = useMemo(
+    () =>
+      Array.isArray(stylesQuery.data?.styles) ? stylesQuery.data.styles : [],
+    [stylesQuery.data],
+  );
 
   const [harmonic, setHarmonic] = useState(() => useSettingsStore.getState().defaultHarmonic);
   const [digSort, setDigSort] = useState<DigSort>(
@@ -162,6 +221,7 @@ export function DigView() {
   );
   const [limitInput, setLimitInput] = useState(() => String(profile?.defaultLimit ?? 20));
   const [digGenre, setDigGenre] = useState(profile?.genre ?? "");
+  const [digStyle, setDigStyle] = useState("");
   const [digMinYear, setDigMinYear] = useState("");
   const [excludeHeard, setExcludeHeard] = useState(
     () => useSettingsStore.getState().hideHeard,
@@ -202,6 +262,7 @@ export function DigView() {
       requestIncludeUnknownKey,
       maxPerArtist,
       genre: digGenre.trim() || undefined,
+      style: digStyle.trim() || undefined,
       minYear: digMinYear ? Number(digMinYear) : undefined,
       excludeHeard: excludeHeard || undefined,
     }),
@@ -209,6 +270,7 @@ export function DigView() {
       bpmTolerance,
       digGenre,
       digMinYear,
+      digStyle,
       excludeHeard,
       filterByKey,
       limit,
@@ -237,6 +299,7 @@ export function DigView() {
           include_unknown_key: debouncedDigFilters.requestIncludeUnknownKey || undefined,
           max_per_artist: debouncedDigFilters.maxPerArtist,
           genre: debouncedDigFilters.genre,
+          style: debouncedDigFilters.style,
           min_year: debouncedDigFilters.minYear,
           exclude_heard: debouncedDigFilters.excludeHeard,
         },
@@ -274,6 +337,7 @@ export function DigView() {
   const [tasteMode, setTasteMode] = useState<"both" | "local" | "liked">(
     () => profile?.defaultMode ?? "both",
   );
+  const [forYouStyle, setForYouStyle] = useState("");
   const [newArtistsOnly, setNewArtistsOnly] = useState(false);
   const [diverseMix, setDiverseMix] = useState(false);
   const [expandOpen, setExpandOpen] = useState(false);
@@ -281,12 +345,35 @@ export function DigView() {
   const [selectedCandidates, setSelectedCandidates] = useState<Set<string>>(new Set());
   const [previewArtist, setPreviewArtist] = useState<string | null>(null);
 
+  const forYouScopeKey = [
+    tasteMode,
+    forYouStyle,
+    profile?.id ?? "",
+    digPageSize,
+    artistParam,
+    newArtistsOnly ? "1" : "0",
+    diverseMix ? "1" : "0",
+    maxPerArtist,
+    hideHeard ? "1" : "0",
+    excludeLocal ? "1" : "0",
+  ].join("|");
+  const [forYouPageState, setForYouPageState] = useState<{
+    scopeKey: string;
+    page: number;
+  }>({ scopeKey: forYouScopeKey, page: 1 });
+  const forYouPage =
+    forYouPageState.scopeKey === forYouScopeKey ? forYouPageState.page : 1;
+  const setForYouPage = (nextPage: number) =>
+    setForYouPageState({ scopeKey: forYouScopeKey, page: Math.max(1, nextPage) });
+
   const tasteQuery = useQuery({
     queryKey: [
       "taste-ranking",
       tasteMode,
+      forYouStyle,
+      forYouPage,
+      digPageSize,
       profile?.id,
-      profile?.defaultLimit,
       profile?.genre,
       profile?.bpmMin,
       profile?.bpmMax,
@@ -303,8 +390,10 @@ export function DigView() {
       api.tasteRanking(
         {
           mode: tasteMode,
-          limit: profile?.defaultLimit ?? 30,
+          limit: digPageSize,
+          offset: (forYouPage - 1) * digPageSize,
           genre: profile?.genre ?? undefined,
+          style: forYouStyle.trim() || undefined,
           bpm_min: profile?.bpmMin ?? undefined,
           bpm_max: profile?.bpmMax ?? undefined,
           artist: artistParam || undefined,
@@ -355,31 +444,51 @@ export function DigView() {
   });
 
   // vibe & catalog
+  const urlFilterKey = `${camelotParam}|${bpmMinParam}|${bpmMaxParam}|${styleParam}`;
+  const [seenUrlFilterKey, setSeenUrlFilterKey] = useState(urlFilterKey);
   const [vibeQuery, setVibeQuery] = useState("");
   const [filterKey, setFilterKey] = useState(() => camelotParam);
   const [filterBpmMin, setFilterBpmMin] = useState(() => bpmMinParam);
   const [filterBpmMax, setFilterBpmMax] = useState(() => bpmMaxParam);
   const [filterGenre, setFilterGenre] = useState("");
+  const [filterStyle, setFilterStyle] = useState(() => styleParam);
   const [filterSource, setFilterSource] = useState("");
   const [vibeRangeError, setVibeRangeError] = useState<string | null>(null);
   const [submittedVibeReq, setSubmittedVibeReq] =
     useState<SubmittedVibeRequest | null>(null);
   const [vibeCleared, setVibeCleared] = useState(false);
 
+  if (seenUrlFilterKey !== urlFilterKey) {
+    setSeenUrlFilterKey(urlFilterKey);
+    setFilterKey(camelotParam);
+    setFilterBpmMin(bpmMinParam);
+    setFilterBpmMax(bpmMaxParam);
+    setFilterStyle(styleParam);
+    if (camelotParam || bpmMinParam || bpmMaxParam || styleParam) {
+      setVibeQuery("");
+      setFilterGenre("");
+      setFilterSource("");
+    }
+    setSubmittedVibeReq(null);
+    setVibeCleared(false);
+    setVibeRangeError(null);
+  }
+
   const effectiveVibeOrFilterReq = useMemo<SubmittedVibeRequest | null>(() => {
     if (submittedVibeReq) return submittedVibeReq;
-    if (!vibeCleared && (camelotParam || bpmMinParam || bpmMaxParam)) {
+    if (!vibeCleared && (camelotParam || bpmMinParam || bpmMaxParam || styleParam)) {
       return {
         kind: "filter",
         min: bpmMinParam ? Number(bpmMinParam) : null,
         max: bpmMaxParam ? Number(bpmMaxParam) : null,
         key: camelotParam,
         genre: "",
+        style: styleParam,
         src: "",
       };
     }
     return null;
-  }, [bpmMaxParam, bpmMinParam, camelotParam, submittedVibeReq, vibeCleared]);
+  }, [bpmMaxParam, bpmMinParam, camelotParam, styleParam, submittedVibeReq, vibeCleared]);
 
   const activeVibeReq =
     mode === "vibe" && effectiveVibeOrFilterReq?.kind === "vibe"
@@ -390,18 +499,29 @@ export function DigView() {
       ? effectiveVibeOrFilterReq
       : null;
 
+  const catalogScopeKey = `${activeFilterReq ? JSON.stringify(activeFilterReq) : ""}|${digPageSize}`;
+  const [catalogPageState, setCatalogPageState] = useState<{
+    scopeKey: string;
+    page: number;
+  }>({ scopeKey: catalogScopeKey, page: 1 });
+  const catalogPage =
+    catalogPageState.scopeKey === catalogScopeKey ? catalogPageState.page : 1;
+  const setCatalogPage = (nextPage: number) =>
+    setCatalogPageState({ scopeKey: catalogScopeKey, page: Math.max(1, nextPage) });
+
   const vibeSearchQuery = useQuery({
-    queryKey: ["vibe-search", activeVibeReq],
+    queryKey: ["vibe-search", activeVibeReq, digPageSize],
     queryFn: ({ signal }) =>
       api.vibeSearch(
         {
           query: activeVibeReq!.query,
-          limit: 30,
+          limit: digPageSize,
           bpm_min: activeVibeReq!.min ?? undefined,
           bpm_max: activeVibeReq!.max ?? undefined,
           camelot_keys: activeVibeReq!.key ? [activeVibeReq!.key] : undefined,
           exclude_heard: activeVibeReq!.excludeHeard || undefined,
           genre: activeVibeReq!.genre || undefined,
+          style: activeVibeReq!.style || undefined,
         },
         { signal },
       ),
@@ -409,23 +529,25 @@ export function DigView() {
   });
 
   const catalogFilterQuery = useQuery({
-    queryKey: ["filter-catalog", activeFilterReq],
+    queryKey: ["filter-catalog", activeFilterReq, digPageSize, catalogPage],
     queryFn: ({ signal }) =>
       api.filterCatalog(
         {
           q: activeFilterReq!.genre || undefined,
+          style: activeFilterReq!.style || undefined,
           key: activeFilterReq!.key || undefined,
           bpm_min: activeFilterReq!.min ?? undefined,
           bpm_max: activeFilterReq!.max ?? undefined,
           source: activeFilterReq!.src || undefined,
-          limit: 60,
+          limit: digPageSize,
+          offset: (catalogPage - 1) * digPageSize,
         },
         { signal },
       ),
     enabled: activeFilterReq !== null,
   });
 
-  const runVibe = () => {
+  const runVibe = (overrideStyle?: string) => {
     const min = filterBpmMin.trim() ? Number(filterBpmMin) : null;
     const max = filterBpmMax.trim() ? Number(filterBpmMax) : null;
     if (min != null && max != null && min > max) {
@@ -437,6 +559,7 @@ export function DigView() {
     setVibeRangeError(null);
     setVibeCleared(false);
     const trimmedQuery = vibeQuery.trim();
+    const resolvedStyle = (overrideStyle !== undefined ? overrideStyle : filterStyle).trim();
     const nextReq: SubmittedVibeRequest = trimmedQuery
       ? {
           kind: "vibe",
@@ -445,6 +568,7 @@ export function DigView() {
           max,
           key: filterKey,
           genre: filterGenre.trim(),
+          style: resolvedStyle,
           excludeHeard: hideHeard,
         }
       : {
@@ -453,6 +577,7 @@ export function DigView() {
           max,
           key: filterKey,
           genre: filterGenre.trim(),
+          style: resolvedStyle,
           src: filterSource,
         };
     if (
@@ -489,30 +614,22 @@ export function DigView() {
 
   const activeError = useMemo(() => {
     if (mode === "match" && digQuery.isError) {
-      return digQuery.error instanceof Error ? digQuery.error.message : "Dig failed";
+      return formatDigError(digQuery.error, "Dig failed");
     }
     if (mode === "foryou") {
       if (selectiveFetchMutation.isError) {
-        return selectiveFetchMutation.error instanceof Error
-          ? selectiveFetchMutation.error.message
-          : "Could not start artist fetch";
+        return formatDigError(selectiveFetchMutation.error, "Could not start artist fetch");
       }
       if (tasteQuery.isError) {
-        return tasteQuery.error instanceof Error
-          ? tasteQuery.error.message
-          : "Taste ranking failed";
+        return formatDigError(tasteQuery.error, "Taste ranking failed");
       }
     }
     if (mode === "vibe") {
       if (activeVibeReq !== null && vibeSearchQuery.isError) {
-        return vibeSearchQuery.error instanceof Error
-          ? vibeSearchQuery.error.message
-          : "Search failed";
+        return formatDigError(vibeSearchQuery.error, "Search failed");
       }
       if (activeFilterReq !== null && catalogFilterQuery.isError) {
-        return catalogFilterQuery.error instanceof Error
-          ? catalogFilterQuery.error.message
-          : "Filter failed";
+        return formatDigError(catalogFilterQuery.error, "Filter failed");
       }
     }
     return null;
@@ -534,6 +651,18 @@ export function DigView() {
 
   const taste = tasteQuery.data ?? null;
   const tasteMatches = useMemo(() => taste?.matches ?? [], [taste]);
+  const tasteTotalAvailable = taste
+    ? typeof taste.total_available === "number" &&
+      (taste.total_available > 0 || taste.total === 0)
+      ? taste.total_available
+      : taste.total
+    : 0;
+  const tasteTotalPages = Math.max(1, Math.ceil(tasteTotalAvailable / digPageSize));
+  const filterTotal =
+    activeFilterReq !== null
+      ? (catalogFilterQuery.data?.total ?? filterResult?.length ?? 0)
+      : 0;
+  const filterTotalPages = Math.max(1, Math.ceil(filterTotal / digPageSize));
   const vibeQueue = useMemo(
     () => (vibeResult?.matches ?? []).map((x) => x.track),
     [vibeResult],
@@ -549,18 +678,22 @@ export function DigView() {
       return `match:${effectiveSeedId ?? ""}`;
     }
     if (mode === "foryou") {
-      return `foryou:${profile?.id ?? ""}:${tasteMode}:${artistParam}:${newArtistsOnly ? "1" : "0"}:${diverseMix ? "1" : "0"}`;
+      return `foryou:${profile?.id ?? ""}:${tasteMode}:${forYouStyle}:${forYouPage}:${digPageSize}:${artistParam}:${newArtistsOnly ? "1" : "0"}:${diverseMix ? "1" : "0"}`;
     }
-    return `vibe:${effectiveVibeOrFilterReq ? JSON.stringify(effectiveVibeOrFilterReq) : ""}`;
+    return `vibe:${effectiveVibeOrFilterReq ? JSON.stringify(effectiveVibeOrFilterReq) : ""}:${catalogPage}:${digPageSize}`;
   }, [
     mode,
     effectiveSeedId,
     profile?.id,
     tasteMode,
+    forYouStyle,
+    forYouPage,
+    digPageSize,
     artistParam,
     newArtistsOnly,
     diverseMix,
     effectiveVibeOrFilterReq,
+    catalogPage,
   ]);
   const selection = useTrackSelection(activeModeTracks, selectionResetKey);
 
@@ -715,6 +848,22 @@ export function DigView() {
                   onChange={(e) => setDigGenre(e.target.value)}
                   aria-label="Genre filter"
                 />
+              </label>
+              <label className="filter-field font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
+                STYLE (MAEST)
+                <select
+                  className="input !min-h-0 !h-10 w-full py-1.5 text-xs sm:!w-auto sm:max-w-[190px]"
+                  value={digStyle}
+                  onChange={(e) => setDigStyle(e.target.value)}
+                  aria-label="Match style filter"
+                >
+                  <option value="">ALL STYLES</option>
+                  {catalogStyles.map((s) => (
+                    <option key={s.style} value={s.style}>
+                      {s.style}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="filter-field font-mono text-[9px] uppercase tracking-[0.1em] text-ink-faint">
                 MIN YEAR
@@ -896,6 +1045,24 @@ export function DigView() {
                   {profile?.bpmMin ?? "—"}–{profile?.bpmMax ?? "—"} BPM
                 </span>
               ) : null}
+              <label className="flex min-h-11 items-center gap-2 rounded-pill border border-line bg-white/[0.03] px-3 sm:min-h-9">
+                <span className="eyebrow !text-[9px]">STYLE (MAEST)</span>
+                <select
+                  aria-label="For You style filter"
+                  className="h-9 max-w-[150px] rounded-pill border-0 bg-transparent pr-5 text-[12px] text-heading outline-none focus-visible:ring-2 focus-visible:ring-accent/70 sm:h-8"
+                  value={forYouStyle}
+                  onChange={(event) => setForYouStyle(event.target.value)}
+                >
+                  <option value="" className="bg-panel text-ink">
+                    ALL STYLES
+                  </option>
+                  {catalogStyles.map((s) => (
+                    <option key={s.style} value={s.style} className="bg-panel text-ink">
+                      {s.style}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <label className="flex min-h-11 items-center gap-2 rounded-pill border border-line bg-white/[0.03] px-3 sm:min-h-9">
                 <span className="eyebrow !text-[9px]">Profile</span>
                 <select
@@ -1080,24 +1247,54 @@ export function DigView() {
               <>
                 <TrackSelectionBar selection={selection} />
                 <div className="panel overflow-hidden" data-testid="taste-results">
-                  <VirtualList
-                    items={taste.matches}
-                    estimateSize={60}
-                    getItemKey={(m) => m.id}
-                    className="scroll-thin max-h-[72vh] overflow-y-auto"
-                    renderItem={(m, i) => (
-                      <TrackRow
-                        track={m}
-                        index={i}
-                        queue={taste.matches}
-                        showMatch={normalizePct(m.taste_percent)}
-                        selection={{
-                          selected: selection.isSelected(m.id),
-                          onToggle: (shiftKey) => selection.toggleTrack(m, { shiftKey }),
-                          targets: selection.selectedTracks,
-                        }}
-                      />
-                    )}
+                  {digViewStyle === "grid" ? (
+                    <div className={DIG_GRID_CLASS} data-testid="taste-grid">
+                      {taste.matches.map((m, i) => (
+                        <TrackRow
+                          key={m.id}
+                          track={m}
+                          index={(forYouPage - 1) * digPageSize + i}
+                          queue={taste.matches}
+                          variant="grid"
+                          showMatch={normalizePct(m.taste_percent)}
+                          selection={{
+                            selected: selection.isSelected(m.id),
+                            onToggle: (shiftKey) => selection.toggleTrack(m, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <VirtualList
+                      items={taste.matches}
+                      estimateSize={listEstimateSize}
+                      getItemKey={(m) => m.id}
+                      className="scroll-thin max-h-[72vh] overflow-y-auto"
+                      renderItem={(m, i) => (
+                        <TrackRow
+                          track={m}
+                          index={(forYouPage - 1) * digPageSize + i}
+                          queue={taste.matches}
+                          variant={digViewStyle}
+                          showMatch={normalizePct(m.taste_percent)}
+                          selection={{
+                            selected: selection.isSelected(m.id),
+                            onToggle: (shiftKey) => selection.toggleTrack(m, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      )}
+                    />
+                  )}
+                  <PaginationBar
+                    page={forYouPage}
+                    totalPages={tasteTotalPages}
+                    totalItems={tasteTotalAvailable}
+                    pageSize={digPageSize}
+                    shownCount={taste.matches.length}
+                    onPageChange={setForYouPage}
+                    disabled={tasteQuery.isFetching}
                   />
                 </div>
               </>
@@ -1196,6 +1393,22 @@ export function DigView() {
                   aria-label="Vibe genre filter"
                 />
               </label>
+              <label className="filter-field min-w-[140px] flex-[1_1_140px] font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
+                STYLE (MAEST)
+                <select
+                  className="input"
+                  value={filterStyle}
+                  onChange={(e) => setFilterStyle(e.target.value)}
+                  aria-label="Vibe style filter"
+                >
+                  <option value="">ANY</option>
+                  {catalogStyles.map((s) => (
+                    <option key={s.style} value={s.style}>
+                      {s.style}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <label className="filter-field font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
                 SOURCE
                 <select
@@ -1221,10 +1434,17 @@ export function DigView() {
                   setFilterBpmMin("");
                   setFilterBpmMax("");
                   setFilterGenre("");
+                  setFilterStyle("");
                   setFilterSource("");
                   setSubmittedVibeReq(null);
                   setVibeCleared(true);
                   setVibeRangeError(null);
+                  const next = new URLSearchParams(params);
+                  next.delete("style");
+                  next.delete("camelot");
+                  next.delete("bpm_min");
+                  next.delete("bpm_max");
+                  setParams(next, { replace: true });
                 }}
               >
                 RESET
@@ -1243,6 +1463,36 @@ export function DigView() {
                 </p>
               )}
             </fieldset>
+            {catalogStyles.length > 0 ? (
+              <div
+                className="flex flex-wrap gap-1.5 border-t border-line pt-3"
+                data-testid="quick-style-chips"
+              >
+                {catalogStyles.slice(0, 14).map((s) => {
+                  const activeChip =
+                    filterStyle.trim().toLowerCase() === s.style.toLowerCase();
+                  return (
+                    <button
+                      key={s.style}
+                      type="button"
+                      aria-pressed={activeChip}
+                      onClick={() => {
+                        const nextStyle = activeChip ? "" : s.style;
+                        setFilterStyle(nextStyle);
+                        runVibe(nextStyle);
+                      }}
+                      className={`pill cursor-pointer px-2.5 py-1 font-mono text-[10px] transition-colors ${
+                        activeChip
+                          ? "pill-active"
+                          : "text-ink-dim hover:border-accent hover:text-heading"
+                      }`}
+                    >
+                      {s.style}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
           </form>
           {filterResult ? (
             filterResult.length === 0 ? (
@@ -1254,23 +1504,52 @@ export function DigView() {
               <>
                 <TrackSelectionBar selection={selection} />
                 <div className="panel overflow-hidden" data-testid="filter-results">
-                  <VirtualList
-                    items={filterResult}
-                    estimateSize={60}
-                    getItemKey={(t) => t.id}
-                    className="scroll-thin max-h-[72vh] overflow-y-auto"
-                    renderItem={(t, i) => (
-                      <TrackRow
-                        track={t}
-                        index={i}
-                        queue={filterResult}
-                        selection={{
-                          selected: selection.isSelected(t.id),
-                          onToggle: (shiftKey) => selection.toggleTrack(t, { shiftKey }),
-                          targets: selection.selectedTracks,
-                        }}
-                      />
-                    )}
+                  {digViewStyle === "grid" ? (
+                    <div className={DIG_GRID_CLASS} data-testid="filter-grid">
+                      {filterResult.map((t, i) => (
+                        <TrackRow
+                          key={t.id}
+                          track={t}
+                          index={(catalogPage - 1) * digPageSize + i}
+                          queue={filterResult}
+                          variant="grid"
+                          selection={{
+                            selected: selection.isSelected(t.id),
+                            onToggle: (shiftKey) => selection.toggleTrack(t, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <VirtualList
+                      items={filterResult}
+                      estimateSize={listEstimateSize}
+                      getItemKey={(t) => t.id}
+                      className="scroll-thin max-h-[72vh] overflow-y-auto"
+                      renderItem={(t, i) => (
+                        <TrackRow
+                          track={t}
+                          index={(catalogPage - 1) * digPageSize + i}
+                          queue={filterResult}
+                          variant={digViewStyle}
+                          selection={{
+                            selected: selection.isSelected(t.id),
+                            onToggle: (shiftKey) => selection.toggleTrack(t, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      )}
+                    />
+                  )}
+                  <PaginationBar
+                    page={catalogPage}
+                    totalPages={filterTotalPages}
+                    totalItems={filterTotal}
+                    pageSize={digPageSize}
+                    shownCount={filterResult.length}
+                    onPageChange={setCatalogPage}
+                    disabled={catalogFilterQuery.isFetching}
                   />
                 </div>
               </>
@@ -1282,32 +1561,53 @@ export function DigView() {
               <>
                 <TrackSelectionBar selection={selection} />
                 <div className="panel overflow-hidden">
-                  <VirtualList
-                    items={vibeResult.matches}
-                    estimateSize={60}
-                    getItemKey={(m) => m.track.id}
-                    className="scroll-thin max-h-[72vh] overflow-y-auto"
-                    renderItem={(m) => (
-                      <TrackRow
-                        track={m.track}
-                        queue={vibeQueue}
-                        showMatch={normalizePct(m.similarity)}
-                        selection={{
-                          selected: selection.isSelected(m.track.id),
-                          onToggle: (shiftKey) =>
-                            selection.toggleTrack(m.track, { shiftKey }),
-                          targets: selection.selectedTracks,
-                        }}
-                      />
-                    )}
-                  />
+                  {digViewStyle === "grid" ? (
+                    <div className={DIG_GRID_CLASS} data-testid="vibe-grid">
+                      {vibeResult.matches.map((m) => (
+                        <TrackRow
+                          key={m.track.id}
+                          track={m.track}
+                          queue={vibeQueue}
+                          variant="grid"
+                          showMatch={normalizePct(m.similarity)}
+                          selection={{
+                            selected: selection.isSelected(m.track.id),
+                            onToggle: (shiftKey) =>
+                              selection.toggleTrack(m.track, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <VirtualList
+                      items={vibeResult.matches}
+                      estimateSize={listEstimateSize}
+                      getItemKey={(m) => m.track.id}
+                      className="scroll-thin max-h-[72vh] overflow-y-auto"
+                      renderItem={(m) => (
+                        <TrackRow
+                          track={m.track}
+                          queue={vibeQueue}
+                          variant={digViewStyle}
+                          showMatch={normalizePct(m.similarity)}
+                          selection={{
+                            selected: selection.isSelected(m.track.id),
+                            onToggle: (shiftKey) =>
+                              selection.toggleTrack(m.track, { shiftKey }),
+                            targets: selection.selectedTracks,
+                          }}
+                        />
+                      )}
+                    />
+                  )}
                 </div>
               </>
             )
           ) : (
             <EmptyState
               title="VIBE SEARCH"
-              hint="Semantic CLAP search over your embedded catalog. Describe a mood, energy or scene — or use the catalog filters below."
+              hint="Semantic MuQ-MuLan search over your embedded catalog. Describe a mood, energy or scene — or use the catalog filters below."
             />
           )}
         </section>

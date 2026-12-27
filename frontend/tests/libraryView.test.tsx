@@ -1234,3 +1234,109 @@ test("StagingReview preserves aria-label with hidden count badge, supports previ
     usePlayerStore.setState({ play: origPlay });
   }
 });
+
+test("ArtistsHub prefers api.styles(200) when length > 0, sends style param, and passes genre: undefined to BULK CLEANUP", async () => {
+  const artistUrls: URL[] = [];
+  const cleanupBodies: Array<Record<string, unknown>> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/styles") {
+      return new Response(
+        JSON.stringify({
+          styles: [
+            { style: "Psy-Trance", track_count: 20 },
+            { style: "Acid House", track_count: 10 },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/api/catalog/genres") {
+      return new Response(
+        JSON.stringify({ genres: [{ genre: "Dance", track_count: 30 }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/api/catalog/artists" && req.method === "GET") {
+      artistUrls.push(u);
+      return new Response(JSON.stringify({ artists: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/artists/bulk-cleanup/runs/latest") {
+      return new Response(JSON.stringify({ run: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/artists/bulk-cleanup/preview" && req.method === "POST") {
+      cleanupBodies.push((await req.json()) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          preview_id: "p1",
+          preview_digest: "d1",
+          matched_artists: 0,
+          matched_tracks: 0,
+          protected_artists: 0,
+          sample_artists: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderLibrary("/library");
+
+  const styleSelect = await screen.findByLabelText("Style filter");
+  assert.ok(within(styleSelect).getByRole("option", { name: "ALL STYLES" }));
+  assert.equal(screen.queryByRole("option", { name: "ALL GENRES" }), null);
+
+  await user.selectOptions(styleSelect, "Psy-Trance");
+  await waitFor(() => {
+    const latest = artistUrls.at(-1);
+    assert.equal(latest?.searchParams.get("style"), "Psy-Trance");
+    assert.equal(latest?.searchParams.get("genre"), null);
+  });
+
+  // Opening BULK CLEANUP when ALL STYLES is active MUST pass genre: undefined (blank genre input)
+  await user.click(screen.getByRole("button", { name: /BULK CLEANUP/i }));
+  const cleanupGenreInput = await screen.findByLabelText("Genre");
+  assert.equal((cleanupGenreInput as HTMLInputElement).value, "");
+});
+
+test("ArtistsHub falls back to ALL GENRES when api.styles(200) returns empty array", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = toRequest(input, init);
+    const u = new URL(req.url);
+    if (u.pathname === "/api/catalog/styles") {
+      return new Response(JSON.stringify({ styles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (u.pathname === "/api/catalog/genres") {
+      return new Response(
+        JSON.stringify({ genres: [{ genre: "Techno", track_count: 15 }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/api/catalog/artists") {
+      return new Response(JSON.stringify({ artists: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  renderLibrary("/library");
+
+  const genreSelect = await screen.findByLabelText("Genre filter");
+  assert.ok(within(genreSelect).getByRole("option", { name: "ALL GENRES" }));
+  assert.ok(await within(genreSelect).findByRole("option", { name: "TECHNO" }));
+});

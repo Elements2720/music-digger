@@ -437,28 +437,40 @@ function TopPicks() {
   );
 }
 
-// ------------------------------------------------------------ top genres
+// ------------------------------------------------------- top styles/genres
 
-function TopGenres({
+function TopStyles({
+  styles,
   genres,
   loading = false,
 }: {
+  styles?: { style: string; track_count: number }[];
   genres: { genre: string; track_count: number }[];
   loading?: boolean;
 }) {
-  const rows = genres.slice(0, 8);
-  const max = rows.length ? Math.max(...rows.map((g) => g.track_count)) : 0;
+  const safeStyles = Array.isArray(styles) ? styles : [];
+  const hasStyles = safeStyles.length > 0;
+  const items = hasStyles
+    ? safeStyles.slice(0, 8).map((s) => ({ label: s.style, count: s.track_count }))
+    : genres.slice(0, 8).map((g) => ({ label: g.genre, count: g.track_count }));
+  const max = items.length ? Math.max(...items.map((x) => x.count)) : 0;
+  const sectionLabel = hasStyles ? "Top styles" : "Top genres";
+  const title = hasStyles ? "TOP STYLES" : "TOP GENRES";
+  const countLabel = loading
+    ? "loading…"
+    : hasStyles
+      ? `${safeStyles.length} styles`
+      : genres.length
+        ? `${genres.length} genres`
+        : "no data";
+
   return (
-    <section className="panel overflow-hidden" aria-label="Top genres">
+    <section className="panel overflow-hidden" aria-label={sectionLabel}>
       <PanelHead
-        title="TOP GENRES"
+        title={title}
         right={
           <span className="font-mono text-[9px] uppercase tracking-[0.14em] text-ink-faint">
-            {loading
-              ? "loading…"
-              : genres.length
-                ? `${genres.length} genres`
-                : "no data"}
+            {countLabel}
           </span>
         }
       />
@@ -472,19 +484,19 @@ function TopGenres({
             />
           ))}
         </div>
-      ) : rows.length === 0 ? (
+      ) : items.length === 0 ? (
         <EmptyState
-          title="No genre data yet"
-          hint="Index tracks to chart the genres in your crate."
+          title="No style or genre data yet"
+          hint="Index tracks to chart the styles in your crate."
         />
       ) : (
         <div className="flex flex-col gap-2 px-3 py-3.5">
-          {rows.map((g) => {
-            const pct = max ? Math.max(3, Math.round((g.track_count / max) * 100)) : 0;
-            return (
-              <div key={g.genre} className="flex items-center gap-2.5">
-                <span className="w-[86px] shrink-0 truncate text-[11px] leading-tight text-ink-dim sm:w-[104px]">
-                  {g.genre}
+          {items.map((item) => {
+            const pct = max ? Math.max(3, Math.round((item.count / max) * 100)) : 0;
+            const rowContent = (
+              <>
+                <span className="w-[104px] shrink-0 truncate text-[11px] leading-tight text-ink-dim sm:w-[132px]">
+                  {item.label}
                 </span>
                 <span className="h-[7px] min-w-0 flex-1 overflow-hidden rounded-[2px] bg-white/[0.05]">
                   <span
@@ -497,8 +509,22 @@ function TopGenres({
                   />
                 </span>
                 <span className="font-num w-[44px] shrink-0 text-right text-[10px] leading-none text-ink-faint">
-                  {fmtCount(g.track_count)}
+                  {fmtCount(item.count)}
                 </span>
+              </>
+            );
+            return hasStyles ? (
+              <Link
+                key={item.label}
+                to={`/dig?mode=vibe&style=${encodeURIComponent(item.label)}`}
+                className="flex items-center gap-2.5 rounded-[3px] py-0.5 transition-colors hover:bg-white/[0.03]"
+                title={`Dig ${item.label} tracks`}
+              >
+                {rowContent}
+              </Link>
+            ) : (
+              <div key={item.label} className="flex items-center gap-2.5">
+                {rowContent}
               </div>
             );
           })}
@@ -735,7 +761,11 @@ export function DashboardView() {
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,0.95fr)]">
           <CamelotWheel keys={analytics?.top_keys ?? []} loading={analyticsLoading && !analytics} />
           <BpmHistogram buckets={analytics?.bpm_buckets ?? []} loading={analyticsLoading && !analytics} />
-          <TopGenres genres={analytics?.genres ?? []} loading={analyticsLoading && !analytics} />
+          <TopStyles
+            styles={analytics?.styles}
+            genres={analytics?.genres ?? []}
+            loading={analyticsLoading && !analytics}
+          />
         </div>
       </div>
 

@@ -335,3 +335,180 @@ test("MixView separates tablist from filter bar and renders 5-child sm:grid PASS
     "null BPM passage should render '—' placeholder in BPM column",
   );
 });
+
+test("DashboardView renders TOP STYLES with clickable /dig?mode=vibe&style= links when styles.length > 0", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/dashboard/summary")) {
+      return new Response(
+        JSON.stringify({
+          stats: {
+            tracks: { total: 100, embedded: 100, local: 10, remote: 90 },
+            sets: { total: 0 },
+            seeds: { total: 0, pending: 0, fetched: 0, failed: 0 },
+          },
+          recent_tracks: [],
+          analytics: {
+            total_tracks: 100,
+            total_embedded: 100,
+            total_artists: 12,
+            total_local: 10,
+            total_itunes: 90,
+            local_taste_count: 10,
+            liked_tracks_count: 1,
+            local_upgrade_pending_count: 0,
+            bpm_buckets: [],
+            top_keys: [],
+            genres: [{ genre: "Dance", track_count: 80 }],
+            styles: [
+              { style: "Psy-Trance", track_count: 42 },
+              { style: "Deep House", track_count: 25 },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/catalog/taste-ranking")) {
+      return new Response(JSON.stringify({ matches: [], total: 0, mode: "both" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  renderDashboard();
+
+  const stylesSection = await screen.findByLabelText("Top styles");
+  assert.ok(within(stylesSection).getByText("TOP STYLES"));
+  assert.equal(screen.queryByLabelText("Top genres"), null);
+  const psyLink = within(stylesSection).getByRole("link", { name: /Psy-Trance/i });
+  assert.equal(psyLink.getAttribute("href"), "/dig?mode=vibe&style=Psy-Trance");
+  const psyLabel = within(stylesSection).getByText("Psy-Trance");
+  assert.ok(psyLabel.className.includes("sm:w-[132px]"));
+  assert.ok(psyLabel.className.includes("w-[104px]"));
+});
+
+test("DashboardView falls back to TOP GENRES when analytics.styles is undefined or [] without linking genres to ?style=", async () => {
+  for (const stylesValue of [undefined, [] as { style: string; track_count: number }[]]) {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = toUrl(input);
+      if (url.includes("/api/catalog/dashboard/summary")) {
+        const analytics: Record<string, unknown> = {
+          total_tracks: 50,
+          total_embedded: 50,
+          total_artists: 5,
+          total_local: 0,
+          total_itunes: 50,
+          local_taste_count: 0,
+          liked_tracks_count: 0,
+          local_upgrade_pending_count: 0,
+          bpm_buckets: [],
+          top_keys: [],
+          genres: [{ genre: "Electronic", track_count: 50 }],
+        };
+        if (stylesValue !== undefined) {
+          analytics.styles = stylesValue;
+        }
+        return new Response(
+          JSON.stringify({
+            stats: {
+              tracks: { total: 50, embedded: 50, local: 0, remote: 50 },
+              sets: { total: 0 },
+              seeds: { total: 0, pending: 0, fetched: 0, failed: 0 },
+            },
+            recent_tracks: [],
+            analytics,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/catalog/taste-ranking")) {
+        return new Response(JSON.stringify({ matches: [], total: 0, mode: "both" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    const { unmount } = renderDashboard();
+    const genresSection = await screen.findByLabelText("Top genres");
+    assert.ok(within(genresSection).getByText("TOP GENRES"));
+    assert.equal(screen.queryByLabelText("Top styles"), null);
+    assert.equal(
+      within(genresSection).queryAllByRole("link").length,
+      0,
+      `fallback genres must never link to ?style= when styles=${JSON.stringify(stylesValue)}`,
+    );
+    unmount();
+  }
+});
+
+test("MixView shows legacy CLAP badge and re-analyze banner when embedding_model === 'clap'", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/sets/set-clap")) {
+      return new Response(
+        JSON.stringify({
+          set: {
+            id: "set-clap",
+            title: "Legacy CLAP Mix",
+            artist: "Ahmet Kilic",
+            source_url: "https://www.youtube.com/watch?v=legacy",
+            duration_seconds: 3600,
+            passage_count: 17,
+            bpm_min: 120,
+            bpm_max: 126,
+            embedding_model: "clap",
+          },
+          passages: [],
+          matches: [],
+          sets: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/sets")) {
+      return new Response(
+        JSON.stringify({
+          sets: [
+            {
+              id: "set-clap",
+              title: "Legacy CLAP Mix",
+              artist: "Ahmet Kilic",
+              source_url: "https://www.youtube.com/watch?v=legacy",
+              duration_seconds: 3600,
+              passage_count: 17,
+              bpm_min: 120,
+              bpm_max: 126,
+              embedding_model: "clap",
+            },
+            {
+              id: "set-muq",
+              title: "Modern MuQ Mix",
+              artist: "Mind Against",
+              source_url: null,
+              duration_seconds: 3600,
+              passage_count: 12,
+              bpm_min: 124,
+              bpm_max: 128,
+              embedding_model: "muq_mulan",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  renderMix();
+
+  await screen.findByTestId("legacy-clap-banner");
+  const banner = screen.getByTestId("legacy-clap-banner");
+  assert.ok(banner.textContent?.includes("CLAP"));
+  assert.ok(banner.textContent?.includes("MuQ-MuLan"));
+  assert.ok(screen.getAllByTestId("legacy-clap-badge").length >= 1);
+});

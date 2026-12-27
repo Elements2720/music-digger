@@ -6,6 +6,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, test } from "vitest";
 import { useJobsStore } from "../src/stores/jobsStore.ts";
 import { AppTooltipProvider } from "../src/components/ui.tsx";
+import { useDigTrailStore } from "../src/stores/digTrailStore.ts";
+import { useSettingsStore } from "../src/stores/settingsStore.ts";
 import { DigView } from "../src/views/Dig.tsx";
 
 const originalFetch = globalThis.fetch;
@@ -15,8 +17,40 @@ function toUrl(input: RequestInfo | URL): string {
   return String(input);
 }
 
+function makeDigTrack(id: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    title: `Track ${id}`,
+    artist: `Artist ${id}`,
+    album: null,
+    genre: "Techno",
+    duration_seconds: 300,
+    bpm: 132,
+    key: "8A",
+    release_year: 2024,
+    preview_url: `https://example.com/${id}.m4a`,
+    artwork_url: null,
+    store_url: null,
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+    is_heard: false,
+    is_liked: false,
+    is_embedded: true,
+    embed_source: "preview",
+    maest_embedded: true,
+    muq_mulan_embedded: true,
+    muq_large_embedded: true,
+    muq_embed_source: "preview",
+    style_tags: ["Techno", "Acid"],
+    ...overrides,
+  };
+}
+
 afterEach(() => {
   cleanup();
+  useDigTrailStore.setState({ seeds: [], activeId: null, source: "recent" });
+  useSettingsStore.setState({ digPageSize: 50, digViewStyle: "row" });
   globalThis.fetch = originalFetch;
 });
 
@@ -387,7 +421,7 @@ test("DigView For You displays active_taste_model pill and Related Artists rende
           matches: [],
           total: 0,
           mode: "both",
-          active_taste_model: "clap",
+          active_taste_model: "muq_mulan",
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -423,11 +457,339 @@ test("DigView For You displays active_taste_model pill and Related Artists rende
   renderDig("/dig?mode=foryou");
 
   const tastePill = await screen.findByTestId("active-taste-model-pill");
-  assert.equal(tastePill.textContent?.trim(), "CLAP");
+  assert.equal(tastePill.textContent?.trim(), "MuQ-MuLan");
 
   await user.click(screen.getByRole("button", { name: /EXPAND FROM TASTE/i }));
   await screen.findByText("Rødhåd");
   assert.ok(screen.getByText("Deezer"));
   assert.ok(screen.getByText("ListenBrainz"));
   assert.ok(screen.getByText("Last.fm"));
+});
+
+test("DigView ActiveModelPill maps all 6 similarity_model values with zero CLAP label and sends Match style filter", async () => {
+  const cases: Array<[string, string]> = [
+    ["hybrid_3model", "MAEST + MuQ + MuLan"],
+    ["hybrid_maest_mulan", "MAEST + MuLan"],
+    ["hybrid_maest_large", "MAEST + MuQ"],
+    ["maest", "Discogs-MAEST"],
+    ["muq_mulan", "MuQ-MuLan"],
+    ["muq_large", "MuQ-large"],
+  ];
+
+  for (const [model, expectedLabel] of cases) {
+    const digUrls: string[] = [];
+    const seed = makeDigTrack("m-6way");
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = toUrl(input);
+      if (url.includes("/api/catalog/styles")) {
+        return new Response(
+          JSON.stringify({ styles: [{ style: "Psy-Trance", track_count: 10 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/dig/m-6way")) {
+        digUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            reference: seed,
+            similarity_model: model,
+            matches: [{ track: makeDigTrack(`n-${model}`), similarity: 90 }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    const { unmount } = renderDig("/dig?mode=match&seed=m-6way");
+    const pill = await screen.findByTestId("active-model-pill");
+    assert.equal(pill.textContent?.trim(), expectedLabel);
+    assert.equal(pill.textContent?.toLowerCase().includes("clap"), false);
+
+    if (model === "hybrid_3model") {
+      const user = userEvent.setup();
+      const styleSelect = await screen.findByLabelText("Match style filter");
+      await user.selectOptions(styleSelect, "Psy-Trance");
+      await waitFor(() => {
+        assert.ok(digUrls.some((u) => u.includes("style=Psy-Trance")));
+      });
+    }
+    unmount();
+  }
+});
+
+test("DigView FOR YOU paginates with digPageSize, filters by style, and renders CSS Grid outside VirtualList", async () => {
+  useSettingsStore.setState({ digPageSize: 25, digViewStyle: "grid" });
+  const tasteUrls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(
+        JSON.stringify({
+          styles: [
+            { style: "Deep House", track_count: 40 },
+            { style: "Acid", track_count: 20 },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/catalog/taste-ranking")) {
+      tasteUrls.push(url);
+      const u = new URL(url, "http://127.0.0.1:8000");
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      const pageTrack = makeDigTrack(offset === 0 ? "fy-p1" : "fy-p2", {
+        title: offset === 0 ? "Taste Page 1 Track" : "Taste Page 2 Track",
+        taste_percent: 88,
+      });
+      return new Response(
+        JSON.stringify({
+          matches: [pageTrack],
+          total: 1,
+          total_available: 60,
+          offset,
+          limit: 25,
+          mode: "both",
+          active_taste_model: "maest",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=foryou");
+
+  await screen.findByText("Taste Page 1 Track");
+  assert.ok(tasteUrls.some((u) => u.includes("limit=25") && u.includes("offset=0")));
+
+  // CSS Grid renders OUTSIDE VirtualList (no [data-index] wrapper)
+  const grid = screen.getByTestId("taste-grid");
+  assert.ok(grid.className.includes("grid"));
+  assert.equal(grid.querySelector("[data-index]"), null);
+  assert.equal(screen.getByText("Page 1 / 3") !== null, true);
+
+  await user.click(screen.getByRole("button", { name: "NEXT >" }));
+  await screen.findByText("Taste Page 2 Track");
+  assert.ok(tasteUrls.some((u) => u.includes("limit=25") && u.includes("offset=25")));
+
+  // Selecting style resets page back to 1 (offset=0)
+  const styleSelect = await screen.findByLabelText("For You style filter");
+  await user.selectOptions(styleSelect, "Deep House");
+  await waitFor(() => {
+    assert.ok(
+      tasteUrls.some(
+        (u) => u.includes("style=Deep+House") || u.includes("style=Deep%20House"),
+      ),
+    );
+    const latest = tasteUrls.at(-1)!;
+    assert.ok(latest.includes("offset=0"), `expected page reset offset=0, got ${latest}`);
+  });
+});
+
+test("DigView VIBE & CATALOG uses digPageSize, shows PaginationBar ONLY for filter (not vibe), sends style on both branches, renders quick-style chips and CSS Grid outside VirtualList", async () => {
+  useSettingsStore.setState({ digPageSize: 25, digViewStyle: "grid" });
+  const filterUrls: string[] = [];
+  const vibeBodies: Array<Record<string, unknown>> = [];
+  const styles = Array.from({ length: 16 }, (_, i) => ({
+    style: `Style-${i + 1}`,
+    track_count: 100 - i,
+  }));
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    const url = req.url;
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(JSON.stringify({ styles }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/catalog/filter")) {
+      filterUrls.push(url);
+      const u = new URL(url);
+      const offset = Number(u.searchParams.get("offset") ?? "0");
+      return new Response(
+        JSON.stringify({
+          tracks: [
+            makeDigTrack(offset === 0 ? "flt-1" : "flt-2", {
+              title: offset === 0 ? "Filter Page 1 Cut" : "Filter Page 2 Cut",
+            }),
+          ],
+          total: 55,
+          offset,
+          limit: 25,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/vibe-search")) {
+      vibeBodies.push((await req.json()) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          query: "dark acid",
+          matches: [{ track: makeDigTrack("vb-1", { title: "Vibe Acid Cut" }), similarity: 0.9 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=vibe");
+
+  // Top-14 quick-style chips only (16 returned by API)
+  const chipsContainer = await screen.findByTestId("quick-style-chips");
+  assert.equal(chipsContainer.querySelectorAll("button").length, 14);
+  assert.equal(screen.queryByRole("button", { name: "Style-15" }), null);
+
+  // Clicking quick-style chip triggers catalog filter with style and digPageSize=25
+  await user.click(screen.getByRole("button", { name: "Style-1" }));
+  await screen.findByText("Filter Page 1 Cut");
+  assert.ok(filterUrls.some((u) => u.includes("style=Style-1") && u.includes("limit=25")));
+
+  // CSS Grid outside VirtualList + PaginationBar rendered for Catalog Filter
+  const filterGrid = screen.getByTestId("filter-grid");
+  assert.ok(filterGrid.className.includes("grid"));
+  assert.equal(filterGrid.querySelector("[data-index]"), null);
+  assert.ok(screen.getByRole("navigation", { name: "Pagination" }));
+
+  await user.click(screen.getByRole("button", { name: "NEXT >" }));
+  await screen.findByText("Filter Page 2 Cut");
+  assert.ok(filterUrls.some((u) => u.includes("offset=25")));
+
+  // Switching to Vibe Search sends limit=25 + style, renders grid outside VirtualList, and hides PaginationBar
+  await user.type(screen.getByLabelText("Vibe query"), "dark acid");
+  await user.click(screen.getByRole("button", { name: "SEARCH" }));
+  await screen.findByText("Vibe Acid Cut");
+  assert.equal(vibeBodies[0]?.limit, 25);
+  assert.equal(vibeBodies[0]?.style, "Style-1");
+  assert.equal(screen.queryByRole("navigation", { name: "Pagination" }), null);
+  const vibeGrid = screen.getByTestId("vibe-grid");
+  assert.equal(vibeGrid.querySelector("[data-index]"), null);
+});
+
+test("DigView shows retryable HTTP 409 GPU busy notice on Vibe Search", async () => {
+  let attempt = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(JSON.stringify({ styles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/vibe-search")) {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({ detail: "GPU is busy with an active indexing/analysis job; retry once complete" }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          query: "hypnotic",
+          matches: [{ track: makeDigTrack("v-ok", { title: "Recovered Cut" }), similarity: 0.91 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=vibe");
+
+  await user.type(screen.getByLabelText("Vibe query"), "hypnotic");
+  await user.click(screen.getByRole("button", { name: "SEARCH" }));
+
+  await screen.findByText(/GPU busy indexing\/analyzing/i);
+  await user.click(screen.getByRole("button", { name: /RETRY/i }));
+  await screen.findByText("Recovered Cut");
+  assert.equal(attempt, 2);
+});
+
+test("DigView re-hydrates when navigating to ?mode=vibe&style=Psy-Trance while mounted and RESET clears URL params", async () => {
+  const filterUrls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(
+        JSON.stringify({
+          styles: [
+            { style: "Techno", track_count: 50 },
+            { style: "Psy-Trance", track_count: 30 },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/catalog/filter")) {
+      filterUrls.push(url);
+      return new Response(
+        JSON.stringify({ tracks: [makeDigTrack("rh-1", { title: "Rehydrated Cut" })], total: 1, offset: 0, limit: 50 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  const { useLocation, useNavigate } = await import("react-router-dom");
+
+  function NavHarness() {
+    const navigate = useNavigate();
+    const loc = useLocation();
+    return (
+      <>
+        <div data-testid="router-search">{loc.search}</div>
+        <button
+          type="button"
+          onClick={() => navigate("/dig?mode=vibe&style=Psy-Trance")}
+        >
+          GO PSY
+        </button>
+        <DigView />
+      </>
+    );
+  }
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <AppTooltipProvider>
+        <MemoryRouter initialEntries={["/dig?mode=vibe&camelot=8A&bpm_min=130&bpm_max=140&style=Techno"]}>
+          <NavHarness />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(filterUrls.some((u) => u.includes("style=Techno")));
+  });
+
+  // Navigate to new style while already mounted
+  await user.click(screen.getByRole("button", { name: "GO PSY" }));
+  await waitFor(() => {
+    assert.ok(filterUrls.some((u) => u.includes("style=Psy-Trance")));
+    assert.equal(
+      (screen.getByLabelText("Vibe style filter") as HTMLSelectElement).value,
+      "Psy-Trance",
+    );
+  });
+
+  // Navigate with all 4 filter params then click RESET
+  await user.click(screen.getByRole("button", { name: "RESET" }));
+  await waitFor(() => {
+    const search = screen.getByTestId("router-search").textContent ?? "";
+    assert.equal(search.includes("style="), false);
+    assert.equal(search.includes("camelot="), false);
+    assert.equal(search.includes("bpm_min="), false);
+    assert.equal(search.includes("bpm_max="), false);
+  });
 });
