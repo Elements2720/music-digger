@@ -415,8 +415,9 @@ async def test_build_seed_list_counts_llm_new_pending_already_known_and_filters_
             genres: Sequence[str],
             count: int = 25,
             exclude_artists: Sequence[str] = (),
+            reference_artists: Sequence[str] = (),
         ) -> Sequence[SeedArtist]:
-            del genres, count, exclude_artists
+            del genres, count, exclude_artists, reference_artists
             return self._seeds
 
         async def extract_tracklist_from_comments(
@@ -465,4 +466,117 @@ async def test_build_seed_list_counts_llm_new_pending_already_known_and_filters_
     assert await repo.get_by_name("Brand New LLM") is not None
     assert await repo.get_by_name("Existing Artist") is not None
     assert await repo.get_by_name("Blocked DJ") is None
+
+
+async def test_build_seed_list_passes_up_to_15_reference_artists_when_available() -> None:
+    from domain.entities.track import LikedArtist
+    from domain.interfaces.llm import ILLMService
+    from domain.interfaces.repositories import ILikedArtistRepository
+
+    class SpyLLM(ILLMService):
+        def __init__(self) -> None:
+            self.received_kwargs: list[dict[str, object]] = []
+
+        async def generate_seed_artists(
+            self,
+            *,
+            genres: Sequence[str],
+            count: int = 25,
+            exclude_artists: Sequence[str] = (),
+            reference_artists: Sequence[str] = (),
+        ) -> Sequence[SeedArtist]:
+            call: dict[str, object] = {
+                "genres": tuple(genres),
+                "count": count,
+                "exclude_artists": tuple(exclude_artists),
+            }
+            if reference_artists:
+                call["reference_artists"] = tuple(reference_artists)
+            self.received_kwargs.append(call)
+            return ()
+
+        async def extract_tracklist_from_comments(
+            self, comments: Sequence[str], *, context: str | None = None
+        ):
+            del comments, context
+            return ()
+
+        async def tag_track_vibe(self, track):
+            raise NotImplementedError
+
+    class KwargSpyLLM(SpyLLM):
+        async def generate_seed_artists(self, **kwargs):  # type: ignore[override]
+            self.received_kwargs.append(dict(kwargs))
+            return ()
+
+    class ManyLikedRepo(ILikedArtistRepository):
+        async def like(self, artist_name: str) -> LikedArtist:
+            raise NotImplementedError
+
+        async def unlike(self, artist_name: str) -> bool:
+            return False
+
+        async def is_liked(self, artist_name: str) -> bool:
+            return False
+
+        async def list_all(self) -> Sequence[LikedArtist]:
+            return tuple(
+                LikedArtist(f"Liked {i}", f"liked {i}", "2026-01-01")
+                for i in range(10)
+            )
+
+        async def get_liked_keys(self) -> frozenset[str]:
+            return frozenset(f"liked {i}" for i in range(10))
+
+        async def count(self) -> int:
+            return 10
+
+    class ManyLocalTrackRepo(ITrackRepository):
+        async def get_by_id(self, track_id: str): return None
+        async def get_by_external_id(self, source: str, external_id: str): return None
+        async def get_many(self, track_ids): return ()
+        async def find_similar(self, embedding, search_filter): return ()
+        async def find_by_filter(self, search_filter): return ()
+        async def search_tracks(self, query: str, limit: int = 30): return ()
+        async def get_heard_ids(self): return frozenset()
+        async def count(self) -> int: return 0
+        async def count_embedded(self) -> int: return 0
+        async def list_unembedded(self, limit: int = 100, *, max_failures: int = 3): return ()
+        async def list_embedded(self, limit: int = 20, *, offset: int = 0, features_first: bool = False): return ()
+        async def list_reindexable(self, limit: int = 100, *, max_failures: int = 3): return ()
+        async def upsert_many(self, tracks): return 0
+        async def mark_heard(self, track_id: str): pass
+        async def set_heard(self, track_id: str, heard: bool): pass
+        async def mark_index_failed(self, track_id: str): pass
+        async def reset_embeddings(self) -> int: return 0
+
+        async def list_artists_summary(self, **kwargs):
+            return (
+                tuple(
+                    ArtistSummary(f"Local {i}", 10 - i, 10 - i, ("Techno",), ("local",))
+                    for i in range(10)
+                ),
+                10,
+            )
+
+    repo = FakeSeedRepository()
+    llm_empty = KwargSpyLLM()
+    uc_empty = BuildSeedList(discovery=None, seed_repository=repo, llm_service=llm_empty)
+    await uc_empty.execute(use_deezer=False, llm_genres=("Techno",), llm_count=5)
+    assert "reference_artists" not in llm_empty.received_kwargs[0]
+
+    llm_full = KwargSpyLLM()
+    uc_full = BuildSeedList(
+        discovery=None,
+        seed_repository=repo,
+        llm_service=llm_full,
+        liked_artist_repository=ManyLikedRepo(),
+        track_repository=ManyLocalTrackRepo(),
+    )
+    await uc_full.execute(use_deezer=False, llm_genres=("Techno",), llm_count=5)
+    refs = llm_full.received_kwargs[0]["reference_artists"]
+    assert isinstance(refs, tuple)
+    assert len(refs) == 15
+    assert refs[:4] == ("Liked 0", "Local 0", "Liked 1", "Local 1")
+
 

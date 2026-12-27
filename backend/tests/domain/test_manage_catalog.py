@@ -2143,3 +2143,109 @@ async def test_delete_tracks_rejects_empty_ids(sample_tracks: list[Track]) -> No
         await manage.delete_tracks(["", "   "])
 
 
+@pytest.mark.asyncio
+async def test_discover_related_from_taste_merges_provider_sources_and_sorts_by_consensus() -> None:
+    from domain.entities.analytics import RelatedArtistCandidate
+    from domain.interfaces.catalog import ISeedDiscovery
+
+    class DetailedDiscovery(ISeedDiscovery):
+        def __init__(self) -> None:
+            self.detailed_calls: list[str] = []
+
+        async def discover(self, **kwargs):
+            return ()
+
+        async def list_related_artists_detailed(
+            self, artist_name: str, *, limit: int = 15
+        ) -> Sequence[RelatedArtistCandidate]:
+            self.detailed_calls.append(artist_name)
+            if artist_name == "Liked Root":
+                return (
+                    RelatedArtistCandidate(
+                        artist="Multi Service",
+                        priority_score=0.72,
+                        source="deezer-graph",
+                        external_id="101",
+                        provider_sources=("deezer-graph", "listenbrainz"),
+                    ),
+                    RelatedArtistCandidate(
+                        artist="Single Service Multi Root",
+                        priority_score=0.90,
+                        source="deezer-graph",
+                        external_id="102",
+                        provider_sources=("deezer-graph",),
+                    ),
+                )
+            if artist_name == "Local Root":
+                return (
+                    RelatedArtistCandidate(
+                        artist="Multi Service",
+                        priority_score=0.70,
+                        source="deezer-graph",
+                        external_id="101",
+                        provider_sources=("deezer-graph", "lastfm"),
+                    ),
+                    RelatedArtistCandidate(
+                        artist="Single Service Multi Root",
+                        priority_score=0.92,
+                        source="deezer-graph",
+                        external_id="102",
+                        provider_sources=("deezer-graph",),
+                    ),
+                    RelatedArtistCandidate(
+                        artist="Local Only Hit",
+                        priority_score=0.80,
+                        source="deezer-graph",
+                        external_id="103",
+                        provider_sources=("deezer-graph",),
+                    ),
+                )
+            return ()
+
+    class LocalHeroRepo(FakeTrackRepository):
+        async def list_artists_summary(self, **kwargs):
+            return (
+                (ArtistSummary("Local Root", 5, 5, ("Techno",), ("local",)),),
+                1,
+            )
+
+        async def find_by_filter(self, search_filter):
+            return ()
+
+    seed_repo = FakeSeedRepository()
+    liked_repo = FakeLikedArtistRepository()
+    await liked_repo.like("Liked Root")
+    discovery = DetailedDiscovery()
+    manage = ManageCatalog(
+        track_repository=LocalHeroRepo(),
+        seed_repository=seed_repo,
+        blacklist_repository=FakeBlacklistRepository(),
+        liked_artist_repository=liked_repo,
+        seed_discovery=discovery,
+    )
+
+    cands = await manage.discover_related_from_taste(
+        source_mode="both",
+        max_roots=5,
+        related_per_root=5,
+        save_as_pending_seeds=True,
+    )
+
+    assert discovery.detailed_calls == ["Liked Root", "Local Root"]
+    assert [c.artist for c in cands] == [
+        "Multi Service",
+        "Single Service Multi Root",
+        "Local Only Hit",
+    ]
+    assert cands[0].provider_sources == ("deezer-graph", "listenbrainz", "lastfm")
+    assert cands[1].provider_sources == ("deezer-graph",)
+    assert cands[2].provider_sources == ("deezer-graph",)
+
+    # Persisted source labels keep Stage 2 priority compatibility.
+    saved_multi = await seed_repo.get_by_name("Multi Service")
+    saved_local = await seed_repo.get_by_name("Local Only Hit")
+    assert saved_multi is not None and saved_multi.source == "liked-related"
+    assert saved_local is not None and saved_local.source == "deezer-graph"
+
+
+

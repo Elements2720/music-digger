@@ -326,3 +326,35 @@ async def test_generate_seed_artists_caps_prompt_exclusions_and_filters_full_set
     assert len([name for name in listed_part.split(", ") if name]) == 200
     assert [seed.name for seed in seeds] == ["Fresh Underground DJ"]
 
+
+async def test_generate_seed_artists_renders_reference_artists_only_when_non_empty() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_chat_response(
+                {"artists": [{"name": "Innellea", "category": "electronic"}]}
+            ),
+        )
+
+    client = _make_client(httpx.MockTransport(handler))
+    try:
+        await client.generate_seed_artists(genres=("Melodic Techno",), count=3)
+        await client.generate_seed_artists(
+            genres=("Melodic Techno",),
+            count=3,
+            reference_artists=("Solomun", "Adriatique", "solomun"),
+        )
+    finally:
+        await client.aclose()
+
+    prompt_without = captured[0]["messages"][1]["content"]
+    prompt_with = captured[1]["messages"][1]["content"]
+    assert "Reference artists" not in prompt_without
+    assert "Reference artists" in prompt_with
+    assert "Solomun, Adriatique" in prompt_with
+    assert prompt_with.count("Solomun") == 1
+
+

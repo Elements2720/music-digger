@@ -144,10 +144,16 @@ class FakeLLM(ILLMService):
         genres: Sequence[str],
         count: int = 25,
         exclude_artists: Sequence[str] = (),
+        reference_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
-        self.calls.append(
-            {"genres": tuple(genres), "count": count, "exclude": tuple(exclude_artists)}
-        )
+        entry: dict[str, object] = {
+            "genres": tuple(genres),
+            "count": count,
+            "exclude": tuple(exclude_artists),
+        }
+        if reference_artists:
+            entry["reference_artists"] = tuple(reference_artists)
+        self.calls.append(entry)
         return self._seeds[:count]
 
     async def tag_track_vibe(self, track: Track) -> TrackVibe:

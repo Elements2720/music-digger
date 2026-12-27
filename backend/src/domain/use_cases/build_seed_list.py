@@ -210,11 +210,49 @@ class BuildSeedList:
 
         llm_generated: Sequence[SeedArtist] = ()
         if self._llm_service is not None and llm_count > 0 and llm_genres:
-            llm_generated = await self._llm_service.generate_seed_artists(
-                genres=tuple(llm_genres),
-                count=llm_count,
-                exclude_artists=excluded_tuple,
-            )
+            ref_liked_roots: list[str] = list(liked_roots)
+            ref_local_roots: list[str] = list(local_roots)
+            if not use_liked_seeds and self._liked_artist_repository is not None:
+                liked_ref_rows = await self._liked_artist_repository.list_all()
+                ref_liked_roots = _clean_roots([a.artist_name for a in liked_ref_rows])
+            if not use_local_seeds:
+                local_ref_candidates: list[str] = []
+                local_ref_seeds = await self._seed_repository.list_by_source(
+                    "local-library", limit=15
+                )
+                local_ref_candidates.extend(seed.name for seed in local_ref_seeds)
+                if self._track_repository is not None:
+                    local_ref_summaries, _ = (
+                        await self._track_repository.list_artists_summary(
+                            source="local",
+                            sort="tracks_desc",
+                            limit=15,
+                            include_taste=False,
+                            include_artwork=False,
+                        )
+                    )
+                    local_ref_candidates.extend(
+                        summary.artist for summary in local_ref_summaries
+                    )
+                ref_local_roots = _clean_roots(local_ref_candidates)
+
+            interleaved_refs: list[str] = []
+            ref_max_len = max(len(ref_liked_roots), len(ref_local_roots))
+            for idx in range(ref_max_len):
+                if idx < len(ref_liked_roots):
+                    interleaved_refs.append(ref_liked_roots[idx])
+                if idx < len(ref_local_roots):
+                    interleaved_refs.append(ref_local_roots[idx])
+            reference_artists = tuple(_clean_roots(interleaved_refs)[:15])
+
+            llm_kwargs: dict[str, Any] = {
+                "genres": tuple(llm_genres),
+                "count": llm_count,
+                "exclude_artists": excluded_tuple,
+            }
+            if reference_artists:
+                llm_kwargs["reference_artists"] = reference_artists
+            llm_generated = await self._llm_service.generate_seed_artists(**llm_kwargs)
 
         written = 0
         new_pending = 0

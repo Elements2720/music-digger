@@ -722,17 +722,19 @@ class ManageCatalog:
         if not roots:
             return ()
 
-        # Map norm_key -> [display_name, max_priority, matched_roots_list, external_id]
+        # Map norm_key -> [display_name, max_priority, matched_roots_list, external_id, provider_sources_list]
         aggregated: dict[str, list[Any]] = {}
         for root_name in roots:
             try:
-                related_seeds = await self._seed_discovery.list_related_artists(
-                    root_name, limit=per_root_val
+                related_candidates = (
+                    await self._seed_discovery.list_related_artists_detailed(
+                        root_name, limit=per_root_val
+                    )
                 )
             except ProviderNotFoundError:
                 continue
-            for seed in related_seeds:
-                cand_name = seed.name.strip()
+            for cand in related_candidates:
+                cand_name = cand.artist.strip()
                 if not cand_name or is_corrupted_artist_name(cand_name):
                     continue
                 cand_key = normalize_artist_key(cand_name)
@@ -743,20 +745,26 @@ class ManageCatalog:
                     or cand_key in liked_keys
                 ):
                     continue
+                cand_sources = cand.provider_sources or (cand.source,)
                 bucket = aggregated.get(cand_key)
                 if bucket is None:
+                    unique_sources = list(dict.fromkeys(cand_sources))
                     aggregated[cand_key] = [
                         cand_name,
-                        float(seed.priority_score),
+                        float(cand.priority_score),
                         [root_name],
-                        seed.external_id,
+                        cand.external_id,
+                        unique_sources,
                     ]
                 else:
-                    bucket[1] = max(bucket[1], float(seed.priority_score))
+                    bucket[1] = max(bucket[1], float(cand.priority_score))
                     if root_name not in bucket[2]:
                         bucket[2].append(root_name)
-                    if bucket[3] is None and seed.external_id is not None:
-                        bucket[3] = seed.external_id
+                    if bucket[3] is None and cand.external_id is not None:
+                        bucket[3] = cand.external_id
+                    for prov in cand_sources:
+                        if prov not in bucket[4]:
+                            bucket[4].append(prov)
 
         if not aggregated:
             return ()
@@ -770,7 +778,13 @@ class ManageCatalog:
 
         seeds_to_save: list[SeedArtist] = []
         results: list[RelatedArtistCandidate] = []
-        for cand_key, (cand_name, base_prio, matched_roots, ext_id) in aggregated.items():
+        for cand_key, (
+            cand_name,
+            base_prio,
+            matched_roots,
+            ext_id,
+            provider_sources,
+        ) in aggregated.items():
             boosted = min(1.0, round(base_prio + 0.05 * (len(matched_roots) - 1), 4))
             has_liked_root = any(
                 normalize_artist_key(r) in liked_root_keys for r in matched_roots
@@ -805,11 +819,17 @@ class ManageCatalog:
                     in_catalog_tracks=catalog_counts.get(cand_key, 0),
                     seed_status=seed_status,
                     is_liked=cand_key in liked_keys,
+                    provider_sources=tuple(provider_sources),
                 )
             )
 
         results.sort(
-            key=lambda c: (len(c.matched_roots), c.priority_score, -c.in_catalog_tracks),
+            key=lambda c: (
+                len(c.provider_sources),
+                len(c.matched_roots),
+                c.priority_score,
+                -c.in_catalog_tracks,
+            ),
             reverse=True,
         )
         if save_as_pending_seeds and seeds_to_save:

@@ -162,6 +162,7 @@ class MultiLLMClient(ILLMService):
         genres: Sequence[str],
         count: int = 25,
         exclude_artists: Sequence[str] = (),
+        reference_artists: Sequence[str] = (),
     ) -> Sequence[SeedArtist]:
         if count <= 0:
             raise ValueError("count must be positive")
@@ -187,6 +188,24 @@ class MultiLLMClient(ILLMService):
             f"Genres: {', '.join(genre_list)}",
             f"Requested count: {count}",
         ]
+        cleaned_refs: list[str] = []
+        seen_refs: set[str] = set()
+        for name in reference_artists:
+            if not isinstance(name, str):
+                continue
+            fixed = ftfy.fix_text(name).strip()
+            key = normalize_artist_key(fixed)
+            if not fixed or not key or key in seen_refs:
+                continue
+            seen_refs.add(key)
+            cleaned_refs.append(fixed)
+            if len(cleaned_refs) >= 15:
+                break
+        if cleaned_refs:
+            user_lines.append(
+                "Reference artists (taste anchor — suggest adjacent/similar artists): "
+                + ", ".join(cleaned_refs)
+            )
         if excluded:
             sorted_excluded = sorted(excluded)
             shown = sorted_excluded[:_MAX_EXCLUDED_IN_PROMPT]

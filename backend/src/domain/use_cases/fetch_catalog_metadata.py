@@ -110,6 +110,7 @@ class FetchCatalogMetadata:
                 retry_filtered=retry_filtered,
                 trusted_seeds_only=trusted_seeds_only,
                 blocked_artists=blocked_artists,
+                electronic_only=electronic_only,
             )
 
         processed = 0
@@ -340,6 +341,7 @@ class FetchCatalogMetadata:
         retry_filtered: bool,
         trusted_seeds_only: bool,
         blocked_artists: frozenset[str],
+        electronic_only: bool = True,
     ) -> tuple[Sequence[SeedArtist], int]:
         statuses_list: list[SeedStatus] = []
         if retry_failed:
@@ -363,6 +365,7 @@ class FetchCatalogMetadata:
             batch = await self._seed_repository.list_by_status(
                 status,
                 limit=fetch_limit,
+                category="electronic" if electronic_only else None,
                 exclude_malformed=True,
                 trusted_only=trusted_seeds_only,
                 exclude_blacklisted=True,

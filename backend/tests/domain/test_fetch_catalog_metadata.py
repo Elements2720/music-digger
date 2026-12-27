@@ -389,3 +389,45 @@ async def test_fetch_catalog_metadata_passes_exclude_blacklisted_and_forwards_pr
     assert seed_repo.list_by_status_kwargs[0]["exclude_blacklisted"] is True
     assert any("Indexing audio" in name for name, _, _ in events)
 
+
+@pytest.mark.asyncio
+async def test_fetch_catalog_metadata_electronic_only_passes_category_including_retry_filtered() -> None:
+    seed_repo = _FakeSeedRepo([])
+    provider = _StubProvider({})
+    uc = FetchCatalogMetadata(
+        seed_repository=seed_repo,
+        catalog_provider=provider,
+        track_repository=_StubTrackRepo(),
+    )
+
+    await uc.execute(
+        artists_limit=5,
+        electronic_only=True,
+        retry_failed=True,
+        retry_filtered=True,
+    )
+    assert len(seed_repo.list_by_status_kwargs) == 4
+    assert {k["status"] for k in seed_repo.list_by_status_kwargs} == {
+        "failed",
+        "filtered_empty",
+        "review_only",
+        "pending",
+    }
+    assert all(
+        k["category"] == "electronic" for k in seed_repo.list_by_status_kwargs
+    )
+
+    seed_repo.list_by_status_kwargs.clear()
+    await uc.execute(artists_limit=5, electronic_only=False)
+    assert len(seed_repo.list_by_status_kwargs) == 1
+    assert seed_repo.list_by_status_kwargs[0]["category"] is None
+
+    seed_repo.list_by_status_kwargs.clear()
+    await uc.execute(
+        artists_limit=5,
+        electronic_only=True,
+        seed_names=["Explicit Pop Artist"],
+    )
+    assert seed_repo.list_by_status_kwargs == []
+
+
