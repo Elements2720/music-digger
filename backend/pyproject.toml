@@ -23,6 +23,7 @@ dependencies = [
     "openai>=1.60",
     "orjson>=3.10",
     "pathvalidate>=3.2",
+    "pillow>=10.0",
     "playwright>=1.40",
     "psutil>=6.1",
     "pyarrow>=26.0.1",
