@@ -86,7 +86,7 @@ def test_dig_index_turbo_and_selective_flags_never_mutate_os_environ(
 
     for key in (
         "ANALYSIS_MAX_WORKERS",
-        "CLAP_BATCH_SIZE",
+        "MUQ_MULAN_BATCH_SIZE",
         "INDEX_TRACK_BATCH_SIZE",
         "PREVIEW_CONCURRENCY",
         "INDEX_QUEUE_MAXSIZE",
@@ -500,8 +500,8 @@ def test_dig_index_maest_backfill_reset_engine_and_pilot_export_engine(
             cpu_fallbacks=0,
         )
 
-    async def _spy_outstanding(engine: str | None = None) -> frozenset[str]:
-        outstanding_engines.append(engine)
+    async def _spy_outstanding(*, engines: Any = None) -> frozenset[str]:
+        outstanding_engines.append(engines)
         return frozenset()
 
     fake.track_repository.count_maest_pending = _maest_pending  # type: ignore[method-assign]
@@ -514,6 +514,12 @@ def test_dig_index_maest_backfill_reset_engine_and_pilot_export_engine(
     # Incompatible flag combo rejected before running
     bad_idx = runner.invoke(cli_app, ["index", "--maest-backfill", "--liked-only"])
     assert bad_idx.exit_code != 0
+    bad_reindex = runner.invoke(cli_app, ["index", "--maest-backfill", "--reindex"])
+    assert bad_reindex.exit_code != 0
+    bad_muq_reindex = runner.invoke(cli_app, ["index", "--muq-backfill", "--reindex"])
+    assert bad_muq_reindex.exit_code != 0
+    bad_both = runner.invoke(cli_app, ["index", "--muq-backfill", "--maest-backfill"])
+    assert bad_both.exit_code != 0
 
     # Valid --maest-backfill
     ok_idx = runner.invoke(cli_app, ["index", "--maest-backfill", "--limit", "0"])
@@ -521,10 +527,37 @@ def test_dig_index_maest_backfill_reset_engine_and_pilot_export_engine(
     assert pending_calls == [3]
     assert exec_calls[-1]["maest_backfill_only"] is True
 
-    # reset-embeddings passes engine="clap"
+    # Valid --muq-backfill with --batch-size auto coerced cleanly + --track-ids allowed
+    muq_idx = runner.invoke(
+        cli_app,
+        ["index", "--muq-backfill", "--batch-size", "auto", "--track-ids", "itunes:1"],
+    )
+    assert muq_idx.exit_code == 0, muq_idx.output
+    assert exec_calls[-1]["muq_backfill_only"] is True
+    assert exec_calls[-1]["track_ids"] == ("itunes:1",)
+
+    # reset-embeddings engine checks & overlap with "all"
+    orig_t1 = fake.track_repository.tracks["itunes:1"]
+    seeded_both = orig_t1.__class__(
+        **{
+            **{f: getattr(orig_t1, f) for f in orig_t1.__dataclass_fields__},
+            "maest_embedded": True,
+        }
+    )
+    fake.track_repository.tracks["itunes:1"] = seeded_both
+    rst_muq = runner.invoke(cli_app, ["reset-embeddings", "--engine", "muq", "--force"])
+    assert rst_muq.exit_code == 0, rst_muq.output
+    assert outstanding_engines[-1] == ("muq", "all")
+
+    fake.track_repository.tracks["itunes:1"] = seeded_both
+    rst_maest = runner.invoke(cli_app, ["reset-embeddings", "--engine", "maest", "--force"])
+    assert rst_maest.exit_code == 0, rst_maest.output
+    assert outstanding_engines[-1] == ("maest", "all")
+
+    fake.track_repository.tracks["itunes:1"] = seeded_both
     rst_res = runner.invoke(cli_app, ["reset-embeddings", "--force"])
     assert rst_res.exit_code == 0, rst_res.output
-    assert outstanding_engines == ["clap"]
+    assert outstanding_engines[-1] is None
 
     # pilot export --engine maest forwards engine="maest"
     snap_dir = tmp_path / "snap"
@@ -572,5 +605,47 @@ def test_dig_index_maest_backfill_reset_engine_and_pilot_export_engine(
     )
     assert exp_res.exit_code == 0, exp_res.output
     assert export_kwargs[-1]["engine"] == "maest"
+
+
+def test_dig_purge_legacy_clap_vectors_dry_run_and_apply(tmp_path: Path) -> None:
+    import lancedb
+    import pyarrow as pa
+
+    storage_dir = tmp_path / "purge_test"
+    lancedb_dir = storage_dir / "lancedb"
+    lancedb_dir.mkdir(parents=True)
+    db_path = storage_dir / "app.db"
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE tracks (id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    db = lancedb.connect(str(lancedb_dir))
+    db.create_table(
+        "track_vectors",
+        schema=pa.schema([pa.field("id", pa.string()), pa.field("vector", pa.list_(pa.float16(), 512))]),
+    ).add([{"id": "legacy:1", "vector": [0.01] * 512}])
+    db.create_table(
+        "set_vectors",
+        schema=pa.schema([pa.field("id", pa.string()), pa.field("vector", pa.list_(pa.float16(), 512))]),
+    ).add([{"id": "set:1", "vector": [0.01] * 512}])
+
+    runner = CliRunner()
+    dry = runner.invoke(cli_app, ["purge-legacy-clap-vectors", "--storage-dir", str(storage_dir)])
+    assert dry.exit_code == 0, dry.output
+    assert (lancedb_dir / "track_vectors.lance").exists()
+    assert (lancedb_dir / "set_vectors.lance").exists()
+    assert "dry-run" in dry.output.lower()
+
+    applied = runner.invoke(
+        cli_app,
+        ["purge-legacy-clap-vectors", "--storage-dir", str(storage_dir), "--apply"],
+    )
+    assert applied.exit_code == 0, applied.output
+    assert not (lancedb_dir / "track_vectors.lance").exists()
+    assert not (lancedb_dir / "set_vectors.lance").exists()
+
 
 

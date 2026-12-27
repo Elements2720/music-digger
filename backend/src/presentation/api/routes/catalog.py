@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sqlite3
 from pathlib import Path
@@ -94,6 +95,7 @@ from ..schemas import (
     StagingDecisionRequest,
     StagingDismissResponse,
     StatsResponse,
+    StylesResponse,
     TasteRankingResponse,
     TrackDTO,
     TrackLookupRequest,
@@ -114,6 +116,7 @@ from ..schemas import (
     seed_breakdown_payload,
     seed_payload,
     similar_artist_payload,
+    style_stat_payload,
     track_payload,
 )
 from . import acquire_catalog_write_lock, get_container, load_liked_track_ids
@@ -169,6 +172,10 @@ async def stats(container: Any = Depends(get_container)) -> dict[str, Any]:
     }
 
 
+def _clean_style(style: str | None) -> str | None:
+    return (style or "").strip() or None
+
+
 @router.get("/stats/capabilities", response_model=CapabilitiesResponse)
 async def get_capabilities(
     container: Any = Depends(get_container),
@@ -177,6 +184,10 @@ async def get_capabilities(
     settings = getattr(container, "settings", None)
     raw_key = getattr(settings, "lastfm_api_key", None)
     lastfm_configured = bool(isinstance(raw_key, str) and raw_key.strip())
+    repo = getattr(container, "track_repository", None)
+    active_taste_model: Literal["maest", "muq_mulan"] = "maest"
+    if repo is not None and hasattr(repo, "resolve_active_taste_model"):
+        active_taste_model = await repo.resolve_active_taste_model()
     return {
         "lastfm_configured": lastfm_configured,
         "maest_model_id": str(
@@ -185,6 +196,13 @@ async def get_capabilities(
         "maest_taste_min_coverage": float(
             getattr(settings, "maest_taste_min_coverage", 0.90)
         ),
+        "muq_mulan_model_id": str(
+            getattr(settings, "muq_mulan_model_id", "OpenMuQ/MuQ-MuLan-large")
+        ),
+        "muq_large_model_id": str(
+            getattr(settings, "muq_large_model_id", "OpenMuQ/MuQ-large-msd-iter")
+        ),
+        "active_taste_model": active_taste_model,
     }
 
 
@@ -209,20 +227,23 @@ async def search_tracks(
 @router.get("/catalog/filter", response_model=FilterCatalogResponse)
 async def filter_catalog(
     q: str | None = Query(None, max_length=200),
+    style: str | None = Query(None, max_length=200),
     key: str | None = Query(None, description="Exact Camelot key, e.g. 12A"),
     bpm_min: float | None = Query(None, ge=0),
     bpm_max: float | None = Query(None, ge=0),
     source: str | None = Query(None, description="local or remote"),
     limit: int = Query(60, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Exact-metadata catalog filter (Camelot key, BPM range, local/remote).
+    """Exact-metadata catalog filter (style, Camelot key, BPM range, local/remote).
 
     Used by the Dig ``VIBE & CATALOG`` panel; unlike vibe search this never
-    touches CLAP text embeddings.
+    touches MuQ-MuLan text embeddings.
     """
     keys = (key.strip(),) if key and key.strip() else ()
     clean_source = source.strip().lower() if source and source.strip() else None
+    clean_style = _clean_style(style)
     has_local: bool | None = None
     source_filter: str | None = None
     if clean_source == "local":
@@ -237,6 +258,7 @@ async def filter_catalog(
             bpm_max=bpm_max,
             camelot_keys=keys,
             genre_filter=q.strip() if q and q.strip() else None,
+            style_filter=clean_style,
             has_local=has_local,
             source_filter=source_filter,
             limit=limit,
@@ -244,10 +266,18 @@ async def filter_catalog(
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from err
 
-    tracks = await container.track_repository.find_by_filter(search_filter)
+    tracks = await container.track_repository.find_by_filter_page(
+        search_filter, offset=offset
+    )
+    total = await container.track_repository.count_by_filter(search_filter)
     heard = await container.track_repository.get_heard_ids_for([t.id for t in tracks])
     liked = await load_liked_track_ids(container)
-    return {"tracks": [track_payload(t, heard=heard, liked=liked) for t in tracks]}
+    return {
+        "tracks": [track_payload(t, heard=heard, liked=liked) for t in tracks],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    }
 
 
 @router.get("/tracks/recent", response_model=RecentTracksResponse)
@@ -301,6 +331,8 @@ async def dig(
     max_per_artist: int = Query(0, ge=0, le=50),
     genre: str | None = Query(None),
     genres: str | None = Query(None),
+    style: str | None = Query(None),
+    dedupe_versions: bool = Query(True),
     min_year: int | None = Query(None, ge=1900, le=2100),
     max_year: int | None = Query(None, ge=1900, le=2100),
     exclude_heard: bool = Query(False),
@@ -310,11 +342,13 @@ async def dig(
     genres_tuple = (
         tuple(g.strip() for g in genres.split(",") if g.strip()) if genres else ()
     )
+    clean_style = _clean_style(style)
     try:
         search_filter = SearchFilter(
             limit=limit,
             genre_filter=genre,
             genres=genres_tuple,
+            style_filter=clean_style,
             min_year=min_year,
             max_year=max_year,
             exclude_heard=exclude_heard,
@@ -328,6 +362,7 @@ async def dig(
             max_per_artist=max_per_artist,
             max_key_distance=max_key_distance,
             include_unknown_key=include_unknown_key,
+            dedupe_versions=dedupe_versions,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -345,7 +380,7 @@ async def dig(
         "matches": [
             match_payload(match, heard=heard, liked=liked) for match in result.matches
         ],
-        "similarity_model": getattr(result, "similarity_model", "clap"),
+        "similarity_model": getattr(result, "similarity_model", "maest"),
     }
 
 
@@ -355,6 +390,7 @@ async def vibe_search(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Text-to-audio search: ``"dark hypnotic peak-time techno"``."""
+    clean_style = _clean_style(payload.style)
     try:
         search_filter = SearchFilter(
             limit=payload.limit,
@@ -362,9 +398,31 @@ async def vibe_search(
             bpm_max=payload.bpm_max,
             camelot_keys=tuple(payload.camelot_keys),
             genre_filter=payload.genre,
+            style_filter=clean_style,
             exclude_heard=payload.exclude_heard,
         )
-        matches = await container.vibe_search.execute(payload.query, search_filter)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    gpu_lock = getattr(container, "gpu_lock", None)
+    seq_offload = bool(getattr(container, "sequential_gpu_offload", False))
+    if seq_offload and gpu_lock is not None and gpu_lock.locked():
+        raise HTTPException(
+            status_code=409,
+            detail="GPU is busy with an active indexing/analysis job; retry once complete",
+        )
+    gpu_ctx = (
+        gpu_lock if (seq_offload and gpu_lock is not None) else contextlib.nullcontext()
+    )
+    try:
+        async with gpu_ctx:
+            if seq_offload:
+                for attr in ("muq_large_embedder", "maest_embedder"):
+                    emb = getattr(container, attr, None)
+                    offload_fn = getattr(emb, "offload_to_cpu", None)
+                    if callable(offload_fn):
+                        await asyncio.to_thread(offload_fn)
+            matches = await container.vibe_search.execute(payload.query, search_filter)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -396,23 +454,33 @@ async def set_heard(
 @router.post("/reset-embeddings", response_model=ResetEmbeddingsResponse)
 async def reset_embeddings(
     payload: ResetEmbeddingsRequest,
+    engine: Literal["all", "maest", "muq"] = Query("all"),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Drop every stored embedding after an explicit confirmation."""
+    """Drop stored embeddings for the chosen engine after explicit confirmation."""
     if not payload.confirm:
         raise HTTPException(
             status_code=400, detail='send {"confirm": true} to drop embeddings'
         )
+    check_engines: tuple[Literal["muq", "maest", "all"], ...] | None
+    if engine == "muq":
+        check_engines = ("muq", "all")
+    elif engine == "maest":
+        check_engines = ("maest", "all")
+    else:
+        check_engines = None
     async with acquire_catalog_write_lock(container, "reset_embeddings"):
         tracker = getattr(container, "colab_work_tracker", None)
         if tracker is not None:
-            outstanding = await tracker.list_outstanding_track_ids(engine="clap")
+            outstanding = await tracker.list_outstanding_track_ids(
+                engines=check_engines
+            )
             if outstanding:
                 raise HTTPException(
                     status_code=409,
                     detail="Cannot reset embeddings while a Colab export is active or partial; discard or complete it first.",
                 )
-        cleared = await container.track_repository.reset_embeddings()
+        cleared = await container.track_repository.reset_embeddings(engine=engine)
     return {"cleared": cleared}
 
 
@@ -619,6 +687,16 @@ async def get_catalog_genres(
     return {"genres": [genre_stat_payload(g) for g in genres]}
 
 
+@router.get("/catalog/styles", response_model=StylesResponse)
+async def get_catalog_styles(
+    limit: int = Query(200, ge=1, le=519),
+    container: Any = Depends(get_container),
+) -> dict[str, Any]:
+    """Top Discogs-MAEST styles for Dashboard, Dig, and Library filters."""
+    styles = await container.track_repository.get_top_styles(limit=limit)
+    return {"styles": [style_stat_payload(s) for s in styles]}
+
+
 async def _dashboard_summary_payload(container: Any) -> dict[str, Any]:
     """Fast dashboard summary: single-query seed counts, track KPIs, cached analytics, and 12 recent tracks."""
     seeds = container.seed_repository
@@ -727,6 +805,7 @@ async def get_catalog_dashboard(
 async def get_artists_summary(
     q: str | None = Query(None),
     genre: str | None = Query(None),
+    style: str | None = Query(None),
     genres: list[str] = Query(default=[]),
     genre_mode: Literal["any", "only", "none"] = Query("any"),
     source: str | None = Query(None),
@@ -749,7 +828,10 @@ async def get_artists_summary(
     )
     liked_track_ids = await load_liked_track_ids(container)
     mode = taste_mode if taste_mode in ("local", "liked", "both") else "both"
+    clean_style = _clean_style(style)
     extra_kwargs: dict[str, Any] = {}
+    if clean_style is not None:
+        extra_kwargs["style"] = clean_style
     if genres:
         extra_kwargs["genres"] = tuple(genres)
         extra_kwargs["genre_mode"] = genre_mode
@@ -803,8 +885,10 @@ async def get_artist_taste_badges(
 async def get_taste_ranking(
     mode: str = Query("both"),
     genre: str | None = Query(None),
+    style: str | None = Query(None),
     source: str | None = Query(None),
     limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     liked_weight: float = Query(2.0, ge=0.0, le=10.0),
     local_weight: float = Query(1.0, ge=0.0, le=10.0),
     liked_track_weight: float = Query(3.0, ge=0.0, le=10.0),
@@ -819,12 +903,16 @@ async def get_taste_ranking(
     approx: bool = Query(False),
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
-    """Rank embedded catalog tracks against the CLAP taste vector.
+    """Rank embedded catalog tracks against the active taste model (Discogs-MAEST, fallback MuQ-MuLan).
 
     When ``approx`` is ``True``, uses the indexed ANN fast path (`find_taste_matches`)
     suitable for Dashboard Top Picks. Defaults to ``False`` to preserve exact
-    full-catalog filtering for Dig -> For You and existing callers.
+    full-catalog filtering and pagination for Dig -> For You and existing callers.
     """
+    if approx and offset > 0:
+        raise HTTPException(
+            status_code=422, detail="offset > 0 is not supported when approx=true"
+        )
     if bpm_min is not None and bpm_max is not None and bpm_min > bpm_max:
         raise HTTPException(status_code=422, detail="bpm_min must be <= bpm_max")
     liked_keys = (
@@ -834,7 +922,10 @@ async def get_taste_ranking(
     )
     liked_track_ids = await load_liked_track_ids(container)
     taste_mode = mode if mode in ("local", "liked", "both") else "both"
+    clean_style = _clean_style(style)
     extra_kwargs: dict[str, Any] = {}
+    if clean_style is not None:
+        extra_kwargs["style_filter"] = clean_style
     if exclude_liked_artists:
         extra_kwargs["exclude_liked_artists"] = True
     if diversity > 0.0:
@@ -863,6 +954,7 @@ async def get_taste_ranking(
                     **extra_kwargs,
                 )
             )
+            total_available = len(ordered)
         else:
             ranking = await container.track_repository.get_track_taste_ranking(
                 mode=taste_mode,
@@ -882,11 +974,13 @@ async def get_taste_ranking(
                 **extra_kwargs,
             )
             if diversity > 0.0:
-                ordered = list(ranking.items())[:limit]
+                all_ordered = list(ranking.items())
             else:
-                ordered = sorted(
+                all_ordered = sorted(
                     ranking.items(), key=lambda kv: kv[1], reverse=True
-                )[:limit]
+                )
+            total_available = len(all_ordered)
+            ordered = all_ordered[offset : offset + limit]
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     tracks = await container.track_repository.get_many([tid for tid, _ in ordered])
@@ -904,6 +998,9 @@ async def get_taste_ranking(
     return {
         "matches": matches,
         "total": len(matches),
+        "total_available": total_available,
+        "offset": offset,
+        "limit": limit,
         "mode": taste_mode,
         "active_taste_model": active_taste_model,
     }
@@ -1477,22 +1574,49 @@ async def preview_remote_artist(
     return artist_live_preview_payload(preview)
 
 
+def _validate_backfill_scope(req: Any) -> None:
+    if req.maest_backfill_only and req.muq_backfill_only:
+        raise HTTPException(
+            status_code=400,
+            detail="muq_backfill_only cannot be combined with maest_backfill_only",
+        )
+    if req.maest_backfill_only and (
+        req.artists
+        or req.liked_only
+        or req.prioritize_liked
+        or req.local_upgrade_only
+        or req.reindex
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "maest_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, local_upgrade_only, or reindex"
+            ),
+        )
+    if req.muq_backfill_only and (
+        req.artists
+        or req.liked_only
+        or req.prioritize_liked
+        or req.local_upgrade_only
+        or req.reindex
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "muq_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, local_upgrade_only, or reindex"
+            ),
+        )
+
+
 @router.post("/catalog/index-preview", response_model=IndexQueuePreviewResponse)
 async def preview_index_queue(
     req: IndexQueuePreviewRequest,
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Return a read-only dry-run count and per-artist breakdown for selective indexing."""
-    if req.maest_backfill_only and (
-        req.artists or req.liked_only or req.prioritize_liked or req.local_upgrade_only
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "maest_backfill_only cannot be combined with artists, liked_only, "
-                "prioritize_liked, or local_upgrade_only"
-            ),
-        )
+    _validate_backfill_scope(req)
     liked_keys = (
         await container.liked_artist_repository.get_liked_keys()
         if getattr(container, "liked_artist_repository", None)
@@ -1505,6 +1629,7 @@ async def preview_index_queue(
             reindex=req.reindex,
             local_upgrade_only=req.local_upgrade_only,
             maest_backfill_only=req.maest_backfill_only,
+            muq_backfill_only=req.muq_backfill_only,
             artists=tuple(req.artists),
             liked_only=req.liked_only,
             prioritize_liked=req.prioritize_liked,
@@ -1531,16 +1656,7 @@ async def preview_index_queue_artist_tracks(
     container: Any = Depends(get_container),
 ) -> dict[str, Any]:
     """Return paginated queued tracks and catalog context for one artist."""
-    if req.maest_backfill_only and (
-        req.artists or req.liked_only or req.prioritize_liked or req.local_upgrade_only
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "maest_backfill_only cannot be combined with artists, liked_only, "
-                "prioritize_liked, or local_upgrade_only"
-            ),
-        )
+    _validate_backfill_scope(req)
     liked_keys = (
         await container.liked_artist_repository.get_liked_keys()
         if getattr(container, "liked_artist_repository", None)
@@ -1554,6 +1670,7 @@ async def preview_index_queue_artist_tracks(
             reindex=req.reindex,
             local_upgrade_only=req.local_upgrade_only,
             maest_backfill_only=req.maest_backfill_only,
+            muq_backfill_only=req.muq_backfill_only,
             artists=tuple(req.artists),
             liked_only=req.liked_only,
             prioritize_liked=req.prioritize_liked,

@@ -65,6 +65,7 @@ import type {
   StagingApproveResponse,
   StagingDismissResponse,
   StatsResponse,
+  StylesResponse,
   SuggestNextResponse,
   TasteRankingResponse,
   TrackLookupResponse,
@@ -218,6 +219,15 @@ export const api = {
     );
   },
 
+  styles(limit = 200, options?: { signal?: AbortSignal }): Promise<StylesResponse> {
+    return unwrap(
+      openapiClient.GET("/api/catalog/styles", {
+        params: { query: { limit } },
+        ...options,
+      }),
+    );
+  },
+
   searchTracks(
     q: string,
     limit = 30,
@@ -296,9 +306,15 @@ export const api = {
     );
   },
 
-  resetEmbeddings(confirm: boolean): Promise<ResetEmbeddingsResponse> {
+  resetEmbeddings(
+    confirm: boolean,
+    engine: "all" | "maest" | "muq" = "all",
+  ): Promise<ResetEmbeddingsResponse> {
     return unwrap(
-      openapiClient.POST("/api/reset-embeddings", { body: { confirm } }),
+      openapiClient.POST("/api/reset-embeddings", {
+        params: { query: { engine } },
+        body: { confirm },
+      }),
     );
   },
 
@@ -855,7 +871,7 @@ export const api = {
     filename: string;
     selectedCount: number;
     batchCount: number;
-    engine: "clap" | "maest";
+    engine: "muq" | "maest" | "all";
   }> {
     let result: { data?: Blob; error?: unknown; response: Response };
     try {
@@ -877,10 +893,14 @@ export const api = {
       Number(result.response.headers.get("X-Pilot-Selected-Count") ?? "0") || 0;
     const batchCount =
       Number(result.response.headers.get("X-Pilot-Batch-Count") ?? "0") || 0;
-    const engine: "clap" | "maest" =
-      result.response.headers.get("X-Pilot-Engine") === "maest"
-        ? "maest"
-        : "clap";
+    const rawEngine = result.response.headers.get("X-Pilot-Engine");
+    if (rawEngine !== "muq" && rawEngine !== "maest" && rawEngine !== "all") {
+      throw new ApiError(
+        `Unexpected X-Pilot-Engine header: ${rawEngine ?? "<missing>"}`,
+        result.response.status,
+      );
+    }
+    const engine: "muq" | "maest" | "all" = rawEngine;
     return {
       blob: result.data,
       filename: "digdeeper_colab_upload.zip",

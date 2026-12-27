@@ -151,7 +151,8 @@ async def run_deterministic_sim(*, num_tracks: int = 80, track_batch_size: int =
                 and self._failures.get(tid, 0) < max_failures
             ][:limit]
 
-        async def reset_embeddings(self) -> int:
+        async def reset_embeddings(self, engine: str = "all") -> int:
+            del engine
             return 0
 
     class PeakBufferTracker:
@@ -195,7 +196,7 @@ async def run_deterministic_sim(*, num_tracks: int = 80, track_batch_size: int =
             return AudioFeatures(bpm=BPM(126.0), key=CamelotKey("8A"))
 
     class SimEmbedder(IAudioEmbedder):
-        model_id = "sim-clap"
+        model_id = "sim-muq"
         embedding_dimension = 2
 
         def embed(self, audio: AudioBuffer) -> EmbeddingVector:
@@ -484,7 +485,13 @@ async def main() -> None:
             "window_batches_summary": (
                 f"{min(win_batches)}/{int(statistics.median(win_batches))}/{max(win_batches)} (n={len(win_batches)})"
                 if win_batches
-                else str(container.settings.clap_batch_size)
+                else str(
+                    getattr(
+                        container.settings,
+                        "muq_mulan_batch_size",
+                        getattr(container.settings, "clap_batch_size", None),
+                    )
+                )
             ),
             "oom_retries": int(getattr(result, "oom_retries", 0)),
             "cpu_fallbacks": int(getattr(result, "cpu_fallbacks", 0)),
@@ -617,7 +624,11 @@ def run_snapshot_benchmark(
                     snapshot_dir=resolved_snap,
                     env_overrides={
                         "ANALYSIS_MAX_WORKERS": str(workers),
-                        "CLAP_BATCH_SIZE": str(batch_size),
+                        **(
+                            {"MUQ_MULAN_BATCH_SIZE": str(batch_size)}
+                            if str(batch_size).isdigit()
+                            else {}
+                        ),
                         "INDEX_TRACK_BATCH_SIZE": str(track_batch_size),
                         "PREVIEW_CONCURRENCY": str(download_concurrency),
                     },

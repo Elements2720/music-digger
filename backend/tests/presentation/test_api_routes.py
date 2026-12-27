@@ -779,8 +779,8 @@ async def test_explicit_empty_selection_422_and_reset_embeddings_colab_409() -> 
             updated_at="2026-11-28T00:00:00Z",
         )
     )
-    async def _outstanding(engine: str | None = None) -> frozenset[str]:
-        del engine
+    async def _outstanding(*, engines: Any = None) -> frozenset[str]:
+        del engines
         return frozenset({"itunes:1"})
 
     container.colab_work_tracker.list_outstanding_track_ids = _outstanding
@@ -1305,10 +1305,14 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
     import zipfile
 
     from data.colab_pilot.results_format import (
-        EXPECTED_MODEL_ID,
-        EXPECTED_MODEL_REVISION,
-        EXPECTED_PREPROCESSING,
-        RESULT_FORMAT_VERSION,
+        EXPECTED_DTYPE,
+        EXPECTED_MUQ_LARGE_DIMENSION,
+        EXPECTED_MUQ_LARGE_MODEL_ID,
+        EXPECTED_MUQ_LARGE_REVISION,
+        EXPECTED_MUQ_MULAN_DIMENSION,
+        EXPECTED_MUQ_MULAN_MODEL_ID,
+        EXPECTED_MUQ_MULAN_REVISION,
+        MULTI_RESULT_FORMAT_VERSION,
     )
 
     pending_track = make_track(
@@ -1331,32 +1335,49 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         assert exp_res.status_code == 200
         assert exp_res.headers["x-pilot-selected-count"] == "1"
         assert exp_res.headers["x-pilot-batch-count"] == "1"
+        assert exp_res.headers["x-pilot-engine"] == "muq"
 
         with zipfile.ZipFile(io.BytesIO(exp_res.content), "r") as zf:
             idx = json.loads(zf.read("batches_index.json").decode("utf-8"))
             sha = idx["batches"][0]["manifest_sha256"]
 
-        unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+        mulan_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+        large_vec = [round(1.0 / math.sqrt(1024.0), 6)] * 1024
         result_obj = {
-            "format_version": RESULT_FORMAT_VERSION,
-            "created_at_utc": "2026-11-27T19:00:00Z",
+            "format_version": MULTI_RESULT_FORMAT_VERSION,
+            "engine": "muq",
+            "created_at_utc": "2026-12-27T19:00:00Z",
             "manifest_sha256": sha,
             "manifest_track_count": 1,
-            "model": {
-                "model_id": EXPECTED_MODEL_ID,
-                "model_revision": EXPECTED_MODEL_REVISION,
-                "embedding_dimension": 512,
-                "dtype": "float16",
+            "models": {
+                "muq_mulan": {
+                    "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                    "pooling": "audio_head|uniform_l2",
+                },
+                "muq_large": {
+                    "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                    "pooling": "last_4|uniform_l2",
+                },
             },
-            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "preprocessing": {
+                "sample_rate": 24_000,
+                "channels": 1,
+                "window_seconds": 10,
+                "window_pooling": "uniform_l2",
+            },
             "runtime": {"provider": "colab", "counts": {"requested": 1, "succeeded": 1, "failed": 0}},
             "outcomes": [
                 {
                     "track_id": "itunes:pending1",
                     "status": "ok",
-                    "bpm": 126.0,
-                    "camelot_key": "8A",
-                    "embedding": unit_vec,
+                    "muq_mulan_embedding": mulan_vec,
+                    "muq_large_embedding": large_vec,
                 }
             ],
         }
@@ -1430,14 +1451,14 @@ async def test_pilot_export_and_import_bundle_routes(tmp_path: Path) -> None:
         )
         container2 = make_container(tracks=[fresh_t])
         container2.settings = type("S", (), {"storage_dir": tmp_path})()
-        orig2 = container2.track_repository.upsert_many
+        orig2 = container2.track_repository.upsert_muq_many
 
         async def slow_upsert2(tracks):
             slow_entered.set()
             await slow_release.wait()
             return await orig2(tracks)
 
-        container2.track_repository.upsert_many = slow_upsert2  # type: ignore[method-assign]
+        container2.track_repository.upsert_muq_many = slow_upsert2  # type: ignore[method-assign]
         app2 = create_app(container=container2)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app2), base_url="http://127.0.0.1"
@@ -1530,14 +1551,19 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
 
     from data.colab_pilot import bundle as bundle_mod
     from data.colab_pilot.results_format import (
-        EXPECTED_MODEL_ID,
-        EXPECTED_MODEL_REVISION,
-        EXPECTED_PREPROCESSING,
-        RESULT_FORMAT_VERSION,
+        EXPECTED_DTYPE,
+        EXPECTED_MUQ_LARGE_DIMENSION,
+        EXPECTED_MUQ_LARGE_MODEL_ID,
+        EXPECTED_MUQ_LARGE_REVISION,
+        EXPECTED_MUQ_MULAN_DIMENSION,
+        EXPECTED_MUQ_MULAN_MODEL_ID,
+        EXPECTED_MUQ_MULAN_REVISION,
+        MULTI_RESULT_FORMAT_VERSION,
     )
     from domain.entities.track import BlacklistEntry
 
-    unit_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    mulan_vec = [round(1.0 / math.sqrt(512.0), 6)] * 512
+    large_vec = [round(1.0 / math.sqrt(1024.0), 6)] * 1024
 
     def _build_results_zip(sha: str, track_ids: list[str], *, fail_last: bool = False) -> bytes:
         outcomes = []
@@ -1549,23 +1575,38 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
                     {
                         "track_id": tid,
                         "status": "ok",
-                        "bpm": 128.0,
-                        "camelot_key": "8A",
-                        "embedding": unit_vec,
+                        "muq_mulan_embedding": mulan_vec,
+                        "muq_large_embedding": large_vec,
                     }
                 )
         payload = {
-            "format_version": RESULT_FORMAT_VERSION,
-            "created_at_utc": "2026-11-28T00:00:00Z",
+            "format_version": MULTI_RESULT_FORMAT_VERSION,
+            "engine": "muq",
+            "created_at_utc": "2026-12-27T00:00:00Z",
             "manifest_sha256": sha,
             "manifest_track_count": len(track_ids),
-            "model": {
-                "model_id": EXPECTED_MODEL_ID,
-                "model_revision": EXPECTED_MODEL_REVISION,
-                "embedding_dimension": 512,
-                "dtype": "float16",
+            "models": {
+                "muq_mulan": {
+                    "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                    "pooling": "audio_head|uniform_l2",
+                },
+                "muq_large": {
+                    "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                    "pooling": "last_4|uniform_l2",
+                },
             },
-            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "preprocessing": {
+                "sample_rate": 24_000,
+                "channels": 1,
+                "window_seconds": 10,
+                "window_pooling": "uniform_l2",
+            },
             "runtime": {"provider": "colab", "counts": {"requested": len(track_ids)}},
             "outcomes": outcomes,
         }
@@ -1599,7 +1640,7 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
     c_stall = make_container(tracks=tracks34)
     c_stall.settings = type("S", (), {"storage_dir": tmp_path / "s1"})()
     c_stall.settings.storage_dir.mkdir(parents=True, exist_ok=True)
-    orig_upsert = c_stall.track_repository.upsert_many
+    orig_upsert = c_stall.track_repository.upsert_muq_many
     batch_call = [0]
     batch2_entered = asyncio.Event()
     batch2_release = asyncio.Event()
@@ -1614,7 +1655,7 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
             raise RuntimeError("paused batch failed")
         return await orig_upsert(tracks)
 
-    c_stall.track_repository.upsert_many = fast_then_stall  # type: ignore[method-assign]
+    c_stall.track_repository.upsert_muq_many = fast_then_stall  # type: ignore[method-assign]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(container=c_stall)),
         base_url="http://127.0.0.1",
@@ -1716,13 +1757,13 @@ async def test_pilot_import_stall_blocked_artist_and_cancel_during_validation(
             assert first_d["result"]["failed"] == 1
 
             upserts = [0]
-            orig_d = c_dup.track_repository.upsert_many
+            orig_d = c_dup.track_repository.upsert_muq_many
 
             async def count_d(items):
                 upserts[0] += 1
                 return await orig_d(items)
 
-            c_dup.track_repository.upsert_many = count_d  # type: ignore[method-assign]
+            c_dup.track_repository.upsert_muq_many = count_d  # type: ignore[method-assign]
             assert (await client_d.post("/api/pilot/import", content=res_d)).status_code == 202
             second_d = await _wait_for_job_done(client_d)
             assert upserts[0] == 0
@@ -2458,33 +2499,51 @@ async def test_task_2c_multipart_pilot_sse_discovery_taste_mmr_and_complete_open
         # Full multipart import with results_file + upload_file
         from data.colab_pilot.results_format import (
             EXPECTED_DTYPE,
-            EXPECTED_EMBEDDING_DIMENSION,
-            EXPECTED_MODEL_ID,
-            EXPECTED_MODEL_REVISION,
-            EXPECTED_PREPROCESSING,
-            RESULT_FORMAT_VERSION,
+            EXPECTED_MUQ_LARGE_DIMENSION,
+            EXPECTED_MUQ_LARGE_MODEL_ID,
+            EXPECTED_MUQ_LARGE_REVISION,
+            EXPECTED_MUQ_MULAN_DIMENSION,
+            EXPECTED_MUQ_MULAN_MODEL_ID,
+            EXPECTED_MUQ_MULAN_REVISION,
+            MULTI_RESULT_FORMAT_VERSION,
         )
 
-        unit_v = 1.0 / (512**0.5)
+        mulan_v = round(1.0 / (512**0.5), 6)
+        large_v = round(1.0 / (1024**0.5), 6)
         res_payload = {
-            "format_version": RESULT_FORMAT_VERSION,
+            "format_version": MULTI_RESULT_FORMAT_VERSION,
+            "engine": "muq",
             "manifest_sha256": sha,
             "manifest_track_count": 1,
-            "model": {
-                "model_id": EXPECTED_MODEL_ID,
-                "model_revision": EXPECTED_MODEL_REVISION,
-                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
-                "dtype": EXPECTED_DTYPE,
+            "models": {
+                "muq_mulan": {
+                    "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                    "pooling": "audio_head|uniform_l2",
+                },
+                "muq_large": {
+                    "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                    "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                    "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                    "dtype": EXPECTED_DTYPE,
+                    "pooling": "last_4|uniform_l2",
+                },
             },
-            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "preprocessing": {
+                "sample_rate": 24_000,
+                "channels": 1,
+                "window_seconds": 10,
+                "window_pooling": "uniform_l2",
+            },
             "runtime": {"counts": {"succeeded": 1, "failed": 0, "skipped": 0}},
             "outcomes": [
                 {
                     "track_id": "itunes:mp1",
                     "status": "ok",
-                    "bpm": 128.0,
-                    "camelot_key": "8A",
-                    "embedding": [unit_v] * 512,
+                    "muq_mulan_embedding": [mulan_v] * 512,
+                    "muq_large_embedding": [large_v] * 1024,
                 }
             ],
         }
@@ -3114,8 +3173,8 @@ async def test_bulk_delete_tracks_returns_409_when_colab_protected() -> None:
         ]
     )
 
-    async def _outstanding(engine: str | None = None) -> frozenset[str]:
-        del engine
+    async def _outstanding(*, engines: Any = None) -> frozenset[str]:
+        del engines
         return frozenset({"itunes:2"})
 
     container.colab_work_tracker.list_outstanding_track_ids = _outstanding  # type: ignore[method-assign]
@@ -3237,8 +3296,8 @@ async def test_maest_and_discovery_dtos_and_capabilities_secret_safety() -> None
 
     outstanding_engines: list[str | None] = []
 
-    async def _spy_outstanding(engine: str | None = None) -> frozenset[str]:
-        outstanding_engines.append(engine)
+    async def _spy_outstanding(*, engines: Any = None) -> frozenset[str]:
+        outstanding_engines.append(engines)
         return frozenset()
 
     container.colab_work_tracker.list_outstanding_track_ids = _spy_outstanding  # type: ignore[method-assign]
@@ -3298,7 +3357,14 @@ async def test_maest_and_discovery_dtos_and_capabilities_secret_safety() -> None
         dig_body = dig_res.json()
         assert dig_body["reference"]["maest_embedded"] is True
         assert dig_body["reference"]["style_tags"] == ["Techno", "Dub Techno"]
-        assert dig_body["similarity_model"] in ("maest", "clap")
+        assert dig_body["similarity_model"] in (
+            "hybrid_3model",
+            "hybrid_maest_mulan",
+            "hybrid_maest_large",
+            "maest",
+            "muq_mulan",
+            "muq_large",
+        )
 
         # 2. CatalogAnalyticsDTO includes maest counts
         analytics_res = await client.get("/api/catalog/analytics")
@@ -3357,10 +3423,10 @@ async def test_maest_and_discovery_dtos_and_capabilities_secret_safety() -> None
         )
         assert bad_job.status_code == 400
 
-        # 6. reset_embeddings passes engine="clap"
+        # 6. reset_embeddings passes engines=None for default engine="all"
         rst_res = await client.post("/api/reset-embeddings", json={"confirm": True})
         assert rst_res.status_code == 200
-        assert outstanding_engines == ["clap"]
+        assert outstanding_engines[-1] is None
 
         # 7. pilot_status MAEST counts
         st_res = await client.get("/api/pilot/status")
@@ -3389,6 +3455,9 @@ async def test_maest_and_discovery_dtos_and_capabilities_secret_safety() -> None
             "lastfm_configured": True,
             "maest_model_id": "discogs-maest-30s-pw-129e-519l",
             "maest_taste_min_coverage": 0.90,
+            "muq_mulan_model_id": "OpenMuQ/MuQ-MuLan-large",
+            "muq_large_model_id": "OpenMuQ/MuQ-large-msd-iter",
+            "active_taste_model": "maest",
         }
 
         container.settings = SimpleNamespace(
@@ -3397,6 +3466,271 @@ async def test_maest_and_discovery_dtos_and_capabilities_secret_safety() -> None
         cap_empty = await client.get("/api/stats/capabilities")
         assert cap_empty.status_code == 200
         assert cap_empty.json()["lastfm_configured"] is False
+
+
+async def test_task8_dig_overhaul_styles_pagination_whitespace_and_422() -> None:
+    from dataclasses import replace
+
+    from api_fakes import make_container, make_set, make_track
+
+    t1 = replace(
+        make_track("itunes:s1", title="Sub", artist="Alpha", embedding=(1.0, 0.0)),
+        style_tags=("Dub Techno", "Minimal"),
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+        muq_embed_source="preview",
+        maest_embedded=True,
+    )
+    t2 = replace(
+        make_track("itunes:s2", title="Peak", artist="Beta", embedding=(0.8, 0.2)),
+        style_tags=("Hard Techno",),
+        muq_mulan_embedded=True,
+        muq_large_embedded=False,
+        muq_embed_source="local_core",
+        local_path="C:/music/peak.m4a",
+        maest_embedded=True,
+    )
+    t3 = replace(
+        make_track("itunes:s3", title="Echo", artist="Gamma", embedding=None),
+        style_tags=("Dub Techno",),
+        muq_mulan_embedded=False,
+        muq_large_embedded=False,
+        maest_embedded=True,
+    )
+    legacy_set = replace(make_set("set:legacy"), embedding_model="clap")
+    container = make_container(tracks=[t1, t2, t3], sets=[legacy_set])
+    app = create_app(container=container)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        # Styles endpoint
+        styles_res = await client.get("/api/catalog/styles", params={"limit": 10})
+        assert styles_res.status_code == 200
+        assert styles_res.json()["styles"] == [
+            {"style": "Dub Techno", "track_count": 2},
+            {"style": "Hard Techno", "track_count": 1},
+            {"style": "Minimal", "track_count": 1},
+        ]
+
+        # Filter pagination + whitespace style normalization
+        f_ws = await client.get("/api/catalog/filter", params={"style": "   ", "limit": 2, "offset": 0})
+        assert f_ws.status_code == 200
+        assert f_ws.json()["total"] == 3
+        assert f_ws.json()["offset"] == 0
+        assert f_ws.json()["limit"] == 2
+        assert len(f_ws.json()["tracks"]) == 2
+
+        f_page2 = await client.get("/api/catalog/filter", params={"style": "Dub Techno", "limit": 1, "offset": 1})
+        assert f_page2.status_code == 200
+        assert f_page2.json()["total"] == 2
+        assert f_page2.json()["offset"] == 1
+        assert [t["id"] for t in f_page2.json()["tracks"]] == ["itunes:s3"]
+
+        # Taste ranking 422 on approx=True & offset > 0
+        bad_approx = await client.get(
+            "/api/catalog/taste-ranking",
+            params={"approx": "true", "offset": 1},
+        )
+        assert bad_approx.status_code == 422
+
+        # Taste ranking pagination + whitespace style
+        tr_res = await client.get(
+            "/api/catalog/taste-ranking",
+            params={"mode": "both", "style": "   ", "limit": 1, "offset": 1},
+        )
+        assert tr_res.status_code == 200
+        tr_body = tr_res.json()
+        assert tr_body["total_available"] == 2
+        assert tr_body["offset"] == 1
+        assert tr_body["limit"] == 1
+        assert tr_body["total"] == 1
+
+        # Dig whitespace style normalized to None & dedupe_versions forwarded
+        dig_res = await client.get(
+            "/api/dig/itunes:s1",
+            params={"style": "   ", "dedupe_versions": "false"},
+        )
+        assert dig_res.status_code == 200
+        assert dig_res.json()["reference"]["muq_mulan_embedded"] is True
+        assert dig_res.json()["reference"]["muq_embed_source"] == "preview"
+
+        # Artists whitespace style vs real style
+        art_res = await client.get("/api/catalog/artists", params={"style": "Hard Techno"})
+        assert art_res.status_code == 200
+        assert [a["artist"] for a in art_res.json()["artists"]] == ["Beta"]
+        art_ws = await client.get("/api/catalog/artists", params={"style": "   "})
+        assert art_ws.status_code == 200
+        assert art_ws.json()["total"] == 3
+
+        # SetSummaryDTO exposes embedding_model for legacy clap sets
+        sets_res = await client.get("/api/sets")
+        assert sets_res.status_code == 200
+        assert sets_res.json()["sets"][0]["embedding_model"] == "clap"
+
+        # Pilot status separates muq_pending (incl. local) vs muq_colab_pending (excl. local)
+        ps_res = await client.get("/api/pilot/status")
+        assert ps_res.status_code == 200
+        ps_body = ps_res.json()
+        assert ps_body["muq_pending"] == 2
+        assert ps_body["muq_colab_pending"] == 1
+        assert ps_body["muq_mulan_embedded"] == 2
+        assert ps_body["muq_large_embedded"] == 1
+        assert ps_body["all_pending"] == 1
+
+        # TrackDTO exposes MuQ fields
+        assert tr_body["matches"][0]["muq_mulan_embedded"] is True
+
+
+async def test_task8_vibe_search_409_busy_gpu_offload_and_style_strip() -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from api_fakes import make_container, make_track
+
+    container = make_container(tracks=[make_track("itunes:v1", title="Sub", artist="DJ")])
+    container.sequential_gpu_offload = True
+    container.gpu_lock = asyncio.Lock()
+    large_offload = MagicMock()
+    maest_offload = MagicMock()
+    container.muq_large_embedder.offload_to_cpu = large_offload
+    container.maest_embedder.offload_to_cpu = maest_offload
+
+    seen_filters: list[object] = []
+    orig_exec = container.vibe_search.execute
+
+    async def _spy_exec(query: str, sf: object = None) -> object:
+        seen_filters.append(sf)
+        assert container.gpu_lock.locked() is True
+        return await orig_exec(query, sf)  # type: ignore[arg-type]
+
+    container.vibe_search.execute = _spy_exec  # type: ignore[method-assign]
+    app = create_app(container=container)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        # Busy GPU lock -> HTTP 409
+        async with container.gpu_lock:
+            busy = await client.post("/api/vibe-search", json={"query": "dark techno"})
+            assert busy.status_code == 409
+
+        # Free GPU lock -> acquires lock, offloads inactive embedders, strips whitespace style
+        ok = await client.post(
+            "/api/vibe-search",
+            json={"query": "dark techno", "style": "   "},
+        )
+        assert ok.status_code == 200
+        assert seen_filters[-1].style_filter is None  # type: ignore[attr-defined]
+        large_offload.assert_called_once()
+        maest_offload.assert_called_once()
+        assert container.gpu_lock.locked() is False
+
+
+async def test_task8_reset_embeddings_engine_all_overlap_and_muq_backfill_guards() -> None:
+    from dataclasses import replace
+
+    from api_fakes import make_container, make_track
+
+    from domain.interfaces.repositories import ColabExportSummary
+
+    t_done = replace(
+        make_track("itunes:d1", embedding=(1.0, 0.0)),
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+        maest_embedded=True,
+    )
+    t_need_muq = replace(
+        make_track("itunes:m1", embedding=None),
+        muq_mulan_embedded=False,
+        muq_large_embedded=False,
+        maest_embedded=True,
+    )
+    container = make_container(tracks=[t_done, t_need_muq])
+    seen_engines: list[object] = []
+
+    async def _outstanding(*, engines: Any = None) -> frozenset[str]:
+        seen_engines.append(engines)
+        if engines is None or "all" in engines:
+            return frozenset({"itunes:d1"})
+        return frozenset()
+
+    container.colab_work_tracker.exports.append(
+        ColabExportSummary(
+            export_id="exp_all",
+            status="active",
+            total_selected=1,
+            resolved_tracks=0,
+            pending_tracks=1,
+            error_tracks=0,
+            created_at="2026-12-27T00:00:00Z",
+            updated_at="2026-12-27T00:00:00Z",
+            engine="all",
+        )
+    )
+    container.colab_work_tracker.list_outstanding_track_ids = _outstanding  # type: ignore[method-assign]
+    app = create_app(container=container)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        # engine=muq checks ("muq", "all") -> blocked 409 by active engine="all" export!
+        blocked = await client.post(
+            "/api/reset-embeddings",
+            params={"engine": "muq"},
+            json={"confirm": True},
+        )
+        assert blocked.status_code == 409
+        assert seen_engines[-1] == ("muq", "all")
+
+        # muq_backfill_only preview returns only missing-MuQ track
+        prev = await client.post(
+            "/api/catalog/index-preview",
+            json={"muq_backfill_only": True, "limit": 20},
+        )
+        assert prev.status_code == 200
+        assert prev.json()["total_tracks"] == 1
+
+        # Reject reindex=True and conflicting flags for BOTH maest and muq backfill
+        for bad_body in (
+            {"muq_backfill_only": True, "reindex": True},
+            {"maest_backfill_only": True, "reindex": True},
+            {"muq_backfill_only": True, "maest_backfill_only": True},
+            {"muq_backfill_only": True, "liked_only": True},
+        ):
+            r1 = await client.post("/api/catalog/index-preview", json=bad_body)
+            assert r1.status_code == 400, bad_body
+            r2 = await client.post(
+                "/api/catalog/index-preview/tracks",
+                json={"artist": "Artist itunes:m1", **bad_body},
+            )
+            assert r2.status_code == 400, bad_body
+            r3 = await client.post("/api/jobs", json={"kind": "index", "params": bad_body})
+            assert r3.status_code == 400, bad_body
+
+        # Pilot export defaults to engine=muq
+        from types import SimpleNamespace
+
+        exp_calls: list[dict[str, object]] = []
+
+        async def _spy_export(*_a: object, **kw: object) -> object:
+            exp_calls.append(kw)
+            return SimpleNamespace(
+                zip_bytes=b"PK\x05\x06" + b"\x00" * 18,
+                total_selected=1,
+                batch_count=1,
+                skipped_non_public_url=0,
+            )
+
+        container.pilot_export_upload_bundle = _spy_export
+        exp = await client.post("/api/pilot/export")
+        assert exp.status_code == 200
+        assert exp.headers["x-pilot-engine"] == "muq"
+        assert exp_calls[-1]["engine"] == "muq"
+
 
 
 

@@ -33,7 +33,7 @@ _QUEUE_MAXSIZE = 256
 _HEARTBEAT_SECONDS = 10.0
 _MEMORY_REFRESH_SECONDS = 2.0
 _UNLIMITED = 10**9
-_TURBO_WINDOW_BATCH_SIZE: str | int = "auto"
+_TURBO_WINDOW_BATCH_SIZE = 8
 _TURBO_TRACK_BATCH_SIZE = 32
 _TURBO_CONCURRENCY = 24
 _TURBO_CPU_WORKERS = 8
@@ -157,16 +157,35 @@ class JobManager:
         if self.active:
             raise JobConflictError("a job is already running")
         config = self._validate(kind, params)
-        if kind == "index" and config.get("maest_backfill_only") and (
-            config.get("artists")
-            or config.get("liked_only")
-            or config.get("prioritize_liked")
-            or config.get("local_upgrade_only")
-        ):
-            raise JobBadRequestError(
-                "maest_backfill_only cannot be combined with artists, liked_only, "
-                "prioritize_liked, or local_upgrade_only"
-            )
+        if kind == "index":
+            maest_bf = bool(config.get("maest_backfill_only"))
+            muq_bf = bool(config.get("muq_backfill_only"))
+            if maest_bf and muq_bf:
+                raise JobBadRequestError(
+                    "muq_backfill_only cannot be combined with maest_backfill_only"
+                )
+            if maest_bf and (
+                config.get("artists")
+                or config.get("liked_only")
+                or config.get("prioritize_liked")
+                or config.get("local_upgrade_only")
+                or config.get("reindex")
+            ):
+                raise JobBadRequestError(
+                    "maest_backfill_only cannot be combined with artists, liked_only, "
+                    "prioritize_liked, local_upgrade_only, or reindex"
+                )
+            if muq_bf and (
+                config.get("artists")
+                or config.get("liked_only")
+                or config.get("prioritize_liked")
+                or config.get("local_upgrade_only")
+                or config.get("reindex")
+            ):
+                raise JobBadRequestError(
+                    "muq_backfill_only cannot be combined with artists, liked_only, "
+                    "prioritize_liked, local_upgrade_only, or reindex"
+                )
         if kind == "analyze-set":
             container = self._get_container()
             resolver = getattr(container, "dns_resolver", None) if container is not None else None
@@ -430,11 +449,16 @@ class JobManager:
         prioritize_liked = bool(config.get("prioritize_liked", False))
         local_upgrade_only = bool(config.get("local_upgrade_only", False))
         maest_backfill_only = bool(config.get("maest_backfill_only", False))
+        muq_backfill_only = bool(config.get("muq_backfill_only", False))
         max_failures = _UNLIMITED if config["retry_failed"] else 3
         liked_repo = getattr(container, "liked_artist_repository", None)
 
         if scoped_track_ids:
             estimate = len(scoped_track_ids)
+        elif muq_backfill_only:
+            estimate = await repository.count_muq_pending(
+                max_failures=max_failures
+            )
         elif maest_backfill_only:
             estimate = await repository.count_maest_pending(
                 max_failures=max_failures
@@ -500,10 +524,20 @@ class JobManager:
                 )
         job.total = min(estimate, limit) if limit < _UNLIMITED else estimate
 
-        embedder = container.clap_embedder
+        embedder = getattr(container, "muq_mulan_embedder", None)
+        acoustic_embedder = getattr(container, "muq_large_embedder", None)
+        style_embedder = getattr(container, "maest_embedder", None)
+        sequential_gpu_offload = bool(
+            getattr(container, "sequential_gpu_offload", False)
+        )
         decoder = container.audio_decoder
         settings = container.settings
-        default_window_batch = getattr(settings, "clap_batch_size", "auto")
+        default_window_batch = getattr(settings, "muq_mulan_batch_size", 8)
+        orig_embedder_batch = (
+            getattr(embedder, "batch_size", default_window_batch)
+            if embedder is not None
+            else default_window_batch
+        )
         default_track_batch = getattr(settings, "track_batch_size", 16)
         default_concurrency = getattr(settings, "preview_concurrency", 16)
         default_cpu_workers = getattr(settings, "cpu_workers", 6)
@@ -528,11 +562,16 @@ class JobManager:
             eff_cpu_workers = config["cpu_workers"]
             eff_queue = default_queue
 
-        scoped_window = eff_window_batch is not None
+        scoped_window = (
+            embedder is not None
+            and isinstance(eff_window_batch, int)
+            and not isinstance(eff_window_batch, bool)
+        )
         scoped_concurrency = eff_concurrency is not None
 
         try:
             if scoped_window:
+                assert embedder is not None
                 embedder.batch_size = eff_window_batch
             if scoped_concurrency:
                 assert eff_concurrency is not None
@@ -552,7 +591,6 @@ class JobManager:
                     "queue_maxsize": eff_queue,
                 }
                 blacklist_repo = getattr(container, "blacklist_repository", None)
-                style_embedder = getattr(container, "maest_embedder", None)
                 try:
                     sig = inspect.signature(self._index_factory)
                     has_var_kw = any(
@@ -565,15 +603,27 @@ class JobManager:
                     accepts_blacklist = (
                         has_var_kw or "blacklist_repository" in sig.parameters
                     )
+                    accepts_acoustic_embedder = (
+                        has_var_kw or "acoustic_embedder" in sig.parameters
+                    )
                     accepts_style_embedder = (
                         has_var_kw or "style_embedder" in sig.parameters
+                    )
+                    accepts_seq_offload = (
+                        has_var_kw or "sequential_gpu_offload" in sig.parameters
                     )
                 except (TypeError, ValueError):
                     accepts_liked = True
                     accepts_blacklist = True
+                    accepts_acoustic_embedder = True
                     accepts_style_embedder = True
+                    accepts_seq_offload = True
+                if acoustic_embedder is not None and accepts_acoustic_embedder:
+                    factory_kwargs["acoustic_embedder"] = acoustic_embedder
                 if style_embedder is not None and accepts_style_embedder:
                     factory_kwargs["style_embedder"] = style_embedder
+                if accepts_seq_offload:
+                    factory_kwargs["sequential_gpu_offload"] = sequential_gpu_offload
                 if liked_repo is not None and accepts_liked:
                     factory_kwargs["liked_artist_repository"] = liked_repo
                 if blacklist_repo is not None and accepts_blacklist:
@@ -641,9 +691,14 @@ class JobManager:
                 exec_kwargs["local_upgrade_only"] = True
             if maest_backfill_only:
                 exec_kwargs["maest_backfill_only"] = True
+            if muq_backfill_only:
+                exec_kwargs["muq_backfill_only"] = True
 
+            gpu_lock = getattr(container, "gpu_lock", None)
+            gpu_ctx = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
             try:
-                result = await catalog.execute(**exec_kwargs)
+                async with gpu_ctx:
+                    result = await catalog.execute(**exec_kwargs)
             except IndexRunAbortedError:
                 job.stage = "aborted"
                 raise
@@ -690,8 +745,8 @@ class JobManager:
                 + f" ({tpm_total:.1f} tracks/min)."
             )
         finally:
-            if scoped_window:
-                embedder.batch_size = default_window_batch
+            if scoped_window and embedder is not None:
+                embedder.batch_size = orig_embedder_batch
             if scoped_concurrency:
                 decoder.set_concurrency(default_concurrency)
 
@@ -1066,15 +1121,18 @@ class JobManager:
                 memory=self._memory(container),
             )
 
-        dj_set = await container.analyze_dj_set.execute(
-            config["source"],
-            destination_dir=settings.set_cache_dir,
-            use_shazam=config["shazam"],
-            use_comments=config["comments"],
-            keep_audio=config["keep_audio"],
-            shazam_probes=config.get("shazam_probes", 3),
-            progress=on_progress,
-        )
+        gpu_lock = getattr(container, "gpu_lock", None)
+        gpu_ctx = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
+        async with gpu_ctx:
+            dj_set = await container.analyze_dj_set.execute(
+                config["source"],
+                destination_dir=settings.set_cache_dir,
+                use_shazam=config["shazam"],
+                use_comments=config["comments"],
+                keep_audio=config["keep_audio"],
+                shazam_probes=config.get("shazam_probes", 3),
+                progress=on_progress,
+            )
         job.result = {"set": set_summary_payload(dj_set)}
 
     async def _run_import_local(
@@ -1098,14 +1156,17 @@ class JobManager:
                 memory=self._memory(container),
             )
 
-        result = await container.import_local_library.execute(
-            config["folder_path"],
-            recursive=config["recursive"],
-            batch_size=config["batch_size"],
-            reindex=config["reindex"],
-            seed_artists=config["seed_artists"],
-            progress=on_progress,
-        )
+        gpu_lock = getattr(container, "gpu_lock", None)
+        gpu_ctx = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
+        async with gpu_ctx:
+            result = await container.import_local_library.execute(
+                config["folder_path"],
+                recursive=config["recursive"],
+                batch_size=config["batch_size"],
+                reindex=config["reindex"],
+                seed_artists=config["seed_artists"],
+                progress=on_progress,
+            )
         job.result = {
             "scanned": result.scanned,
             "imported": result.imported,
@@ -1235,13 +1296,18 @@ class JobManager:
                 message=f"Re-indexing {len(newly_downloaded_ids)} downloaded track(s)...",
             )
             try:
-                idx_res = await container.index_catalog.execute(
-                    track_ids=newly_downloaded_ids,
-                    reindex=True,
-                    limit=len(newly_downloaded_ids),
-                    max_failures=3,
-                    batch_size=min(16, len(newly_downloaded_ids)),
+                gpu_lock = getattr(container, "gpu_lock", None)
+                gpu_ctx = (
+                    gpu_lock if gpu_lock is not None else contextlib.nullcontext()
                 )
+                async with gpu_ctx:
+                    idx_res = await container.index_catalog.execute(
+                        track_ids=newly_downloaded_ids,
+                        reindex=True,
+                        limit=len(newly_downloaded_ids),
+                        max_failures=3,
+                        batch_size=min(16, len(newly_downloaded_ids)),
+                    )
                 job.result["reindexed"] = idx_res.processed
                 job.result["reindex_failed"] = idx_res.failed
             except asyncio.CancelledError:
@@ -1339,11 +1405,16 @@ class JobManager:
                 self._emit(event_payload)
 
             try:
-                maest_vectors = getattr(container, "maest_vectors", None)
-                if maest_vectors is not None:
-                    connect_fn = getattr(maest_vectors, "connect", None)
-                    if callable(connect_fn):
-                        await connect_fn()
+                for handle_attr in (
+                    "muq_mulan_vectors",
+                    "muq_large_vectors",
+                    "maest_vectors",
+                ):
+                    handle = getattr(container, handle_attr, None)
+                    if handle is not None:
+                        connect_fn = getattr(handle, "connect", None)
+                        if callable(connect_fn):
+                            await connect_fn()
                 report: Any = await container.pilot_import_results_bundle(
                     container.track_repository,
                     raw_bytes=results_bytes,

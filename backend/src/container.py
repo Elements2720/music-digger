@@ -6,6 +6,7 @@ The CLI and a future API layer depend on the wired interfaces exposed here.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import io
 import logging
@@ -29,6 +30,8 @@ from pydantic_settings import (
 from data.colab_pilot.bundle import ColabExportLedgerStore
 from data.datasources.local.lancedb_client import (
     MAEST_DIMENSION,
+    MUQ_LARGE_DIMENSION,
+    MUQ_MULAN_DIMENSION,
     SET_VECTOR_SCHEMA,
     LanceDBClient,
 )
@@ -44,7 +47,6 @@ from data.datasources.remote.listenbrainz_provider import ListenBrainzSimilarPro
 from data.datasources.remote.shazam_client import ShazamFingerprinter
 from data.datasources.remote.ytdlp_downloader import YtDlpSetDownloader
 from data.llm.multi_llm_client import MultiLLMClient
-from data.ml.clap_embedder import ClapAudioEmbedder
 from data.ml.ffmpeg_decoder import FFmpegAudioDecoder
 from data.ml.hardware_probe import HardwareProbe
 from data.ml.librosa_analyzer import (
@@ -52,6 +54,8 @@ from data.ml.librosa_analyzer import (
     configure_analysis_worker_process,
 )
 from data.ml.maest_embedder import MaestAudioEmbedder
+from data.ml.muq_large_embedder import MuqLargeAudioEmbedder
+from data.ml.muq_mulan_embedder import MuqMulanAudioEmbedder
 from data.ml.sequence_optimizer import SciPySequenceOptimizer
 from data.ml.set_segmenter import SetSegmenter
 from data.ml.tracklist_aligner import HungarianTracklistAligner
@@ -408,13 +412,51 @@ class Settings(BaseSettings):
         return self.model_copy(update=changes)
 
 
+def _detect_sequential_gpu_offload(threshold_gb: float) -> bool:
+    """Lightweight CUDA VRAM check without invoking ``HardwareProbe`` / ``ffmpeg``."""
+    if threshold_gb <= 0.0:
+        return False
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        total_bytes = int(torch.cuda.get_device_properties(0).total_memory)
+    except Exception:
+        LOGGER.debug(
+            "CUDA VRAM probe failed; disabling sequential GPU offload",
+            exc_info=True,
+        )
+        return False
+    return (total_bytes / float(1024**3)) < threshold_gb
+
+
+class _LockedIndexCatalogProxy:
+    """Acquires ``gpu_lock`` only across ``execute()`` so metadata fetches never block GPU search."""
+
+    def __init__(self, inner: IndexCatalog, gpu_lock: asyncio.Lock) -> None:
+        self._inner = inner
+        self._gpu_lock = gpu_lock
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        async with self._gpu_lock:
+            return await self._inner.execute(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class Container:
     """Owns the application's wired service graph."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or Settings.from_env()
+        self.gpu_lock: asyncio.Lock = asyncio.Lock()
+        self._sequential_gpu_offload: bool | None = None
         self.sqlite: SQLiteClient | None = None
         self.vectors: LanceDBClient | None = None
+        self.muq_mulan_vectors: LanceDBClient | None = None
+        self.muq_large_vectors: LanceDBClient | None = None
         self.maest_vectors: LanceDBClient | None = None
         self.seed_repository: SQLiteSeedRepository | None = None
         self.artist_mbid_cache_repository: SQLiteArtistMbidCacheRepository | None = None
@@ -434,10 +476,12 @@ class Container:
         self.llm_service: MultiLLMClient | None = None
         self.audio_decoder: FFmpegAudioDecoder | None = None
         self.feature_extractor: LibrosaFeatureExtractor | None = None
-        self.clap_embedder: ClapAudioEmbedder | None = None
+        self.muq_mulan_embedder: MuqMulanAudioEmbedder | None = None
+        self.muq_large_embedder: MuqLargeAudioEmbedder | None = None
         self.maest_embedder: MaestAudioEmbedder | None = None
         self.hardware_probe: HardwareProbe | None = None
         self.set_vectors: LanceDBClient | None = None
+        self.set_muq_mulan_vectors: LanceDBClient | None = None
         self.set_repository: HybridSetRepository | None = None
         self.set_downloader: YtDlpSetDownloader | None = None
         self.set_segmenter: SetSegmenter | None = None
@@ -459,6 +503,15 @@ class Container:
         self.tracklist_aligner: HungarianTracklistAligner | None = None
         self._started = False
 
+    @property
+    def sequential_gpu_offload(self) -> bool:
+        """Lazily determined sequential GPU residency flag for low-VRAM cards."""
+        if self._sequential_gpu_offload is None:
+            self._sequential_gpu_offload = _detect_sequential_gpu_offload(
+                self.settings.gpu_sequential_offload_vram_gb
+            )
+        return self._sequential_gpu_offload
+
     async def __aenter__(self) -> Self:
         await self.start()
         return self
@@ -476,10 +529,10 @@ class Container:
         acquire_write_lock: bool = False,
         lock_operation: str = "maintenance",
     ) -> AsyncIterator[HybridTrackRepository]:
-        """Open only SQLite + ``track_vectors`` LanceDB for maintenance/dry-run.
+        """Open SQLite plus active LanceDB tables for maintenance/dry-run.
 
-        Both stores must already exist; missing paths or tables raise
-        ``FileNotFoundError`` without creating directories, files, or migrations.
+        Both stores must already exist; missing paths or absence of all active
+        tables raise ``FileNotFoundError`` without creating files or migrations.
         """
         if not settings.sqlite_path.is_file():
             raise FileNotFoundError(
@@ -495,11 +548,12 @@ class Container:
             if read_only
             else ("id", "bpm", "camelot_key", "is_embedded", "updated_at")
         )
-        vectors = LanceDBClient(
-            settings.lancedb_path,
-            auto_index_on_upsert=False,
-            read_only=True,
+        active_specs: tuple[tuple[str, int, bool], ...] = (
+            ("muq_mulan_vectors", MUQ_MULAN_DIMENSION, True),
+            ("muq_large_vectors", MUQ_LARGE_DIMENSION, True),
+            ("maest_vectors", MAEST_DIMENSION, False),
         )
+        opened_stores: dict[str, LanceDBClient] = {}
         sqlite = SQLiteClient(
             settings.sqlite_path,
             read_only=read_only,
@@ -507,11 +561,33 @@ class Container:
             required_tracks_columns=required_columns,
         )
         async with AsyncExitStack() as stack:
-            await vectors.connect()
-            stack.push_async_callback(vectors.close)
+            for table_name, dim, include_src in active_specs:
+                client = LanceDBClient(
+                    settings.lancedb_path,
+                    table_name=table_name,
+                    vector_dimension=dim,
+                    auto_index_on_upsert=False,
+                    read_only=True,
+                    include_embed_source=include_src,
+                )
+                try:
+                    await client.connect()
+                except FileNotFoundError:
+                    continue
+                opened_stores[table_name] = client
+                stack.push_async_callback(client.close)
+            if not opened_stores:
+                raise FileNotFoundError(
+                    f"No active LanceDB vector tables found in: {settings.lancedb_path}"
+                )
             await sqlite.connect()
             stack.push_async_callback(sqlite.close)
-            repo = HybridTrackRepository(sqlite, vectors)
+            repo = HybridTrackRepository(
+                sqlite,
+                opened_stores.get("muq_mulan_vectors"),
+                maest_vectors=opened_stores.get("maest_vectors"),
+                muq_large_vectors=opened_stores.get("muq_large_vectors"),
+            )
             if acquire_write_lock and not read_only:
                 lock = CrossProcessCatalogWriteLock(
                     sqlite, settings.storage_dir / "catalog.write.lock"
@@ -536,14 +612,31 @@ class Container:
         sqlite = SQLiteClient(settings.sqlite_path)
         self.sqlite = sqlite
         await sqlite.connect()
-        vectors = LanceDBClient(settings.lancedb_path, auto_index_on_upsert=False)
-        self.vectors = vectors
-        await vectors.connect()
+        muq_mulan_vectors = LanceDBClient(
+            settings.lancedb_path,
+            table_name="muq_mulan_vectors",
+            vector_dimension=MUQ_MULAN_DIMENSION,
+            auto_index_on_upsert=False,
+            include_embed_source=True,
+        )
+        self.muq_mulan_vectors = muq_mulan_vectors
+        self.vectors = muq_mulan_vectors
+        await muq_mulan_vectors.connect()
+        muq_large_vectors = LanceDBClient(
+            settings.lancedb_path,
+            table_name="muq_large_vectors",
+            vector_dimension=MUQ_LARGE_DIMENSION,
+            auto_index_on_upsert=False,
+            include_embed_source=True,
+        )
+        self.muq_large_vectors = muq_large_vectors
+        await muq_large_vectors.connect()
         maest_vectors = LanceDBClient(
             settings.lancedb_path,
             table_name="maest_vectors",
             vector_dimension=MAEST_DIMENSION,
             auto_index_on_upsert=False,
+            include_embed_source=False,
         )
         self.maest_vectors = maest_vectors
         await maest_vectors.connect()
@@ -555,10 +648,12 @@ class Container:
         artist_mbid_cache_repository = SQLiteArtistMbidCacheRepository(sqlite)
         track_repository = HybridTrackRepository(
             sqlite,
-            vectors,
+            muq_mulan_vectors,
             blacklist=blacklist_repository,
             maest_vectors=maest_vectors,
             maest_taste_min_coverage=settings.maest_taste_min_coverage,
+            muq_large_vectors=muq_large_vectors,
+            muq_domain_center_min_samples=settings.muq_domain_center_min_samples,
         )
 
         http_client = httpx.AsyncClient(
@@ -605,10 +700,17 @@ class Container:
             ffmpeg_timeout_seconds=settings.ffmpeg_timeout_seconds,
         )
         feature_extractor = LibrosaFeatureExtractor()
-        clap_embedder = ClapAudioEmbedder(
-            model_id=settings.clap_model_id,
+        muq_mulan_embedder = MuqMulanAudioEmbedder(
+            model_id=settings.muq_mulan_model_id,
+            revision=settings.muq_mulan_model_revision,
             device=settings.device,
-            batch_size=settings.clap_batch_size,
+            batch_size=settings.muq_mulan_batch_size,
+        )
+        muq_large_embedder = MuqLargeAudioEmbedder(
+            model_id=settings.muq_large_model_id,
+            revision=settings.muq_large_model_revision,
+            device=settings.device,
+            batch_size=settings.muq_large_batch_size,
         )
         maest_embedder = MaestAudioEmbedder(
             model_id=settings.maest_model_id,
@@ -620,7 +722,9 @@ class Container:
         hardware_probe = HardwareProbe()
 
         self.sqlite = sqlite
-        self.vectors = vectors
+        self.muq_mulan_vectors = muq_mulan_vectors
+        self.muq_large_vectors = muq_large_vectors
+        self.vectors = muq_mulan_vectors
         self.maest_vectors = maest_vectors
         self.blacklist_repository = blacklist_repository
         self.liked_artist_repository = liked_artist_repository
@@ -647,11 +751,13 @@ class Container:
         self.llm_service = llm_service
         self.audio_decoder = audio_decoder
         self.feature_extractor = feature_extractor
-        self.clap_embedder = clap_embedder
+        self.muq_mulan_embedder = muq_mulan_embedder
+        self.muq_large_embedder = muq_large_embedder
         self.maest_embedder = maest_embedder
         self.hardware_probe = hardware_probe
         self.worker_initializer = configure_analysis_worker_process
         self.clock = time.monotonic
+        seq_offload = self.sequential_gpu_offload
         self.build_seed_list = BuildSeedList(
             discovery=deezer_crawler,
             seed_repository=seed_repository,
@@ -671,8 +777,10 @@ class Container:
             track_repository=track_repository,
             audio_decoder=audio_decoder,
             feature_extractor=feature_extractor,
-            audio_embedder=clap_embedder,
+            audio_embedder=muq_mulan_embedder,
+            acoustic_embedder=muq_large_embedder,
             style_embedder=maest_embedder,
+            sequential_gpu_offload=seq_offload,
             liked_artist_repository=liked_artist_repository,
             blacklist_repository=blacklist_repository,
             cpu_workers=settings.cpu_workers,
@@ -681,13 +789,16 @@ class Container:
             worker_initializer=configure_analysis_worker_process,
             clock=time.monotonic,
         )
+        locked_index_catalog = _LockedIndexCatalogProxy(
+            self.index_catalog, self.gpu_lock
+        )
         self.fetch_catalog_metadata = FetchCatalogMetadata(
             seed_repository=seed_repository,
             catalog_provider=itunes_provider,
             track_repository=track_repository,
             blacklist_repository=blacklist_repository,
             staged_review_repository=staged_review_repository,
-            index_catalog=self.index_catalog,
+            index_catalog=locked_index_catalog,  # type: ignore[arg-type]
             collaborator_extractor=parse_collaborators,
         )
         self.fetch_artist_tracks = FetchArtistTracks(
@@ -695,7 +806,7 @@ class Container:
             track_repository=track_repository,
             seed_repository=seed_repository,
             seed_discovery=deezer_crawler,
-            index_catalog=self.index_catalog,
+            index_catalog=locked_index_catalog,  # type: ignore[arg-type]
             blacklist_repository=blacklist_repository,
             staged_review_repository=staged_review_repository,
         )
@@ -724,7 +835,7 @@ class Container:
             sequence_optimizer=self.sequence_optimizer,
         )
         self.vibe_search = VibeSearch(
-            embedder=clap_embedder,
+            embedder=muq_mulan_embedder,
             track_repository=track_repository,
         )
         local_library_scanner = LocalLibraryScanner()
@@ -732,7 +843,10 @@ class Container:
             scanner=local_library_scanner,
             audio_decoder=audio_decoder,
             feature_extractor=feature_extractor,
-            audio_embedder=clap_embedder,
+            audio_embedder=muq_mulan_embedder,
+            acoustic_embedder=muq_large_embedder,
+            style_embedder=maest_embedder,
+            sequential_gpu_offload=seq_offload,
             track_repository=track_repository,
             seed_repository=seed_repository,
             blacklist_repository=blacklist_repository,
@@ -761,22 +875,24 @@ class Container:
         self.download_tracks = download_tracks
 
         # ----- Phase 4: DJ set analysis -----------------------------------
-        # Second disk-backed table: whole-set mean vectors. A separate
-        # LanceDBClient instance keeps the track schema untouched.
-        set_vectors = LanceDBClient(
+        # Separate table for MuQ-MuLan whole-set mean vectors so legacy CLAP
+        # ``set_vectors`` is never opened or mixed with 512d MuQ-MuLan vectors.
+        set_muq_mulan_vectors = LanceDBClient(
             settings.lancedb_path,
-            table_name="set_vectors",
+            table_name="set_muq_mulan_vectors",
+            vector_dimension=MUQ_MULAN_DIMENSION,
             schema=SET_VECTOR_SCHEMA,
         )
-        self.set_vectors = set_vectors
-        await set_vectors.connect()
-        set_repository = HybridSetRepository(sqlite, set_vectors)
+        self.set_muq_mulan_vectors = set_muq_mulan_vectors
+        self.set_vectors = set_muq_mulan_vectors
+        await set_muq_mulan_vectors.connect()
+        set_repository = HybridSetRepository(sqlite, set_muq_mulan_vectors)
         set_downloader = YtDlpSetDownloader(
             cache_dir=settings.set_cache_dir,
             cookies_file=settings.ytdlp_cookies_file,
             cookies_from_browser=settings.ytdlp_cookies_from_browser,
         )
-        set_segmenter = SetSegmenter(embedder=clap_embedder)
+        set_segmenter = SetSegmenter(embedder=muq_mulan_embedder)
         shazam_fingerprinter = ShazamFingerprinter()
         self.set_repository = set_repository
         self.set_downloader = set_downloader
@@ -788,7 +904,7 @@ class Container:
             audio_segmenter=set_segmenter,
             audio_decoder=audio_decoder,
             feature_extractor=feature_extractor,
-            audio_embedder=clap_embedder,
+            audio_embedder=muq_mulan_embedder,
             track_repository=track_repository,
             set_repository=set_repository,
             seed_repository=seed_repository,
@@ -799,11 +915,7 @@ class Container:
             # ProcessPoolExecutor per run and shuts it down afterwards.
             cpu_workers=settings.cpu_workers,
             worker_initializer=configure_analysis_worker_process,
-            embed_batch_size=(
-                min(settings.clap_batch_size, 16)
-                if isinstance(settings.clap_batch_size, int)
-                else 16
-            ),
+            embed_batch_size=min(settings.muq_mulan_batch_size, 16),
         )
         self.find_similar_for_set = FindSimilarForSet(
             track_repository=track_repository,
@@ -834,29 +946,23 @@ class Container:
                         exc_info=True,
                     )
 
-            embedder = getattr(self, "clap_embedder", None)
-            self.clap_embedder = None
-            if embedder is not None:
+            for embedder_attr in (
+                "muq_mulan_embedder",
+                "muq_large_embedder",
+                "maest_embedder",
+            ):
+                embedder = getattr(self, embedder_attr, None)
+                setattr(self, embedder_attr, None)
+                if embedder is None:
+                    continue
                 try:
-                    release_fn = getattr(embedder, "release_cache", None)
-                    if callable(release_fn):
-                        release_fn()
-                except Exception:
-                    LOGGER.warning(
-                        "Failed releasing container CLAP cache",
-                        exc_info=True,
-                    )
-
-            maest_embedder = getattr(self, "maest_embedder", None)
-            self.maest_embedder = None
-            if maest_embedder is not None:
-                try:
-                    close_fn = getattr(maest_embedder, "close", None)
+                    close_fn = getattr(embedder, "close", None)
                     if callable(close_fn):
                         close_fn()
                 except Exception:
                     LOGGER.warning(
-                        "Failed closing container MAEST embedder",
+                        "Failed closing container embedder %s",
+                        embedder_attr,
                         exc_info=True,
                     )
 
@@ -865,13 +971,18 @@ class Container:
                 ("listenbrainz_provider", "aclose"),
                 ("lastfm_provider", "aclose"),
                 ("http_client", "aclose"),
-                ("set_vectors", "close"),
+                ("set_muq_mulan_vectors", "close"),
                 ("maest_vectors", "close"),
-                ("vectors", "close"),
+                ("muq_large_vectors", "close"),
+                ("muq_mulan_vectors", "close"),
                 ("sqlite", "close"),
             ):
                 resource = getattr(self, attr, None)
                 setattr(self, attr, None)
+                if attr == "set_muq_mulan_vectors":
+                    self.set_vectors = None
+                elif attr == "muq_mulan_vectors":
+                    self.vectors = None
                 if resource is None:
                     continue
                 try:
@@ -880,10 +991,67 @@ class Container:
                     LOGGER.warning(
                         "Failed closing container resource %s", attr, exc_info=True
                     )
+            self.vectors = None
+            self.set_vectors = None
+            self._sequential_gpu_offload = None
         finally:
             self._started = False
 
     # -------------------------------------------------------- Colab pilot API
+
+    @staticmethod
+    async def purge_legacy_clap_vectors(
+        settings: Settings,
+        *,
+        apply: bool = False,
+    ) -> tuple[list[tuple[str, int | None, int]], int]:
+        """Inspect or delete obsolete legacy CLAP LanceDB tables (`track_vectors`, `set_vectors`).
+
+        Returns ``(rows, total_bytes)`` where each row is ``(table_name, row_count_or_none, size_bytes)``.
+        """
+        import shutil
+
+        import lancedb
+
+        legacy_names = ("track_vectors", "set_vectors")
+        lancedb_dir = settings.lancedb_path
+        targets: list[tuple[str, Path, int | None, int]] = []
+        if lancedb_dir.is_dir():
+            db = lancedb.connect(str(lancedb_dir))
+            for name in legacy_names:
+                table_dir = lancedb_dir / f"{name}.lance"
+                if not table_dir.exists():
+                    continue
+                row_count: int | None = None
+                try:
+                    row_count = int(db.open_table(name).count_rows())
+                except Exception:
+                    row_count = None
+                size_bytes = sum(
+                    p.stat().st_size for p in table_dir.rglob("*") if p.is_file()
+                )
+                targets.append((name, table_dir, row_count, size_bytes))
+
+        total_bytes = sum(item[3] for item in targets)
+        if apply and targets:
+            sqlite = SQLiteClient(
+                settings.sqlite_path,
+                read_only=False,
+                initialize_schema=False,
+            )
+            await sqlite.connect()
+            try:
+                lock = CrossProcessCatalogWriteLock(
+                    sqlite, settings.storage_dir / "catalog.write.lock"
+                )
+                async with lock.acquire("purge_legacy_clap_vectors", wait_seconds=0.0):
+                    for _name, table_dir, _rows, _sz in targets:
+                        if table_dir.exists():
+                            shutil.rmtree(table_dir)
+            finally:
+                await sqlite.close()
+
+        return ([(name, rows, sz) for name, _p, rows, sz in targets], total_bytes)
 
     @staticmethod
     def pilot_resolve_storage(storage_dir: Path) -> tuple[Path, Path, Path]:
@@ -934,7 +1102,7 @@ class Container:
         max_failures: int = 3,
         allow_fewer: bool = False,
         exclude_embedded_from: Path | None = None,
-        engine: Literal["clap", "maest"] = "clap",
+        engine: Literal["muq", "maest", "all"] = "muq",
     ) -> object:
         """Export a frozen JSONL manifest from a disposable catalog snapshot."""
         from data.colab_pilot.exporter import export_manifest_from_snapshot
@@ -959,7 +1127,7 @@ class Container:
         max_failures: int = 3,
         allow_fewer: bool = False,
         exclude_embedded_from: Path | None = None,
-        engine: Literal["clap", "maest"] = "clap",
+        engine: Literal["muq", "maest", "all"] = "muq",
     ) -> object:
         """Export resumable Colab batch manifests from a disposable snapshot."""
         from data.colab_pilot.exporter import export_batches_from_snapshot
@@ -1035,7 +1203,7 @@ class Container:
         allowed_genres: Any = None,
         electronic_only: bool = False,
         allow_missing_genre: bool = True,
-        engine: Literal["clap", "maest"] = "clap",
+        engine: Literal["muq", "maest", "all"] = "muq",
         colab_tracker: Any = None,
     ) -> object:
         """Package eligible pending tracks from a repository into one Colab upload zip."""
@@ -1071,19 +1239,24 @@ class Container:
         telemetry_interval_seconds: float = 1.0,
         disk_monitor: Any = None,
         colab_tracker: Any = None,
+        muq_mulan_vectors: Any = None,
+        muq_large_vectors: Any = None,
         maest_vectors: Any = None,
     ) -> object:
         """Validate and import a Colab results zip (or single JSON) automatically.
 
-        When ``apply=True``, ensures the ``maest_vectors`` handle attached to
-        ``track_repository`` is connected before committing MAEST vectors.
+        When ``apply=True``, ensures all attached active vector store handles
+        (``muq_mulan_vectors``, ``muq_large_vectors``, ``maest_vectors``) are
+        connected before committing vectors.
         """
         from data.colab_pilot.bundle import import_results_bundle_to_repo
 
-        if apply and maest_vectors is not None:
-            connect_fn = getattr(maest_vectors, "connect", None)
-            if callable(connect_fn):
-                await connect_fn()
+        if apply:
+            for handle in (muq_mulan_vectors, muq_large_vectors, maest_vectors):
+                if handle is not None:
+                    connect_fn = getattr(handle, "connect", None)
+                    if callable(connect_fn):
+                        await connect_fn()
         return await import_results_bundle_to_repo(
             track_repository,
             raw_bytes,
@@ -1107,16 +1280,20 @@ class Container:
         storage_dir: Path,
         apply: bool = False,
         batch_size: int = 16,
-        engine: Literal["clap", "maest"] | None = None,
+        engine: Literal["muq", "maest", "all"] | None = None,
+        muq_mulan_vectors: Any = None,
+        muq_large_vectors: Any = None,
         maest_vectors: Any = None,
     ) -> object:
         """Validate and optionally import Colab results into an explicit disposable catalog."""
         from data.colab_pilot.importer import import_results_to_catalog
 
-        if apply and maest_vectors is not None:
-            connect_fn = getattr(maest_vectors, "connect", None)
-            if callable(connect_fn):
-                await connect_fn()
+        if apply:
+            for handle in (muq_mulan_vectors, muq_large_vectors, maest_vectors):
+                if handle is not None:
+                    connect_fn = getattr(handle, "connect", None)
+                    if callable(connect_fn):
+                        await connect_fn()
         return await import_results_to_catalog(
             manifest_path,
             results_path,
@@ -1124,6 +1301,8 @@ class Container:
             apply=apply,
             batch_size=batch_size,
             engine=engine,
+            muq_mulan_vectors=muq_mulan_vectors,
+            muq_large_vectors=muq_large_vectors,
             maest_vectors=maest_vectors,
         )
 

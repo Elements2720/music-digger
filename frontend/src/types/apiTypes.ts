@@ -26,6 +26,8 @@ export type TasteRankingResponse = Omit<Schemas["TasteRankingResponse"], "matche
 };
 
 export type GenreStat = Schemas["GenreStatDTO"];
+export type StyleStat = Schemas["StyleStatDTO"];
+export type StylesResponse = Schemas["StylesResponse"];
 export type BpmBucketStat = Schemas["BpmBucketStatDTO"];
 export type SourceStat = Schemas["SourceStatDTO"];
 export type KeyStat = RequiredNullables<Schemas["KeyStatDTO"]>;
@@ -54,13 +56,20 @@ export type GenrePresetsResponse = Schemas["GenrePresetsResponse"];
 export type ArtistTasteBadgesResponse = Schemas["ArtistTasteBadgesResponse"];
 
 export type SeedPurgeBody = Partial<Schemas["SeedPurgeRequest"]>;
-export type DigResponse = {
+export type DigResponse = Omit<
+  Schemas["DigResponse"],
+  "reference" | "matches"
+> & {
   reference: Track;
   matches: Match[];
-  similarity_model: "maest" | "clap";
 };
 export type VibeSearchResponse = { query: string; matches: Match[] };
-export type FilterCatalogResponse = { tracks: Track[] };
+export type FilterCatalogResponse = Omit<
+  Schemas["FilterCatalogResponse"],
+  "tracks"
+> & {
+  tracks: Track[];
+};
 export type SearchTracksResponse = { tracks: Track[]; query: string };
 export type RecentTracksResponse = { tracks: Track[]; embedded_total: number };
 export type TrackLookupResponse = { tracks: Track[] };

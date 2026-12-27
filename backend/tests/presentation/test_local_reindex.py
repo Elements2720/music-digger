@@ -199,6 +199,31 @@ async def test_local_reindex_worker_shutdown_cancels_within_deadline() -> None:
     assert worker.pending_count == 0
 
 
+async def test_local_reindex_worker_holds_gpu_lock_across_execute() -> None:
+    lock_states: list[bool] = []
+    done = asyncio.Event()
+    gpu_lock = asyncio.Lock()
+
+    async def _execute(**kwargs: Any) -> Any:
+        del kwargs
+        lock_states.append(gpu_lock.locked())
+        done.set()
+        return SimpleNamespace(processed=1, failed=0)
+
+    container = SimpleNamespace(
+        catalog_write_lock=_RecordingLock(busy=False),
+        gpu_lock=gpu_lock,
+        index_catalog=SimpleNamespace(execute=_execute),
+    )
+    worker = LocalReindexWorker(lambda: container, coalesce_seconds=0.01)
+
+    assert worker.enqueue("t:gpu") is True
+    await asyncio.wait_for(done.wait(), timeout=2.0)
+    await worker.shutdown(timeout=1.0)
+    assert lock_states == [True]
+    assert gpu_lock.locked() is False
+
+
 async def test_shutdown_runtime_and_lifespan_drain_worker_before_container_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

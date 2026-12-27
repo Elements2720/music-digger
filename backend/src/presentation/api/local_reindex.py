@@ -137,13 +137,15 @@ class LocalReindexWorker:
         if index_catalog is None:
             return
         lock = getattr(container, "catalog_write_lock", None)
+        gpu_lock = getattr(container, "gpu_lock", None)
         ctx = (
             lock.acquire("auto_reindex_download", wait_seconds=0.0)
             if lock is not None
             else contextlib.nullcontext()
         )
+        gpu_ctx = gpu_lock if gpu_lock is not None else contextlib.nullcontext()
         try:
-            async with ctx:
+            async with ctx, gpu_ctx:
                 await index_catalog.execute(
                     track_ids=batch,
                     reindex=True,

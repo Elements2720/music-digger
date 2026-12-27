@@ -1,7 +1,8 @@
 """FastAPI application factory for the local Mission Control UI.
 
 The app owns exactly one :class:`~container.Container` for its whole lifetime
-(CLAP stays warm in VRAM; SQLite/LanceDB have a single owner). Long jobs run as
+(OpenMuQ + Discogs-MAEST embedders stay warm with optional sequential GPU offload
+on <12 GiB cards; SQLite/LanceDB have a single owner). Long jobs run as
 ``asyncio.Task`` objects over that container and stream progress over SSE.
 
 Nothing here imports concrete data-layer classes: the container is created by

@@ -90,7 +90,8 @@ async def test_set_vectors_keeps_auto_index_on_upsert_true_and_fetch_artist_is_w
         assert container.set_vectors._auto_index_on_upsert is True
         assert container.fetch_artist_tracks is not None
         assert container.index_catalog is not None
-        assert container.fetch_artist_tracks._index_catalog is container.index_catalog
+        assert container.fetch_artist_tracks._index_catalog is not container.index_catalog
+        assert container.fetch_artist_tracks._index_catalog._inner is container.index_catalog
 
         from domain.entities.track import Track
         from domain.use_cases.index_catalog import IndexResult
@@ -144,22 +145,22 @@ async def test_get_vectors_raises_on_corrupt_read_instead_of_returning_partial(
         await client.close()
 
 
-async def test_container_startup_supports_auto_and_large_manual_clap_batches_unclamped(
+async def test_container_startup_supports_default_and_large_manual_muq_batches_unclamped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Full Container startup handles CLAP_BATCH_SIZE=auto (keeping DJ-set batch int)
+    """Full Container startup handles default MUQ_MULAN_BATCH_SIZE=8 (keeping DJ-set batch int)
     and large manual worker/window/concurrency overrides without silent clamping."""
     iso_auto = tmp_path / "auto_root"
     monkeypatch.setenv("STORAGE_DIR", str(iso_auto / "storage"))
     monkeypatch.setenv("SQLITE_PATH", str(iso_auto / "storage" / "app.db"))
     monkeypatch.setenv("LANCEDB_PATH", str(iso_auto / "storage" / "lancedb"))
-    monkeypatch.delenv("CLAP_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("MUQ_MULAN_BATCH_SIZE", raising=False)
     monkeypatch.delenv("ANALYSIS_MAX_WORKERS", raising=False)
     monkeypatch.delenv("PREVIEW_CONCURRENCY", raising=False)
     monkeypatch.delenv("INDEX_TRACK_BATCH_SIZE", raising=False)
 
     s_auto = Settings.from_env(iso_auto)
-    assert s_auto.clap_batch_size == "auto"
+    assert s_auto.muq_mulan_batch_size == 8
     assert s_auto.cpu_workers == 6
     assert s_auto.preview_concurrency == 16
     assert s_auto.track_batch_size == 16
@@ -167,10 +168,13 @@ async def test_container_startup_supports_auto_and_large_manual_clap_batches_unc
     c_auto = Container(_isolated_settings(iso_auto))
     await c_auto.start()
     try:
-        assert c_auto.clap_embedder is not None and c_auto.clap_embedder.batch_size == "auto"
+        assert (
+            c_auto.muq_mulan_embedder is not None
+            and c_auto.muq_mulan_embedder.batch_size == 8
+        )
         assert c_auto.analyze_dj_set is not None
         assert isinstance(c_auto.analyze_dj_set._embed_batch_size, int)
-        assert c_auto.analyze_dj_set._embed_batch_size == 16
+        assert c_auto.analyze_dj_set._embed_batch_size == 8
         assert c_auto.index_catalog is not None
         assert c_auto.index_catalog._cpu_workers == 6
         assert c_auto.index_catalog._decode_workers == 16
@@ -178,13 +182,13 @@ async def test_container_startup_supports_auto_and_large_manual_clap_batches_unc
         await c_auto.close()
 
     iso_manual = tmp_path / "manual_root"
-    monkeypatch.setenv("CLAP_BATCH_SIZE", "72")
+    monkeypatch.setenv("MUQ_MULAN_BATCH_SIZE", "72")
     monkeypatch.setenv("ANALYSIS_MAX_WORKERS", "8")
     monkeypatch.setenv("PREVIEW_CONCURRENCY", "20")
     monkeypatch.setenv("INDEX_TRACK_BATCH_SIZE", "24")
 
     s_manual = Settings.from_env(iso_manual)
-    assert s_manual.clap_batch_size == 72
+    assert s_manual.muq_mulan_batch_size == 72
     assert s_manual.cpu_workers == 8
     assert s_manual.preview_concurrency == 20
     assert s_manual.track_batch_size == 24
@@ -192,7 +196,10 @@ async def test_container_startup_supports_auto_and_large_manual_clap_batches_unc
     c_manual = Container(_isolated_settings(iso_manual))
     await c_manual.start()
     try:
-        assert c_manual.clap_embedder is not None and c_manual.clap_embedder.batch_size == 72
+        assert (
+            c_manual.muq_mulan_embedder is not None
+            and c_manual.muq_mulan_embedder.batch_size == 72
+        )
         assert c_manual.audio_decoder is not None and c_manual.audio_decoder.download_concurrency == 20
         assert c_manual.analyze_dj_set is not None and c_manual.analyze_dj_set._embed_batch_size == 16
         assert c_manual.index_catalog is not None

@@ -33,7 +33,12 @@ async def _seed_broken_catalog(
     key: str = "9A",
 ) -> None:
     sqlite = SQLiteClient(storage_dir / "app.db")
-    vectors = LanceDBClient(storage_dir / "lancedb", vector_dimension=512)
+    vectors = LanceDBClient(
+        storage_dir / "lancedb",
+        table_name="muq_mulan_vectors",
+        vector_dimension=512,
+        include_embed_source=True,
+    )
     await sqlite.connect()
     await vectors.connect()
     try:
@@ -50,6 +55,7 @@ async def _seed_broken_catalog(
                     bpm=BPM(bpm),
                     key=CamelotKey(key),
                     embedding=vec,
+                    muq_embed_source="preview",
                 )
             ]
         )
@@ -99,7 +105,7 @@ def _create_legacy_unmigrated_catalog(storage_dir: Path) -> None:
             pa.field("vector", pa.list_(pa.float16(), 512)),
         ]
     )
-    tbl = db.create_table("track_vectors", schema=schema)
+    tbl = db.create_table("muq_mulan_vectors", schema=schema)
     tbl.add(
         [
             {
@@ -358,10 +364,10 @@ def test_cli_apply_rejects_unrelated_sqlite_and_empty_lancedb_without_mutation(
     finally:
         verify_conn.close()
 
-    # Also verify apply rejects an unrelated app.db even when LanceDB has track_vectors.
+    # Also verify apply rejects an unrelated app.db even when LanceDB has muq_mulan_vectors.
     lancedb_conn = lancedb.connect(str(lancedb_dir))
     lancedb_conn.create_table(
-        "track_vectors",
+        "muq_mulan_vectors",
         schema=pa.schema(
             [
                 pa.field("id", pa.string()),

@@ -26,10 +26,13 @@ from data.colab_pilot.bundle import (
 )
 from data.colab_pilot.results_format import (
     EXPECTED_DTYPE,
-    EXPECTED_EMBEDDING_DIMENSION,
-    EXPECTED_MODEL_ID,
-    EXPECTED_MODEL_REVISION,
-    EXPECTED_PREPROCESSING,
+    EXPECTED_MUQ_LARGE_DIMENSION,
+    EXPECTED_MUQ_LARGE_MODEL_ID,
+    EXPECTED_MUQ_LARGE_REVISION,
+    EXPECTED_MUQ_MULAN_DIMENSION,
+    EXPECTED_MUQ_MULAN_MODEL_ID,
+    EXPECTED_MUQ_MULAN_REVISION,
+    MULTI_RESULT_FORMAT_VERSION,
 )
 from data.datasources.local.lancedb_client import LanceDBClient
 from data.datasources.local.sqlite_client import SQLiteClient
@@ -77,43 +80,59 @@ def _build_results_zip(
         if fail_last and idx == len(track_ids) - 1:
             records.append(
                 {
-                    "schema_version": "digdeeper.colab_index_result.v1",
                     "track_id": tid,
                     "status": "error",
                     "error": "simulated colab error",
                 }
             )
         else:
-            vec = [0.0] * 512
-            vec[0] = 1.0
+            mulan_vec = [0.0] * 512
+            mulan_vec[0] = 1.0
+            large_vec = [0.0] * 1024
+            large_vec[0] = 1.0
             records.append(
                 {
-                    "schema_version": "digdeeper.colab_index_result.v1",
                     "track_id": tid,
                     "status": "ok",
-                    "bpm": 128.0,
-                    "camelot_key": "8A",
-                    "embedding": vec,
+                    "muq_mulan_embedding": mulan_vec,
+                    "muq_large_embedding": large_vec,
                 }
             )
     batch_payload: dict[str, object] = {
-        "format_version": "digdeeper.colab_index_result.v1",
+        "format_version": MULTI_RESULT_FORMAT_VERSION,
+        "engine": "muq",
         "manifest_sha256": manifest_sha,
         "manifest_track_count": len(track_ids),
-        "model": {
-            "model_id": EXPECTED_MODEL_ID,
-            "model_revision": EXPECTED_MODEL_REVISION,
-            "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
-            "dtype": EXPECTED_DTYPE,
+        "models": {
+            "muq_mulan": {
+                "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "audio_head|uniform_l2",
+            },
+            "muq_large": {
+                "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "last_4|uniform_l2",
+            },
         },
-        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "preprocessing": {
+            "sample_rate": 24_000,
+            "channels": 1,
+            "window_seconds": 10,
+            "window_pooling": "uniform_l2",
+        },
         "runtime": {"device": "cuda", "elapsed_seconds": 1.0},
         "outcomes": records,
     }
     if export_id is not None:
         batch_payload["export_id"] = export_id
     index_payload: dict[str, object] = {
-        "schema_version": "digdeeper.colab_index_result.v1",
+        "format_version": MULTI_RESULT_FORMAT_VERSION,
+        "engine": "muq",
         "batches": [
             {
                 "batch_file": "batch_0000.json",
@@ -495,13 +514,27 @@ async def test_proof_colab_ambiguous_shared_batch_pre_upgrade_migration_and_life
     tmp_path: Path,
 ) -> None:
     sqlite = SQLiteClient(tmp_path / "colab_proof.db")
-    vectors = LanceDBClient(tmp_path / "lancedb_colab", vector_dimension=512)
+    vectors = LanceDBClient(
+        tmp_path / "lancedb_colab",
+        table_name="muq_mulan_vectors",
+        vector_dimension=512,
+        include_embed_source=True,
+    )
+    large_vectors = LanceDBClient(
+        tmp_path / "lancedb_colab",
+        table_name="muq_large_vectors",
+        vector_dimension=1024,
+        include_embed_source=True,
+    )
     await sqlite.connect()
     await vectors.connect()
+    await large_vectors.connect()
     try:
         bl_repo = SQLiteBlacklistRepository(sqlite)
         seed_repo = SQLiteSeedRepository(sqlite, blacklist=bl_repo)
-        track_repo = HybridTrackRepository(sqlite, vectors, blacklist=bl_repo)
+        track_repo = HybridTrackRepository(
+            sqlite, vectors, blacklist=bl_repo, muq_large_vectors=large_vectors
+        )
         run_repo = SQLiteCleanupRunRepository(sqlite)
         ledger_path = tmp_path / ".colab_pilot_manifests.json"
         colab_store = ColabExportLedgerStore(sqlite, ledger_path)
@@ -631,6 +664,7 @@ async def test_proof_colab_ambiguous_shared_batch_pre_upgrade_migration_and_life
         finally:
             await sqlite2.close()
     finally:
+        await large_vectors.close()
         await vectors.close()
         await sqlite.close()
 

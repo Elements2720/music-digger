@@ -16,10 +16,13 @@ from data.colab_pilot.bundle import (
 )
 from data.colab_pilot.results_format import (
     EXPECTED_DTYPE,
-    EXPECTED_EMBEDDING_DIMENSION,
-    EXPECTED_MODEL_ID,
-    EXPECTED_MODEL_REVISION,
-    EXPECTED_PREPROCESSING,
+    EXPECTED_MUQ_LARGE_DIMENSION,
+    EXPECTED_MUQ_LARGE_MODEL_ID,
+    EXPECTED_MUQ_LARGE_REVISION,
+    EXPECTED_MUQ_MULAN_DIMENSION,
+    EXPECTED_MUQ_MULAN_MODEL_ID,
+    EXPECTED_MUQ_MULAN_REVISION,
+    MULTI_RESULT_FORMAT_VERSION,
 )
 from data.datasources.local.lancedb_client import LanceDBClient
 from data.datasources.local.sqlite_client import SQLiteClient
@@ -54,37 +57,54 @@ def _make_results_zip(
     export_id: str | None = None,
 ) -> bytes:
     records = []
-    vec = [0.0] * 512
-    vec[0] = 1.0
+    mulan_vec = [0.0] * 512
+    mulan_vec[0] = 1.0
+    large_vec = [0.0] * 1024
+    large_vec[0] = 1.0
     for tid in track_ids:
         records.append(
             {
-                "schema_version": "digdeeper.colab_index_result.v1",
                 "track_id": tid,
                 "status": "ok",
-                "bpm": 128.0,
-                "camelot_key": "8A",
-                "embedding": vec,
+                "muq_mulan_embedding": mulan_vec,
+                "muq_large_embedding": large_vec,
             }
         )
     batch_payload: dict[str, object] = {
-        "format_version": "digdeeper.colab_index_result.v1",
+        "format_version": MULTI_RESULT_FORMAT_VERSION,
+        "engine": "muq",
         "manifest_sha256": manifest_sha,
         "manifest_track_count": len(track_ids),
-        "model": {
-            "model_id": EXPECTED_MODEL_ID,
-            "model_revision": EXPECTED_MODEL_REVISION,
-            "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
-            "dtype": EXPECTED_DTYPE,
+        "models": {
+            "muq_mulan": {
+                "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "audio_head|uniform_l2",
+            },
+            "muq_large": {
+                "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "last_4|uniform_l2",
+            },
         },
-        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "preprocessing": {
+            "sample_rate": 24_000,
+            "channels": 1,
+            "window_seconds": 10,
+            "window_pooling": "uniform_l2",
+        },
         "runtime": {"device": "cuda", "elapsed_seconds": 1.0},
         "outcomes": records,
     }
     if export_id is not None:
         batch_payload["export_id"] = export_id
     idx_payload: dict[str, object] = {
-        "schema_version": "digdeeper.colab_index_result.v1",
+        "format_version": MULTI_RESULT_FORMAT_VERSION,
+        "engine": "muq",
         "batches": [{"batch_file": "batch_0000.json", "manifest_sha256": manifest_sha}],
     }
     if export_id is not None:
@@ -628,7 +648,6 @@ async def test_stale_vector_reader_refreshes_and_pilot_import_respects_lock(
     from container import Container, Settings
     from data.colab_pilot.importer import import_results_to_catalog
     from data.colab_pilot.manifest import ManifestRow, write_manifest
-    from data.colab_pilot.results_format import EXPECTED_PREPROCESSING
     from domain.entities.track import EmbeddingVector
     from domain.interfaces.repositories import CatalogWriteBusyError
 
@@ -716,26 +735,39 @@ async def test_stale_vector_reader_refreshes_and_pilot_import_respects_lock(
         res_path.write_text(
             json.dumps(
                 {
-                    "format_version": "digdeeper.colab_index_result.v1",
+                    "format_version": MULTI_RESULT_FORMAT_VERSION,
+                    "engine": "muq",
                     "manifest_sha256": sha,
                     "manifest_track_count": 1,
-                    "model": {
-                        "model_id": "laion/clap-htsat-unfused",
-                        "model_revision": "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
-                        "embedding_dimension": 512,
-                        "dtype": "float16",
-                        "sample_rate": 48000,
+                    "models": {
+                        "muq_mulan": {
+                            "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                            "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                            "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                            "dtype": EXPECTED_DTYPE,
+                            "pooling": "audio_head|uniform_l2",
+                        },
+                        "muq_large": {
+                            "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                            "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                            "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                            "dtype": EXPECTED_DTYPE,
+                            "pooling": "last_4|uniform_l2",
+                        },
                     },
-                    "preprocessing": dict(EXPECTED_PREPROCESSING),
+                    "preprocessing": {
+                        "sample_rate": 24_000,
+                        "channels": 1,
+                        "window_seconds": 10,
+                        "window_pooling": "uniform_l2",
+                    },
                     "runtime": {},
                     "outcomes": [
                         {
                             "track_id": "trk_q",
                             "status": "ok",
-                            "embedding": vec_a,
-                            "dtype": "float16",
-                            "bpm": 128.0,
-                            "camelot_key": "8A",
+                            "muq_mulan_embedding": vec_a,
+                            "muq_large_embedding": [1.0] + [0.0] * 1023,
                         }
                     ],
                 }

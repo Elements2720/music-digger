@@ -55,7 +55,7 @@ def check_hw() -> None:
         else:
             table.add_row(
                 "CUDA",
-                "[yellow]unavailable - CLAP will run on CPU[/]",
+                "[yellow]unavailable - OpenMuQ / Discogs-MAEST will run on CPU[/]",
             )
             table.add_row("GPU", "[dim]none detected[/]")
         table.add_row("RAM (free/total)", info.ram_summary())

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +23,7 @@ from domain.entities.analytics import (
     SeedSourceStat,
     SimilarArtistMatch,
     SourceStat,
+    StyleStat,
 )
 from domain.entities.dj_set import DJSet, Passage, SetMatch, TrackMatch
 from domain.entities.search import SearchFilter
@@ -75,7 +76,18 @@ def make_track(
     source: str = "itunes",
     local_path: str | None = None,
     embed_source: str | None = None,
+    maest_embedded: bool = False,
+    style_tags: tuple[str, ...] = (),
+    muq_mulan_embedded: bool | None = None,
+    muq_large_embedded: bool | None = None,
+    muq_embed_source: str | None = None,
 ) -> Track:
+    resolved_mulan = (
+        embedding is not None if muq_mulan_embedded is None else muq_mulan_embedded
+    )
+    resolved_large = (
+        embedding is not None if muq_large_embedded is None else muq_large_embedded
+    )
     return Track(
         id=track_id,
         title=title or f"Title {track_id}",
@@ -89,6 +101,11 @@ def make_track(
         source=source,
         local_path=local_path,
         embed_source=embed_source,  # type: ignore[arg-type]
+        maest_embedded=maest_embedded,
+        style_tags=style_tags,
+        muq_mulan_embedded=resolved_mulan,
+        muq_large_embedded=resolved_large,
+        muq_embed_source=muq_embed_source,  # type: ignore[arg-type]
         embedding=(
             EmbeddingVector(values=embedding, dimension=2)
             if embedding is not None
@@ -160,20 +177,39 @@ class FakeTrackRepository(ITrackRepository):
                 if t.genre is not None
                 and t.genre.casefold() == search_filter.genre_filter.casefold()
             ]
+        if search_filter.style_filter is not None:
+            want_style = search_filter.style_filter.casefold()
+            scored = [
+                (t, s)
+                for t, s in scored
+                if any(st.casefold() == want_style for st in t.style_tags)
+            ]
         scored.sort(key=lambda pair: pair[1], reverse=True)
         return [
             TrackMatch(track=track, similarity_score=score)
             for track, score in scored[: search_filter.limit]
         ]
 
-    async def find_by_filter(self, search_filter: SearchFilter) -> Sequence[Track]:
+    async def find_by_filter_page(
+        self, search_filter: SearchFilter, *, offset: int = 0
+    ) -> Sequence[Track]:
         hits = [
             t
             for t in self.tracks.values()
             if search_filter.matches(t, heard_ids=self.heard)
         ]
         hits.sort(key=lambda t: (t.artist.casefold(), t.title.casefold()))
-        return hits[: search_filter.limit]
+        return hits[offset : offset + search_filter.limit]
+
+    async def count_by_filter(self, search_filter: SearchFilter) -> int:
+        return sum(
+            1
+            for t in self.tracks.values()
+            if search_filter.matches(t, heard_ids=self.heard)
+        )
+
+    async def find_by_filter(self, search_filter: SearchFilter) -> Sequence[Track]:
+        return await self.find_by_filter_page(search_filter, offset=0)
 
     async def search_tracks(self, query: str, limit: int = 30) -> Sequence[Track]:
         needle = query.strip().casefold()
@@ -204,6 +240,7 @@ class FakeTrackRepository(ITrackRepository):
         mode: str = "both",
         liked_artist_keys: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         max_per_artist: int = 0,
         hide_heard: bool = False,
@@ -231,11 +268,16 @@ class FakeTrackRepository(ITrackRepository):
             for t in self.tracks.values()
         ):
             return {}
+        clean_style = style_filter.strip().casefold() if style_filter and style_filter.strip() else None
         scores: dict[str, float] = {}
         for t in self.tracks.values():
             if t.embedding is None:
                 continue
             if genre and (t.genre or "").casefold() != genre.casefold():
+                continue
+            if clean_style and not any(
+                st.casefold() == clean_style for st in t.style_tags
+            ):
                 continue
             if source and t.source != source:
                 continue
@@ -287,6 +329,7 @@ class FakeTrackRepository(ITrackRepository):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
@@ -315,6 +358,8 @@ class FakeTrackRepository(ITrackRepository):
             "bpm_max": bpm_max,
             "seed_artist": seed_artist,
         }
+        if style_filter is not None:
+            self.taste_kwargs["style_filter"] = style_filter
         if exclude_liked_artists:
             self.taste_kwargs["exclude_liked_artists"] = True
         if diversity != 0.0:
@@ -323,6 +368,7 @@ class FakeTrackRepository(ITrackRepository):
             mode=mode,
             liked_artist_keys=liked_artist_keys,
             genre=genre,
+            style_filter=style_filter,
             source=source,
             max_per_artist=max_per_artist,
             hide_heard=hide_heard,
@@ -341,6 +387,7 @@ class FakeTrackRepository(ITrackRepository):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
@@ -370,6 +417,8 @@ class FakeTrackRepository(ITrackRepository):
             "bpm_max": bpm_max,
             "seed_artist": seed_artist,
         }
+        if style_filter is not None:
+            self.taste_kwargs["style_filter"] = style_filter
         if exclude_liked_artists:
             self.taste_kwargs["exclude_liked_artists"] = True
         if diversity != 0.0:
@@ -378,6 +427,7 @@ class FakeTrackRepository(ITrackRepository):
             mode=mode,
             liked_artist_keys=liked_artist_keys,
             genre=genre,
+            style_filter=style_filter,
             source=source,
             max_per_artist=max_per_artist,
             hide_heard=hide_heard,
@@ -471,14 +521,229 @@ class FakeTrackRepository(ITrackRepository):
             if t.preview_url or (t.local_path is not None and t.local_path.strip())
         )[:limit]
 
-    async def reset_embeddings(self) -> int:
-        cleared = 0
-        for track_id, track in self.tracks.items():
-            if track.embedding is not None:
-                self.tracks[track_id] = Track(
-                    id=track.id, title=track.title, artist=track.artist
+    async def resolve_active_taste_model(self) -> str:
+        return "maest"
+
+    async def get_muq_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        *,
+        local_first: bool = True,
+        exclude_local_path: bool = False,
+    ) -> tuple[str, ...]:
+        del max_failures, local_first
+        if limit <= 0:
+            return ()
+        return tuple(
+            t.id
+            for t in self.tracks.values()
+            if (not t.muq_mulan_embedded or not t.muq_large_embedded)
+            and (
+                (
+                    t.source != "local"
+                    and not (t.local_path and t.local_path.strip())
+                    and bool(t.preview_url and t.preview_url.strip())
                 )
-                cleared += 1
+                if exclude_local_path
+                else (
+                    bool(t.preview_url and t.preview_url.strip())
+                    or bool(t.local_path and t.local_path.strip())
+                )
+            )
+        )[:limit]
+
+    async def get_all_models_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        *,
+        exclude_local_path: bool = True,
+    ) -> tuple[str, ...]:
+        del max_failures
+        if limit <= 0:
+            return ()
+        return tuple(
+            t.id
+            for t in self.tracks.values()
+            if (
+                not t.muq_mulan_embedded
+                or not t.muq_large_embedded
+                or not t.maest_embedded
+            )
+            and (
+                (
+                    t.source != "local"
+                    and not (t.local_path and t.local_path.strip())
+                    and bool(t.preview_url and t.preview_url.strip())
+                )
+                if exclude_local_path
+                else (
+                    bool(t.preview_url and t.preview_url.strip())
+                    or bool(t.local_path and t.local_path.strip())
+                )
+            )
+        )[:limit]
+
+    async def get_maest_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        *,
+        local_first: bool = True,
+    ) -> tuple[str, ...]:
+        del max_failures, local_first
+        if limit <= 0:
+            return ()
+        return tuple(t.id for t in self.tracks.values() if not t.maest_embedded)[:limit]
+
+    async def upsert_muq_many(self, items: Sequence[Any]) -> int:
+        written = 0
+        for item in items:
+            track = self.tracks.get(item.track_id)
+            if track is None:
+                continue
+            has_mulan = item.mulan_vector is not None
+            has_large = item.large_vector is not None
+            new_source = (
+                "local_core"
+                if track.muq_embed_source == "local_core"
+                else item.embed_source
+            )
+            self.tracks[item.track_id] = replace(
+                track,
+                embedding=item.mulan_vector if has_mulan else track.embedding,
+                muq_mulan_embedded=(True if has_mulan else track.muq_mulan_embedded),
+                muq_large_embedded=(True if has_large else track.muq_large_embedded),
+                muq_embed_source=new_source,
+                embed_source=(
+                    "local_core"
+                    if track.embed_source == "local_core"
+                    else (new_source or track.embed_source)
+                ),
+                bpm=item.bpm if item.bpm is not None else track.bpm,
+                key=item.camelot_key if item.camelot_key is not None else track.key,
+                is_embedded=True,
+            )
+            written += 1
+        return written
+
+    async def upsert_maest_many(self, items: Sequence[Any]) -> int:
+        written = 0
+        for item in items:
+            track = self.tracks.get(item.track_id)
+            if track is None:
+                continue
+            self.tracks[item.track_id] = replace(
+                track,
+                maest_embedded=True,
+                style_tags=tuple(item.style_tags),
+                is_embedded=True,
+            )
+            written += 1
+        return written
+
+    async def count_muq_pending(
+        self, max_failures: int = 3, exclude_local_path: bool = False
+    ) -> int:
+        del max_failures
+        return sum(
+            1
+            for t in self.tracks.values()
+            if (not t.muq_mulan_embedded or not t.muq_large_embedded)
+            and (
+                (
+                    t.source != "local"
+                    and not (t.local_path and t.local_path.strip())
+                    and bool(t.preview_url and t.preview_url.strip())
+                )
+                if exclude_local_path
+                else (
+                    bool(t.preview_url and t.preview_url.strip())
+                    or bool(t.local_path and t.local_path.strip())
+                )
+            )
+        )
+
+    async def count_muq_mulan_embedded(self) -> int:
+        return sum(1 for t in self.tracks.values() if t.muq_mulan_embedded)
+
+    async def count_muq_large_embedded(self) -> int:
+        return sum(1 for t in self.tracks.values() if t.muq_large_embedded)
+
+    async def count_all_models_pending(
+        self, max_failures: int = 3, *, exclude_local_path: bool = True
+    ) -> int:
+        del max_failures
+        return sum(
+            1
+            for t in self.tracks.values()
+            if (
+                not t.muq_mulan_embedded
+                or not t.muq_large_embedded
+                or not t.maest_embedded
+            )
+            and (
+                (
+                    t.source != "local"
+                    and not (t.local_path and t.local_path.strip())
+                    and bool(t.preview_url and t.preview_url.strip())
+                )
+                if exclude_local_path
+                else (
+                    bool(t.preview_url and t.preview_url.strip())
+                    or bool(t.local_path and t.local_path.strip())
+                )
+            )
+        )
+
+    async def count_maest_pending(self, max_failures: int = 3) -> int:
+        del max_failures
+        return sum(1 for t in self.tracks.values() if not t.maest_embedded)
+
+    async def count_maest_embedded(self) -> int:
+        return sum(1 for t in self.tracks.values() if t.maest_embedded)
+
+    async def reset_embeddings(self, engine: str = "all") -> int:
+        cleared = 0
+        for track_id, track in list(self.tracks.items()):
+            if engine == "muq":
+                if (
+                    track.embedding is not None
+                    or track.muq_mulan_embedded
+                    or track.muq_large_embedded
+                ):
+                    self.tracks[track_id] = replace(
+                        track,
+                        embedding=None,
+                        muq_mulan_embedded=False,
+                        muq_large_embedded=False,
+                        muq_embed_source=None,
+                        is_embedded=track.maest_embedded,
+                    )
+                    cleared += 1
+            elif engine == "maest":
+                if track.maest_embedded:
+                    self.tracks[track_id] = replace(
+                        track,
+                        maest_embedded=False,
+                        style_tags=(),
+                        is_embedded=(
+                            track.muq_mulan_embedded or track.muq_large_embedded
+                        ),
+                    )
+                    cleared += 1
+            else:
+                if (
+                    track.embedding is not None
+                    or track.maest_embedded
+                    or track.muq_mulan_embedded
+                    or track.muq_large_embedded
+                ):
+                    self.tracks[track_id] = Track(
+                        id=track.id, title=track.title, artist=track.artist
+                    )
+                    cleared += 1
         return cleared
 
     async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
@@ -534,6 +799,7 @@ class FakeTrackRepository(ITrackRepository):
         genre: str | None = None,
         genres: Sequence[str] = (),
         genre_mode: str = "any",
+        style: str | None = None,
         source: str | None = None,
         min_year: int | None = None,
         max_year: int | None = None,
@@ -554,6 +820,7 @@ class FakeTrackRepository(ITrackRepository):
 
         del taste_mode, liked_track_ids, liked_track_weight, include_artwork
         self.last_include_taste = include_taste
+        clean_style = style.strip().casefold() if style and style.strip() else None
         wanted_genres = tuple(
             dict.fromkeys(
                 g.strip()
@@ -573,6 +840,10 @@ class FakeTrackRepository(ITrackRepository):
             if liked_only and not is_liked:
                 continue
             if query and query.casefold() not in artist.casefold():
+                continue
+            if clean_style and not any(
+                any(st.casefold() == clean_style for st in t.style_tags) for t in trks
+            ):
                 continue
             art_genres = tuple({t.genre for t in trks if t.genre})
             unk_genres = sum(1 for t in trks if t.genre is None)
@@ -843,6 +1114,7 @@ class FakeTrackRepository(ITrackRepository):
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -862,20 +1134,41 @@ class FakeTrackRepository(ITrackRepository):
         if artist_offset < 0:
             raise ValueError("artist_offset must not be negative")
 
-        candidate_ids = await self.resolve_index_candidate_ids(
-            limit=limit,
-            max_failures=max_failures,
-            reindex=reindex,
-            local_upgrade_only=local_upgrade_only,
-            artists=artists,
-            liked_only=liked_only,
-            prioritize_liked=prioritize_liked,
-            liked_artist_keys=liked_artist_keys,
-            min_year=min_year,
-            allowed_genres=allowed_genres,
-            electronic_only=electronic_only,
-            allow_missing_genre=allow_missing_genre,
-        )
+        if muq_backfill_only:
+            candidate_ids = tuple(
+                t.id
+                for t in self.tracks.values()
+                if (not t.muq_mulan_embedded or not t.muq_large_embedded)
+                and (
+                    (t.preview_url and t.preview_url.strip())
+                    or (t.local_path and t.local_path.strip())
+                )
+            )[:limit]
+        elif maest_backfill_only:
+            candidate_ids = tuple(
+                t.id
+                for t in self.tracks.values()
+                if not t.maest_embedded
+                and (
+                    (t.preview_url and t.preview_url.strip())
+                    or (t.local_path and t.local_path.strip())
+                )
+            )[:limit]
+        else:
+            candidate_ids = await self.resolve_index_candidate_ids(
+                limit=limit,
+                max_failures=max_failures,
+                reindex=reindex,
+                local_upgrade_only=local_upgrade_only,
+                artists=artists,
+                liked_only=liked_only,
+                prioritize_liked=prioritize_liked,
+                liked_artist_keys=liked_artist_keys,
+                min_year=min_year,
+                allowed_genres=allowed_genres,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            )
         normalized_liked = frozenset(
             k
             for k in (
@@ -962,6 +1255,7 @@ class FakeTrackRepository(ITrackRepository):
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -984,20 +1278,41 @@ class FakeTrackRepository(ITrackRepository):
             raise ValueError("track_offset must not be negative")
 
         target_key = normalize_artist_key(clean_artist) or clean_artist.casefold()
-        candidate_ids = await self.resolve_index_candidate_ids(
-            limit=limit,
-            max_failures=max_failures,
-            reindex=reindex,
-            local_upgrade_only=local_upgrade_only,
-            artists=artists,
-            liked_only=liked_only,
-            prioritize_liked=prioritize_liked,
-            liked_artist_keys=liked_artist_keys,
-            min_year=min_year,
-            allowed_genres=allowed_genres,
-            electronic_only=electronic_only,
-            allow_missing_genre=allow_missing_genre,
-        )
+        if muq_backfill_only:
+            candidate_ids = tuple(
+                t.id
+                for t in self.tracks.values()
+                if (not t.muq_mulan_embedded or not t.muq_large_embedded)
+                and (
+                    (t.preview_url and t.preview_url.strip())
+                    or (t.local_path and t.local_path.strip())
+                )
+            )[:limit]
+        elif maest_backfill_only:
+            candidate_ids = tuple(
+                t.id
+                for t in self.tracks.values()
+                if not t.maest_embedded
+                and (
+                    (t.preview_url and t.preview_url.strip())
+                    or (t.local_path and t.local_path.strip())
+                )
+            )[:limit]
+        else:
+            candidate_ids = await self.resolve_index_candidate_ids(
+                limit=limit,
+                max_failures=max_failures,
+                reindex=reindex,
+                local_upgrade_only=local_upgrade_only,
+                artists=artists,
+                liked_only=liked_only,
+                prioritize_liked=prioritize_liked,
+                liked_artist_keys=liked_artist_keys,
+                min_year=min_year,
+                allowed_genres=allowed_genres,
+                electronic_only=electronic_only,
+                allow_missing_genre=allow_missing_genre,
+            )
         matching_tracks: list[Track] = []
         for tid in candidate_ids:
             trk = self.tracks.get(tid)
@@ -1087,6 +1402,22 @@ class FakeTrackRepository(ITrackRepository):
         stats.sort(key=lambda s: (-s.track_count, s.genre))
         return tuple(stats[:limit])
 
+    async def get_top_styles(self, limit: int = 100) -> Sequence[StyleStat]:
+        style_counts: dict[str, int] = {}
+        for t in self.tracks.values():
+            seen: set[str] = set()
+            for raw in t.style_tags:
+                clean = raw.strip()
+                if clean and clean.casefold() not in seen:
+                    seen.add(clean.casefold())
+                    style_counts[clean] = style_counts.get(clean, 0) + 1
+        stats = [
+            StyleStat(style=st, track_count=cnt)
+            for st, cnt in style_counts.items()
+        ]
+        stats.sort(key=lambda s: (-s.track_count, s.style.casefold()))
+        return tuple(stats[:limit])
+
     async def get_catalog_analytics(self) -> CatalogAnalytics:
         genres_map: dict[str, list[Track]] = {}
         sources_map: dict[str, list[Track]] = {}
@@ -1144,6 +1475,10 @@ class FakeTrackRepository(ITrackRepository):
             bpm_buckets=bpm_buckets,
             sources=sources,
             top_keys=top_keys,
+            styles=await self.get_top_styles(limit=30),
+            muq_mulan_embedded_count=await self.count_muq_mulan_embedded(),
+            muq_large_embedded_count=await self.count_muq_large_embedded(),
+            muq_pending_count=await self.count_muq_pending(),
         )
 
 
@@ -1712,7 +2047,7 @@ class FakeSqlite:
 class FakeEmbedder:
     """Text queries map to (1, 0), matching the first fake track."""
 
-    model_id = "fake-clap"
+    model_id = "fake-muq-mulan"
     embedding_dimension = 2
 
     def __init__(self) -> None:
@@ -1730,21 +2065,49 @@ class FakeEmbedder:
     ) -> Sequence[EmbeddingVector]:
         raise AssertionError("API tests never embed audio")
 
+    def offload_to_cpu(self) -> None:
+        return
 
-class FakeClapEmbedder(FakeEmbedder):
-    """Adds the runtime batch-size knob used by turbo mode."""
+    def close(self) -> None:
+        return
 
-    def __init__(self, batch_size: int | str = "auto") -> None:
+
+class FakeMuqMulanEmbedder(FakeEmbedder):
+    """Adds the runtime integer batch-size knob used by turbo mode."""
+
+    def __init__(self, batch_size: int = 8) -> None:
         super().__init__()
-        self._batch_size: int | str = batch_size
+        self._batch_size = batch_size
 
     @property
-    def batch_size(self) -> int | str:
+    def batch_size(self) -> int:
         return self._batch_size
 
     @batch_size.setter
-    def batch_size(self, value: int | str) -> None:
+    def batch_size(self, value: int) -> None:
         self._batch_size = value
+
+
+class FakeMuqLargeEmbedder(FakeEmbedder):
+    """Audio-only fake MuQ-large embedder."""
+
+    model_id = "fake-muq-large"
+
+    def embed_text(self, query: str) -> EmbeddingVector:  # pragma: no cover
+        raise NotImplementedError("MuQ-large is audio-only")
+
+
+class FakeMaestEmbedder:
+    """Fake Discogs-MAEST style embedder with offload/close hooks."""
+
+    model_id = "discogs-maest-30s-pw-129e-519l"
+    embedding_dimension = 519
+
+    def offload_to_cpu(self) -> None:
+        return
+
+    def close(self) -> None:
+        return
 
 
 class FakeDecoder:
@@ -2298,9 +2661,9 @@ def make_container(
             self.exports: list[ColabExportSummary] = []
 
         async def list_outstanding_track_ids(
-            self, engine: str | None = None
+            self, *, engines: Collection[Any] | None = None
         ) -> frozenset[str]:
-            del engine
+            del engines
             return frozenset()
 
         async def list_exports(self):
@@ -2402,7 +2765,9 @@ def make_container(
         planned_set_repository=planned_set_repository,
         blacklist_repository=blacklist_repository,
     )
-    embedder = FakeClapEmbedder()
+    embedder = FakeMuqMulanEmbedder()
+    acoustic_embedder = FakeMuqLargeEmbedder()
+    style_embedder = FakeMaestEmbedder()
     decoder = FakeDecoder()
     dj_set = set_list[0] if set_list else make_set()
     fake_vectors = FakeVectors(track_list)
@@ -2429,7 +2794,13 @@ def make_container(
 
     ns = SimpleNamespace(
         settings=SimpleNamespace(
-            clap_batch_size="auto",
+            muq_mulan_model_id="OpenMuQ/MuQ-MuLan-large",
+            muq_large_model_id="OpenMuQ/MuQ-large-msd-iter",
+            muq_mulan_batch_size=8,
+            muq_large_batch_size=4,
+            maest_model_id="discogs-maest-30s-pw-129e-519l",
+            maest_taste_min_coverage=0.90,
+            gpu_sequential_offload_vram_gb=12.0,
             track_batch_size=16,
             cpu_workers=6,
             preview_concurrency=16,
@@ -2442,8 +2813,13 @@ def make_container(
             ytdlp_cookies_file=None,
             ytdlp_cookies_from_browser=None,
         ),
+        gpu_lock=asyncio.Lock(),
+        sequential_gpu_offload=False,
         sqlite=fake_sqlite,
         vectors=fake_vectors,
+        muq_mulan_vectors=fake_vectors,
+        muq_large_vectors=None,
+        maest_vectors=None,
         track_repository=track_repository,
         seed_repository=seed_repository,
         blacklist_repository=blacklist_repository,
@@ -2476,7 +2852,9 @@ def make_container(
         set_downloader=FakeDownloader(),
         pilot_export_upload_bundle=_pilot_export_upload_bundle,
         pilot_import_results_bundle=_pilot_import_results_bundle,
-        clap_embedder=embedder,
+        muq_mulan_embedder=embedder,
+        muq_large_embedder=acoustic_embedder,
+        maest_embedder=style_embedder,
         audio_decoder=decoder,
         feature_extractor=object(),
         hardware_probe=FakeHardwareProbe(),

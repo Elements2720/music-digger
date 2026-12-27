@@ -59,6 +59,7 @@ class VibeSearchRequest(BaseModel):
     camelot_keys: list[str] = Field(default_factory=list)
     exclude_heard: bool = False
     genre: str | None = None
+    style: str | None = None
 
 
 class ResetEmbeddingsRequest(BaseModel):
@@ -237,6 +238,7 @@ class _IndexQueueScopeFields(BaseModel):
     reindex: bool = False
     local_upgrade_only: bool = False
     maest_backfill_only: bool = False
+    muq_backfill_only: bool = False
     artists: list[str] = Field(default_factory=list)
     liked_only: bool = False
     prioritize_liked: bool = False
@@ -309,6 +311,9 @@ class TrackDTO(BaseModel):
     embed_source: Literal["preview", "local_core", "local_segment"] | None = None
     maest_embedded: bool = False
     style_tags: list[str] = Field(default_factory=list)
+    muq_mulan_embedded: bool = False
+    muq_large_embedded: bool = False
+    muq_embed_source: Literal["preview", "local_core", "local_segment"] | None = None
 
     @classmethod
     def from_domain(
@@ -335,14 +340,26 @@ class TasteRankedMatchDTO(TrackDTO):
 class TasteRankingResponse(BaseModel):
     matches: list[TasteRankedMatchDTO]
     total: int
+    total_available: int = 0
+    offset: int = 0
+    limit: int = 50
     mode: str
-    active_taste_model: Literal["maest", "clap"] = "clap"
+    active_taste_model: Literal["maest", "muq_mulan"] = "maest"
 
 
 class GenreStatDTO(BaseModel):
     genre: str
     track_count: int
     embedded_count: int
+
+
+class StyleStatDTO(BaseModel):
+    style: str
+    track_count: int
+
+
+class StylesResponse(BaseModel):
+    styles: list[StyleStatDTO]
 
 
 class BpmBucketStatDTO(BaseModel):
@@ -372,6 +389,10 @@ class CatalogAnalyticsDTO(BaseModel):
     liked_tracks_count: int = 0
     maest_embedded_count: int = 0
     maest_pending_count: int = 0
+    muq_mulan_embedded_count: int = 0
+    muq_large_embedded_count: int = 0
+    muq_pending_count: int = 0
+    styles: list[StyleStatDTO] = Field(default_factory=list)
     genres: list[GenreStatDTO]
     bpm_buckets: list[BpmBucketStatDTO]
     sources: list[SourceStatDTO]
@@ -437,6 +458,9 @@ class SearchTracksResponse(BaseModel):
 
 class FilterCatalogResponse(BaseModel):
     tracks: list[TrackDTO]
+    total: int = 0
+    offset: int = 0
+    limit: int = 60
 
 
 class RecentTracksResponse(BaseModel):
@@ -460,7 +484,14 @@ class GenresResponse(BaseModel):
 class DigResponse(BaseModel):
     reference: TrackDTO
     matches: list[MatchDTO]
-    similarity_model: Literal["maest", "clap"] = "clap"
+    similarity_model: Literal[
+        "hybrid_3model",
+        "hybrid_maest_mulan",
+        "hybrid_maest_large",
+        "maest",
+        "muq_mulan",
+        "muq_large",
+    ] = "maest"
 
 
 class VibeSearchResponse(BaseModel):
@@ -844,6 +875,7 @@ class SetSummaryDTO(BaseModel):
     bpm_min: float | None = None
     bpm_max: float | None = None
     passage_count: int
+    embedding_model: Literal["muq_mulan", "clap"] = "muq_mulan"
 
 
 class PassageDTO(BaseModel):
@@ -1004,6 +1036,9 @@ class CapabilitiesResponse(BaseModel):
     lastfm_configured: bool
     maest_model_id: str
     maest_taste_min_coverage: float
+    muq_mulan_model_id: str
+    muq_large_model_id: str
+    active_taste_model: Literal["maest", "muq_mulan"] = "maest"
 
 
 class PilotStatusResponse(BaseModel):
@@ -1013,6 +1048,11 @@ class PilotStatusResponse(BaseModel):
     active_job: bool
     maest_pending: int = 0
     maest_embedded: int = 0
+    muq_pending: int = 0
+    muq_colab_pending: int = 0
+    muq_mulan_embedded: int = 0
+    muq_large_embedded: int = 0
+    all_pending: int = 0
 
 
 class PilotExportSummaryDTO(BaseModel):
@@ -1024,7 +1064,7 @@ class PilotExportSummaryDTO(BaseModel):
     error_tracks: int
     created_at: str
     updated_at: str
-    engine: Literal["clap", "maest"] = "clap"
+    engine: Literal["muq", "maest", "all", "clap"] = "muq"
 
 
 class PilotExportsResponse(BaseModel):
@@ -1090,10 +1130,16 @@ def track_payload(
         "is_embedded": bool(
             getattr(track, "is_embedded", False)
             or getattr(track, "embedding", None) is not None
+            or getattr(track, "maest_embedded", False)
+            or getattr(track, "muq_mulan_embedded", False)
+            or getattr(track, "muq_large_embedded", False)
         ),
         "embed_source": getattr(track, "embed_source", None),
         "maest_embedded": bool(getattr(track, "maest_embedded", False)),
         "style_tags": list(getattr(track, "style_tags", ()) or ()),
+        "muq_mulan_embedded": bool(getattr(track, "muq_mulan_embedded", False)),
+        "muq_large_embedded": bool(getattr(track, "muq_large_embedded", False)),
+        "muq_embed_source": getattr(track, "muq_embed_source", None),
     }
 
 
@@ -1159,6 +1205,7 @@ def set_summary_payload(dj_set: Any) -> dict[str, Any]:
         "bpm_min": dj_set.bpm_min.value if dj_set.bpm_min is not None else None,
         "bpm_max": dj_set.bpm_max.value if dj_set.bpm_max is not None else None,
         "passage_count": dj_set.passage_count,
+        "embedding_model": getattr(dj_set, "embedding_model", "muq_mulan"),
     }
 
 
@@ -1196,6 +1243,13 @@ def genre_stat_payload(stat: Any) -> dict[str, Any]:
         "genre": stat.genre,
         "track_count": stat.track_count,
         "embedded_count": stat.embedded_count,
+    }
+
+
+def style_stat_payload(stat: Any) -> dict[str, Any]:
+    return {
+        "style": stat.style,
+        "track_count": stat.track_count,
     }
 
 
@@ -1349,6 +1403,14 @@ def catalog_analytics_payload(analytics: Any) -> dict[str, Any]:
         "liked_tracks_count": int(getattr(analytics, "liked_tracks_count", 0)),
         "maest_embedded_count": int(getattr(analytics, "maest_embedded_count", 0)),
         "maest_pending_count": int(getattr(analytics, "maest_pending_count", 0)),
+        "muq_mulan_embedded_count": int(
+            getattr(analytics, "muq_mulan_embedded_count", 0)
+        ),
+        "muq_large_embedded_count": int(
+            getattr(analytics, "muq_large_embedded_count", 0)
+        ),
+        "muq_pending_count": int(getattr(analytics, "muq_pending_count", 0)),
+        "styles": [style_stat_payload(s) for s in (getattr(analytics, "styles", ()) or ())],
         "genres": [genre_stat_payload(g) for g in analytics.genres],
         "bpm_buckets": [bpm_bucket_stat_payload(b) for b in analytics.bpm_buckets],
         "sources": [source_stat_payload(s) for s in analytics.sources],

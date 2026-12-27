@@ -323,10 +323,10 @@ export interface paths {
         };
         /**
          * Filter Catalog
-         * @description Exact-metadata catalog filter (Camelot key, BPM range, local/remote).
+         * @description Exact-metadata catalog filter (style, Camelot key, BPM range, local/remote).
          *
          *     Used by the Dig ``VIBE & CATALOG`` panel; unlike vibe search this never
-         *     touches CLAP text embeddings.
+         *     touches MuQ-MuLan text embeddings.
          */
         get: operations["filter_catalog_api_catalog_filter_get"];
         put?: never;
@@ -701,6 +701,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/catalog/styles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Catalog Styles
+         * @description Top Discogs-MAEST styles for Dashboard, Dig, and Library filters.
+         */
+        get: operations["get_catalog_styles_api_catalog_styles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/catalog/taste-ranking": {
         parameters: {
             query?: never;
@@ -710,11 +730,11 @@ export interface paths {
         };
         /**
          * Get Taste Ranking
-         * @description Rank embedded catalog tracks against the CLAP taste vector.
+         * @description Rank embedded catalog tracks against the active taste model (Discogs-MAEST, fallback MuQ-MuLan).
          *
          *     When ``approx`` is ``True``, uses the indexed ANN fast path (`find_taste_matches`)
          *     suitable for Dashboard Top Picks. Defaults to ``False`` to preserve exact
-         *     full-catalog filtering for Dig -> For You and existing callers.
+         *     full-catalog filtering and pagination for Dig -> For You and existing callers.
          */
         get: operations["get_taste_ranking_api_catalog_taste_ranking_get"];
         put?: never;
@@ -1115,7 +1135,7 @@ export interface paths {
         put?: never;
         /**
          * Reset Embeddings
-         * @description Drop every stored embedding after an explicit confirmation.
+         * @description Drop stored embeddings for the chosen engine after explicit confirmation.
          */
         post: operations["reset_embeddings_api_reset_embeddings_post"];
         delete?: never;
@@ -1969,12 +1989,22 @@ export interface components {
         };
         /** CapabilitiesResponse */
         CapabilitiesResponse: {
+            /**
+             * Active Taste Model
+             * @default maest
+             * @enum {string}
+             */
+            active_taste_model: "maest" | "muq_mulan";
             /** Lastfm Configured */
             lastfm_configured: boolean;
             /** Maest Model Id */
             maest_model_id: string;
             /** Maest Taste Min Coverage */
             maest_taste_min_coverage: number;
+            /** Muq Large Model Id */
+            muq_large_model_id: string;
+            /** Muq Mulan Model Id */
+            muq_mulan_model_id: string;
         };
         /** CatalogAnalyticsDTO */
         CatalogAnalyticsDTO: {
@@ -2007,8 +2037,25 @@ export interface components {
              * @default 0
              */
             maest_pending_count: number;
+            /**
+             * Muq Large Embedded Count
+             * @default 0
+             */
+            muq_large_embedded_count: number;
+            /**
+             * Muq Mulan Embedded Count
+             * @default 0
+             */
+            muq_mulan_embedded_count: number;
+            /**
+             * Muq Pending Count
+             * @default 0
+             */
+            muq_pending_count: number;
             /** Sources */
             sources: components["schemas"]["SourceStatDTO"][];
+            /** Styles */
+            styles?: components["schemas"]["StyleStatDTO"][];
             /** Top Keys */
             top_keys: components["schemas"]["KeyStatDTO"][];
             /** Total Artists */
@@ -2147,10 +2194,10 @@ export interface components {
             reference: components["schemas"]["TrackDTO"];
             /**
              * Similarity Model
-             * @default clap
+             * @default maest
              * @enum {string}
              */
-            similarity_model: "maest" | "clap";
+            similarity_model: "hybrid_3model" | "hybrid_maest_mulan" | "hybrid_maest_large" | "maest" | "muq_mulan" | "muq_large";
         };
         /**
          * DiscoverRelatedRequest
@@ -2214,6 +2261,21 @@ export interface components {
         };
         /** FilterCatalogResponse */
         FilterCatalogResponse: {
+            /**
+             * Limit
+             * @default 60
+             */
+            limit: number;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
             /** Tracks */
             tracks: components["schemas"]["TrackDTO"][];
         };
@@ -2381,6 +2443,11 @@ export interface components {
             /** Min Year */
             min_year?: number | null;
             /**
+             * Muq Backfill Only
+             * @default false
+             */
+            muq_backfill_only: boolean;
+            /**
              * Prioritize Liked
              * @default false
              */
@@ -2492,6 +2559,11 @@ export interface components {
             maest_backfill_only: boolean;
             /** Min Year */
             min_year?: number | null;
+            /**
+             * Muq Backfill Only
+             * @default false
+             */
+            muq_backfill_only: boolean;
             /**
              * Prioritize Liked
              * @default false
@@ -2796,10 +2868,10 @@ export interface components {
             created_at: string;
             /**
              * Engine
-             * @default clap
+             * @default muq
              * @enum {string}
              */
-            engine: "clap" | "maest";
+            engine: "muq" | "maest" | "all" | "clap";
             /** Error Tracks */
             error_tracks: number;
             /** Export Id */
@@ -2874,6 +2946,11 @@ export interface components {
         PilotStatusResponse: {
             /** Active Job */
             active_job: boolean;
+            /**
+             * All Pending
+             * @default 0
+             */
+            all_pending: number;
             /** Eligible Pending */
             eligible_pending: number;
             /** Embedded Tracks */
@@ -2888,6 +2965,26 @@ export interface components {
              * @default 0
              */
             maest_pending: number;
+            /**
+             * Muq Colab Pending
+             * @default 0
+             */
+            muq_colab_pending: number;
+            /**
+             * Muq Large Embedded
+             * @default 0
+             */
+            muq_large_embedded: number;
+            /**
+             * Muq Mulan Embedded
+             * @default 0
+             */
+            muq_mulan_embedded: number;
+            /**
+             * Muq Pending
+             * @default 0
+             */
+            muq_pending: number;
             /** Total Tracks */
             total_tracks: number;
         };
@@ -3194,6 +3291,12 @@ export interface components {
             bpm_min?: number | null;
             /** Duration Seconds */
             duration_seconds?: number | null;
+            /**
+             * Embedding Model
+             * @default muq_mulan
+             * @enum {string}
+             */
+            embedding_model: "muq_mulan" | "clap";
             /** Id */
             id: string;
             /** Passage Count */
@@ -3323,6 +3426,18 @@ export interface components {
             sets: components["schemas"]["SetCountsDTO"];
             tracks: components["schemas"]["TrackCountsDTO"];
         };
+        /** StyleStatDTO */
+        StyleStatDTO: {
+            /** Style */
+            style: string;
+            /** Track Count */
+            track_count: number;
+        };
+        /** StylesResponse */
+        StylesResponse: {
+            /** Styles */
+            styles: components["schemas"]["StyleStatDTO"][];
+        };
         /**
          * SuggestNextRequest
          * @description Request next track recommendations following a reference track.
@@ -3406,6 +3521,18 @@ export interface components {
              * @default false
              */
             maest_embedded: boolean;
+            /** Muq Embed Source */
+            muq_embed_source?: ("preview" | "local_core" | "local_segment") | null;
+            /**
+             * Muq Large Embedded
+             * @default false
+             */
+            muq_large_embedded: boolean;
+            /**
+             * Muq Mulan Embedded
+             * @default false
+             */
+            muq_mulan_embedded: boolean;
             /** Preview Url */
             preview_url?: string | null;
             /** Release Year */
@@ -3428,16 +3555,31 @@ export interface components {
         TasteRankingResponse: {
             /**
              * Active Taste Model
-             * @default clap
+             * @default maest
              * @enum {string}
              */
-            active_taste_model: "maest" | "clap";
+            active_taste_model: "maest" | "muq_mulan";
+            /**
+             * Limit
+             * @default 50
+             */
+            limit: number;
             /** Matches */
             matches: components["schemas"]["TasteRankedMatchDTO"][];
             /** Mode */
             mode: string;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number;
             /** Total */
             total: number;
+            /**
+             * Total Available
+             * @default 0
+             */
+            total_available: number;
         };
         /** TrackCountsDTO */
         TrackCountsDTO: {
@@ -3496,6 +3638,18 @@ export interface components {
              * @default false
              */
             maest_embedded: boolean;
+            /** Muq Embed Source */
+            muq_embed_source?: ("preview" | "local_core" | "local_segment") | null;
+            /**
+             * Muq Large Embedded
+             * @default false
+             */
+            muq_large_embedded: boolean;
+            /**
+             * Muq Mulan Embedded
+             * @default false
+             */
+            muq_mulan_embedded: boolean;
             /** Preview Url */
             preview_url?: string | null;
             /** Release Year */
@@ -3587,6 +3741,8 @@ export interface components {
             limit: number;
             /** Query */
             query: string;
+            /** Style */
+            style?: string | null;
         };
         /** VibeSearchResponse */
         VibeSearchResponse: {
@@ -3629,6 +3785,7 @@ export interface operations {
             query?: {
                 q?: string | null;
                 genre?: string | null;
+                style?: string | null;
                 genres?: string[];
                 genre_mode?: "any" | "only" | "none";
                 source?: string | null;
@@ -4095,6 +4252,7 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string | null;
+                style?: string | null;
                 /** @description Exact Camelot key, e.g. 12A */
                 key?: string | null;
                 bpm_min?: number | null;
@@ -4102,6 +4260,7 @@ export interface operations {
                 /** @description local or remote */
                 source?: string | null;
                 limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -4729,13 +4888,46 @@ export interface operations {
             };
         };
     };
+    get_catalog_styles_api_catalog_styles_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StylesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_taste_ranking_api_catalog_taste_ranking_get: {
         parameters: {
             query?: {
                 mode?: string;
                 genre?: string | null;
+                style?: string | null;
                 source?: string | null;
                 limit?: number;
+                offset?: number;
                 liked_weight?: number;
                 local_weight?: number;
                 liked_track_weight?: number;
@@ -4989,6 +5181,8 @@ export interface operations {
                 max_per_artist?: number;
                 genre?: string | null;
                 genres?: string | null;
+                style?: string | null;
+                dedupe_versions?: boolean;
                 min_year?: number | null;
                 max_year?: number | null;
                 exclude_heard?: boolean;
@@ -5183,7 +5377,7 @@ export interface operations {
                 allowed_genres?: string | null;
                 electronic_only?: boolean;
                 allow_missing_genre?: boolean;
-                engine?: "clap" | "maest";
+                engine?: "muq" | "maest" | "all";
             };
             header?: never;
             path?: never;
@@ -5320,7 +5514,9 @@ export interface operations {
     };
     reset_embeddings_api_reset_embeddings_post: {
         parameters: {
-            query?: never;
+            query?: {
+                engine?: "all" | "maest" | "muq";
+            };
             header?: never;
             path?: never;
             cookie?: never;

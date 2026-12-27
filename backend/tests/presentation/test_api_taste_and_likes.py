@@ -49,6 +49,8 @@ async def taste_app_and_client() -> AsyncIterator[
             artist="Solomun",
             local_path="storage/downloads/night.m4a",
             embed_source="local_core",
+            maest_embedded=True,
+            muq_embed_source="local_core",
         ),
         make_track(
             "itunes:2",

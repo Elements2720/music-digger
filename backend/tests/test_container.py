@@ -23,8 +23,8 @@ async def test_container_start_failure_closes_opened_handles(
     orig_connect = LanceDBClient.connect
 
     async def fail_set_vectors_connect(self: LanceDBClient) -> None:
-        if self._table_name == "set_vectors":
-            raise RuntimeError("set_vectors boom")
+        if self._table_name == "set_muq_mulan_vectors":
+            raise RuntimeError("set_muq_mulan_vectors boom")
         await orig_connect(self)
 
     monkeypatch.setattr(LanceDBClient, "connect", fail_set_vectors_connect)
@@ -39,15 +39,19 @@ async def test_container_start_failure_closes_opened_handles(
 
     monkeypatch.setattr(httpx.AsyncClient, "aclose", spy_http_aclose)
 
-    with pytest.raises(RuntimeError, match="set_vectors boom"):
+    with pytest.raises(RuntimeError, match="set_muq_mulan_vectors boom"):
         await container.start()
 
     assert container._started is False
     assert "http" in closed_labels
     assert container.sqlite is None
     assert container.vectors is None
+    assert container.muq_mulan_vectors is None
+    assert container.muq_large_vectors is None
+    assert container.maest_vectors is None
     assert container.http_client is None
     assert container.set_vectors is None
+    assert container.set_muq_mulan_vectors is None
 
 
 async def test_container_close_isolates_resource_errors_and_clears_state(
@@ -149,7 +153,34 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
 
     assert container.index_catalog is not None
     assert container.fetch_catalog_metadata is not None
-    assert container.fetch_catalog_metadata._index_catalog is container.index_catalog
+    assert container.fetch_artist_tracks is not None
+    assert container.fetch_catalog_metadata._index_catalog is not container.index_catalog
+    assert container.fetch_artist_tracks._index_catalog is not container.index_catalog
+    assert container.fetch_catalog_metadata._index_catalog._inner is container.index_catalog
+    assert container.fetch_artist_tracks._index_catalog._inner is container.index_catalog
+    assert hasattr(container, "clap_embedder") is False
+    assert container.muq_mulan_vectors is not None
+    assert container.muq_mulan_vectors._table_name == "muq_mulan_vectors"
+    assert container.muq_mulan_vectors.include_embed_source is True
+    assert container.muq_large_vectors is not None
+    assert container.muq_large_vectors._table_name == "muq_large_vectors"
+    assert container.muq_large_vectors.include_embed_source is True
+    assert container.muq_large_vectors.vector_dimension == 1024
+    assert container.maest_vectors is not None
+    assert container.maest_vectors.include_embed_source is False
+    assert container.set_muq_mulan_vectors is not None
+    assert container.set_muq_mulan_vectors._table_name == "set_muq_mulan_vectors"
+    assert container.muq_mulan_embedder is not None
+    assert container.muq_large_embedder is not None
+    assert container.index_catalog._audio_embedder is container.muq_mulan_embedder
+    assert container.index_catalog._acoustic_embedder is container.muq_large_embedder
+    assert container.index_catalog._style_embedder is container.maest_embedder
+    assert container.import_local_library is not None
+    assert container.import_local_library._audio_embedder is container.muq_mulan_embedder
+    assert container.import_local_library._acoustic_embedder is container.muq_large_embedder
+    assert container.import_local_library._style_embedder is container.maest_embedder
+    assert container.vibe_search is not None
+    assert container.vibe_search._embedder is container.muq_mulan_embedder
     assert (
         container.index_catalog._liked_artist_repository
         is container.liked_artist_repository
@@ -161,11 +192,9 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
     assert container.composite_discovery._primary is container.deezer_crawler
     assert container.build_seed_list is not None
     assert container.build_seed_list._discovery is container.deezer_crawler
-    assert container.maest_vectors is not None
     assert container.maest_embedder is not None
     assert container.maest_embedder._requested_device == settings.device
     assert container.maest_embedder.resolved_device is None  # lazy-loaded
-    assert container.index_catalog._style_embedder is container.maest_embedder
     assert container.artist_mbid_cache_repository is not None
     assert container.listenbrainz_provider is not None
     assert container.lastfm_provider is not None
@@ -174,21 +203,21 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
     assert container.analyze_dj_set is not None
     assert container.analyze_dj_set._tracklist_aligner is not None
     assert container.analyze_dj_set._worker_initializer is container.worker_initializer
-    assert container.import_local_library is not None
     assert (
         container.import_local_library._worker_initializer
         is container.worker_initializer
     )
 
     dl_close = AsyncMock()
-    release_cache = MagicMock()
+    mulan_close = MagicMock()
+    large_close = MagicMock()
     maest_close = MagicMock()
     lb_aclose = AsyncMock()
     lfm_aclose = AsyncMock()
     assert container.track_downloader is not None
-    assert container.clap_embedder is not None
     container.track_downloader.close = dl_close  # type: ignore[method-assign]
-    container.clap_embedder.release_cache = release_cache  # type: ignore[method-assign]
+    container.muq_mulan_embedder.close = mulan_close  # type: ignore[method-assign]
+    container.muq_large_embedder.close = large_close  # type: ignore[method-assign]
     container.maest_embedder.close = maest_close  # type: ignore[method-assign]
     container.listenbrainz_provider.aclose = lb_aclose  # type: ignore[method-assign]
     container.lastfm_provider.aclose = lfm_aclose  # type: ignore[method-assign]
@@ -197,11 +226,17 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
     await container.close()  # idempotent
 
     dl_close.assert_awaited_once_with(shutting_down=True)
-    release_cache.assert_called_once()
+    mulan_close.assert_called_once()
+    large_close.assert_called_once()
     maest_close.assert_called_once()
     lb_aclose.assert_awaited_once()
     lfm_aclose.assert_awaited_once()
+    assert container.muq_mulan_vectors is None
+    assert container.muq_large_vectors is None
     assert container.maest_vectors is None
+    assert container.set_muq_mulan_vectors is None
+    assert container.muq_mulan_embedder is None
+    assert container.muq_large_embedder is None
     assert container.maest_embedder is None
     assert container.listenbrainz_provider is None
     assert container.lastfm_provider is None
@@ -408,3 +443,187 @@ def test_settings_muq_defaults_validation_and_ignores_legacy_clap(
         monkeypatch.setenv("GPU_SEQUENTIAL_OFFLOAD_VRAM_GB", bad_vram)
         with pytest.raises(ValueError):
             Settings.from_env(tmp_path)
+
+
+async def test_container_lazy_vram_offload_proxy_lock_and_open_track_repo_without_legacy_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from data.datasources.local.sqlite_client import SQLiteClient
+    from data.ml.hardware_probe import HardwareProbe
+    from data.repositories.track_repository import HybridTrackRepository
+    from domain.entities.track import Track
+    from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
+
+    monkeypatch.setattr(
+        HardwareProbe,
+        "probe",
+        lambda self: (_ for _ in ()).throw(AssertionError("must not call HardwareProbe.probe")),
+    )
+
+    # 1. Threshold == 0.0 -> False without calling torch
+    settings_off = Settings.from_env(tmp_path).replace(gpu_sequential_offload_vram_gb=0.0)
+    c_off = Container(settings_off)
+    assert c_off.sequential_gpu_offload is False
+
+    # 2. CPU-only host -> False
+    fake_torch_cpu = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False)
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_cpu)
+    c_cpu = Container(Settings.from_env(tmp_path).replace(gpu_sequential_offload_vram_gb=12.0))
+    assert c_cpu.sequential_gpu_offload is False
+
+    # 3. 6 GiB GPU with 12 GiB threshold -> True
+    fake_torch_6g = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            get_device_properties=lambda _idx: SimpleNamespace(
+                total_memory=6 * 1024**3
+            ),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_6g)
+    c_6g = Container(Settings.from_env(tmp_path).replace(gpu_sequential_offload_vram_gb=12.0))
+    assert c_6g.sequential_gpu_offload is True
+
+    # 4. _LockedIndexCatalogProxy acquires gpu_lock ONLY during execute()
+    async with c_6g:
+        assert c_6g.fetch_catalog_metadata is not None
+        assert c_6g.index_catalog is not None
+        proxy = c_6g.fetch_catalog_metadata._index_catalog
+        assert proxy is not c_6g.index_catalog
+        lock_seen_inside: list[bool] = []
+
+        async def _fake_exec(**_kw: object) -> str:
+            lock_seen_inside.append(c_6g.gpu_lock.locked())
+            return "ok"
+
+        monkeypatch.setattr(c_6g.index_catalog, "execute", _fake_exec)
+        assert c_6g.gpu_lock.locked() is False
+        assert await proxy.execute() == "ok"
+        assert lock_seen_inside == [True]
+        assert c_6g.gpu_lock.locked() is False
+
+    # 5. open_track_repository works when legacy track_vectors table is absent
+    active_dir = tmp_path / "active_only"
+    sqlite = SQLiteClient(active_dir / "app.db")
+    mulan = LanceDBClient(
+        active_dir / "lancedb",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    large = LanceDBClient(
+        active_dir / "lancedb",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+    )
+    maest = LanceDBClient(
+        active_dir / "lancedb",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+    )
+    await sqlite.connect()
+    await mulan.connect()
+    await large.connect()
+    await maest.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, mulan, maest_vectors=maest, muq_large_vectors=large)
+        await repo.upsert_many(
+            [
+                Track(
+                    id="itunes:act1",
+                    title="Active",
+                    artist="DJ",
+                    source="itunes",
+                    bpm=BPM(126.0),
+                    key=CamelotKey("8A"),
+                    embedding=EmbeddingVector(values=tuple(1.0 / (512**0.5) for _ in range(512))),
+                    muq_embed_source="preview",
+                )
+            ]
+        )
+        await sqlite.execute(
+            "UPDATE tracks SET bpm = NULL, camelot_key = NULL WHERE id = 'itunes:act1'"
+        )
+    finally:
+        await maest.close()
+        await large.close()
+        await mulan.close()
+        await sqlite.close()
+
+    assert not (active_dir / "lancedb" / "track_vectors.lance").exists()
+    active_settings = Settings.from_env(active_dir).replace(
+        storage_dir=active_dir,
+        sqlite_path=active_dir / "app.db",
+        lancedb_path=active_dir / "lancedb",
+    )
+    async with Container.open_track_repository(active_settings, read_only=True) as opened:
+        res = await opened.repair_missing_audio_features(apply=False, batch_size=10)
+        assert res.scanned == 1
+        assert res.repaired == 1
+        assert res.bpm_filled == 1
+        assert res.key_filled == 1
+    assert isinstance(c_6g.gpu_lock, asyncio.Lock)
+
+
+async def test_container_pilot_import_connects_all_three_handles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import data.colab_pilot.bundle as bundle_mod
+    import data.colab_pilot.importer as importer_mod
+
+    mulan = MagicMock()
+    mulan.connect = AsyncMock()
+    large = MagicMock()
+    large.connect = AsyncMock()
+    maest = MagicMock()
+    maest.connect = AsyncMock()
+
+    async def _fake_import(*_a: object, **kwargs: object) -> object:
+        return kwargs
+
+    monkeypatch.setattr(importer_mod, "import_results_to_catalog", _fake_import)
+    out = await Container.pilot_import_results(
+        manifest_path=tmp_path / "m.jsonl",
+        results_path=tmp_path / "r.json",
+        storage_dir=tmp_path / "disp",
+        apply=True,
+        engine="all",
+        muq_mulan_vectors=mulan,
+        muq_large_vectors=large,
+        maest_vectors=maest,
+    )
+    assert isinstance(out, dict)
+    assert out["engine"] == "all"
+    mulan.connect.assert_awaited_once()
+    large.connect.assert_awaited_once()
+    maest.connect.assert_awaited_once()
+
+    mulan.connect.reset_mock()
+    large.connect.reset_mock()
+    maest.connect.reset_mock()
+    monkeypatch.setattr(bundle_mod, "import_results_bundle_to_repo", _fake_import)
+    await Container.pilot_import_results_bundle(
+        object(),
+        raw_bytes=b"{}",
+        apply=True,
+        muq_mulan_vectors=mulan,
+        muq_large_vectors=large,
+        maest_vectors=maest,
+    )
+    mulan.connect.assert_awaited_once()
+    large.connect.assert_awaited_once()
+    maest.connect.assert_awaited_once()

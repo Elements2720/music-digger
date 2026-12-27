@@ -214,13 +214,14 @@ class IndexJobParams(BaseModel):
     kind: Literal["index"] = "index"
     limit: StrictInt = Field(default=500, ge=0, le=1_000_000_000)
     track_batch_size: int | None = None
-    batch_size: int | Literal["auto"] | None = None
+    batch_size: int | None = None
     cpu_workers: int | None = None
     download_concurrency: int | None = None
     turbo: StrictBool = False
     reindex: StrictBool = False
     local_upgrade_only: StrictBool = False
     maest_backfill_only: StrictBool = False
+    muq_backfill_only: StrictBool = False
     retry_failed: StrictBool = False
     min_year: int | None = None
     allowed_genres: tuple[str, ...] | None = None
@@ -248,15 +249,17 @@ class IndexJobParams(BaseModel):
 
     @field_validator("batch_size", mode="before")
     @classmethod
-    def _v_window_batch(cls, v: Any) -> int | Literal["auto"] | None:
+    def _v_window_batch(cls, v: Any) -> int | None:
+        """Accept positive integer GPU batch size; coerce '' and 'auto' to None."""
         if v is None or v == "":
             return None
         if isinstance(v, str):
-            if v.strip().lower() == "auto":
-                return "auto"
-            raise ValueError("batch_size must be 'auto' or a positive integer")
+            cleaned = v.strip().lower()
+            if cleaned == "" or cleaned == "auto":
+                return None
+            raise ValueError("batch_size must be a positive integer or 'auto'")
         if isinstance(v, bool) or not isinstance(v, int):
-            raise ValueError("batch_size must be 'auto' or a positive integer")
+            raise ValueError("batch_size must be a positive integer or 'auto'")
         if v < 1 or v > 1024:
             raise ValueError("batch_size must be between 1 and 1024")
         return v

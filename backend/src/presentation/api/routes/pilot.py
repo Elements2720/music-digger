@@ -70,6 +70,18 @@ _PILOT_IMPORT_OPENAPI_EXTRA: dict[str, Any] = {
 }
 
 
+StoredColabEngine = Literal["muq", "maest", "all", "clap"]
+_STORED_COLAB_ENGINES: frozenset[str] = frozenset({"muq", "maest", "all", "clap"})
+
+
+def _coerce_stored_engine(raw: Any) -> StoredColabEngine:
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in _STORED_COLAB_ENGINES:
+            return cleaned  # type: ignore[return-value]
+    return "clap"
+
+
 class _UploadTooLargeError(Exception):
     pass
 
@@ -154,6 +166,11 @@ async def pilot_status(
     eligible_pending = await repo.count_indexable_pending()
     maest_pending = await repo.count_maest_pending()
     maest_embedded = await repo.count_maest_embedded()
+    muq_pending = await repo.count_muq_pending()
+    muq_colab_pending = await repo.count_muq_pending(exclude_local_path=True)
+    muq_mulan_embedded = await repo.count_muq_mulan_embedded()
+    muq_large_embedded = await repo.count_muq_large_embedded()
+    all_pending = await repo.count_all_models_pending(exclude_local_path=True)
     return {
         "total_tracks": total,
         "embedded_tracks": embedded,
@@ -161,6 +178,11 @@ async def pilot_status(
         "active_job": bool(job_manager.active),
         "maest_pending": maest_pending,
         "maest_embedded": maest_embedded,
+        "muq_pending": muq_pending,
+        "muq_colab_pending": muq_colab_pending,
+        "muq_mulan_embedded": muq_mulan_embedded,
+        "muq_large_embedded": muq_large_embedded,
+        "all_pending": all_pending,
     }
 
 
@@ -176,7 +198,7 @@ async def pilot_export_bundle(
     allowed_genres: str | None = Query(None),
     electronic_only: bool = Query(False),
     allow_missing_genre: bool = Query(True),
-    engine: Literal["clap", "maest"] = Query("clap"),
+    engine: Literal["muq", "maest", "all"] = Query("muq"),
     container: Any = Depends(get_container),
     job_manager: Any = Depends(get_job_manager),
 ) -> Response:
@@ -392,7 +414,7 @@ async def pilot_list_exports(
                 "error_tracks": e.error_tracks,
                 "created_at": e.created_at,
                 "updated_at": e.updated_at,
-                "engine": getattr(e, "engine", "clap"),
+                "engine": _coerce_stored_engine(getattr(e, "engine", "muq")),
             }
             for e in exports
         ]

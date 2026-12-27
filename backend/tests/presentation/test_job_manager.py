@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from api_fakes import FakeIndexCatalog, make_container
 
 from presentation.api.job_manager import (
+    JobBadRequestError,
     JobConflictError,
     JobManager,
     JobParamError,
@@ -160,7 +162,7 @@ async def test_turbo_overrides_shared_instances_then_restores_them() -> None:
     assert FakeIndexCatalog.instances[0]["queue_maxsize"] == 128
     assert callable(FakeIndexCatalog.instances[0].get("worker_initializer"))
     assert callable(FakeIndexCatalog.instances[0].get("clock"))
-    assert container.clap_embedder.batch_size == "auto", "batch size is restored"
+    assert container.muq_mulan_embedder.batch_size == 8, "batch size is restored"
     assert container.audio_decoder.concurrency == 16, "concurrency is restored"
 
     snapshot = manager.snapshot()
@@ -188,7 +190,7 @@ async def test_non_turbo_uses_the_shared_index_catalog() -> None:
     await manager.wait()
 
     assert FakeIndexCatalog.instances == [], "no fresh catalog for a normal run"
-    assert container.clap_embedder.batch_size == "auto"
+    assert container.muq_mulan_embedder.batch_size == 8
     assert container.audio_decoder.concurrency == 16
 
 
@@ -214,7 +216,7 @@ async def test_index_honors_custom_cpu_workers_large_batch_and_blocks_overlap_du
     await manager.wait()
     assert FakeIndexCatalog.instances[-1]["cpu_workers"] == 8
     assert FakeIndexCatalog.instances[-1]["decode_workers"] == 20
-    assert container.clap_embedder.batch_size == "auto"
+    assert container.muq_mulan_embedder.batch_size == 8
     assert container.audio_decoder.concurrency == 16
 
     # Now verify slow shutdown during cancel keeps event loop responsive and rejects start()
@@ -867,14 +869,14 @@ async def test_pipeline_turbo_payload_from_frontend_applies_turbo_and_explicit_e
     assert recorded_factories[-1]["cpu_workers"] == 8
     assert recorded_factories[-1]["decode_workers"] == 24
     assert recorded_execs[-1]["batch_size"] == 32
-    assert container.clap_embedder.batch_size == "auto"
+    assert container.muq_mulan_embedder.batch_size == 8
 
     await manager.start("index", payloads["turboEdited"])
     await manager.wait()
     assert recorded_factories[-1]["cpu_workers"] == 10
     assert recorded_factories[-1]["decode_workers"] == 24
     assert recorded_execs[-1]["batch_size"] == 40
-    assert container.clap_embedder.batch_size == "auto"  # restored on exit!
+    assert container.muq_mulan_embedder.batch_size == 8  # restored on exit!
 
 
 async def test_cancel_does_not_clobber_job_b_started_right_as_job_a_ends() -> None:
@@ -928,6 +930,98 @@ async def test_cancel_does_not_clobber_job_b_started_right_as_job_a_ends() -> No
     await manager.wait()
     snap_b_done = manager.snapshot()
     assert snap_b_done is not None and snap_b_done["status"] == "done"
+
+
+async def test_job_manager_muq_batch_coercion_backfill_guards_gpu_lock_and_colab_handles() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    container = make_container()
+    container.sequential_gpu_offload = True
+    gpu_lock = asyncio.Lock()
+    container.gpu_lock = gpu_lock
+
+    recorded_factories: list[dict] = []
+    recorded_execs: list[dict] = []
+    lock_states: list[bool] = []
+
+    class _LockSpyCatalog(FakeIndexCatalog):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            recorded_factories.append(kwargs)
+
+        async def execute(self, **kwargs):  # type: ignore[no-untyped-def]
+            recorded_execs.append(kwargs)
+            lock_states.append(gpu_lock.locked())
+            return await super().execute(**kwargs)
+
+    manager = make_manager(container, index_factory=_LockSpyCatalog)
+
+    # "" and "auto"/"AUTO" coerce to None (zero validation errors!)
+    for raw_bs in ("", "auto", "AUTO"):
+        await manager.start("index", {"limit": 2, "batch_size": raw_bs})
+        await manager.wait()
+        snap = manager.snapshot()
+        assert snap is not None and snap["status"] == "done"
+        assert snap["params"]["batch_size"] is None
+
+    # muq_backfill_only allows track_ids, rejects reindex=True and maest_backfill_only
+    with pytest.raises(JobBadRequestError):
+        await manager.start("index", {"muq_backfill_only": True, "reindex": True})
+    with pytest.raises(JobBadRequestError):
+        await manager.start("index", {"maest_backfill_only": True, "reindex": True})
+    with pytest.raises(JobBadRequestError):
+        await manager.start(
+            "index", {"muq_backfill_only": True, "maest_backfill_only": True}
+        )
+
+    await manager.start(
+        "index",
+        {"limit": 2, "turbo": True, "muq_backfill_only": True, "track_ids": ["itunes:1"]},
+    )
+    await manager.wait()
+    assert recorded_factories[-1]["acoustic_embedder"] is container.muq_large_embedder
+    assert recorded_factories[-1]["style_embedder"] is container.maest_embedder
+    assert recorded_factories[-1]["sequential_gpu_offload"] is True
+    assert recorded_execs[-1]["muq_backfill_only"] is True
+    assert recorded_execs[-1]["track_ids"] == ("itunes:1",)
+    assert lock_states[-1] is True
+
+    # _run_import_colab connects all 3 LanceDB handles
+    mulan_v = MagicMock()
+    mulan_v.connect = AsyncMock()
+    large_v = MagicMock()
+    large_v.connect = AsyncMock()
+    maest_v = MagicMock()
+    maest_v.connect = AsyncMock()
+    container.muq_mulan_vectors = mulan_v
+    container.muq_large_vectors = large_v
+    container.maest_vectors = maest_v
+
+    async def _fake_import_bundle(*_a: object, **_kw: object) -> object:
+        return SimpleNamespace(
+            imported=1,
+            failed=0,
+            skipped_time_limit=0,
+            skipped_locally=0,
+            duplicates_skipped=0,
+            export_total=1,
+            export_remaining=0,
+            remaining=0,
+            total_tracks=1,
+            total_embedded=1,
+            batches_processed=1,
+            results_bytes=10,
+            upload_bytes=10,
+            total_transfer_bytes=20,
+            transfer_mb_per_1k_imported=1.0,
+        )
+
+    container.pilot_import_results_bundle = _fake_import_bundle
+    await manager.start_pilot_import(results_bytes=b"{}")
+    await manager.wait()
+    mulan_v.connect.assert_awaited_once()
+    large_v.connect.assert_awaited_once()
+    maest_v.connect.assert_awaited_once()
 
 
 async def test_index_abort_marks_job_error_and_records_reason() -> None:

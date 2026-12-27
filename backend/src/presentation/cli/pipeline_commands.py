@@ -38,7 +38,7 @@ def index(
     batch_size: str | None = typer.Option(
         None,
         "--batch-size",
-        help="CLAP 10 s window batch size ('auto' or positive integer).",
+        help="MuQ-MuLan 10 s window batch size (positive integer, or 'auto' for default 8).",
     ),
     track_batch_size: int | None = typer.Option(
         None,
@@ -76,12 +76,17 @@ def index(
     maest_backfill: bool = typer.Option(
         False,
         "--maest-backfill",
-        help="Backfill Discogs-MAEST 519-style embeddings only (skip CLAP/CPU features).",
+        help="Backfill Discogs-MAEST 519-style embeddings only (skip OpenMuQ/CPU features).",
+    ),
+    muq_backfill: bool = typer.Option(
+        False,
+        "--muq-backfill",
+        help="Backfill OpenMuQ embeddings (MuQ-MuLan 512d + MuQ-large 1024d) only (skip MAEST/CPU features).",
     ),
     turbo: bool = typer.Option(
         False,
         "--turbo",
-        help="High-throughput preset: 8 workers, Auto CLAP windows, track batch 32, "
+        help="High-throughput preset: 8 workers, MuQ-MuLan batch 8, track batch 32, "
         "24 concurrent downloads.",
     ),
     electronic_only: bool = typer.Option(
@@ -125,13 +130,13 @@ def index(
         help="Comma-separated track IDs to scope indexing to.",
     ),
 ) -> None:
-    """Download previews, extract BPM/key, embed with CLAP, and persist."""
+    """Download previews, extract BPM/key, embed with OpenMuQ + Discogs-MAEST, and persist."""
     overrides: dict[str, Any] = {}
     if turbo:
         overrides.update(
             {
                 "cpu_workers": 8,
-                "clap_batch_size": "auto",
+                "muq_mulan_batch_size": 8,
                 "track_batch_size": 32,
                 "preview_concurrency": 24,
                 "index_queue_maxsize": 128,
@@ -140,18 +145,18 @@ def index(
 
     if batch_size is not None:
         raw_bs = batch_size.strip().lower()
-        if raw_bs == "auto":
-            overrides["clap_batch_size"] = "auto"
+        if raw_bs == "" or raw_bs == "auto":
+            pass  # Coerce "" / "auto" -> None (uses settings.muq_mulan_batch_size).
         else:
             try:
                 parsed_bs = int(raw_bs)
             except ValueError as exc:
                 raise typer.BadParameter(
-                    "--batch-size must be 'auto' or a positive integer"
+                    "--batch-size must be a positive integer or 'auto'"
                 ) from exc
             if parsed_bs < 1:
                 raise typer.BadParameter("--batch-size must be at least 1")
-            overrides["clap_batch_size"] = parsed_bs
+            overrides["muq_mulan_batch_size"] = parsed_bs
     if track_batch_size is not None:
         overrides["track_batch_size"] = track_batch_size
     if workers is not None:
@@ -181,12 +186,23 @@ def index(
                 "--track-ids must contain at least one track ID"
             )
 
+    if maest_backfill and muq_backfill:
+        raise typer.BadParameter(
+            "--muq-backfill cannot be combined with --maest-backfill"
+        )
     if maest_backfill and (
-        parsed_artists or liked_only or prioritize_liked or upgrade_local
+        parsed_artists or liked_only or prioritize_liked or upgrade_local or reindex
     ):
         raise typer.BadParameter(
             "--maest-backfill cannot be combined with --artists, --liked-only, "
-            "--prioritize-liked, or --upgrade-local"
+            "--prioritize-liked, --upgrade-local, or --reindex"
+        )
+    if muq_backfill and (
+        parsed_artists or liked_only or prioritize_liked or upgrade_local or reindex
+    ):
+        raise typer.BadParameter(
+            "--muq-backfill cannot be combined with --artists, --liked-only, "
+            "--prioritize-liked, --upgrade-local, or --reindex"
         )
 
     async def run() -> None:
@@ -197,6 +213,10 @@ def index(
             max_failures_val = 10**9 if retry_failed else 3
             if parsed_track_ids:
                 total_estimate = len(parsed_track_ids)
+            elif muq_backfill:
+                total_estimate = await container.track_repository.count_muq_pending(
+                    max_failures=max_failures_val
+                )
             elif maest_backfill:
                 total_estimate = await container.track_repository.count_maest_pending(
                     max_failures=max_failures_val
@@ -283,6 +303,8 @@ def index(
                     selective_kwargs["local_upgrade_only"] = True
                 if maest_backfill:
                     selective_kwargs["maest_backfill_only"] = True
+                if muq_backfill:
+                    selective_kwargs["muq_backfill_only"] = True
                 try:
                     async with container.catalog_write_lock.acquire("index"):
                         result = await container.index_catalog.execute(
@@ -345,7 +367,7 @@ def import_local(
         "--batch-size",
         min=1,
         max=48,
-        help="GPU micro-batch size for CLAP embeddings.",
+        help="GPU micro-batch size for OpenMuQ embeddings.",
     ),
     reindex: bool = typer.Option(
         False,
@@ -416,19 +438,44 @@ def reset_embeddings(
         "--force",
         help="Skip the confirmation prompt.",
     ),
+    engine: str = typer.Option(
+        "all",
+        "--engine",
+        help="Embedding engine to reset ('all', 'maest', or 'muq').",
+    ),
 ) -> None:
-    """Drop all stored embeddings so the next `dig index` re-embeds cleanly."""
+    """Drop stored embeddings for the chosen engine so `dig index` can re-embed cleanly."""
+    norm_engine = engine.strip().lower()
+    if norm_engine not in ("all", "maest", "muq"):
+        raise typer.BadParameter("--engine must be 'all', 'maest', or 'muq'")
+    check_engines: tuple[str, ...] | None
+    if norm_engine == "muq":
+        check_engines = ("muq", "all")
+    elif norm_engine == "maest":
+        check_engines = ("maest", "all")
+    else:
+        check_engines = None
 
     async def run() -> None:
         async with Container() as container:
             assert container.track_repository is not None
-            embedded = await container.track_repository.count_embedded()
+            if norm_engine == "muq":
+                embedded = max(
+                    await container.track_repository.count_muq_mulan_embedded(),
+                    await container.track_repository.count_muq_large_embedded(),
+                )
+            elif norm_engine == "maest":
+                embedded = await container.track_repository.count_maest_embedded()
+            else:
+                embedded = await container.track_repository.count_embedded()
             if embedded == 0:
-                console.print("No embeddings stored - nothing to reset.")
+                console.print(
+                    f"No {norm_engine} embeddings stored - nothing to reset."
+                )
                 return
             if not force:
                 confirmed = typer.confirm(
-                    f"Delete {embedded} stored embedding(s)? Track metadata is kept."
+                    f"Delete {embedded} stored {norm_engine} embedding(s)? Track metadata is kept."
                 )
                 if not confirmed:
                     raise typer.Abort()
@@ -437,7 +484,7 @@ def reset_embeddings(
                 if container.colab_work_tracker is not None:
                     outstanding = (
                         await container.colab_work_tracker.list_outstanding_track_ids(
-                            engine="clap"
+                            engines=check_engines  # type: ignore[arg-type]
                         )
                     )
                     if outstanding:
@@ -445,13 +492,75 @@ def reset_embeddings(
                             "[red]Cannot reset embeddings while a Colab export is active or partial.[/]"
                         )
                         raise typer.Exit(1)
-                cleared = await container.track_repository.reset_embeddings()
+                cleared = await container.track_repository.reset_embeddings(
+                    engine=norm_engine  # type: ignore[arg-type]
+                )
             console.print(
-                f"[green]Cleared {cleared} embedding(s).[/] "
+                f"[green]Cleared {cleared} {norm_engine} embedding(s).[/] "
                 "Run `dig index` to re-embed the catalog."
             )
 
     _run(run())
+
+
+@app.command("purge-legacy-clap-vectors")
+def purge_legacy_clap_vectors(
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Delete obsolete legacy CLAP LanceDB tables (defaults to dry-run).",
+    ),
+    storage_dir: Path | None = typer.Option(
+        None,
+        "--storage-dir",
+        help="Override storage directory containing app.db and lancedb/.",
+    ),
+) -> None:
+    """Report or delete obsolete legacy CLAP LanceDB tables (`track_vectors`, `set_vectors`)."""
+    settings = Settings.from_env()
+    if storage_dir is not None:
+        resolved_dir = storage_dir.expanduser().resolve()
+        settings = settings.replace(
+            storage_dir=resolved_dir,
+            sqlite_path=resolved_dir / "app.db",
+            lancedb_path=resolved_dir / "lancedb",
+        )
+
+    async def run_purge() -> None:
+        rows, total_bytes = await Container.purge_legacy_clap_vectors(
+            settings, apply=apply
+        )
+        if not rows:
+            console.print("No legacy CLAP LanceDB tables found.")
+            return
+
+        table = Table(
+            title=f"Legacy CLAP LanceDB tables ({'Apply' if apply else 'Dry-run'})"
+        )
+        table.add_column("Table")
+        table.add_column("Rows", justify="right")
+        table.add_column("Size (MiB)", justify="right")
+        for name, row_count, size_bytes in rows:
+            table.add_row(
+                name,
+                str(row_count) if row_count is not None else "?",
+                f"{size_bytes / (1024 * 1024):.2f}",
+            )
+        console.print(table)
+
+        if not apply:
+            console.print(
+                "[yellow]Dry-run only - no files deleted.[/] "
+                "Re-run with `--apply` to remove obsolete CLAP vector tables."
+            )
+            return
+
+        console.print(
+            f"[green]Removed {len(rows)} legacy CLAP table(s), reclaiming "
+            f"{total_bytes / (1024 * 1024):.2f} MiB.[/]"
+        )
+
+    _run(run_purge())
 
 
 @app.command("repair-features")

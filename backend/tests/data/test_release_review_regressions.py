@@ -20,8 +20,14 @@ from data.colab_pilot.bundle import (
 from data.colab_pilot.importer import import_results_to_catalog
 from data.colab_pilot.manifest import ManifestRow, write_manifest
 from data.colab_pilot.results_format import (
-    EXPECTED_PREPROCESSING,
-    RESULT_FORMAT_VERSION,
+    EXPECTED_DTYPE,
+    EXPECTED_MUQ_LARGE_DIMENSION,
+    EXPECTED_MUQ_LARGE_MODEL_ID,
+    EXPECTED_MUQ_LARGE_REVISION,
+    EXPECTED_MUQ_MULAN_DIMENSION,
+    EXPECTED_MUQ_MULAN_MODEL_ID,
+    EXPECTED_MUQ_MULAN_REVISION,
+    MULTI_RESULT_FORMAT_VERSION,
 )
 from data.datasources.local.lancedb_client import LanceDBClient
 from data.datasources.local.sqlite_client import SQLiteClient
@@ -43,28 +49,42 @@ def _make_valid_result_json(
     *,
     export_id: str | None = None,
 ) -> bytes:
-    vec = [1.0] + [0.0] * 511
+    mulan_vec = [1.0] + [0.0] * 511
+    large_vec = [1.0] + [0.0] * 1023
     payload: dict[str, object] = {
-        "format_version": RESULT_FORMAT_VERSION,
+        "format_version": MULTI_RESULT_FORMAT_VERSION,
+        "engine": "muq",
         "manifest_sha256": manifest_sha,
         "manifest_track_count": len(track_ids),
-        "model": {
-            "model_id": "laion/clap-htsat-unfused",
-            "model_revision": "8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a",
-            "embedding_dimension": 512,
-            "dtype": "float16",
-            "sample_rate": 48000,
+        "models": {
+            "muq_mulan": {
+                "model_id": EXPECTED_MUQ_MULAN_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_MULAN_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_MULAN_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "audio_head|uniform_l2",
+            },
+            "muq_large": {
+                "model_id": EXPECTED_MUQ_LARGE_MODEL_ID,
+                "model_revision": EXPECTED_MUQ_LARGE_REVISION,
+                "embedding_dimension": EXPECTED_MUQ_LARGE_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+                "pooling": "last_4|uniform_l2",
+            },
         },
-        "preprocessing": dict(EXPECTED_PREPROCESSING),
+        "preprocessing": {
+            "sample_rate": 24_000,
+            "channels": 1,
+            "window_seconds": 10,
+            "window_pooling": "uniform_l2",
+        },
         "runtime": {},
         "outcomes": [
             {
                 "track_id": tid,
                 "status": "ok",
-                "embedding": vec,
-                "dtype": "float16",
-                "bpm": 128.0,
-                "camelot_key": "8A",
+                "muq_mulan_embedding": mulan_vec,
+                "muq_large_embedding": large_vec,
             }
             for tid in track_ids
         ],
@@ -150,16 +170,30 @@ async def test_incomplete_legacy_export_stays_protected_after_partial_import(
     tmp_path: Path,
 ) -> None:
     sqlite = SQLiteClient(tmp_path / "legacy_b1_b2.db")
-    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    vectors = LanceDBClient(
+        tmp_path / "lancedb",
+        table_name="muq_mulan_vectors",
+        vector_dimension=512,
+        include_embed_source=True,
+    )
+    large_vectors = LanceDBClient(
+        tmp_path / "lancedb",
+        table_name="muq_large_vectors",
+        vector_dimension=1024,
+        include_embed_source=True,
+    )
     await sqlite.connect()
     await vectors.connect()
+    await large_vectors.connect()
     try:
         bl = SQLiteBlacklistRepository(sqlite)
         seeds = SQLiteSeedRepository(sqlite, blacklist=bl)
         runs = SQLiteCleanupRunRepository(sqlite)
         ledger = tmp_path / ".colab_pilot_manifests.json"
         colab = ColabExportLedgerStore(sqlite, ledger)
-        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        repo = HybridTrackRepository(
+            sqlite, vectors, blacklist=bl, muq_large_vectors=large_vectors
+        )
         manage = ManageCatalog(
             track_repository=repo,
             seed_repository=seeds,
@@ -204,6 +238,7 @@ async def test_incomplete_legacy_export_stays_protected_after_partial_import(
                             "total_selected": 6,
                             "batch_shas": [b1_sha, b2_sha],
                             "upload_bytes": 100,
+                            "engine": "muq",
                         }
                     },
                 }
@@ -214,6 +249,12 @@ async def test_incomplete_legacy_export_stays_protected_after_partial_import(
         # Initially B2 is protected (incomplete membership -> ColabProtectionUnavailableError)
         with pytest.raises(ColabProtectionUnavailableError):
             await colab.list_outstanding_track_ids()
+
+        # Migrated pre-v7 JSON ledger defaults to engine='clap'; re-tag as 'muq' to test
+        # incomplete-membership protection on a v2 partial import without touching bundle.py.
+        await sqlite.execute(
+            "UPDATE colab_exports SET engine = 'muq' WHERE export_id = 'leg_2batch'"
+        )
 
         # Import B1 alone: export MUST remain incomplete / protected, NOT marked completed!
         res_b1 = _make_results_zip(b1_sha, [t.id for t in b1_tracks])
@@ -226,6 +267,7 @@ async def test_incomplete_legacy_export_stays_protected_after_partial_import(
         with pytest.raises(ColabProtectionUnavailableError):
             await manage.delete_artist("Omitted Artist")
     finally:
+        await large_vectors.close()
         await vectors.close()
         await sqlite.close()
 
@@ -415,14 +457,28 @@ async def test_colab_disjoint_untagged_nonnumeric_mirror_and_v1_partial_followup
     tmp_path: Path,
 ) -> None:
     sqlite = SQLiteClient(tmp_path / "colab_edge.db")
-    vectors = LanceDBClient(tmp_path / "lancedb", vector_dimension=512)
+    vectors = LanceDBClient(
+        tmp_path / "lancedb",
+        table_name="muq_mulan_vectors",
+        vector_dimension=512,
+        include_embed_source=True,
+    )
+    large_vectors = LanceDBClient(
+        tmp_path / "lancedb",
+        table_name="muq_large_vectors",
+        vector_dimension=1024,
+        include_embed_source=True,
+    )
     await sqlite.connect()
     await vectors.connect()
+    await large_vectors.connect()
     try:
         bl = SQLiteBlacklistRepository(sqlite)
         ledger = tmp_path / ".colab_pilot_manifests.json"
         colab = ColabExportLedgerStore(sqlite, ledger)
-        repo = HybridTrackRepository(sqlite, vectors, blacklist=bl)
+        repo = HybridTrackRepository(
+            sqlite, vectors, blacklist=bl, muq_large_vectors=large_vectors
+        )
 
         tracks = [
             Track(
@@ -490,5 +546,6 @@ async def test_colab_disjoint_untagged_nonnumeric_mirror_and_v1_partial_followup
         )
         assert rep.imported == 2
     finally:
+        await large_vectors.close()
         await vectors.close()
         await sqlite.close()

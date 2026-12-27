@@ -107,15 +107,15 @@ def pilot_export(
         help="Optional disposable catalog copy whose already-embedded IDs should be skipped.",
     ),
     engine: str = typer.Option(
-        "clap",
+        "muq",
         "--engine",
-        help="Embedding engine for the Colab manifest ('clap' or 'maest').",
+        help="Embedding engine for the Colab manifest ('muq', 'maest', or 'all').",
     ),
 ) -> None:
     """Export a frozen JSONL manifest (track_id + preview_url) from a disposable snapshot."""
     norm_engine = engine.strip().lower()
-    if norm_engine not in ("clap", "maest"):
-        raise typer.BadParameter("--engine must be 'clap' or 'maest'")
+    if norm_engine not in ("muq", "maest", "all"):
+        raise typer.BadParameter("--engine must be 'muq', 'maest', or 'all'")
 
     def _resolve() -> tuple[Path, Path, Path, Path | None]:
         r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
@@ -198,8 +198,17 @@ def pilot_export_batches(
         "--exclude-embedded-from",
         help="Optional disposable catalog copy whose already-embedded IDs should be skipped.",
     ),
+    engine: str = typer.Option(
+        "muq",
+        "--engine",
+        help="Embedding engine for the Colab batches ('muq', 'maest', or 'all').",
+    ),
 ) -> None:
     """Export up to 20,000 tracks split into resumable per-session Colab batch manifests."""
+    norm_engine = engine.strip().lower()
+    if norm_engine not in ("muq", "maest", "all"):
+        raise typer.BadParameter("--engine must be 'muq', 'maest', or 'all'")
+
     def _resolve() -> tuple[Path, Path, Path, Path | None]:
         r_dir, sql_path, _ = Container.pilot_resolve_storage(snapshot_dir)
         r_out_dir = Container.pilot_require_fresh_dir(
@@ -226,6 +235,7 @@ def pilot_export_batches(
             max_failures=max_failures,
             allow_fewer=allow_fewer,
             exclude_embedded_from=resolved_excl,
+            engine=norm_engine,  # type: ignore[arg-type]
         )
         table = Table(title="Colab pilot batch export")
         table.add_column("Metric")
@@ -686,10 +696,10 @@ def _print_compare_report(report: dict[str, Any]) -> None:
     diag_table.add_column("Diagnostic")
     diag_table.add_column("Seconds", justify="right")
     for d_key, label in (
-        ("colab_setup_and_model_load", "Setup + CLAP model load"),
+        ("colab_setup_and_model_load", "Setup + model load"),
         ("colab_manifest_upload_wait", "Manifest upload wait"),
         ("colab_processing", "Worker processing (500 previews)"),
-        ("colab_embed_call", "CLAP embed calls"),
+        ("colab_embed_call", "Model embed calls"),
     ):
         diag_table.add_row(label, f"{diag[d_key]:.3f}")
     if diag["untimed_connect_and_download_overhead"] is not None:
