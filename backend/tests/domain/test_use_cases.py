@@ -464,3 +464,118 @@ async def test_fetch_catalog_metadata_validates_arguments() -> None:
         await use_case.execute(artists_limit=0)
     with pytest.raises(ValueError, match="tracks_per_artist"):
         await use_case.execute(tracks_per_artist=0)
+
+
+class _MaestAwareTrackRepository:
+    def __init__(
+        self,
+        tracks: Sequence[Track],
+        maest_vectors: dict[str, object] | None = None,
+    ) -> None:
+        from domain.entities.dj_set import TrackMatch
+
+        self._tracks = {t.id: t for t in tracks}
+        self._maest_vectors = dict(maest_vectors or {})
+        self.clap_calls = 0
+        self.maest_calls = 0
+        self._match_cls = TrackMatch
+
+    async def get_by_id(self, track_id: str) -> Track | None:
+        return self._tracks.get(track_id)
+
+    async def get_maest_vector_by_id(self, track_id: str):
+        return self._maest_vectors.get(track_id)
+
+    async def find_similar(self, embedding: object, search_filter: object):
+        self.clap_calls += 1
+        return [
+            self._match_cls(track=t, similarity_score=0.8)
+            for t in self._tracks.values()
+        ]
+
+    async def find_similar_maest(self, embedding: object, search_filter: object):
+        self.maest_calls += 1
+        return [
+            self._match_cls(track=t, similarity_score=0.95)
+            for t in self._tracks.values()
+        ]
+
+
+async def test_dig_similar_tracks_prefers_maest_even_without_clap_embedding() -> None:
+    from domain.use_cases import DigSimilarTracks
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    ref = replace(_track("ref"), embedding=None, maest_embedded=True)
+    other = _track("other")
+    maest_vec = EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3)
+    repo = _MaestAwareTrackRepository([ref, other], maest_vectors={"ref": maest_vec})
+    uc = DigSimilarTracks(track_repository=repo)  # type: ignore[arg-type]
+
+    result = await uc.execute("ref")
+
+    assert result.similarity_model == "maest"
+    assert repo.maest_calls == 1
+    assert repo.clap_calls == 0
+    assert [m.track.id for m in result.matches] == ["other"]
+
+
+async def test_dig_similar_tracks_falls_back_to_clap_when_maest_missing_or_disabled() -> None:
+    from domain.use_cases import DigSimilarTracks
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    clap_vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+    ref_flag_but_missing = replace(
+        _track("ref-missing"), embedding=clap_vec, maest_embedded=True
+    )
+    ref_disabled = replace(
+        _track("ref-off"), embedding=clap_vec, maest_embedded=False
+    )
+    other = _track("other")
+    repo = _MaestAwareTrackRepository(
+        [ref_flag_but_missing, ref_disabled, other], maest_vectors={}
+    )
+    uc = DigSimilarTracks(track_repository=repo)  # type: ignore[arg-type]
+
+    res_missing = await uc.execute("ref-missing")
+    res_off = await uc.execute("ref-off")
+
+    assert res_missing.similarity_model == "clap"
+    assert res_off.similarity_model == "clap"
+    assert repo.maest_calls == 0
+    assert repo.clap_calls == 2
+
+
+async def test_dig_similar_tracks_raises_when_neither_vector_exists() -> None:
+    from domain.use_cases import DigSimilarTracks, TrackNotEmbeddedError
+
+    ref = replace(_track("ref"), embedding=None, maest_embedded=True)
+    repo = _MaestAwareTrackRepository([ref], maest_vectors={})
+    uc = DigSimilarTracks(track_repository=repo)  # type: ignore[arg-type]
+
+    with pytest.raises(TrackNotEmbeddedError):
+        await uc.execute("ref")
+
+
+async def test_vibe_search_remains_on_clap() -> None:
+    from domain.use_cases import VibeSearch
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    clap_vec = EmbeddingVector(values=(0.0, 1.0), dimension=2)
+
+    class TextClapEmbedder:
+        def embed_text(self, query: str) -> EmbeddingVector:
+            assert query == "hypnotic techno"
+            return clap_vec
+
+    other = _track("other")
+    repo = _MaestAwareTrackRepository(
+        [other],
+        maest_vectors={"other": EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3)},
+    )
+    uc = VibeSearch(embedder=TextClapEmbedder(), track_repository=repo)  # type: ignore[arg-type]
+
+    matches = await uc.execute("hypnotic techno")
+
+    assert repo.clap_calls == 1
+    assert repo.maest_calls == 0
+    assert [m.track.id for m in matches] == ["other"]

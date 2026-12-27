@@ -2208,3 +2208,471 @@ async def test_skips_executor_creation_when_zero_candidates(
     assert created == []
 
 
+async def test_dual_embed_reuses_preview_buffer_and_uses_canonical_ids() -> None:
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    class RecordingStyleEmbedder(IStyleEmbedder):
+        def __init__(self) -> None:
+            self.received_batches: list[list[AudioBuffer]] = []
+
+        @property
+        def model_id(self) -> str:
+            return "fake-maest"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            self.received_batches.append(list(audios))
+            return [
+                StyleEmbeddingResult(
+                    vector=EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3),
+                    style_tags=("Melodic House & Techno",),
+                )
+                for _ in audios
+            ]
+
+    class DualDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoded_segments: list[tuple[Path, TimeRange, int, int]] = []
+            self.preview_buf = AudioBuffer(pcm_bytes=b"P" * 16, sample_rate=48_000)
+            self.zone_bufs = {
+                TimeRange(35.0, 65.0): AudioBuffer(
+                    pcm_bytes=b"0" * 16, sample_rate=48_000
+                ),
+                TimeRange(85.0, 115.0): AudioBuffer(
+                    pcm_bytes=b"1" * 16, sample_rate=48_000
+                ),
+                TimeRange(129.0, 159.0): AudioBuffer(
+                    pcm_bytes=b"2" * 16, sample_rate=48_000
+                ),
+            }
+
+        async def decode_url(
+            self, url: str, *, sample_rate: int = 48_000, channels: int = 1
+        ) -> AudioBuffer:
+            self.decoded_urls.append(url)
+            return self.preview_buf
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.decoded_segments.append((path, time_range, sample_rate, channels))
+            return self.zone_bufs[time_range]
+
+    class DualRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.call_order: list[str] = []
+            self.maest_items: list[MaestTrackEmbedding] = []
+
+        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+            self.call_order.append("upsert_many")
+            return await super().upsert_many(tracks)
+
+        async def resolve_canonical_ids(
+            self, tracks: Sequence[Track]
+        ) -> tuple[str, ...]:
+            mapping = {"track-1": "canon-1"}
+            return tuple(dict.fromkeys(mapping.get(t.id, t.id) for t in tracks))
+
+        async def upsert_maest_many(
+            self, items: Sequence[MaestTrackEmbedding]
+        ) -> int:
+            self.call_order.append("upsert_maest_many")
+            self.maest_items.extend(items)
+            return len(items)
+
+    preview_track = make_track(1)
+    local_track = Track(
+        id="local:ok",
+        title="Local OK",
+        artist="Artist L",
+        duration_seconds=200.0,
+        preview_url=None,
+        local_path="tracks/ok.flac",
+        source="local",
+    )
+    repo = DualRepo([preview_track, local_track])
+    decoder = DualDecoder()
+    style_embedder = RecordingStyleEmbedder()
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        style_embedder=style_embedder,
+        cpu_executor=InlineExecutor(),
+    )
+
+    result = await uc.execute(track_ids=["track-1", "local:ok"], batch_size=2)
+
+    assert result.processed == 2
+    assert result.failed == 0
+    assert decoder.decoded_urls == ["https://example.test/preview-1.m4a"]
+    # Healthy 3-zone local track reuses zone 1 directly (no 4th decode_segment call).
+    assert len(decoder.decoded_segments) == 3
+    assert repo.call_order == ["upsert_many", "upsert_maest_many"]
+    by_id = {item.track_id: item for item in repo.maest_items}
+    assert set(by_id) == {"canon-1", "local:ok"}
+    assert by_id["canon-1"].style_tags == ("Melodic House & Techno",)
+    assert by_id["canon-1"].vector.dimension == 3
+    # Preview reused in-RAM buffer and healthy local reused exact zone-1 buffer.
+    received_bytes = {
+        buf.pcm_bytes for batch in style_embedder.received_batches for buf in batch
+    }
+    assert received_bytes == {b"P" * 16, b"1" * 16}
+
+
+async def test_dual_embed_local_zone0_failure_avoids_franken_clip() -> None:
+    from domain.audio_sampling import plan_uniform_core_window
+    from domain.errors import AudioDecodeError
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    class RecordingStyleEmbedder(IStyleEmbedder):
+        def __init__(self) -> None:
+            self.received_buffers: list[AudioBuffer] = []
+
+        @property
+        def model_id(self) -> str:
+            return "fake-maest"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            self.received_buffers.extend(audios)
+            return [
+                StyleEmbeddingResult(
+                    vector=EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3),
+                    style_tags=("Techno",),
+                )
+                for _ in audios
+            ]
+
+    class Zone0FailingDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoded_segments: list[tuple[Path, TimeRange, int, int]] = []
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.decoded_segments.append((path, time_range, sample_rate, channels))
+            if sample_rate == 16_000:
+                return AudioBuffer(pcm_bytes=b"M" * 16, sample_rate=16_000)
+            if time_range == TimeRange(35.0, 65.0):
+                raise AudioDecodeError("corrupt intro zone 0")
+            if time_range == TimeRange(85.0, 115.0):
+                return AudioBuffer(pcm_bytes=b"1" * 16, sample_rate=48_000)
+            return AudioBuffer(pcm_bytes=b"2" * 16, sample_rate=48_000)
+
+    class MaestRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.maest_items: list[MaestTrackEmbedding] = []
+
+        async def upsert_maest_many(
+            self, items: Sequence[MaestTrackEmbedding]
+        ) -> int:
+            self.maest_items.extend(items)
+            return len(items)
+
+    local_track = Track(
+        id="local:z0fail",
+        title="Corrupt Intro",
+        artist="Artist L",
+        duration_seconds=200.0,
+        preview_url=None,
+        local_path="tracks/z0fail.flac",
+        source="local",
+    )
+    repo = MaestRepo([local_track])
+    decoder = Zone0FailingDecoder()
+    style_embedder = RecordingStyleEmbedder()
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        style_embedder=style_embedder,
+        cpu_executor=InlineExecutor(),
+    )
+
+    result = await uc.execute(track_ids=["local:z0fail"])
+
+    assert result.processed == 1
+    assert result.failed == 0
+    expected_window = plan_uniform_core_window(200.0)
+    assert (
+        Path("tracks/z0fail.flac"),
+        expected_window,
+        16_000,
+        1,
+    ) in decoder.decoded_segments
+    assert style_embedder.received_buffers == [
+        AudioBuffer(pcm_bytes=b"M" * 16, sample_rate=16_000)
+    ]
+    assert [item.track_id for item in repo.maest_items] == ["local:z0fail"]
+
+
+async def test_dual_embed_maest_failure_preserves_clap_commit() -> None:
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    class ExplodingStyleEmbedder(IStyleEmbedder):
+        @property
+        def model_id(self) -> str:
+            return "fake-maest"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            raise RuntimeError("MAEST CUDA OOM")
+
+    class TrackingMaestRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.maest_items: list[MaestTrackEmbedding] = []
+
+        async def upsert_maest_many(
+            self, items: Sequence[MaestTrackEmbedding]
+        ) -> int:
+            self.maest_items.extend(items)
+            for item in items:
+                track = self._tracks[item.track_id]
+                self._tracks[item.track_id] = replace(
+                    track, maest_embedded=True, style_tags=item.style_tags
+                )
+            return len(items)
+
+    repo = TrackingMaestRepo([make_track(1), make_track(2)])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        style_embedder=ExplodingStyleEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    result = await uc.execute(batch_size=2)
+
+    assert result.processed == 2
+    assert result.failed == 0
+    assert await repo.count_embedded() == 2
+    assert repo.failures == {}
+    assert repo.maest_items == []
+    assert all(not t.maest_embedded for t in repo._tracks.values())
+
+
+async def test_maest_backfill_only_skips_clap_and_cpu_and_uses_local_first_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import domain.use_cases.index_catalog as ic_mod
+    from domain.audio_sampling import plan_uniform_core_window
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    class BoomProcessPool:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("ProcessPoolExecutor must not run during MAEST backfill")
+
+    class BoomExtractor(IFeatureExtractor):
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            raise AssertionError("Feature extractor must not run during MAEST backfill")
+
+    class BoomClapEmbedder(FakeEmbedder):
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            raise AssertionError("CLAP embed_batch must not run during MAEST backfill")
+
+    class RecordingStyleEmbedder(IStyleEmbedder):
+        def __init__(self) -> None:
+            self.received: list[AudioBuffer] = []
+
+        @property
+        def model_id(self) -> str:
+            return "fake-maest"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            self.received.extend(audios)
+            return [
+                StyleEmbeddingResult(
+                    vector=EmbeddingVector(values=(0.0, 1.0, 0.0), dimension=3),
+                    style_tags=("Deep House",),
+                )
+                for _ in audios
+            ]
+
+    class BackfillDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.url_calls: list[tuple[str, int, int]] = []
+            self.seg_calls: list[tuple[Path, TimeRange, int, int]] = []
+
+        async def decode_url(
+            self, url: str, *, sample_rate: int = 48_000, channels: int = 1
+        ) -> AudioBuffer:
+            self.url_calls.append((url, sample_rate, channels))
+            return AudioBuffer(pcm_bytes=b"U" * 16, sample_rate=sample_rate)
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.seg_calls.append((path, time_range, sample_rate, channels))
+            return AudioBuffer(pcm_bytes=b"L" * 16, sample_rate=sample_rate)
+
+    class BackfillRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.pending_calls: list[dict[str, Any]] = []
+            self.get_embedded_ids_calls = 0
+            self.maest_items: list[MaestTrackEmbedding] = []
+
+        async def get_maest_pending_ids(
+            self,
+            *,
+            limit: int = 500,
+            max_failures: int = 3,
+            local_first: bool = True,
+        ) -> tuple[str, ...]:
+            self.pending_calls.append(
+                {
+                    "limit": limit,
+                    "max_failures": max_failures,
+                    "local_first": local_first,
+                }
+            )
+            pending = [
+                t
+                for t in self._tracks.values()
+                if not t.maest_embedded and self.failures.get(t.id, 0) < max_failures
+            ]
+            if local_first:
+                pending.sort(key=lambda t: (0 if t.local_path else 1, t.id))
+            return tuple(t.id for t in pending[: max(0, limit)])
+
+        async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
+            self.get_embedded_ids_calls += 1
+            return await super().get_embedded_ids(track_ids)
+
+        async def count_maest_embedded(self) -> int:
+            return sum(1 for t in self._tracks.values() if t.maest_embedded)
+
+        async def count_maest_pending(self, *, max_failures: int = 3) -> int:
+            return sum(
+                1
+                for t in self._tracks.values()
+                if not t.maest_embedded and self.failures.get(t.id, 0) < max_failures
+            )
+
+        async def upsert_maest_many(
+            self, items: Sequence[MaestTrackEmbedding]
+        ) -> int:
+            self.maest_items.extend(items)
+            for item in items:
+                track = self._tracks[item.track_id]
+                self._tracks[item.track_id] = replace(
+                    track, maest_embedded=True, style_tags=item.style_tags
+                )
+            return len(items)
+
+    monkeypatch.setattr(ic_mod, "ProcessPoolExecutor", BoomProcessPool)
+
+    already_maest = replace(
+        make_track(0),
+        embedding=EmbeddingVector(values=(1.0, 0.0), dimension=2),
+        maest_embedded=True,
+    )
+    clap_done_preview = replace(
+        make_track(1),
+        embedding=EmbeddingVector(values=(1.0, 0.0), dimension=2),
+        maest_embedded=False,
+    )
+    pending_local = Track(
+        id="local:p1",
+        title="Local Pending",
+        artist="Artist L",
+        duration_seconds=200.0,
+        preview_url=None,
+        local_path="tracks/p1.flac",
+        source="local",
+        maest_embedded=False,
+    )
+    repo = BackfillRepo([already_maest, clap_done_preview, pending_local])
+    decoder = BackfillDecoder()
+    style_embedder = RecordingStyleEmbedder()
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=BoomExtractor(),
+        audio_embedder=BoomClapEmbedder(),
+        style_embedder=style_embedder,
+        cpu_executor=None,
+    )
+
+    result = await uc.execute(maest_backfill_only=True, limit=10, batch_size=2)
+
+    assert result.processed == 2
+    assert result.failed == 0
+    assert result.embedded_total == 3  # count_maest_embedded(), NOT count_embedded()
+    assert result.effective_cpu_workers == 0
+    assert repo.pending_calls == [
+        {"limit": 10, "max_failures": 3, "local_first": True}
+    ]
+    assert repo.get_embedded_ids_calls == 0
+    assert decoder.seg_calls == [
+        (Path("tracks/p1.flac"), plan_uniform_core_window(200.0), 16_000, 1)
+    ]
+    assert decoder.url_calls == [("https://example.test/preview-1.m4a", 16_000, 1)]
+    assert {item.track_id for item in repo.maest_items} == {"local:p1", "track-1"}
+    assert all(buf.sample_rate == 16_000 for buf in style_embedder.received)
+
+
+async def test_maest_backfill_only_without_style_embedder_raises_value_error() -> None:
+    uc = IndexCatalog(
+        track_repository=FakeTrackRepository([make_track(1)]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    with pytest.raises(ValueError, match="style_embedder"):
+        await uc.execute(maest_backfill_only=True)
+
+

@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from .._validation import normalize_artist_key, normalize_track_key
-from ..audio_sampling import EmbedSource, decode_local_core_audio
+from ..audio_sampling import (
+    EmbedSource,
+    compute_buffer_rms,
+    compute_local_core_zones,
+    decode_local_core_audio,
+    plan_uniform_core_window,
+)
 from ..entities.track import AudioBuffer, Track
 from ..errors import (
     AudioDecodeError,
@@ -34,11 +40,18 @@ from ..errors import (
     PreviewTransientError,
 )
 from ..genres import track_passes_backlog_gate
-from ..interfaces.audio_engine import IAudioDecoder, IAudioEmbedder, IFeatureExtractor
+from ..interfaces.audio_engine import (
+    IAudioDecoder,
+    IAudioEmbedder,
+    IFeatureExtractor,
+    IStyleEmbedder,
+    StyleEmbeddingResult,
+)
 from ..interfaces.repositories import (
     IBlacklistRepository,
     ILikedArtistRepository,
     ITrackRepository,
+    MaestTrackEmbedding,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -48,6 +61,7 @@ _DEFAULT_DECODE_WORKERS = 16
 _DEFAULT_QUEUE_MAXSIZE = 64
 _DEFAULT_CHUNK_SIZE = 32
 _DEFAULT_LINGER_SECONDS = 0.5
+_MAEST_SAMPLE_RATE = 16_000
 _SENTINEL = object()
 
 
@@ -120,6 +134,7 @@ class _CandidateSource:
         reindex: bool,
         track_ids: Sequence[str] | None,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         blacklist_repository: IBlacklistRepository | None = None,
         retry_failed: bool = False,
         min_year: int | None = None,
@@ -133,6 +148,7 @@ class _CandidateSource:
         self._max_failures = max_failures
         self._reindex = reindex
         self._local_upgrade_only = local_upgrade_only
+        self._maest_backfill_only = maest_backfill_only
         self._track_ids = track_ids
         self._blacklist_repository = blacklist_repository
         self._retry_failed = retry_failed
@@ -154,6 +170,46 @@ class _CandidateSource:
             or self._electronic_only
             or not self._allow_missing_genre
         )
+        if self._maest_backfill_only and self._track_ids is None:
+            if self._limit > 0 and not has_backlog_gate:
+                fetch_limit = self._limit
+            else:
+                pending_total = await self._repository.count_maest_pending(
+                    max_failures=self._max_failures
+                )
+                fetch_limit = max(pending_total, self._limit, self._page_size)
+            pending_ids = await self._repository.get_maest_pending_ids(
+                limit=fetch_limit,
+                max_failures=self._max_failures,
+                local_first=True,
+            )
+            emitted = 0
+            chunk_size = 500
+            for start in range(0, len(pending_ids), chunk_size):
+                if stop_check() or (self._limit > 0 and emitted >= self._limit):
+                    return
+                id_chunk = pending_ids[start : start + chunk_size]
+                fetched = await self._repository.get_many(id_chunk)
+                for track in fetched:
+                    if stop_check():
+                        return
+                    if track.preview_url is None and not track.local_path:
+                        continue
+                    if has_backlog_gate and not track_passes_backlog_gate(
+                        track.genre,
+                        track.release_year,
+                        min_year=self._min_year,
+                        allowed_genres=self._allowed_genres,
+                        electronic_only=self._electronic_only,
+                        allow_missing_genre=self._allow_missing_genre,
+                    ):
+                        continue
+                    await emit(track)
+                    emitted += 1
+                    if self._limit > 0 and emitted >= self._limit:
+                        return
+            return
+
         if self._track_ids is not None:
             unique_ids = list(dict.fromkeys(tid for tid in self._track_ids if tid))
             if not unique_ids:
@@ -175,7 +231,11 @@ class _CandidateSource:
                 if self._limit > 0 and emitted >= self._limit:
                     return
                 id_chunk = unique_ids[start : start + chunk_size]
-                if not self._reindex and not self._local_upgrade_only:
+                if (
+                    not self._reindex
+                    and not self._local_upgrade_only
+                    and not self._maest_backfill_only
+                ):
                     embedded = await self._repository.get_embedded_ids(id_chunk)
                     id_chunk = [tid for tid in id_chunk if tid not in embedded]
                 if not id_chunk:
@@ -331,6 +391,33 @@ def _embed_and_release(
         del buffers
 
 
+def _embed_styles_and_release(
+    style_embedder: IStyleEmbedder,
+    payload_box: list[tuple[AudioBuffer, ...]],
+) -> Sequence[StyleEmbeddingResult]:
+    buffers = payload_box.pop()
+    try:
+        return style_embedder.embed_batch_with_styles(buffers)
+    finally:
+        del buffers
+
+
+async def _resolve_batch_canonical_ids(
+    repository: ITrackRepository,
+    tracks: Sequence[Track],
+) -> list[str]:
+    if not tracks:
+        return []
+    resolved = await repository.resolve_canonical_ids(tracks)
+    if len(resolved) == len(tracks):
+        return list(resolved)
+    per_track: list[str] = []
+    for track in tracks:
+        single = await repository.resolve_canonical_ids([track])
+        per_track.append(single[0] if single else track.id)
+    return per_track
+
+
 class _PipelineAbortError(Exception):
     """Internal control-flow signal waking asyncio.gather on infrastructure abort."""
 
@@ -341,23 +428,110 @@ def _error_signature(exc: BaseException) -> tuple[type[BaseException], str]:
     return (type(exc), normalized)
 
 
+async def _decode_local_core_for_dual_embed(
+    audio_decoder: IAudioDecoder,
+    path: Path,
+    duration_seconds: float | None,
+) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None]:
+    """Decode local 3-zone core audio plus a non-spliced MAEST 30 s window."""
+    zones = compute_local_core_zones(duration_seconds)
+    by_idx: dict[int, AudioBuffer] = {}
+    decoded: list[AudioBuffer] = []
+    first_error: Exception | None = None
+
+    for idx, zone in enumerate(zones):
+        try:
+            buf = await audio_decoder.decode_segment(
+                path,
+                zone,
+                sample_rate=48_000,
+                channels=1,
+            )
+        except AudioFileMissingError:
+            raise
+        except (AudioDecodeError, OSError) as exc:
+            if first_error is None:
+                first_error = exc
+            LOGGER.debug(
+                "Skipping local core zone %.3f-%.3f for %s: %s",
+                zone.start_seconds,
+                zone.end_seconds,
+                path,
+                exc,
+            )
+            continue
+        by_idx[idx] = buf
+        decoded.append(buf)
+
+    if not decoded:
+        assert first_error is not None
+        raise first_error
+
+    feature_buffer = decoded[0]
+    best_rms = compute_buffer_rms(feature_buffer)
+    for buf in decoded[1:]:
+        rms = compute_buffer_rms(buf)
+        if rms > best_rms:
+            best_rms = rms
+            feature_buffer = buf
+
+    if len(decoded) == 1:
+        embed_buffer = decoded[0]
+    else:
+        embed_buffer = AudioBuffer(
+            pcm_bytes=b"".join(buf.pcm_bytes for buf in decoded),
+            sample_rate=decoded[0].sample_rate,
+        )
+
+    maest_window = plan_uniform_core_window(duration_seconds)
+    maest_buf: AudioBuffer | None
+    if len(zones) == 3 and 0 in by_idx and 1 in by_idx and zones[1] == maest_window:
+        maest_buf = by_idx[1]
+    else:
+        try:
+            maest_buf = await audio_decoder.decode_segment(
+                path,
+                maest_window,
+                sample_rate=_MAEST_SAMPLE_RATE,
+                channels=1,
+            )
+        except (AudioDecodeError, OSError) as exc:
+            LOGGER.warning(
+                "Dedicated MAEST 30s decode failed for %s (%s); leaving for backfill",
+                path,
+                exc,
+            )
+            maest_buf = None
+
+    return (embed_buffer, feature_buffer, maest_buf)
+
+
 async def _decode_track_audio(
     audio_decoder: IAudioDecoder,
     track: Track,
     *,
     allow_preview_fallback: bool = True,
-) -> tuple[AudioBuffer, AudioBuffer, EmbedSource]:
+    want_maest: bool = False,
+) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, EmbedSource]:
     """Decode local 3-zone core audio first, falling back to preview URL when allowed."""
     if track.local_path:
         try:
-            embed_buf, feat_buf = await decode_local_core_audio(
-                audio_decoder,
-                Path(track.local_path),
-                track.duration_seconds,
-                sample_rate=48_000,
-                channels=1,
-            )
-            return (embed_buf, feat_buf, "local_core")
+            if want_maest:
+                embed_buf, feat_buf, maest_buf = await _decode_local_core_for_dual_embed(
+                    audio_decoder,
+                    Path(track.local_path),
+                    track.duration_seconds,
+                )
+            else:
+                embed_buf, feat_buf = await decode_local_core_audio(
+                    audio_decoder,
+                    Path(track.local_path),
+                    track.duration_seconds,
+                    sample_rate=48_000,
+                    channels=1,
+                )
+                maest_buf = None
+            return (embed_buf, feat_buf, maest_buf, "local_core")
         except (AudioDecodeError, OSError) as exc:
             if allow_preview_fallback and track.preview_url:
                 LOGGER.warning(
@@ -376,7 +550,44 @@ async def _decode_track_audio(
             f"Track {track.id} has neither preview_url nor local_path"
         )
     buf = await audio_decoder.decode_url(track.preview_url)
-    return (buf, buf, "preview")
+    return (buf, buf, buf if want_maest else None, "preview")
+
+
+async def _decode_track_maest_audio(
+    audio_decoder: IAudioDecoder,
+    track: Track,
+) -> AudioBuffer:
+    """Decode a single uniform 30 s 16 kHz mono buffer directly for MAEST backfill."""
+    if track.local_path:
+        try:
+            return await audio_decoder.decode_segment(
+                Path(track.local_path),
+                plan_uniform_core_window(track.duration_seconds),
+                sample_rate=_MAEST_SAMPLE_RATE,
+                channels=1,
+            )
+        except (AudioDecodeError, OSError) as exc:
+            if track.preview_url:
+                LOGGER.warning(
+                    "Local MAEST decode failed for %s (%s); falling back to preview URL",
+                    track.id,
+                    exc,
+                )
+            elif isinstance(exc, AudioDecodeError):
+                raise
+            else:
+                raise AudioDecodeError(
+                    f"Local MAEST decode failed for {track.id}: {exc}"
+                ) from exc
+    if track.preview_url is None:
+        raise AudioDecodeError(
+            f"Track {track.id} has neither preview_url nor local_path"
+        )
+    return await audio_decoder.decode_url(
+        track.preview_url,
+        sample_rate=_MAEST_SAMPLE_RATE,
+        channels=1,
+    )
 
 
 class IndexCatalog:
@@ -389,6 +600,7 @@ class IndexCatalog:
         audio_decoder: IAudioDecoder,
         feature_extractor: IFeatureExtractor,
         audio_embedder: IAudioEmbedder,
+        style_embedder: IStyleEmbedder | None = None,
         liked_artist_repository: ILikedArtistRepository | None = None,
         blacklist_repository: IBlacklistRepository | None = None,
         cpu_executor: Executor | None = None,
@@ -415,6 +627,7 @@ class IndexCatalog:
         self._audio_decoder = audio_decoder
         self._feature_extractor = feature_extractor
         self._audio_embedder = audio_embedder
+        self._style_embedder = style_embedder
         self._liked_artist_repository = liked_artist_repository
         self._blacklist_repository = blacklist_repository
         self._cpu_executor = cpu_executor
@@ -452,6 +665,7 @@ class IndexCatalog:
         retry_failed: bool = False,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         track_ids: Sequence[str] | None = None,
         artists: Sequence[str] = (),
         liked_only: bool = False,
@@ -466,7 +680,9 @@ class IndexCatalog:
 
         ``batch_size`` controls tracks per pipeline flush batch (independent of the
         embedder's CLAP 10 s window batching). ``limit`` caps candidates fed when
-        ``limit > 0`` (`0` processes all pending tracks).
+        ``limit > 0`` (`0` processes all pending tracks). ``maest_backfill_only=True``
+        skips CLAP and CPU feature extraction to embed uniform 30 s 16 kHz clips
+        directly with ``style_embedder``.
         """
         if limit < 0:
             raise ValueError("limit must not be negative")
@@ -474,18 +690,29 @@ class IndexCatalog:
             raise ValueError("max_failures must not be negative")
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
+        if maest_backfill_only and self._style_embedder is None:
+            raise ValueError(
+                "maest_backfill_only requires style_embedder to be configured"
+            )
 
         loop = asyncio.get_running_loop()
         clock = self._clock or loop.time
         run_start = clock()
 
-        if hasattr(self._audio_embedder, "reset_run_stats"):
+        if not maest_backfill_only and hasattr(self._audio_embedder, "reset_run_stats"):
             self._audio_embedder.reset_run_stats()  # type: ignore[attr-defined]
 
         clean_artists = tuple(a.strip() for a in artists if a and a.strip())
         effective_track_ids: Sequence[str] | None = track_ids
-        if effective_track_ids is None and (
-            len(artists) > 0 or liked_only or prioritize_liked or local_upgrade_only
+        if (
+            not maest_backfill_only
+            and effective_track_ids is None
+            and (
+                len(artists) > 0
+                or liked_only
+                or prioritize_liked
+                or local_upgrade_only
+            )
         ):
             if len(artists) > 0 and not clean_artists:
                 effective_track_ids = ()
@@ -634,6 +861,7 @@ class IndexCatalog:
             max_failures=max_failures,
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
+            maest_backfill_only=maest_backfill_only,
             track_ids=effective_track_ids,
             blacklist_repository=self._blacklist_repository,
             retry_failed=retry_failed,
@@ -642,6 +870,8 @@ class IndexCatalog:
             electronic_only=electronic_only,
             allow_missing_genre=allow_missing_genre,
         )
+
+        want_maest = self._style_embedder is not None
 
         async def run_feeder() -> None:
             await source.feed(fetch_queue.put, stop_check=stop_event.is_set)
@@ -661,17 +891,29 @@ class IndexCatalog:
                 track_source = track.source
                 embed_buf: AudioBuffer | None = None
                 feat_buf: AudioBuffer | None = None
+                maest_buf: AudioBuffer | None = None
                 embed_source: EmbedSource = "preview"
                 for attempt in range(2):
                     if stop_event.is_set():
                         del track
                         return
                     try:
-                        embed_buf, feat_buf, embed_source = await _decode_track_audio(
-                            self._audio_decoder,
-                            track,
-                            allow_preview_fallback=not local_upgrade_only,
-                        )
+                        if maest_backfill_only:
+                            maest_buf = await _decode_track_maest_audio(
+                                self._audio_decoder, track
+                            )
+                        else:
+                            (
+                                embed_buf,
+                                feat_buf,
+                                maest_buf,
+                                embed_source,
+                            ) = await _decode_track_audio(
+                                self._audio_decoder,
+                                track,
+                                allow_preview_fallback=not local_upgrade_only,
+                                want_maest=want_maest,
+                            )
                         break
                     except asyncio.CancelledError:
                         del track
@@ -696,6 +938,7 @@ class IndexCatalog:
                             await clear_stale_local_path(tid)
                             embed_buf = None
                             feat_buf = None
+                            maest_buf = None
                             break
                         if self._classify(exc, stage="decode") == "track":
                             LOGGER.warning("Audio decode failed for %s: %s", tid, exc)
@@ -703,6 +946,7 @@ class IndexCatalog:
                             await record_failure(tid)
                             embed_buf = None
                             feat_buf = None
+                            maest_buf = None
                             break
                         if handle_unclassified(
                             stage="decode", track_id=tid, exc=exc, attempt=attempt
@@ -713,14 +957,26 @@ class IndexCatalog:
                         await record_failure(tid)
                         embed_buf = None
                         feat_buf = None
+                        maest_buf = None
                         break
+                if maest_backfill_only:
+                    if maest_buf is None:
+                        continue
+                    if stop_event.is_set():
+                        del track, maest_buf
+                        return
+                    await embed_queue.put((track, maest_buf))
+                    del track, maest_buf
+                    continue
                 if embed_buf is None or feat_buf is None:
                     continue
                 if stop_event.is_set():
-                    del track, embed_buf, feat_buf
+                    del track, embed_buf, feat_buf, maest_buf
                     return
-                await decode_queue.put((track, embed_buf, feat_buf, embed_source))
-                del track, embed_buf, feat_buf
+                await decode_queue.put(
+                    (track, embed_buf, feat_buf, maest_buf, embed_source)
+                )
+                del track, embed_buf, feat_buf, maest_buf
 
         async def run_decode_stage() -> None:
             workers = [
@@ -736,8 +992,11 @@ class IndexCatalog:
                 await asyncio.gather(*workers, return_exceptions=True)
                 raise
             if not stop_event.is_set():
-                for _ in range(self._cpu_workers):
-                    await decode_queue.put(_SENTINEL)
+                if maest_backfill_only:
+                    await embed_queue.put(_SENTINEL)
+                else:
+                    for _ in range(self._cpu_workers):
+                        await decode_queue.put(_SENTINEL)
 
         def ensure_cpu_executor() -> Executor:
             nonlocal executor
@@ -753,14 +1012,14 @@ class IndexCatalog:
                 item = await decode_queue.get()
                 if item is _SENTINEL:
                     return
-                track, embed_buf, feat_buf, embed_source = item  # type: ignore[misc]
+                track, embed_buf, feat_buf, maest_buf, embed_source = item  # type: ignore[misc]
                 del item
                 tid = track.id
                 features = None
                 pool = ensure_cpu_executor()
                 for attempt in range(2):
                     if stop_event.is_set():
-                        del track, embed_buf, feat_buf
+                        del track, embed_buf, feat_buf, maest_buf
                         return
                     try:
                         features = await loop.run_in_executor(
@@ -770,7 +1029,7 @@ class IndexCatalog:
                         )
                         break
                     except asyncio.CancelledError:
-                        del track, embed_buf, feat_buf
+                        del track, embed_buf, feat_buf, maest_buf
                         raise
                     except Exception as exc:
                         if isinstance(
@@ -781,14 +1040,14 @@ class IndexCatalog:
                                 BrokenExecutor,
                             ),
                         ):
-                            del track, embed_buf, feat_buf
+                            del track, embed_buf, feat_buf, maest_buf
                             abort_run(
                                 f"CPU feature extraction infrastructure failure: {exc}",
                                 exc,
                             )
                         if self._classify(exc, stage="cpu") == "track":
                             LOGGER.warning("CPU extraction failed for %s: %s", tid, exc)
-                            del track, embed_buf, feat_buf
+                            del track, embed_buf, feat_buf, maest_buf
                             await record_failure(tid)
                             features = None
                             break
@@ -797,18 +1056,18 @@ class IndexCatalog:
                         ):
                             continue
                         LOGGER.warning("CPU extraction failed for %s: %s", tid, exc)
-                        del track, embed_buf, feat_buf
+                        del track, embed_buf, feat_buf, maest_buf
                         await record_failure(tid)
                         features = None
                         break
                 if features is None:
                     continue
-                if feat_buf is not embed_buf:
+                if feat_buf is not embed_buf and feat_buf is not maest_buf:
                     del feat_buf
                 else:
                     feat_buf = None
                 if stop_event.is_set():
-                    del track, embed_buf
+                    del track, embed_buf, maest_buf
                     return
                 enriched = replace(
                     track,
@@ -817,8 +1076,8 @@ class IndexCatalog:
                     embed_source=embed_source,
                 )
                 del track
-                await embed_queue.put((enriched, embed_buf, embed_source))
-                del enriched, embed_buf
+                await embed_queue.put((enriched, embed_buf, maest_buf, embed_source))
+                del enriched, embed_buf, maest_buf
 
         async def run_cpu_stage() -> None:
             workers = [
@@ -836,10 +1095,8 @@ class IndexCatalog:
             if not stop_event.is_set():
                 await embed_queue.put(_SENTINEL)
 
-        async def collect_batch() -> tuple[
-            list[tuple[Track, AudioBuffer, EmbedSource]], bool
-        ]:
-            batch: list[tuple[Track, AudioBuffer, EmbedSource]] = []
+        async def collect_batch() -> tuple[list[Any], bool]:
+            batch: list[Any] = []
             saw_sentinel = False
 
             wait_start = clock()
@@ -848,7 +1105,7 @@ class IndexCatalog:
             if first is _SENTINEL:
                 return (batch, True)
             counters.input_wait_seconds += max(0.0, wait_end - wait_start)
-            batch.append(first)  # type: ignore[arg-type]
+            batch.append(first)
             del first
 
             while len(batch) < effective_track_batch_size:
@@ -859,7 +1116,7 @@ class IndexCatalog:
                 if nxt is _SENTINEL:
                     saw_sentinel = True
                     return (batch, saw_sentinel)
-                batch.append(nxt)  # type: ignore[arg-type]
+                batch.append(nxt)
                 del nxt
 
             while len(batch) < effective_track_batch_size and not saw_sentinel:
@@ -879,14 +1136,126 @@ class IndexCatalog:
                 if nxt is _SENTINEL:
                     saw_sentinel = True
                     break
-                batch.append(nxt)  # type: ignore[arg-type]
+                batch.append(nxt)
                 del nxt
 
             return (batch, saw_sentinel)
 
-        async def mark_batch_failed(tracks: Sequence[Track]) -> None:
-            for track in tracks:
-                await record_failure(track.id)
+        async def run_maest_batch(
+            tracks: Sequence[Track],
+            maest_buffers: Sequence[AudioBuffer | None],
+            *,
+            abort_on_error: bool,
+        ) -> int:
+            nonlocal active_persist_task, embed_executor
+            assert self._style_embedder is not None
+            try:
+                canonical_ids = await _resolve_batch_canonical_ids(
+                    self._track_repository, tracks
+                )
+                seen_ids: set[str] = set()
+                selected_entries: list[tuple[str, Track, AudioBuffer]] = []
+                for canonical_id, track, buf in zip(
+                    canonical_ids, tracks, maest_buffers, strict=True
+                ):
+                    if buf is None or canonical_id in seen_ids:
+                        continue
+                    seen_ids.add(canonical_id)
+                    selected_entries.append((canonical_id, track, buf))
+                if not selected_entries:
+                    return 0
+
+                if embed_executor is None:
+                    embed_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="index-embed"
+                    )
+                payload_box = [tuple(entry[2] for entry in selected_entries)]
+                t_emb0 = clock()
+                embed_future = embed_executor.submit(
+                    _embed_styles_and_release, self._style_embedder, payload_box
+                )
+                del payload_box
+                wrapped_embed = asyncio.wrap_future(embed_future)
+                try:
+                    style_results = await wrapped_embed
+                except asyncio.CancelledError:
+                    embed_future.cancel()
+                    raise
+                finally:
+                    del wrapped_embed
+                    del embed_future
+                counters.embed_call_seconds += max(0.0, clock() - t_emb0)
+
+                if stop_event.is_set():
+                    return 0
+
+                maest_items = [
+                    MaestTrackEmbedding(
+                        track_id=canonical_id,
+                        vector=res.vector,
+                        style_tags=res.style_tags,
+                        bpm=track.bpm.value if track.bpm is not None else None,
+                        camelot_key=(
+                            track.key.notation if track.key is not None else None
+                        ),
+                        genre=track.genre,
+                    )
+                    for (canonical_id, track, _buf), res in zip(
+                        selected_entries, style_results, strict=True
+                    )
+                ]
+                del selected_entries
+
+                t_db0 = clock()
+                persist_task = asyncio.create_task(
+                    self._track_repository.upsert_maest_many(maest_items)
+                )
+                active_persist_task = persist_task
+                try:
+                    committed = await asyncio.shield(persist_task)
+                finally:
+                    if persist_task.done():
+                        active_persist_task = None
+                counters.persist_seconds += max(0.0, clock() - t_db0)
+                return max(0, int(committed))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if abort_on_error:
+                    abort_run(
+                        f"MAEST embedding/persistence batch failed: {exc}", exc
+                    )
+                LOGGER.warning(
+                    "MAEST dual-embed failed for batch (%d tracks); leaving CLAP intact for backfill: %s",
+                    len(tracks),
+                    exc,
+                )
+                return 0
+
+        async def run_maest_backfill_stage() -> None:
+            while not stop_event.is_set():
+                batch, saw_sentinel = await collect_batch()
+                if not batch:
+                    break
+
+                tracks = [item[0] for item in batch]
+                maest_buffers = [item[1] for item in batch]
+                batch.clear()
+
+                committed = await run_maest_batch(
+                    tracks, maest_buffers, abort_on_error=True
+                )
+                maest_buffers.clear()
+                tracks.clear()
+                if stop_event.is_set():
+                    break
+                if counters.cold_start_seconds is None:
+                    counters.cold_start_seconds = max(0.0, clock() - run_start)
+                counters.processed += committed
+                notify()
+
+                if saw_sentinel:
+                    break
 
         async def run_embed_persist_stage() -> None:
             nonlocal active_persist_task, embed_executor
@@ -897,7 +1266,8 @@ class IndexCatalog:
 
                 tracks = [item[0] for item in batch]
                 payload_box = [tuple(item[1] for item in batch)]
-                embed_sources = [item[2] for item in batch]
+                maest_buffers: list[AudioBuffer | None] = [item[2] for item in batch]
+                embed_sources = [item[3] for item in batch]
                 batch.clear()
 
                 if embed_executor is None:
@@ -918,6 +1288,7 @@ class IndexCatalog:
                     raise
                 except Exception as exc:
                     tracks.clear()
+                    maest_buffers.clear()
                     embed_sources.clear()
                     abort_run(f"Audio embedding batch failed: {exc}", exc)
                 finally:
@@ -927,6 +1298,7 @@ class IndexCatalog:
                 counters.embed_call_seconds += max(0.0, clock() - t_emb0)
 
                 if stop_event.is_set():
+                    maest_buffers.clear()
                     break
 
                 hydrated = [
@@ -948,6 +1320,7 @@ class IndexCatalog:
                 except Exception as exc:
                     counters.persist_seconds += max(0.0, clock() - t_db0)
                     tracks.clear()
+                    maest_buffers.clear()
                     embed_sources.clear()
                     hydrated.clear()
                     abort_run(
@@ -962,6 +1335,12 @@ class IndexCatalog:
                 if counters.cold_start_seconds is None:
                     counters.cold_start_seconds = max(0.0, clock() - run_start)
                 counters.processed += max(0, int(committed))
+
+                if self._style_embedder is not None and not stop_event.is_set():
+                    await run_maest_batch(
+                        hydrated, maest_buffers, abort_on_error=False
+                    )
+                maest_buffers.clear()
                 notify()
 
                 if saw_sentinel:
@@ -976,6 +1355,15 @@ class IndexCatalog:
         try:
             if effective_track_ids is not None and len(effective_track_ids) == 0:
                 pass
+            elif maest_backfill_only:
+                feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
+                decode_task = asyncio.create_task(
+                    run_decode_stage(), name="index-decode-stage"
+                )
+                embed_stage_task = asyncio.create_task(
+                    run_maest_backfill_stage(), name="index-maest-backfill"
+                )
+                await asyncio.gather(feeder_task, decode_task, embed_stage_task)
             else:
                 feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
                 decode_task = asyncio.create_task(
@@ -1047,10 +1435,15 @@ class IndexCatalog:
             if counters.cold_start_seconds is not None
             else (elapsed if counters.processed > 0 else 0.0)
         )
-        embedded_total = await self._track_repository.count_embedded()
+        embedded_total = (
+            await self._track_repository.count_maest_embedded()
+            if maest_backfill_only
+            else await self._track_repository.count_embedded()
+        )
         embedder_stats = (
             self._audio_embedder.inference_stats()  # type: ignore[attr-defined]
-            if hasattr(self._audio_embedder, "inference_stats")
+            if not maest_backfill_only
+            and hasattr(self._audio_embedder, "inference_stats")
             else {}
         )
         return IndexResult(
@@ -1063,7 +1456,7 @@ class IndexCatalog:
             input_wait_seconds=counters.input_wait_seconds,
             embed_call_seconds=counters.embed_call_seconds,
             persist_seconds=counters.persist_seconds,
-            effective_cpu_workers=self._cpu_workers,
+            effective_cpu_workers=0 if maest_backfill_only else self._cpu_workers,
             effective_decode_workers=num_decode_workers,
             oom_retries=int(embedder_stats.get("oom_retries", 0)),
             cpu_fallbacks=int(embedder_stats.get("cpu_fallbacks", 0)),

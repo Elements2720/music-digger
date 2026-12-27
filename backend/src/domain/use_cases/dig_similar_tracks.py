@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from .._validation import normalize_artist_key, require_bool, require_int
 from ..entities.dj_set import TrackMatch
@@ -47,6 +48,7 @@ class DigResult:
 
     reference: Track
     matches: tuple[TrackMatch, ...]
+    similarity_model: Literal["maest", "clap"] = "clap"
 
 
 class DigSimilarTracks:
@@ -101,7 +103,19 @@ class DigSimilarTracks:
         reference = await self._track_repository.get_by_id(track_id)
         if reference is None:
             raise TrackNotFoundError(f"track {track_id!r} is not in the catalog")
-        if reference.embedding is None:
+
+        maest_vec = None
+        if reference.maest_embedded:
+            maest_vec = await self._track_repository.get_maest_vector_by_id(track_id)
+
+        similarity_model: Literal["maest", "clap"]
+        if maest_vec is not None:
+            query_vec = maest_vec
+            similarity_model = "maest"
+        elif reference.embedding is not None:
+            query_vec = reference.embedding
+            similarity_model = "clap"
+        else:
             raise TrackNotEmbeddedError(
                 f"track {track_id!r} has no embedding yet; run `dig index` first"
             )
@@ -123,14 +137,24 @@ class DigSimilarTracks:
             fetch_limit = min(
                 _MAX_FILTER_LIMIT, max(fetch_limit, (effective.limit + 1) * 8)
             )
-        matches = await self._track_repository.find_similar(
-            reference.embedding,
-            replace(effective, limit=fetch_limit),
-        )
+        if similarity_model == "maest":
+            matches = await self._track_repository.find_similar_maest(
+                query_vec,
+                replace(effective, limit=fetch_limit),
+            )
+        else:
+            matches = await self._track_repository.find_similar(
+                query_vec,
+                replace(effective, limit=fetch_limit),
+            )
         candidates = (match for match in matches if match.track.id != reference.id)
         if max_per_artist <= 0:
             filtered = tuple(candidates)[: effective.limit]
-            return DigResult(reference=reference, matches=filtered)
+            return DigResult(
+                reference=reference,
+                matches=filtered,
+                similarity_model=similarity_model,
+            )
 
         seen_per_artist: dict[str, int] = {}
         picked: list[TrackMatch] = []
@@ -142,7 +166,11 @@ class DigSimilarTracks:
             picked.append(match)
             if len(picked) >= effective.limit:
                 break
-        return DigResult(reference=reference, matches=tuple(picked))
+        return DigResult(
+            reference=reference,
+            matches=tuple(picked),
+            similarity_model=similarity_model,
+        )
 
     @staticmethod
     def _effective_filter(
