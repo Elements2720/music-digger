@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { Switch } from "radix-ui";
 import { toast } from "sonner";
+import { api } from "../api/client";
 import { ConsoleSlider } from "../components/ui";
 import {
   ARTISTS_PER_PAGE_OPTIONS,
@@ -51,7 +53,7 @@ function Section({
           {blurb}
         </p>
       </header>
-      <div className="grid gap-5">{children}</div>
+      <div className="grid min-w-0 gap-5">{children}</div>
     </section>
   );
 }
@@ -73,7 +75,7 @@ function Field({
           <p className="mt-0.5 text-[12px] leading-snug text-ink-faint">{hint}</p>
         ) : null}
       </div>
-      <div className="flex min-h-11 items-center justify-start sm:justify-end">
+      <div className="flex min-h-11 min-w-0 items-center justify-start sm:justify-end">
         {children}
       </div>
     </div>
@@ -124,7 +126,7 @@ function Chips<T extends string | number>({
   label: string;
 }) {
   return (
-    <div className="seg" role="group" aria-label={label}>
+    <div className="seg no-scrollbar max-w-full overflow-x-auto" role="group" aria-label={label}>
       {options.map((option) => (
         <button
           key={String(option.value)}
@@ -183,6 +185,12 @@ export function SettingsView() {
   const [importError, setImportError] = useState<string | null>(null);
   const [importOk, setImportOk] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const capabilitiesQuery = useQuery({
+    queryKey: ["capabilities"],
+    queryFn: ({ signal }) => api.getCapabilities({ signal }),
+  });
+  const capabilities = capabilitiesQuery.data ?? null;
 
   const bpmWindowError =
     active?.bpmMin != null && active?.bpmMax != null && active.bpmMin > active.bpmMax
@@ -830,6 +838,52 @@ export function SettingsView() {
             />
           </Field>
         </Section>
+
+        <div data-testid="capabilities-section">
+          <Section
+            index="07 / ENGINE & PROVIDERS"
+            title="Models & integrations"
+            blurb="Read-only runtime status reported by your local backend. Secrets stay in .env and are never exposed to the browser."
+          >
+            <Field
+              label="Last.fm API Key"
+              hint="Optional online similar-artist provider configured via LASTFM_API_KEY in .env."
+            >
+              <span
+                className="pill font-mono text-[10px]"
+                style={
+                  capabilities?.lastfm_configured
+                    ? { color: "var(--color-ok)", borderColor: "var(--color-line)" }
+                    : undefined
+                }
+              >
+                {capabilities == null
+                  ? "—"
+                  : capabilities.lastfm_configured
+                    ? "Configured"
+                    : "Not configured"}
+              </span>
+            </Field>
+            <Field
+              label="MAEST Model"
+              hint="Discogs-MAEST 519-style embedding checkpoint (local inference runs in strict FP32)."
+            >
+              <code className="max-w-full break-all rounded-console border border-line bg-panel-2/60 px-2.5 py-1 font-mono text-[11px] text-heading">
+                {capabilities?.maest_model_id ?? "—"}
+              </code>
+            </Field>
+            <Field
+              label="MAEST taste coverage gate"
+              hint="Minimum catalog share with Discogs-MAEST embeddings required before For You routes taste ranking to MAEST."
+            >
+              <span className="pill font-num text-[11px] text-heading">
+                {capabilities == null
+                  ? "—"
+                  : `${Math.round(capabilities.maest_taste_min_coverage * 100)}%`}
+              </span>
+            </Field>
+          </Section>
+        </div>
       </div>
 
       <footer className="mt-8 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-5">

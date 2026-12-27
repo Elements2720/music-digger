@@ -315,3 +315,116 @@ test("DigView styles inactive FOR YOU toggles with btn bg-panel-2/60 (no btn-gho
   assert.ok(vibeGenreLabel?.className.includes("min-w-[130px]"));
   assert.ok(vibeGenreLabel?.className.includes("flex-[1_1_130px]"));
 });
+
+test("DigView Match Track displays active model pill (Discogs-MAEST) and TrackRow renders up to 3 style_tags pills", async () => {
+  const seedTrack = {
+    id: "m-seed",
+    title: "Seed Cut",
+    artist: "Dax J",
+    album: null,
+    genre: "Techno",
+    duration_seconds: 300,
+    bpm: 135,
+    key: "8A",
+    release_year: 2024,
+    preview_url: "https://example.com/seed.m4a",
+    artwork_url: null,
+    store_url: null,
+    source: "itunes",
+    local_path: null,
+    has_local_file: false,
+    is_heard: false,
+    is_liked: false,
+    is_embedded: true,
+    embed_source: null,
+    maest_embedded: true,
+    style_tags: ["Techno", "Hard Techno"],
+  };
+  const matchTrack = {
+    ...seedTrack,
+    id: "m-match-1",
+    title: "Style Tagged Cut",
+    artist: "Kobosil",
+    style_tags: ["Techno", "Industrial", "Acid", "Hidden 4th Tag"],
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/dig/m-seed")) {
+      return new Response(
+        JSON.stringify({
+          reference: seedTrack,
+          similarity_model: "maest",
+          matches: [{ track: matchTrack, similarity: 94.2 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  renderDig("/dig?mode=match&seed=m-seed");
+
+  const modelPill = await screen.findByTestId("active-model-pill");
+  assert.equal(modelPill.textContent?.trim(), "Discogs-MAEST");
+
+  await screen.findByText("Style Tagged Cut");
+  assert.ok(screen.getByText("Techno"));
+  assert.ok(screen.getByText("Industrial"));
+  assert.ok(screen.getByText("Acid"));
+  assert.equal(screen.queryByText("Hidden 4th Tag"), null);
+});
+
+test("DigView For You displays active_taste_model pill and Related Artists renders consensus provider badges", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/taste-ranking")) {
+      return new Response(
+        JSON.stringify({
+          matches: [],
+          total: 0,
+          mode: "both",
+          active_taste_model: "clap",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/catalog/liked-artists/discover-related")) {
+      return new Response(
+        JSON.stringify({
+          source_mode: "both",
+          saved_as_seeds: false,
+          total: 1,
+          items: [
+            {
+              artist: "Rødhåd",
+              priority_score: 0.96,
+              matched_roots: ["Dax J", "Ben Klock"],
+              shared_root_count: 2,
+              source: "deezer-graph",
+              provider_sources: ["deezer-graph", "listenbrainz", "lastfm"],
+              external_id: "555",
+              in_catalog_tracks: 0,
+              seed_status: null,
+              is_liked: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  renderDig("/dig?mode=foryou");
+
+  const tastePill = await screen.findByTestId("active-taste-model-pill");
+  assert.equal(tastePill.textContent?.trim(), "CLAP");
+
+  await user.click(screen.getByRole("button", { name: /EXPAND FROM TASTE/i }));
+  await screen.findByText("Rødhåd");
+  assert.ok(screen.getByText("Deezer"));
+  assert.ok(screen.getByText("ListenBrainz"));
+  assert.ok(screen.getByText("Last.fm"));
+});

@@ -13,6 +13,7 @@ import { Toaster, toast } from "sonner";
 import { afterEach, describe, test, vi } from "vitest";
 import { IndexQueuePreviewPanel } from "../src/components/pipeline/IndexQueuePreviewPanel.tsx";
 import { ConfirmActionButton } from "../src/components/ui.tsx";
+import type { IndexPreset } from "../src/views/pipelineParams.ts";
 import { useCrateStore } from "../src/stores/crateStore.ts";
 import { usePlayerStore } from "../src/stores/playerStore.ts";
 import type {
@@ -237,11 +238,11 @@ function renderPanel(
     indexPreviewError: unknown;
     debouncedPreviewPayload: IndexQueuePreviewPayload;
     active: boolean;
-    activePreset: "liked-first" | "liked-only" | "upgrade-local" | "all-pending";
+    activePreset: IndexPreset;
     pendingSeeds: number;
     localUpgradePending: number;
     onGoToFetchStage: () => void;
-    onSelectPreset: (preset: "liked-first" | "liked-only" | "upgrade-local" | "all-pending") => void;
+    onSelectPreset: (preset: IndexPreset) => void;
   }> = {},
 ) {
   const client = new QueryClient({

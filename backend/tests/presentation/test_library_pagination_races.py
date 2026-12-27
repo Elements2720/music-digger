@@ -569,6 +569,23 @@ async def test_mobile_390x844_artist_preview_bottom_sheet_and_collapsing_chrome(
                 for idx, name in enumerate(names[:limit], start=1)
             )
 
+        async def list_related_artists_detailed(
+            self, artist_name: str, *, limit: int = 15
+        ) -> tuple:
+            from domain.entities.analytics import RelatedArtistCandidate
+
+            seeds = await self.list_related_artists(artist_name, limit=limit)
+            return tuple(
+                RelatedArtistCandidate(
+                    artist=seed.name,
+                    priority_score=seed.priority_score,
+                    source=seed.source,
+                    external_id=seed.external_id,
+                    provider_sources=(seed.source,),
+                )
+                for seed in seeds
+            )
+
     container = make_container(tracks=catalog_tracks)
     rich_provider = _MobileRichCatalogProvider()
     rich_discovery = _MobileRichSeedDiscovery()
@@ -1833,6 +1850,284 @@ async def test_pipeline_index_queue_triage_e2e(tmp_path: Path) -> None:
     finally:
         await vectors.close()
         await sqlite.close()
+
+
+@pytest.mark.asyncio
+async def test_discogs_maest_ui_desktop_and_mobile_e2e() -> None:
+    """Verify Discogs-MAEST pills/style_tags, consensus badges, backfill/Colab toggles, and Settings capabilities."""
+    dist_dir = REPOSITORY_ROOT / "frontend" / "dist"
+    if not (dist_dir / "index.html").is_file():
+        pytest.skip("frontend/dist not built")
+    async_playwright = pytest.importorskip("playwright.async_api").async_playwright
+
+    from domain.entities.analytics import (
+        CatalogAnalytics,
+        RelatedArtistCandidate,
+    )
+    from domain.entities.dj_set import TrackMatch
+    from domain.interfaces.repositories import ColabExportSummary
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    maest_seed = replace(
+        make_track(
+            "m:seed-1",
+            title="Vault Pulse",
+            artist="Dax J",
+            source="local",
+            local_path="D:/Music/vault-pulse.flac",
+            embed_source="local_core",
+            embedding=(1.0, 0.0),
+        ),
+        maest_embedded=True,
+        style_tags=("Techno", "Hypnotic", "Minimal", "Industrial"),
+    )
+    maest_match = replace(
+        make_track(
+            "m:match-1",
+            title="Midnight Sub",
+            artist="Kobosil",
+            source="itunes",
+            embedding=(0.98, 0.2),
+        ),
+        maest_embedded=True,
+        style_tags=("Techno", "Hard Techno", "Acid", "HiddenFourth"),
+    )
+
+    container = make_container(tracks=[maest_seed, maest_match])
+    container.settings.lastfm_api_key = "configured-dummy-not-exposed"
+    container.settings.maest_model_id = "discogs-maest-30s-pw-129e-519l"
+    container.settings.maest_taste_min_coverage = 0.90
+
+    await container.manage_catalog.like_artist("Dax J")
+
+    repo = container.track_repository
+    maest_vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+
+    async def _count_maest_embedded() -> int:
+        return 2
+
+    async def _count_maest_pending(*, max_failures: int = 3) -> int:
+        _ = max_failures
+        return 5
+
+    async def _get_maest_vector_by_id(_track_id: str) -> EmbeddingVector:
+        return maest_vec
+
+    async def _find_similar_maest(_embedding, _search_filter):
+        return (TrackMatch(track=maest_match, similarity_score=0.93),)
+
+    async def _resolve_active_taste_model() -> str:
+        return "maest"
+
+    async def _get_catalog_analytics() -> CatalogAnalytics:
+        return CatalogAnalytics(
+            total_tracks=2,
+            total_embedded=2,
+            total_local=1,
+            total_itunes=1,
+            total_artists=2,
+            local_taste_count=1,
+            local_upgrade_pending_count=0,
+            liked_tracks_count=0,
+            maest_embedded_count=2,
+            maest_pending_count=5,
+            genres=(),
+            bpm_buckets=(),
+            sources=(),
+            top_keys=(),
+        )
+
+    async def _get_track_taste_ranking(**_kwargs) -> dict[str, float]:
+        return {"m:match-1": 93.0}
+
+    async def _list_related_detailed(_artist_name: str, *, limit: int = 15):
+        _ = limit
+        return (
+            RelatedArtistCandidate(
+                artist="Rødhåd",
+                priority_score=0.97,
+                source="deezer-graph",
+                external_id="dz:777",
+                provider_sources=("deezer-graph", "listenbrainz"),
+            ),
+        )
+
+    async def _list_exports():
+        return [
+            ColabExportSummary(
+                export_id="exp-maest-e2e-0001",
+                status="active",
+                total_selected=5,
+                resolved_tracks=2,
+                pending_tracks=3,
+                error_tracks=0,
+                created_at="2026-12-27T00:00:00Z",
+                updated_at="2026-12-27T00:10:00Z",
+                engine="maest",
+            )
+        ]
+
+    repo.count_maest_embedded = _count_maest_embedded
+    repo.count_maest_pending = _count_maest_pending
+    repo.get_maest_vector_by_id = _get_maest_vector_by_id
+    repo.find_similar_maest = _find_similar_maest
+    repo.resolve_active_taste_model = _resolve_active_taste_model
+    repo.get_catalog_analytics = _get_catalog_analytics
+    repo.get_track_taste_ranking = _get_track_taste_ranking
+    container.deezer_crawler.list_related_artists_detailed = _list_related_detailed
+    container.colab_work_tracker.list_exports = _list_exports
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    app = create_app(
+        container=container,
+        policy=resolve_local_api_policy(serve_port=port),
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    shot_dir = Path(
+        r"C:\Users\shree\.gemini\antigravity\brain\6935f73a-2c53-40f6-92a6-d4a6ed03d473"
+    )
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _assert_no_overflow(pg, label: str) -> None:
+        metrics = await pg.evaluate(
+            "() => ({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth })"
+        )
+        assert metrics["scrollWidth"] <= metrics["clientWidth"], (
+            f"Horizontal overflow on {label}: {metrics}"
+        )
+
+    try:
+        for _ in range(60):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        assert server.started
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+
+            # --- Desktop 1440x900 ---
+            desktop_ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+            page = await desktop_ctx.new_page()
+
+            # Dig -> Match Track
+            await page.goto(
+                f"{base_url}/dig?mode=match&seed=m:seed-1", wait_until="domcontentloaded"
+            )
+            await page.get_by_test_id("active-model-pill").wait_for(
+                state="visible", timeout=15_000
+            )
+            assert (
+                await page.get_by_test_id("active-model-pill").inner_text()
+            ).strip() == "Discogs-MAEST"
+            await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
+            await page.get_by_text("Hard Techno").wait_for(state="visible", timeout=10_000)
+            assert await page.get_by_text("HiddenFourth").count() == 0
+            await _assert_no_overflow(page, "desktop /dig?mode=match")
+
+            # Dig -> For You + Related Artists consensus badges (desktop screenshot)
+            await page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
+            await page.get_by_test_id("active-taste-model-pill").wait_for(
+                state="visible", timeout=15_000
+            )
+            assert (
+                await page.get_by_test_id("active-taste-model-pill").inner_text()
+            ).strip() == "Discogs-MAEST"
+            await page.get_by_role("button", name="EXPAND FROM TASTE").click()
+            await page.get_by_text("Rødhåd").wait_for(state="visible", timeout=10_000)
+            await page.get_by_text("Deezer", exact=True).wait_for(
+                state="visible", timeout=10_000
+            )
+            await page.get_by_text("ListenBrainz", exact=True).wait_for(
+                state="visible", timeout=10_000
+            )
+            await page.get_by_text("Midnight Sub").wait_for(state="visible", timeout=10_000)
+            await _assert_no_overflow(page, "desktop /dig?mode=foryou")
+            await page.screenshot(
+                path=str(shot_dir / "maest_e2e_desktop_1440.png"), full_page=False
+            )
+
+            # Pipeline Stage 3 (Local + Colab T4)
+            await page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+            await page.get_by_role("button", name="Backfill Discogs Styles (5)").wait_for(
+                state="visible", timeout=15_000
+            )
+            await _assert_no_overflow(page, "desktop /pipeline local")
+
+            await page.get_by_role("button", name="Google Colab (T4)").click()
+            await page.get_by_role("group", name="Colab embedding engine").wait_for(
+                state="visible", timeout=10_000
+            )
+            await page.get_by_role("button", name="Discogs-MAEST").click()
+            await page.get_by_test_id("pilot-exports-list").get_by_text(
+                "MAEST", exact=True
+            ).wait_for(state="visible", timeout=10_000)
+            await _assert_no_overflow(page, "desktop /pipeline colab")
+
+            # Settings read-only capabilities
+            await page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
+            cap_section = page.get_by_test_id("capabilities-section")
+            await cap_section.get_by_text("Configured", exact=True).wait_for(
+                state="visible", timeout=15_000
+            )
+            await cap_section.get_by_text("discogs-maest-30s-pw-129e-519l").wait_for(
+                state="visible", timeout=10_000
+            )
+            await cap_section.get_by_text("90%").wait_for(state="visible", timeout=10_000)
+            assert "configured-dummy-not-exposed" not in await page.content()
+            await _assert_no_overflow(page, "desktop /settings")
+            await desktop_ctx.close()
+
+            # --- Mobile 390x844 ---
+            mobile_ctx = await browser.new_context(
+                viewport={"width": 390, "height": 844},
+                is_mobile=True,
+                has_touch=True,
+                device_scale_factor=2,
+            )
+            m_page = await mobile_ctx.new_page()
+
+            await m_page.goto(f"{base_url}/dig?mode=foryou", wait_until="domcontentloaded")
+            await m_page.get_by_test_id("active-taste-model-pill").wait_for(
+                state="visible", timeout=15_000
+            )
+            await m_page.get_by_role("button", name="EXPAND FROM TASTE").click()
+            await m_page.get_by_text("Rødhåd").wait_for(state="visible", timeout=10_000)
+            await m_page.get_by_text("ListenBrainz", exact=True).wait_for(
+                state="visible", timeout=10_000
+            )
+            await _assert_no_overflow(m_page, "mobile /dig?mode=foryou")
+            await m_page.screenshot(
+                path=str(shot_dir / "maest_e2e_mobile_390.png"), full_page=False
+            )
+
+            await m_page.goto(f"{base_url}/pipeline", wait_until="domcontentloaded")
+            await m_page.get_by_role("button", name="Backfill Discogs Styles (5)").wait_for(
+                state="visible", timeout=15_000
+            )
+            await _assert_no_overflow(m_page, "mobile /pipeline local")
+
+            await m_page.get_by_role("button", name="Google Colab (T4)").click()
+            await m_page.get_by_role("group", name="Colab embedding engine").wait_for(
+                state="visible", timeout=10_000
+            )
+            await _assert_no_overflow(m_page, "mobile /pipeline colab")
+
+            await m_page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
+            await m_page.get_by_test_id("capabilities-section").get_by_text(
+                "Configured", exact=True
+            ).wait_for(state="visible", timeout=15_000)
+            await _assert_no_overflow(m_page, "mobile /settings")
+
+            await mobile_ctx.close()
+            await browser.close()
+    finally:
+        server.should_exit = True
+        await serve_task
 
 
 

@@ -48,11 +48,11 @@
 **Interfaces:**
 - Produces all exact `async def` repository contracts, `MaestTrackEmbedding`, `IStyleEmbedder`, `StyleEmbeddingResult`, `IArtistMbidCacheRepository`, `plan_uniform_core_window`, `LikedArtistSeedCandidate`, `cap_liked_artist_seed_tracks`.
 
-- [ ] **Step 1: Write failing domain tests** covering defaults/validation (`maest_embedded`, `style_tags`, `MaestTrackEmbedding.bpm` as `float | None`, `provider_sources`, `CatalogAnalytics` MAEST counts), `plan_uniform_core_window` (`None`/short/long), `cap_liked_artist_seed_tracks` (core-first deterministic `(created_at or "") DESC, track_id ASC` cap of 12, `None` sorts last), and `async def` interface defaults.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement minimal stdlib-only domain contracts.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/ -q` and `uv run --no-sync --directory backend ruff check src tests scripts`.**
-- [ ] **Step 5: Commit** (`feat(domain): add Discogs-MAEST contracts, uniform 30s window, and liked-artist seed cap`).
+- [x] **Step 1: Write failing domain tests** covering defaults/validation (`maest_embedded`, `style_tags`, `MaestTrackEmbedding.bpm` as `float | None`, `provider_sources`, `CatalogAnalytics` MAEST counts), `plan_uniform_core_window` (`None`/short/long), `cap_liked_artist_seed_tracks` (core-first deterministic `(created_at or "") DESC, track_id ASC` cap of 12, `None` sorts last), and `async def` interface defaults.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement minimal stdlib-only domain contracts.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/ -q` and `uv run --no-sync --directory backend ruff check src tests scripts`.**
+- [x] **Step 5: Commit** (`feat(domain): add Discogs-MAEST contracts, uniform 30s window, and liked-artist seed cap`).
 
 ---
 
@@ -68,11 +68,11 @@
 - Consumes: Task 1 `IStyleEmbedder`, `StyleEmbeddingResult`, `AudioBuffer`, `EmbeddingVector`.
 - Produces: `MaestAudioEmbedder(model_id="discogs-maest-30s-pw-129e-519l", device="auto", batch_size=8, min_style_prob=0.15, top_k_styles=5, model_loader=None)`.
 
-- [ ] **Step 1: Write failing unit tests with fake `model_loader`** verifying `init_melspectrogram()` runs **before** `.to(device)`, strict `FP32` (never `autocast(..., float16)`), `48 kHz -> 16 kHz` resampling + crop/pad to `480,000` samples, L2-normalized `519`-dim `EmbeddingVector`, top-5 short style labels (`>= min_prob`, sorted descending, stripped after `'---'`), `NaN`/`Inf` rejection, and OOM backoff `8 -> 4 -> 2 -> 1 -> CPU`.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement `MaestAudioEmbedder` and update `backend/pyproject.toml`.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_maest_embedder.py -v` and `ruff check`.**
-- [ ] **Step 5: Commit** (`feat(ml): add FP32 Discogs-MAEST 519-style embedder with OOM backoff`).
+- [x] **Step 1: Write failing unit tests with fake `model_loader`** verifying `init_melspectrogram()` runs **before** `.to(device)`, strict `FP32` (never `autocast(..., float16)`), `48 kHz -> 16 kHz` resampling + crop/pad to `480,000` samples, L2-normalized `519`-dim `EmbeddingVector`, top-5 short style labels (`>= min_prob`, sorted descending, stripped after `'---'`), `NaN`/`Inf` rejection, and OOM backoff `8 -> 4 -> 2 -> 1 -> CPU`.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement `MaestAudioEmbedder` and update `backend/pyproject.toml`.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_maest_embedder.py -v` and `ruff check`.**
+- [x] **Step 5: Commit** (`feat(ml): add FP32 Discogs-MAEST 519-style embedder with OOM backoff`).
 
 ---
 
@@ -92,11 +92,11 @@
 - Consumes: Task 1 `MaestTrackEmbedding`, `IArtistMbidCacheRepository`, `cap_liked_artist_seed_tracks`, `LikedArtistSeedCandidate`.
 - Produces: `SQLiteArtistMbidCacheRepository`, `MAEST_DIMENSION = 519`, full dual-store repository & coverage-gated taste routing.
 
-- [ ] **Step 1: Write failing tests** covering: `v5 -> v6` migration (idempotent columns + `colab_exports.engine` + `idx_tracks_maest_pending` + `artist_mbid_cache`), LanceDB `519`-dim `IvfPq`/`IvfFlat` index creation (no `519 % 32` crash), `artist_mbid_cache` 90d/7d TTL with injectable clock, `upsert_maest_many` leaving CLAP `is_embedded`/`embed_source`/BPM/key intact, `delete_by_ids` AND `delete_vectors_by_ids` dual delete, `resolve_active_taste_model` returning `"clap"` below `0.90` coverage and `"maest"` at/above `0.90`, zero `512 vs 519` mismatch across `find_taste_matches`/`get_artist_taste_scores_for_artists`/`find_similar_artists_by_seed_keys`, `engine`-keyed caches, and `cap_liked_artist_seed_tracks` (`created_at DESC, id ASC`, cap 12).
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement schema, cache repo, LanceDB divisor fix, mapper, `track_repository.py`, and `track_analytics_queries.py`.**
-- [ ] **Step 4: Run targeted data pytest suites (`test_lancedb_client`, `test_sqlite_client`, `test_track_repository`, `test_artist_mbid_cache_repository`) and `ruff check`.**
-- [ ] **Step 5: Commit** (`feat(data): add SQLite v6, MBID cache, 519d LanceDB maest_vectors, and gated taste routing`).
+- [x] **Step 1: Write failing tests** covering: `v5 -> v6` migration (idempotent columns + `colab_exports.engine` + `idx_tracks_maest_pending` + `artist_mbid_cache`), LanceDB `519`-dim `IvfPq`/`IvfFlat` index creation (no `519 % 32` crash), `artist_mbid_cache` 90d/7d TTL with injectable clock, `upsert_maest_many` leaving CLAP `is_embedded`/`embed_source`/BPM/key intact, `delete_by_ids` AND `delete_vectors_by_ids` dual delete, `resolve_active_taste_model` returning `"clap"` below `0.90` coverage and `"maest"` at/above `0.90`, zero `512 vs 519` mismatch across `find_taste_matches`/`get_artist_taste_scores_for_artists`/`find_similar_artists_by_seed_keys`, `engine`-keyed caches, and `cap_liked_artist_seed_tracks` (`created_at DESC, id ASC`, cap 12).
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement schema, cache repo, LanceDB divisor fix, mapper, `track_repository.py`, and `track_analytics_queries.py`.**
+- [x] **Step 4: Run targeted data pytest suites (`test_lancedb_client`, `test_sqlite_client`, `test_track_repository`, `test_artist_mbid_cache_repository`) and `ruff check`.**
+- [x] **Step 5: Commit** (`feat(data): add SQLite v6, MBID cache, 519d LanceDB maest_vectors, and gated taste routing`).
 
 ---
 
@@ -108,11 +108,11 @@
 - Test: `backend/tests/domain/test_index_catalog.py`, `backend/tests/domain/test_use_cases.py`
 - Note: `ImportLocalLibrary` stays CLAP-only (newly imported local files get MAEST via backfill); `LocalReindexWorker` calls `container.index_catalog.execute(...)` so post-download re-embedding picks up MAEST automatically.
 
-- [ ] **Step 1: Write failing tests** for single-decode dual CLAP+MAEST (including zone-0 failure **not** producing a spliced Franken-clip for MAEST), canonical ID resolution into `upsert_maest_many`, MAEST-failure leaving CLAP committed, `maest_backfill_only=True` skipping CLAP/`ProcessPoolExecutor`, `DigSimilarTracks` preferring MAEST (even when `reference.embedding is None`) with CLAP fallback, and `VibeSearch` remaining untouched.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement `IndexCatalog` and `DigSimilarTracks`.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/test_index_catalog.py tests/domain/test_use_cases.py tests/domain/test_domain_purity.py -q` and `ruff check`.**
-- [ ] **Step 5: Commit** (`feat(domain): wire MAEST dual-embed/backfill into IndexCatalog and DigSimilarTracks`).
+- [x] **Step 1: Write failing tests** for single-decode dual CLAP+MAEST (including zone-0 failure **not** producing a spliced Franken-clip for MAEST), canonical ID resolution into `upsert_maest_many`, MAEST-failure leaving CLAP committed, `maest_backfill_only=True` skipping CLAP/`ProcessPoolExecutor`, `DigSimilarTracks` preferring MAEST (even when `reference.embedding is None`) with CLAP fallback, and `VibeSearch` remaining untouched.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement `IndexCatalog` and `DigSimilarTracks`.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/domain/test_index_catalog.py tests/domain/test_use_cases.py tests/domain/test_domain_purity.py -q` and `ruff check`.**
+- [x] **Step 5: Commit** (`feat(domain): wire MAEST dual-embed/backfill into IndexCatalog and DigSimilarTracks`).
 
 ---
 
@@ -129,11 +129,11 @@
 - Update fakes if needed: `backend/tests/domain/test_build_seed_list.py:412-421`, `backend/tests/domain/test_use_cases.py:141-151`
 - Test: `backend/tests/data/test_online_discovery_providers.py`, `backend/tests/domain/test_fetch_catalog_metadata.py`, `backend/tests/domain/test_manage_catalog.py`, `backend/tests/domain/test_build_seed_list.py`, `backend/tests/data/test_llm_client.py`
 
-- [ ] **Step 1: Write failing tests** for `ListenBrainzSimilarProvider` (MBID cache hit, `NULL` miss TTL, `503` graceful empty), `LastFmSimilarProvider` (disabled without key, `429`/code `29`, `api_key` redaction in logs/exceptions), `CompositeSimilarArtistDiscovery` (multi-service consensus + isolated provider failure), `FetchCatalogMetadata` `electronic_only=True` passing `category="electronic"`, and `BuildSeedList` + `MultiLLMClient` `reference_artists`.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement providers and use-case updates.**
-- [ ] **Step 4: Run targeted domain + data pytest suites and `ruff check`.**
-- [ ] **Step 5: Commit** (`feat(discovery): add ListenBrainz/Last.fm consensus discovery and close general-seed leak`).
+- [x] **Step 1: Write failing tests** for `ListenBrainzSimilarProvider` (MBID cache hit, `NULL` miss TTL, `503` graceful empty), `LastFmSimilarProvider` (disabled without key, `429`/code `29`, `api_key` redaction in logs/exceptions), `CompositeSimilarArtistDiscovery` (multi-service consensus + isolated provider failure), `FetchCatalogMetadata` `electronic_only=True` passing `category="electronic"`, and `BuildSeedList` + `MultiLLMClient` `reference_artists`.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement providers and use-case updates.**
+- [x] **Step 4: Run targeted domain + data pytest suites and `ruff check`.**
+- [x] **Step 5: Commit** (`feat(discovery): add ListenBrainz/Last.fm consensus discovery and close general-seed leak`).
 
 ---
 
@@ -148,11 +148,11 @@
 - Modify: `backend/src/data/colab_pilot/notebook_builder.py` & regenerate `notebooks/digdeeper_colab_index_pilot.ipynb` (keeps `test_notebook_bundles_exact_worker_source` passing!)
 - Test: `backend/tests/data/test_colab_pilot.py`
 
-- [ ] **Step 1: Write failing tests** for `engine="maest"` export/validate/import (already-CLAP-embedded tracks exported & imported, `maest_embedded=1` skipped as duplicate, CLAP vectors/`embed_source`/BPM/key untouched, engine-mismatch rejection, `list_outstanding_track_ids(engine=...)` isolation, `test_notebook_bundles_exact_worker_source` verbatim match, and `engine="clap"` backwards compatibility).
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement Colab MAEST support and regenerate `notebooks/digdeeper_colab_index_pilot.ipynb`.**
-- [ ] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_colab_pilot.py -q` and `ruff check`.**
-- [ ] **Step 5: Commit** (`feat(colab): add engine=maest 519-style T4 backfill bundle and notebook`).
+- [x] **Step 1: Write failing tests** for `engine="maest"` export/validate/import (already-CLAP-embedded tracks exported & imported, `maest_embedded=1` skipped as duplicate, CLAP vectors/`embed_source`/BPM/key untouched, engine-mismatch rejection, `list_outstanding_track_ids(engine=...)` isolation, `test_notebook_bundles_exact_worker_source` verbatim match, and `engine="clap"` backwards compatibility).
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement Colab MAEST support and regenerate `notebooks/digdeeper_colab_index_pilot.ipynb`.**
+- [x] **Step 4: Run `uv run --no-sync --directory backend pytest tests/data/test_colab_pilot.py -q` and `ruff check`.**
+- [x] **Step 5: Commit** (`feat(colab): add engine=maest 519-style T4 backfill bundle and notebook`).
 
 ---
 
@@ -173,11 +173,11 @@
 - Modify: `frontend/src/types/apiTypes.ts`, `frontend/src/api/client.ts`
 - Test: `backend/tests/presentation/test_api_routes.py`, `backend/tests/presentation/test_job_manager.py`, `backend/tests/presentation/test_cli_commands.py`
 
-- [ ] **Step 1: Write failing presentation tests** for new DTO fields, `JobManager._run_index` forwarding `style_embedder` in Turbo mode + `maest_backfill_only` sizing, `pilot/export` `engine="maest"` + `X-Pilot-Engine`, `GET /api/stats/capabilities` (never leaking `LASTFM_API_KEY`), and CLI `--maest-backfill` / `dig pilot export --engine`.
-- [ ] **Step 2: Run pytest to verify RED.**
-- [ ] **Step 3: Implement wiring, DTOs, routes, CLI flags, `.env.example`, `api_fakes.py`, and regenerate OpenAPI/TS client.**
-- [ ] **Step 4: Run presentation pytest suites, `ruff check`, and `npm --prefix frontend run typecheck`.**
-- [ ] **Step 5: Commit** (`feat(api,cli): wire Discogs-MAEST, online discovery providers, and OpenAPI schemas`).
+- [x] **Step 1: Write failing presentation tests** for new DTO fields, `JobManager._run_index` forwarding `style_embedder` in Turbo mode + `maest_backfill_only` sizing, `pilot/export` `engine="maest"` + `X-Pilot-Engine`, `GET /api/stats/capabilities` (never leaking `LASTFM_API_KEY`), and CLI `--maest-backfill` / `dig pilot export --engine`.
+- [x] **Step 2: Run pytest to verify RED.**
+- [x] **Step 3: Implement wiring, DTOs, routes, CLI flags, `.env.example`, `api_fakes.py`, and regenerate OpenAPI/TS client.**
+- [x] **Step 4: Run presentation pytest suites, `ruff check`, and `npm --prefix frontend run typecheck`.**
+- [x] **Step 5: Commit** (`feat(api,cli): wire Discogs-MAEST, online discovery providers, and OpenAPI schemas`).
 
 ---
 
@@ -193,9 +193,9 @@
 - Test: `frontend/tests/pipelineView.test.tsx`, `frontend/tests/digView.test.tsx`, `backend/tests/presentation/test_library_pagination_races.py` (append new `@pytest.mark.browser` E2E test)
 - Docs: `docs/README.md`, `CODEBASE_CONTEXT.md`, `AGENTS.md`, `docs/features/streaming-index-pipeline.md`, `docs/features/dj-workflow-and-frontend.md`, `docs/features/colab-pilot.md`, `docs/features/database-and-performance.md`
 
-- [ ] **Step 1: Write failing Vitest tests** for `style_tags` pills, `Backfill Discogs Styles` preset, `general_limit=0` default (`AddMusicStage`), Colab `engine` toggle, Related Artists `provider_sources` badges, `similarity_model`/`active_taste_model` pills, and Settings `lastfm_configured` indicator.
-- [ ] **Step 2: Run Vitest to verify RED.**
-- [ ] **Step 3: Implement minimal, responsive Octave Editorial UI updates.**
-- [ ] **Step 4: Add Playwright E2E test verifying desktop (`1440×900`) and mobile (`390×844`) rendering with zero horizontal overflow; capture & visually inspect screenshots.**
-- [ ] **Step 5: Run full Gate 4 verification** (`test_domain_purity.py`, full non-browser pytest, `ruff`, frontend `lint`/`typecheck`/`test`/`build`, `pytest -m browser`).
-- [ ] **Step 6: Sync all Gate 5 docs with exact verified counts & contracts, check off `- [x]` boxes in this plan, update spec status to `Implemented`, and commit.**
+- [x] **Step 1: Write failing Vitest tests** for `style_tags` pills, `Backfill Discogs Styles` preset, `general_limit=0` default (`AddMusicStage`), Colab `engine` toggle, Related Artists `provider_sources` badges, `similarity_model`/`active_taste_model` pills, and Settings `lastfm_configured` indicator.
+- [x] **Step 2: Run Vitest to verify RED.**
+- [x] **Step 3: Implement minimal, responsive Octave Editorial UI updates.**
+- [x] **Step 4: Add Playwright E2E test verifying desktop (`1440×900`) and mobile (`390×844`) rendering with zero horizontal overflow; capture & visually inspect screenshots.**
+- [x] **Step 5: Run full Gate 4 verification** (`test_domain_purity.py`, full non-browser pytest, `ruff`, frontend `lint`/`typecheck`/`test`/`build`, `pytest -m browser`).
+- [x] **Step 6: Sync all Gate 5 docs with exact verified counts & contracts, check off `- [x]` boxes in this plan, update spec status to `Implemented`, and commit.**

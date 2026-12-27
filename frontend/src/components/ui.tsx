@@ -526,6 +526,7 @@ export function TrackRow({
   const play = usePlayerStore((s) => s.play);
   const isCurrent = usePlayerStore((s) => s.current?.id === track.id);
   const isLiked = useIsTrackLiked(track);
+  const styleTags = (track.style_tags ?? []).filter(Boolean).slice(0, 3);
 
   const menuTargets =
     selection?.selected && (selection.targets?.length ?? 0) > 1
@@ -624,6 +625,19 @@ export function TrackRow({
           </p>
           {note ? (
             <p className="font-num mt-0.5 text-[10px] leading-tight text-ink-faint">{note}</p>
+          ) : null}
+          {styleTags.length > 0 ? (
+            <span className="mt-1 flex flex-wrap items-center gap-1 overflow-hidden">
+              {styleTags.map((tag) => (
+                <span
+                  key={tag}
+                  title={tag}
+                  className="pill max-w-[140px] !px-1.5 !py-0 font-mono !text-[9px] text-ink-dim"
+                >
+                  <span className="truncate">{tag}</span>
+                </span>
+              ))}
+            </span>
           ) : null}
           <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-num text-[10px] text-ink-faint md:hidden">
             <span>{fmtBpm(track.bpm)} BPM</span>

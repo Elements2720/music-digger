@@ -59,10 +59,15 @@ interface MockOptions {
     | ((body: Record<string, unknown>) => Response | Promise<Response>);
   onStartJob?: (body: { kind: string; params: Record<string, unknown> }) => void;
   onImportColab?: () => Response | Promise<Response>;
+  onExportColab?: (url: string) => Response | Promise<Response>;
+  indexPreviewTracks?:
+    | unknown
+    | ((body: Record<string, unknown>) => Response | Promise<Response>);
 }
 
 function installMockFetch(opts: MockOptions = {}) {
   const previewCalls: Record<string, unknown>[] = [];
+  const exportUrls: string[] = [];
   const startJobCalls: Array<{ kind: string; params: Record<string, unknown> }> = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -127,6 +132,20 @@ function installMockFetch(opts: MockOptions = {}) {
     if (url.includes("/api/pilot/exports")) {
       return jsonResponse(opts.pilotExports ?? { exports: [] });
     }
+    if (url.includes("/api/pilot/export") && method === "POST") {
+      exportUrls.push(url);
+      if (opts.onExportColab) return opts.onExportColab(url);
+      const engine = url.includes("engine=maest") ? "maest" : "clap";
+      return new Response(new Blob(["zip"], { type: "application/zip" }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/zip",
+          "X-Pilot-Selected-Count": "12",
+          "X-Pilot-Batch-Count": "1",
+          "X-Pilot-Engine": engine,
+        },
+      });
+    }
     if (url.includes("/api/pilot/import") && method === "POST") {
       if (opts.onImportColab) return opts.onImportColab();
       return jsonResponse(
@@ -147,6 +166,30 @@ function installMockFetch(opts: MockOptions = {}) {
           },
         },
         202,
+      );
+    }
+    if (url.includes("/api/catalog/index-preview/tracks")) {
+      const rawText =
+        typeof init?.body === "string"
+          ? init.body
+          : input instanceof Request
+            ? await input.clone().text()
+            : "{}";
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      if (typeof opts.indexPreviewTracks === "function") {
+        return opts.indexPreviewTracks(parsed);
+      }
+      return jsonResponse(
+        opts.indexPreviewTracks ?? {
+          artist: String(parsed.artist ?? ""),
+          total: 0,
+          catalog_track_count: 0,
+          embedded_track_count: 0,
+          local_track_count: 0,
+          is_liked: false,
+          tracks: [],
+          index_failure_counts: {},
+        },
       );
     }
     if (url.includes("/api/catalog/index-preview")) {
@@ -175,7 +218,7 @@ function installMockFetch(opts: MockOptions = {}) {
     return jsonResponse({});
   }) as typeof fetch;
 
-  return { previewCalls, startJobCalls };
+  return { previewCalls, exportUrls, startJobCalls };
 }
 
 function renderPipeline() {
@@ -1172,4 +1215,234 @@ test("PipelineView skips duplicate import-colab query invalidations on job compl
 
   await screen.findByTestId("pilot-import-report");
   assert.equal(invalidationCalls, 0);
+});
+
+test("Stage 1 Related & Charts general_limit defaults to 0", async () => {
+  const user = userEvent.setup();
+  installMockFetch();
+  renderPipeline();
+
+  await screen.findByTestId("index-queue-preview");
+  await user.click(screen.getByRole("tab", { name: /1\.\s*ADD MUSIC/i }));
+  const artistSection = screen.getByRole("region", { name: "Add or discover artists" });
+  await user.click(within(artistSection).getByRole("button", { name: /Related & Charts/i }));
+  await user.click(within(artistSection).getByText(/^Advanced options$/i));
+
+  const genInput = document.getElementById("pipeline-crawl-gen") as HTMLInputElement;
+  assert.equal(genInput.value, "0");
+});
+
+test("Backfill Discogs Styles (N) preset disables at 0, clears artists, and dispatches maest_backfill_only=true with limit=0", async () => {
+  const user = userEvent.setup();
+  installMockFetch({
+    analytics: {
+      total_embedded: 150,
+      total_artists: 10,
+      local_upgrade_pending_count: 0,
+      maest_embedded_count: 150,
+      maest_pending_count: 0,
+      liked_tracks_count: 3,
+      bpm_buckets: [],
+      genres: [],
+      sources: [],
+      top_keys: [],
+    },
+  });
+  renderPipeline();
+
+  const disabledPreset = (await screen.findByRole("button", {
+    name: /Backfill Discogs Styles \(0\)/i,
+  })) as HTMLButtonElement;
+  assert.equal(disabledPreset.disabled, true);
+
+  cleanup();
+  resetJobsStore();
+
+  const { previewCalls, startJobCalls } = installMockFetch({
+    analytics: {
+      total_embedded: 150,
+      total_artists: 10,
+      local_upgrade_pending_count: 0,
+      maest_embedded_count: 136,
+      maest_pending_count: 14,
+      liked_tracks_count: 3,
+      bpm_buckets: [],
+      genres: [],
+      sources: [],
+      top_keys: [],
+    },
+  });
+  renderPipeline();
+
+  const artistsInput = (await screen.findByLabelText(/Target Artists/i)) as HTMLInputElement;
+  await user.type(artistsInput, "Solomun");
+
+  const presetBtn = (await screen.findByRole("button", {
+    name: /Backfill Discogs Styles \(14\)/i,
+  })) as HTMLButtonElement;
+  assert.equal(presetBtn.disabled, false);
+  await user.click(presetBtn);
+
+  assert.equal(artistsInput.value, "");
+  await waitFor(() => {
+    const last = previewCalls[previewCalls.length - 1];
+    assert.ok(last);
+    assert.equal(last.maest_backfill_only, true);
+    assert.equal(last.limit, 0);
+  });
+
+  await user.click(screen.getByRole("button", { name: /START INDEXING/i }));
+  await waitFor(() => {
+    assert.equal(startJobCalls.length, 1);
+  });
+  assert.equal(startJobCalls[0]!.kind, "index");
+  assert.equal(startJobCalls[0]!.params.maest_backfill_only, true);
+  assert.equal(startJobCalls[0]!.params.limit, 0);
+  assert.equal("artists" in startJobCalls[0]!.params, false);
+  assert.equal(startJobCalls[0]!.params.liked_only, false);
+  assert.equal(startJobCalls[0]!.params.prioritize_liked, false);
+  assert.equal(startJobCalls[0]!.params.local_upgrade_only, false);
+});
+
+test("Colab T4 engine toggle passes engine=maest on export, displays MAEST counts, and renders engine badges in exports list", async () => {
+  const user = userEvent.setup();
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+  URL.createObjectURL = () => "blob:mock-zip";
+  URL.revokeObjectURL = () => undefined;
+
+  const { exportUrls } = installMockFetch({
+    pilotStatus: {
+      eligible_pending: 0,
+      embedded_tracks: 150,
+      total_tracks: 150,
+      active_job: false,
+      maest_pending: 42,
+      maest_embedded: 108,
+    },
+    pilotExports: {
+      exports: [
+        {
+          export_id: "exp-maest-0001",
+          status: "active",
+          total_selected: 42,
+          resolved_tracks: 10,
+          pending_tracks: 32,
+          error_tracks: 0,
+          created_at: "2026-12-27T00:00:00Z",
+          updated_at: "2026-12-27T00:05:00Z",
+          engine: "maest",
+        },
+        {
+          export_id: "exp-clap-0002",
+          status: "completed",
+          total_selected: 100,
+          resolved_tracks: 100,
+          pending_tracks: 0,
+          error_tracks: 0,
+          created_at: "2026-12-26T00:00:00Z",
+          updated_at: "2026-12-26T01:00:00Z",
+          engine: "clap",
+        },
+      ],
+    },
+  });
+
+  try {
+    renderPipeline();
+    await screen.findByTestId("index-queue-preview");
+    await user.click(screen.getByRole("button", { name: /Google Colab \(T4\)/i }));
+
+    const exportBtn = (await screen.findByTestId(
+      "pilot-export-btn",
+    )) as HTMLButtonElement;
+    assert.equal(exportBtn.disabled, true);
+
+    assert.match(document.body.textContent ?? "", /108/);
+    assert.match(document.body.textContent ?? "", /42/);
+
+    const engineGroup = screen.getByRole("group", { name: /Colab embedding engine/i });
+    await user.click(within(engineGroup).getByRole("button", { name: /Discogs-MAEST/i }));
+
+    await waitFor(() => {
+      assert.equal(exportBtn.disabled, false);
+    });
+    await user.click(exportBtn);
+
+    await waitFor(() => {
+      assert.equal(exportUrls.length, 1);
+    });
+    assert.ok(exportUrls[0]!.includes("engine=maest"), `expected engine=maest in ${exportUrls[0]}`);
+
+    const exportsList = screen.getByTestId("pilot-exports-list");
+    assert.ok(within(exportsList).getByText("MAEST"));
+    assert.ok(within(exportsList).getByText("CLAP"));
+  } finally {
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+  }
+});
+
+test("IndexQueuePreviewPanel renders style_tags pills on preview rows when present", async () => {
+  const user = userEvent.setup();
+  installMockFetch({
+    indexPreview: {
+      total_tracks: 1,
+      total_artists: 1,
+      matched_artists: 1,
+      artists: [
+        {
+          artist: "Solomun",
+          track_count: 1,
+          is_liked: false,
+          catalog_track_count: 1,
+          embedded_track_count: 0,
+          local_track_count: 0,
+        },
+      ],
+    },
+    indexPreviewTracks: {
+      artist: "Solomun",
+      total: 1,
+      catalog_track_count: 1,
+      embedded_track_count: 0,
+      local_track_count: 0,
+      is_liked: false,
+      index_failure_counts: {},
+      tracks: [
+        {
+          id: "t-maest-1",
+          title: "Hypnotic Pulse",
+          artist: "Solomun",
+          album: null,
+          genre: "Melodic Techno",
+          release_year: 2025,
+          bpm: 124,
+          key: "8A",
+          duration_seconds: 240,
+          preview_url: "https://cdn.test/p.m4a",
+          artwork_url: null,
+          store_url: null,
+          source: "itunes",
+          local_path: null,
+          has_local_file: false,
+          is_heard: false,
+          is_liked: false,
+          is_embedded: true,
+          embed_source: "preview",
+          maest_embedded: true,
+          style_tags: ["Electronic---Techno", "Electronic---Minimal", "Electronic---Deep House", "Electronic---Trance"],
+        },
+      ],
+    },
+  });
+  renderPipeline();
+
+  const preview = await screen.findByTestId("index-queue-preview");
+  await user.click(await within(preview).findByRole("button", { name: /INSPECT QUEUE/i }));
+  await within(preview).findByText("Hypnotic Pulse");
+  assert.ok(within(preview).getByText("Electronic---Techno"));
+  assert.ok(within(preview).getByText("Electronic---Minimal"));
+  assert.ok(within(preview).getByText("Electronic---Deep House"));
+  assert.equal(within(preview).queryByText("Electronic---Trance"), null);
 });

@@ -313,7 +313,17 @@ test("copyTextToClipboard uses navigator.clipboard.writeText and falls back to d
 
 test("SettingsView updates copyTrackFormat store value when clicking format chips", async () => {
   const user = userEvent.setup();
-  render(h(SettingsView));
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        lastfm_configured: false,
+        maest_model_id: "discogs-maest-30s-pw-129e-519l",
+        maest_taste_min_coverage: 0.9,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch;
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(h(QueryClientProvider, { client: qc }, h(SettingsView)));
 
   assert.equal(useSettingsStore.getState().copyTrackFormat, "artist-title");
 
@@ -325,6 +335,47 @@ test("SettingsView updates copyTrackFormat store value when clicking format chip
 
   await user.click(screen.getByRole("button", { name: "Artist - Title" }));
   assert.equal(useSettingsStore.getState().copyTrackFormat, "artist-title");
+});
+
+test("SettingsView displays read-only Last.fm API Key status, MAEST model ID, and coverage gate", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.includes("/api/stats/capabilities")) {
+      return new Response(
+        JSON.stringify({
+          lastfm_configured: true,
+          maest_model_id: "discogs-maest-30s-pw-129e-519l",
+          maest_taste_min_coverage: 0.9,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(h(QueryClientProvider, { client: qc }, h(SettingsView)));
+
+  await screen.findByText("Configured");
+  assert.ok(screen.getByText("discogs-maest-30s-pw-129e-519l"));
+  assert.ok(screen.getByText("90%"));
+  const capSection = screen.getByTestId("capabilities-section");
+  assert.equal(capSection.querySelector("input"), null);
+
+  cleanup();
+
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        lastfm_configured: false,
+        maest_model_id: "discogs-maest-30s-pw-129e-519l",
+        maest_taste_min_coverage: 0.9,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch;
+  const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(h(QueryClientProvider, { client: qc2 }, h(SettingsView)));
+  await screen.findByText("Not configured");
 });
 
 test("App terminal-job effect invalidates queries, prevents initial hydrated toast, syncs targeted track_ids, and guards m/c inside menus", async () => {

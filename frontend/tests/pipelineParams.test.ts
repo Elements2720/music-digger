@@ -217,6 +217,7 @@ test("fetch-metadata exposes trusted_seeds_only, retry_filtered, strict_review_b
   const seedCrawlSpec = JOBS.find((j) => j.kind === "seed-crawl")!;
   assert.equal(seedCrawlSpec.fields.find((f) => f.key === "electronic_limit")!.max, 50000);
   assert.equal(seedCrawlSpec.fields.find((f) => f.key === "general_limit")!.max, 50000);
+  assert.equal(seedCrawlSpec.fields.find((f) => f.key === "general_limit")!.default_, 0);
 
   assert.equal(indexSpec.fields.find((f) => f.key === "limit")!.default_, 0);
   assert.equal(indexSpec.fields.find((f) => f.key === "track_batch_size")!.max, 512);
@@ -234,4 +235,30 @@ test("buildJobParams and buildIndexPreviewPayload preserve comma-containing arti
 
   const preview = buildIndexPreviewPayload(values);
   assert.deepEqual(preview.artists, ["Earth, Wind & Fire", "Solomun"]);
+});
+
+test("maest-backfill preset clears artists, enforces mutual exclusion, and propagates to preview payload", () => {
+  const base = {
+    ...defaultValuesForSpec(indexSpec),
+    artists: "Solomun",
+    liked_only: true,
+    prioritize_liked: true,
+    local_upgrade_only: true,
+    limit: 200,
+  };
+  const backfilled = applyIndexPreset(base, "maest-backfill");
+  assert.equal(backfilled.maest_backfill_only, true);
+  assert.equal(backfilled.liked_only, false);
+  assert.equal(backfilled.prioritize_liked, false);
+  assert.equal(backfilled.local_upgrade_only, false);
+  assert.equal(backfilled.artists, "");
+  assert.equal(backfilled.limit, 0);
+  assert.equal(deriveIndexPreset(backfilled), "maest-backfill");
+
+  const preview = buildIndexPreviewPayload(backfilled);
+  assert.equal(preview.maest_backfill_only, true);
+  assert.equal(preview.limit, 0);
+
+  const cleared = applyIndexPreset(backfilled, "all-pending");
+  assert.equal(cleared.maest_backfill_only, false);
 });

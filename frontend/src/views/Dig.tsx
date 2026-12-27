@@ -67,6 +67,59 @@ const CAMELOT_KEYS = Array.from({ length: 12 }, (_, i) => `${i + 1}A`).flatMap((
 
 const SOURCES = ["local", "itunes", "deezer"] as const;
 
+function formatProviderSource(source: string): string {
+  const norm = source.trim().toLowerCase();
+  if (norm === "deezer-graph" || norm === "deezer") return "Deezer";
+  if (norm === "listenbrainz") return "ListenBrainz";
+  if (norm === "lastfm") return "Last.fm";
+  return source;
+}
+
+function providerBadges(sources: readonly string[] | undefined): string[] {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const raw of sources ?? []) {
+    if (!raw) continue;
+    const label = formatProviderSource(raw);
+    if (!seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+  }
+  return labels;
+}
+
+function ActiveModelPill({
+  model,
+  testId,
+}: {
+  model: "maest" | "clap";
+  testId: string;
+}) {
+  const isMaest = model === "maest";
+  return (
+    <span
+      data-testid={testId}
+      className="pill !px-2 !py-0.5 font-mono !text-[9px]"
+      style={
+        isMaest
+          ? {
+              color: "var(--color-accent)",
+              borderColor: "color-mix(in srgb, var(--color-accent) 45%, transparent)",
+            }
+          : undefined
+      }
+      title={
+        isMaest
+          ? "Ranked with Discogs-MAEST 519-style probability embeddings"
+          : "Ranked with CLAP audio embeddings"
+      }
+    >
+      {isMaest ? "Discogs-MAEST" : "CLAP"}
+    </span>
+  );
+}
+
 export function DigView() {
   const [params, setParams] = useSearchParams();
   const rawMode = params.get("mode");
@@ -606,7 +659,15 @@ export function DigView() {
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="eyebrow">SIMILAR MATCHES</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="eyebrow">SIMILAR MATCHES</p>
+                {digResult?.similarity_model ? (
+                  <ActiveModelPill
+                    model={digResult.similarity_model}
+                    testId="active-model-pill"
+                  />
+                ) : null}
+              </div>
               <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-ink-faint">
                 digging from this track
               </span>
@@ -777,6 +838,12 @@ export function DigView() {
               ))}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {taste?.active_taste_model ? (
+                <ActiveModelPill
+                  model={taste.active_taste_model}
+                  testId="active-taste-model-pill"
+                />
+              ) : null}
               {artistParam ? (
                 <button
                   type="button"
@@ -924,6 +991,8 @@ export function DigView() {
                   className="scroll-thin max-h-[340px] overflow-y-auto"
                   renderItem={(cand) => {
                     const checked = selectedCandidates.has(cand.artist);
+                    const providers = providerBadges(cand.provider_sources);
+                    const isConsensus = providers.length >= 2;
                     return (
                       <div className="density-row flex flex-wrap items-center gap-2.5 border-b border-line px-3 py-2">
                         <input
@@ -959,6 +1028,27 @@ export function DigView() {
                               ? ` · ${cand.in_catalog_tracks} in catalog`
                               : ""}
                           </span>
+                          {providers.length > 0 ? (
+                            <span className="mt-1 flex flex-wrap items-center gap-1">
+                              {providers.map((label) => (
+                                <span
+                                  key={label}
+                                  className="pill !px-1.5 !py-0 font-mono !text-[9px] text-ink-dim"
+                                  style={
+                                    isConsensus
+                                      ? {
+                                          color: "var(--color-accent)",
+                                          borderColor:
+                                            "color-mix(in srgb, var(--color-accent) 40%, transparent)",
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {label}
+                                </span>
+                              ))}
+                            </span>
+                          ) : null}
                         </button>
                         <button
                           type="button"

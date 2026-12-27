@@ -101,6 +101,7 @@ export function PipelineView() {
     () => useSettingsStore.getState().autoReindexOnDownload,
   );
 
+  const [pilotEngine, setPilotEngine] = useState<"clap" | "maest">("clap");
   const [pilotLimitInput, setPilotLimitInput] = useState("20000");
   const [pilotBatchSizeInput, setPilotBatchSizeInput] = useState("1000");
   const [pilotBusy, setPilotBusy] = useState<"export" | "import" | null>(null);
@@ -134,6 +135,7 @@ export function PipelineView() {
   const trustedPending = statsQuery.data?.seeds?.trusted_pending ?? 0;
   const untrustedPending = statsQuery.data?.seeds?.untrusted_pending ?? 0;
   const localUpgradePending = analyticsQuery.data?.local_upgrade_pending_count ?? 0;
+  const maestPendingCount = analyticsQuery.data?.maest_pending_count ?? 0;
   const pilotStatus = pilotStatusQuery.data ?? null;
   const eligiblePending = pilotStatus?.eligible_pending ?? 0;
   const pilotExports: PilotExportSummary[] = pilotExportsQuery.data?.exports ?? [];
@@ -247,6 +249,10 @@ export function PipelineView() {
     nextValue: string | number | boolean,
   ) => {
     const resetAllowMissing = key === "electronic_only" && !Boolean(nextValue);
+    const clearBackfill =
+      key === "artists" &&
+      String(nextValue ?? "").trim() !== "" &&
+      Boolean(indexValues.maest_backfill_only);
     const nextTurbo =
       key === "turbo" ? Boolean(nextValue) : Boolean(indexValues.turbo);
     setIndexValues((v) => {
@@ -255,6 +261,13 @@ export function PipelineView() {
           ...v,
           electronic_only: false,
           allow_missing_genre: true,
+        };
+      }
+      if (clearBackfill) {
+        return {
+          ...v,
+          [key]: nextValue,
+          maest_backfill_only: false,
         };
       }
       return { ...v, [key]: nextValue };
@@ -268,6 +281,9 @@ export function PipelineView() {
       }
       if (resetAllowMissing) {
         next.delete("allow_missing_genre");
+      }
+      if (clearBackfill) {
+        next.delete("maest_backfill_only");
       }
       if (key === "turbo") {
         for (const managedKey of TURBO_MANAGED_KEYS) {
@@ -344,6 +360,7 @@ export function PipelineView() {
       const res = await api.exportColabBundle({
         total_limit: parsedPilotLimit,
         batch_size: parsedPilotBatchSize,
+        engine: pilotEngine,
       });
       const url = URL.createObjectURL(res.blob);
       const anchor = document.createElement("a");
@@ -355,7 +372,7 @@ export function PipelineView() {
       URL.revokeObjectURL(url);
       const sizeKb = (res.blob.size / 1024).toFixed(1);
       setPilotExportMsg(
-        `Exported ${res.selectedCount.toLocaleString()} tracks across ${res.batchCount} batch(es) into ${res.filename} (${sizeKb} KiB). Upload this single file in Colab Step 4.`,
+        `Exported ${res.selectedCount.toLocaleString()} tracks (${res.engine.toUpperCase()}) across ${res.batchCount} batch(es) into ${res.filename} (${sizeKb} KiB). Upload this single file in Colab Step 4.`,
       );
       void qc.invalidateQueries({ queryKey: ["pilot-status"] });
       void qc.invalidateQueries({ queryKey: ["pilot-exports"] });
@@ -534,12 +551,14 @@ export function PipelineView() {
             job={job}
             pendingSeeds={pendingSeeds}
             localUpgradePending={localUpgradePending}
+            maestPendingCount={maestPendingCount}
             indexPreview={indexPreviewQuery.data}
             indexPreviewFetching={indexPreviewQuery.isFetching}
             indexPreviewError={indexPreviewQuery.error}
             debouncedPreviewPayload={debouncedIndexPreviewPayload}
             pilotStatus={pilotStatus}
             pilotExports={pilotExports}
+            pilotEngine={pilotEngine}
             pilotLimitInput={pilotLimitInput}
             pilotBatchSizeInput={pilotBatchSizeInput}
             pilotBusy={pilotBusy}
@@ -555,6 +574,7 @@ export function PipelineView() {
             diskWriteMibPerS={diskWriteMibPerS}
             diskWriteLabel={diskWriteLabel}
             discardPending={discardExportMutation.isPending}
+            onPilotEngineChange={setPilotEngine}
             onPilotLimitChange={setPilotLimitInput}
             onPilotLimitBlur={() => setPilotLimitInput(String(parsedPilotLimit))}
             onPilotBatchSizeChange={setPilotBatchSizeInput}

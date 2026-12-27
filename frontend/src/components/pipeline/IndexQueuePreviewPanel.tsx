@@ -578,7 +578,9 @@ export function IndexQueuePreviewPanel({
     (expanded && artistTracksQuery.isFetching);
 
   const showEmbeddedPill = Boolean(
-    debouncedPreviewPayload.reindex || debouncedPreviewPayload.local_upgrade_only,
+    debouncedPreviewPayload.reindex ||
+      debouncedPreviewPayload.local_upgrade_only ||
+      debouncedPreviewPayload.maest_backfill_only,
   );
 
   const pageTrackIds = useMemo(() => pageTracks.map((t) => t.id), [pageTracks]);
@@ -1022,6 +1024,18 @@ export function IndexQueuePreviewPanel({
                                       <span className="truncate">{track.genre}</span>
                                     </span>
                                   ) : null}
+                                  {(track.style_tags ?? [])
+                                    .filter(Boolean)
+                                    .slice(0, 3)
+                                    .map((tag) => (
+                                      <span
+                                        key={tag}
+                                        title={tag}
+                                        className="pill max-w-[140px] !px-1.5 !py-0 font-mono !text-[9px] text-ink-dim"
+                                      >
+                                        <span className="truncate">{tag}</span>
+                                      </span>
+                                    ))}
                                   {track.release_year ? (
                                     <span className="pill font-num max-w-full !text-[9px] text-ink-dim">
                                       {track.release_year}

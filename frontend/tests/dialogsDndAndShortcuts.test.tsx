@@ -289,7 +289,12 @@ test("Sonner Toaster surfaces likesStore/download errors, preserves Staging 'App
 
   // 4. SettingsView uses Radix Switch and Radix Slider
   cleanup();
-  render(<SettingsView />);
+  const settingsQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={settingsQc}>
+      <SettingsView />
+    </QueryClientProvider>,
+  );
   const hideHeardSwitch = screen.getByRole("switch", { name: "Hide heard tracks" });
   assert.ok(hideHeardSwitch.hasAttribute("data-state"), "Settings toggle must be a Radix Switch");
   const likedWeightSlider = screen.getByRole("slider", { name: "Liked weight" });

@@ -460,7 +460,7 @@ export function AddMusicStage({
                       min={0}
                       max={50000}
                       className="input min-h-11 text-xs"
-                      value={String(crawlValues.general_limit ?? "300")}
+                      value={String(crawlValues.general_limit ?? "0")}
                       onChange={(e) =>
                         setCrawlValues((v) => ({
                           ...v,

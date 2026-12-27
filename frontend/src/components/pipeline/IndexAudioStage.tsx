@@ -60,12 +60,14 @@ export function IndexAudioStage({
   job,
   pendingSeeds,
   localUpgradePending,
+  maestPendingCount,
   indexPreview,
   indexPreviewFetching,
   indexPreviewError,
   debouncedPreviewPayload,
   pilotStatus,
   pilotExports,
+  pilotEngine,
   pilotLimitInput,
   pilotBatchSizeInput,
   pilotBusy,
@@ -81,6 +83,7 @@ export function IndexAudioStage({
   diskWriteMibPerS,
   diskWriteLabel,
   discardPending,
+  onPilotEngineChange,
   onPilotLimitChange,
   onPilotLimitBlur,
   onPilotBatchSizeChange,
@@ -105,12 +108,14 @@ export function IndexAudioStage({
   job: JobSnapshot | null;
   pendingSeeds: number;
   localUpgradePending: number;
+  maestPendingCount: number;
   indexPreview: IndexQueuePreviewResponse | undefined;
   indexPreviewFetching: boolean;
   indexPreviewError: unknown;
   debouncedPreviewPayload: IndexQueuePreviewPayload;
   pilotStatus: PilotStatusResponse | null;
   pilotExports: readonly PilotExportSummary[];
+  pilotEngine: "clap" | "maest";
   pilotLimitInput: string;
   pilotBatchSizeInput: string;
   pilotBusy: "export" | "import" | null;
@@ -126,6 +131,7 @@ export function IndexAudioStage({
   diskWriteMibPerS: number | null;
   diskWriteLabel: string | null;
   discardPending: boolean;
+  onPilotEngineChange: (next: "clap" | "maest") => void;
   onPilotLimitChange: (next: string) => void;
   onPilotLimitBlur: () => void;
   onPilotBatchSizeChange: (next: string) => void;
@@ -167,16 +173,20 @@ export function IndexAudioStage({
     indexPreview?.total_tracks === 0;
 
   const hardwareSummary = formatHardwareSummary(values, dirtyKeys);
-  const eligiblePending = pilotStatus?.eligible_pending ?? null;
+  const maestPending = pilotStatus?.maest_pending ?? null;
+  const selectedEnginePending =
+    pilotStatus == null
+      ? null
+      : pilotEngine === "maest"
+        ? (pilotStatus.maest_pending ?? 0)
+        : pilotStatus.eligible_pending;
   const colabExportDisabled =
-    pilotBusy !== null || eligiblePending === 0;
+    pilotBusy !== null || selectedEnginePending === 0;
 
-  const protectedExports = pilotExports.filter(
-    (e) =>
-      e.status === "active" ||
-      e.status === "partial" ||
-      e.status === "legacy_unattributed",
-  );
+  const isProtectedExport = (e: PilotExportSummary) =>
+    e.status === "active" ||
+    e.status === "partial" ||
+    e.status === "legacy_unattributed";
 
   const handleCopyNotebookPath = async () => {
     if (copyTimerRef.current !== null) {
@@ -263,6 +273,21 @@ export function IndexAudioStage({
                 onClick={() => onSelectPreset("upgrade-local")}
               >
                 Upgrade Local Audio ({fmtCount(localUpgradePending)})
+              </button>
+              <button
+                type="button"
+                disabled={maestPendingCount === 0}
+                className={`btn min-h-11 px-3 font-mono text-[10px] ${
+                  activePreset === "maest-backfill"
+                    ? "pill-active"
+                    : maestPendingCount > 0
+                      ? "btn-accent"
+                      : ""
+                }`}
+                aria-pressed={activePreset === "maest-backfill"}
+                onClick={() => onSelectPreset("maest-backfill")}
+              >
+                Backfill Discogs Styles ({fmtCount(maestPendingCount)})
               </button>
               <button
                 type="button"
@@ -566,11 +591,41 @@ export function IndexAudioStage({
               <div className="flex items-center justify-between gap-2">
                 <span className="eyebrow">STEP 1 — EXPORT BUNDLE</span>
                 <span className="font-num text-[10px] text-ink-faint">
-                  {pilotStatus ? fmtCount(pilotStatus.eligible_pending) : "—"} pending
+                  {selectedEnginePending != null
+                    ? fmtCount(selectedEnginePending)
+                    : "—"}{" "}
+                  pending
                 </span>
               </div>
+              <div className="flex flex-col gap-1">
+                <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-ink-dim">
+                  Engine
+                </span>
+                <div
+                  className="seg no-scrollbar max-w-full overflow-x-auto"
+                  role="group"
+                  aria-label="Colab embedding engine"
+                >
+                  <button
+                    type="button"
+                    className="min-h-11 flex-1 sm:min-h-8"
+                    aria-pressed={pilotEngine === "clap"}
+                    onClick={() => onPilotEngineChange("clap")}
+                  >
+                    CLAP
+                  </button>
+                  <button
+                    type="button"
+                    className="min-h-11 flex-1 sm:min-h-8"
+                    aria-pressed={pilotEngine === "maest"}
+                    onClick={() => onPilotEngineChange("maest")}
+                  >
+                    Discogs-MAEST
+                  </button>
+                </div>
+              </div>
               <div className="flex flex-wrap gap-1">
-                {["T4", "3h", "4 decoders", "Auto GPU"].map((badge) => (
+                {["T4", "3h", "4 decoders", pilotEngine === "maest" ? "FP32 Mel · FP16 ViT" : "Auto GPU"].map((badge) => (
                   <span key={badge} className="pill !text-[9px] text-ink-dim">
                     {badge}
                   </span>
@@ -624,9 +679,11 @@ export function IndexAudioStage({
                 <Download size={13} aria-hidden="true" />
                 {pilotBusy === "export" ? "EXPORTING…" : "EXPORT FOR COLAB"}
               </button>
-              {eligiblePending === 0 ? (
+              {selectedEnginePending === 0 ? (
                 <p className="text-xs text-ink-faint">
-                  All eligible tracks are already embedded.
+                  {pilotEngine === "maest"
+                    ? "All eligible tracks already have Discogs-MAEST embeddings."
+                    : "All eligible tracks are already embedded."}
                 </p>
               ) : null}
             </div>
@@ -665,6 +722,12 @@ export function IndexAudioStage({
                   {pilotStatus ? fmtCount(pilotStatus.embedded_tracks) : "—"} embedded
                 </span>
               </div>
+              {pilotStatus ? (
+                <p className="font-num text-[10px] text-ink-dim">
+                  MAEST: {fmtCount(pilotStatus.maest_embedded ?? 0)} embedded ·{" "}
+                  {fmtCount(maestPending ?? 0)} pending
+                </p>
+              ) : null}
               <p className="text-xs leading-relaxed text-ink-dim">
                 Select the results ZIP/JSON downloaded from Colab. Existing LOCAL HD embeddings are never downgraded.
               </p>
@@ -681,32 +744,57 @@ export function IndexAudioStage({
             </div>
           </div>
 
-          {protectedExports.length > 0 ? (
-            <div className="rounded-console border border-line bg-black/20 p-3">
+          {pilotExports.length > 0 ? (
+            <div
+              className="rounded-console border border-line bg-black/20 p-3"
+              data-testid="pilot-exports-list"
+            >
               <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-ink-dim">
-                Protected Active / Partial Colab Exports
+                Colab Exports
               </p>
               <ul className="divide-y divide-line">
-                {protectedExports.map((exp) => (
-                  <li
-                    key={exp.export_id}
-                    className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-xs"
-                  >
-                    <span className="font-mono text-[11px] text-heading">
-                      {exp.export_id.slice(0, 12)}… · {exp.status} ({exp.resolved_tracks}/
-                      {exp.total_selected} resolved, {exp.pending_tracks} pending)
-                    </span>
-                    <ConfirmActionButton
-                      onConfirm={() => onDiscardExport(exp.export_id)}
-                      label="DISCARD"
-                      confirmLabel="CONFIRM DISCARD?"
-                      className="btn min-h-11 px-2.5 py-1 font-mono text-[10px] text-danger sm:min-h-8"
-                      disabled={discardPending}
-                      ariaLabel={`Discard Colab export ${exp.export_id.slice(0, 12)}`}
-                      confirmAriaLabel={`Confirm discarding Colab export ${exp.export_id.slice(0, 12)}`}
-                    />
-                  </li>
-                ))}
+                {pilotExports.map((exp) => {
+                  const isMaest = exp.engine === "maest";
+                  const engineLabel = isMaest ? "MAEST" : "CLAP";
+                  return (
+                    <li
+                      key={exp.export_id}
+                      className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-xs"
+                    >
+                      <span className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-heading">
+                        <span
+                          className="pill !px-1.5 !py-0 font-mono !text-[9px]"
+                          style={
+                            isMaest
+                              ? {
+                                  color: "var(--color-accent)",
+                                  borderColor:
+                                    "color-mix(in srgb, var(--color-accent) 45%, transparent)",
+                                }
+                              : undefined
+                          }
+                        >
+                          {engineLabel}
+                        </span>
+                        <span className="min-w-0 break-all">
+                          {exp.export_id.slice(0, 12)}… · {exp.status} ({exp.resolved_tracks}/
+                          {exp.total_selected} resolved, {exp.pending_tracks} pending)
+                        </span>
+                      </span>
+                      {isProtectedExport(exp) ? (
+                        <ConfirmActionButton
+                          onConfirm={() => onDiscardExport(exp.export_id)}
+                          label="DISCARD"
+                          confirmLabel="CONFIRM DISCARD?"
+                          className="btn min-h-11 px-2.5 py-1 font-mono text-[10px] text-danger sm:min-h-8"
+                          disabled={discardPending}
+                          ariaLabel={`Discard Colab export ${exp.export_id.slice(0, 12)}`}
+                          confirmAriaLabel={`Confirm discarding Colab export ${exp.export_id.slice(0, 12)}`}
+                        />
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           ) : null}

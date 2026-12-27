@@ -114,6 +114,12 @@ export const JOBS: JobSpec[] = [
         type: "checkbox",
         default_: false,
       },
+      {
+        key: "maest_backfill_only",
+        label: "DISCOGS-MAEST BACKFILL ONLY",
+        type: "checkbox",
+        default_: false,
+      },
     ],
   },
   {
@@ -159,7 +165,7 @@ export const JOBS: JobSpec[] = [
         key: "general_limit",
         label: "GENERAL SEEDS",
         type: "number",
-        default_: 300,
+        default_: 0,
         min: 0,
         max: 50000,
       },
@@ -470,13 +476,19 @@ export function buildArtistFetchJobParams(opts: {
 
 export type PipelineStage = "add" | "fetch" | "index";
 export type IndexMode = "local" | "colab";
-export type IndexPreset = "liked-first" | "liked-only" | "upgrade-local" | "all-pending";
+export type IndexPreset =
+  | "liked-first"
+  | "liked-only"
+  | "upgrade-local"
+  | "maest-backfill"
+  | "all-pending";
 
 export const COLAB_NOTEBOOK_PATH = "notebooks/digdeeper_colab_index_pilot.ipynb";
 
 export function deriveIndexPreset(
   values: Record<string, string | number | boolean>,
 ): IndexPreset {
+  if (Boolean(values.maest_backfill_only)) return "maest-backfill";
   if (Boolean(values.local_upgrade_only)) return "upgrade-local";
   if (Boolean(values.liked_only)) return "liked-only";
   if (Boolean(values.prioritize_liked)) return "liked-first";
@@ -493,6 +505,7 @@ export function applyIndexPreset(
       prioritize_liked: true,
       liked_only: false,
       local_upgrade_only: false,
+      maest_backfill_only: false,
     };
   }
   if (preset === "liked-only") {
@@ -501,6 +514,7 @@ export function applyIndexPreset(
       prioritize_liked: false,
       liked_only: true,
       local_upgrade_only: false,
+      maest_backfill_only: false,
     };
   }
   if (preset === "upgrade-local") {
@@ -509,6 +523,18 @@ export function applyIndexPreset(
       prioritize_liked: false,
       liked_only: false,
       local_upgrade_only: true,
+      maest_backfill_only: false,
+      limit: 0,
+    };
+  }
+  if (preset === "maest-backfill") {
+    return {
+      ...values,
+      prioritize_liked: false,
+      liked_only: false,
+      local_upgrade_only: false,
+      maest_backfill_only: true,
+      artists: "",
       limit: 0,
     };
   }
@@ -517,6 +543,7 @@ export function applyIndexPreset(
     prioritize_liked: false,
     liked_only: false,
     local_upgrade_only: false,
+    maest_backfill_only: false,
   };
 }
 
@@ -571,6 +598,7 @@ export function buildIndexPreviewPayload(
     liked_only: Boolean(values.liked_only),
     prioritize_liked: Boolean(values.prioritize_liked),
     local_upgrade_only: Boolean(values.local_upgrade_only),
+    maest_backfill_only: Boolean(values.maest_backfill_only),
     min_year: parsedMinYear,
     electronic_only: electronicOnly,
     allow_missing_genre: electronicOnly

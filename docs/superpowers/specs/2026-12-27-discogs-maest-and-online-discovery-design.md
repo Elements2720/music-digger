@@ -1,8 +1,8 @@
 # Discogs-MAEST 519-Style Engine & Online Similar-Artist Discovery Design
 
 **Date:** 2026-12-27
-**Status:** Auditor-approved (Round 3 `APPROVED`) — pending user approval before implementation
-**Branch (planned):** `feat/discogs-maest-and-online-discovery`
+**Status:** Implemented (branch `feat/discogs-maest-and-online-discovery`)
+**Branch:** `feat/discogs-maest-and-online-discovery`
 
 ---
 
@@ -45,7 +45,7 @@ A live diagnostic on `storage/app.db` (`16,280` embedded tracks) and `storage/la
   - Zero `essentia`, zero `timm`, zero new npm packages.
 - `Settings` fields (with `.env.example` entries):
   - `MAEST_MODEL_ID = "discogs-maest-30s-pw-129e-519l"`
-  - `MAEST_MODEL_SHA256 = "d6044e642b6ae295ee1164cc52b33ac663e247f03b4b100a0af1a5edfab18cdb"`
+  - `MAEST_MODEL_SHA256 = "d6044e642b6ae295ee1164cc52b33ac663e247f03b4b100a0af1a5edfab18cdb"` (verified in Colab T4 `worker.py`; local `MaestAudioEmbedder` calls `maest_infer.get_maest(arch=...)`)
   - `MAEST_BATCH_SIZE = 8` (`>= 1`; safe OOM backoff `8 -> 4 -> 2 -> 1 -> CPU`)
   - `MAEST_STYLE_MIN_PROB = 0.15` (`0.0..1.0`)
   - `MAEST_STYLE_TOP_K = 5` (`1..10`)
@@ -73,7 +73,7 @@ All repository port methods MUST be **`async def`** matching `backend/src/domain
 - **`domain/taste_hygiene.py`:**
   - `MAX_SEEDS_PER_LIKED_ARTIST: Final[int] = 12`
   - `LikedArtistSeedCandidate(track_id: str, artist: str, title: str, duration_seconds: float | None = None, created_at: str | None = None)` (frozen dataclass)
-  - `cap_liked_artist_seed_tracks(candidates: Sequence[LikedArtistSeedCandidate], *, max_per_artist: int = MAX_SEEDS_PER_LIKED_ARTIST) -> tuple[str, ...]`: groups by normalized artist key, prefers core non-remix/non-radio/non-mixed variants (`not is_non_core_taste_variant`), orders deterministically by `(created_at or "") DESC, track_id ASC` (`None`/empty sorts last), and returns up to `max_per_artist` track IDs per artist. (Local files and explicitly liked tracks remain uncapped.)
+  - `cap_liked_artist_seed_tracks(candidates: Sequence[LikedArtistSeedCandidate], *, max_per_artist: int = MAX_SEEDS_PER_LIKED_ARTIST) -> tuple[str, ...]`: groups by normalized artist key, prefers core tracks (`not is_non_core_taste_variant(title, duration_seconds)` — i.e., excludes short `< 90 s` cuts and non-core variants like Intro/Outro/Skit/Acoustic/Orchestral/Acapella/Live/Mixed while **not** flagging `(Radio Edit)`, `(Original Mix)`, `(Extended Mix)`, or normal club remixes), orders deterministically by `(created_at or "") DESC, track_id ASC` (`None`/empty sorts last), and returns up to `max_per_artist` track IDs per artist. (Local files and explicitly liked tracks remain uncapped.)
 - **`domain/interfaces/repositories.py`:**
   - `MaestTrackEmbedding` (frozen dataclass — replaces raw tuple!):
     ```python
