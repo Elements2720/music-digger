@@ -49,7 +49,7 @@
   - `ILocalArtworkReader(ABC)` with `async def read_artwork(self, file_path: Path | str, *, max_edge: int = 300) -> EmbeddedArtwork | None`
   - `ArtistSummary.fallback_artwork_track_id: str | None = None`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `backend/tests/domain/test_local_artwork_contracts.py`:
 
@@ -117,7 +117,7 @@ def test_artist_summary_fallback_artwork_track_id() -> None:
         )
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run:
 ```powershell
@@ -125,13 +125,13 @@ uv run --no-sync --directory backend pytest tests/domain/test_local_artwork_cont
 ```
 Expected: FAIL with `ImportError: cannot import name 'ALLOWED_ARTWORK_MEDIA_TYPES'`
 
-- [ ] **Step 3: Implement domain contracts**
+- [x] **Step 3: Implement domain contracts**
 
 - In `backend/src/domain/interfaces/local_library.py`: define `ALLOWED_ARTWORK_MEDIA_TYPES`, frozen `EmbeddedArtwork` (validating `bytes`, non-empty, `str` in allowlist, non-empty stripped `etag`), and `ILocalArtworkReader(ABC)` with abstract `async def read_artwork(self, file_path: Path | str, *, max_edge: int = 300) -> EmbeddedArtwork | None`.
 - In `backend/src/domain/interfaces/__init__.py`: import and export `ALLOWED_ARTWORK_MEDIA_TYPES`, `EmbeddedArtwork`, and `ILocalArtworkReader` in `__all__` in alphabetical order (`RUF022`).
 - In `backend/src/domain/entities/analytics.py`: add trailing field `fallback_artwork_track_id: str | None = None` to `ArtistSummary` and validate via `optional_str(self.fallback_artwork_track_id, "fallback_artwork_track_id")` in `__post_init__`.
 
-- [ ] **Step 4: Run contract tests and domain purity AST scan**
+- [x] **Step 4: Run contract tests and domain purity AST scan**
 
 Run:
 ```powershell
@@ -139,7 +139,7 @@ uv run --no-sync --directory backend pytest tests/domain/test_local_artwork_cont
 ```
 Expected: PASS (0 failures).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/src/domain/interfaces/local_library.py backend/src/domain/interfaces/__init__.py backend/src/domain/entities/analytics.py backend/tests/domain/test_local_artwork_contracts.py
@@ -164,7 +164,7 @@ git commit -m "feat(domain): add local artwork reader port and ArtistSummary fal
   - `max_image_pixels: int = 40_000_000`
   and constants `DEFAULT_MAX_EDGE = 300`, `MIN_MAX_EDGE = 64`, `MAX_MAX_EDGE = 1200`, `PASSTHROUGH_JPEG_MAX_BYTES = 120_000`, `ALPHA_COMPOSITE_BG_RGB = (20, 20, 24)`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `backend/tests/data/test_local_artwork_reader.py` covering all formats, processing rules, security rejections, fallback, and cache lifecycle (use `PIL.Image` to generate real JPEG/PNG bytes and `mutagen` or monkeypatched `mutagen.File` fake containers for MP4/FLAC/Ogg/MP3/WAV):
 
@@ -190,7 +190,7 @@ Create `backend/tests/data/test_local_artwork_reader.py` covering all formats, p
   - Deleting file returns `None` immediately without returning cached artwork.
   - `max_edge` clamped (`10` → `64`, `5000` → `1200`).
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run:
 ```powershell
@@ -198,7 +198,7 @@ uv run --no-sync --directory backend pytest tests/data/test_local_artwork_reader
 ```
 Expected: FAIL with `ModuleNotFoundError: No module named 'data.datasources.local.local_artwork_reader'`
 
-- [ ] **Step 3: Declare `"pillow>=10.0"` and implement `MutagenLocalArtworkReader`**
+- [x] **Step 3: Declare `"pillow>=10.0"` and implement `MutagenLocalArtworkReader`**
 
 - In `backend/pyproject.toml`: add `"pillow>=10.0",` under `[project.dependencies]` in alphabetical order (do not run `uv lock --upgrade` or alter `pytorch-cu124`).
 - In `backend/src/data/datasources/local/local_artwork_reader.py`: implement `MutagenLocalArtworkReader` per Spec §4.2:
@@ -211,7 +211,7 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'data.datasources.loca
   - Strong quoted SHA-256 ETag: `f'"{hashlib.sha256(out_bytes).hexdigest()[:16]}"'`.
   - `asyncio.to_thread(self._read_sync, file_path, clamped_max_edge)`.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run:
 ```powershell
@@ -219,7 +219,7 @@ uv run --no-sync --directory backend pytest tests/data/test_local_artwork_reader
 ```
 Expected: PASS (0 failures).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/pyproject.toml backend/src/data/datasources/local/local_artwork_reader.py backend/tests/data/test_local_artwork_reader.py
@@ -242,7 +242,7 @@ git commit -m "feat(data): add MutagenLocalArtworkReader with Pillow downscaling
   - Updated `_row_to_artist_summary(..., fallback_artwork_track_id: str | None = None)`
   - Both `list_artists_summary` and `list_artists_summary_by_names` populate `fallback_artwork_track_id` for artists missing remote `artwork_url` when `include_artwork=True`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Append `test_list_artists_summary_local_artwork_fallback` to `backend/tests/data/test_track_repository.py` (using existing `SQLiteClient`, `LanceDBClient`, `HybridTrackRepository`, `_track`, `_axis_vector` helpers):
 - Seed 3 artists:
@@ -256,7 +256,7 @@ Append `test_list_artists_summary_local_artwork_fallback` to `backend/tests/data
 - Assert with `include_artwork=False`: `"Local Only DJ"` has both `artwork_url is None` and `fallback_artwork_track_id is None`.
 - Assert `_lookup_artist_local_artwork_fallback` never calls `sqlite.fetchone`.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run:
 ```powershell
@@ -264,14 +264,14 @@ uv run --no-sync --directory backend pytest tests/data/test_track_repository.py 
 ```
 Expected: FAIL (`fallback_artwork_track_id` is `None` for `"Local Only DJ"` / missing `_lookup_artist_local_artwork_fallback`).
 
-- [ ] **Step 3: Implement `_lookup_artist_local_artwork_fallback` and wire both summary methods**
+- [x] **Step 3: Implement `_lookup_artist_local_artwork_fallback` and wire both summary methods**
 
 - Keep `_lookup_artist_artwork()` unchanged.
 - Add `_lookup_artist_local_artwork_fallback(self, artist_names: Sequence[str]) -> dict[str, str]` chunked in batches of `900`, querying `WHERE artist IN ({placeholders}) AND local_path IS NOT NULL AND TRIM(local_path) != ''` with `ROW_NUMBER() OVER (PARTITION BY artist ORDER BY updated_at DESC, id DESC)` (`rn = 1`).
 - Add `fallback_artwork_track_id: str | None = None` keyword parameter to `_row_to_artist_summary` and pass it into `ArtistSummary(...)`.
 - In `list_artists_summary` and `list_artists_summary_by_names`: when `include_artwork`, fetch `artworks = await self._lookup_artist_artwork(...)`, compute `missing_art = [name for name in names if not artworks.get(name)]`, and fetch `fallback_art = await self._lookup_artist_local_artwork_fallback(missing_art) if missing_art else {}`. Pass `fallback_artwork_track_id=None if artworks.get(name) else fallback_art.get(name)`.
 
-- [ ] **Step 4: Run targeted repository tests (including existing `_lookup_artist_artwork` test)**
+- [x] **Step 4: Run targeted repository tests (including existing `_lookup_artist_artwork` test)**
 
 Run:
 ```powershell
@@ -279,7 +279,7 @@ uv run --no-sync --directory backend pytest tests/data/test_track_repository.py 
 ```
 Expected: PASS (0 failures).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/src/data/repositories/track_analytics_queries.py backend/tests/data/test_track_repository.py
@@ -306,7 +306,7 @@ git commit -m "feat(data): resolve fallback local track id for artists missing r
   - `GET /api/catalog/tracks/{track_id}/artwork` and `GET /api/tracks/{track_id}/artwork`
   - `make_container(..., local_artwork_reader: Any | None = None)` in `api_fakes.py`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Add tests in `backend/tests/presentation/test_api_routes.py` (using a `FakeLocalArtworkReader` or `MutagenLocalArtworkReader` injected via `make_container(..., local_artwork_reader=...)`, and `dataclasses.replace(make_track(...), artwork_url=None)` since `make_track()` defaults `artwork_url`):
 - `test_track_and_artist_payloads_synthesize_local_artwork_url`:
@@ -325,7 +325,7 @@ Add tests in `backend/tests/presentation/test_api_routes.py` (using a `FakeLocal
   - Verify endpoint calls `track_repository.get_metadata_by_id` (not `get_by_id` / LanceDB).
   - Verify `app.openapi()["paths"]["/api/catalog/tracks/{track_id}/artwork"]["get"]["responses"]["200"]["content"]` includes `"image/jpeg"` and omits `"application/json"`.
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run:
 ```powershell
@@ -333,7 +333,7 @@ uv run --no-sync --directory backend pytest tests/presentation/test_api_routes.p
 ```
 Expected: FAIL (`local_artwork_reader` kwarg unexpected / route returns `404`).
 
-- [ ] **Step 3: Wire container, payload serializers, route, and fake container**
+- [x] **Step 3: Wire container, payload serializers, route, and fake container**
 
 - `backend/src/container.py`: import `MutagenLocalArtworkReader` and `ILocalArtworkReader`; initialize `self.local_artwork_reader: ILocalArtworkReader | None = None` in `__init__`, assign `self.local_artwork_reader = MutagenLocalArtworkReader()` in `start()`, and clear `self.local_artwork_reader = None` in `close()`.
 - `backend/src/presentation/api/schemas.py`:
@@ -346,7 +346,7 @@ Expected: FAIL (`local_artwork_reader` kwarg unexpected / route returns `404`).
   - Add `GET /catalog/tracks/{track_id}/artwork` and `GET /tracks/{track_id}/artwork` **with `response_class=Response`** calling `get_metadata_by_id(track_id)` and `reader.read_artwork(str(local_path))`, returning `Response` (`200` or `304`) with `ETag`, `Cache-Control: private, max-age=86400`, `X-Content-Type-Options: nosniff`.
 - `backend/tests/presentation/api_fakes.py`: add optional `local_artwork_reader: Any | None = None` parameter to `make_container` and expose it on `ns`.
 
-- [ ] **Step 4: Run API route tests**
+- [x] **Step 4: Run API route tests**
 
 Run:
 ```powershell
@@ -354,7 +354,7 @@ uv run --no-sync --directory backend pytest tests/presentation/test_api_routes.p
 ```
 Expected: PASS (0 failures).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add backend/src/container.py backend/src/presentation/api/schemas.py backend/src/presentation/api/routes/catalog.py backend/tests/presentation/api_fakes.py backend/tests/presentation/test_api_routes.py
@@ -376,7 +376,7 @@ git commit -m "feat(api): add local embedded artwork endpoint with ETag caching 
   - Exported `localTrackArtworkUrl(trackId: string): string` in `frontend/src/components/ui.tsx` (matching Python `quote(track_id, safe="")`, escaping `[!'()*]` to uppercase `%XX`)
   - `Artwork` accepting `track: Pick<Track, "artwork_url" | "title" | "artist" | "id"> & { has_local_file?: boolean }`
 
-- [ ] **Step 1: Regenerate TypeScript schema from a temporary OpenAPI export**
+- [x] **Step 1: Regenerate TypeScript schema from a temporary OpenAPI export**
 
 Run:
 ```powershell
@@ -386,7 +386,7 @@ Remove-Item openapi.json
 ```
 Expected: `frontend/src/api/schema.d.ts` includes `/api/catalog/tracks/{track_id}/artwork` and `/api/tracks/{track_id}/artwork`, and temporary `openapi.json` is deleted.
 
-- [ ] **Step 2: Write the failing frontend test**
+- [x] **Step 2: Write the failing frontend test**
 
 Create `frontend/tests/artworkFallback.test.tsx` using `@testing-library/react`:
 - `renders remote artwork URL normally`
@@ -398,7 +398,7 @@ Create `frontend/tests/artworkFallback.test.tsx` using `@testing-library/react`:
 - `resets failure state synchronously when track prop changes on a recycled row` (fail track A to initials, `rerender` with track B → track B's `<img>` renders immediately)
 - `supports Library artist partial shape omitting has_local_file`
 
-- [ ] **Step 3: Run Vitest to verify it fails**
+- [x] **Step 3: Run Vitest to verify it fails**
 
 Run (from `<worktree>` root):
 ```powershell
@@ -406,7 +406,7 @@ npm --prefix frontend test -- tests/artworkFallback.test.tsx
 ```
 Expected: FAIL (`localTrackArtworkUrl` not exported / remote error jumps straight to initials instead of local fallback).
 
-- [ ] **Step 4: Update `Artwork` and export `localTrackArtworkUrl` in `frontend/src/components/ui.tsx`**
+- [x] **Step 4: Update `Artwork` and export `localTrackArtworkUrl` in `frontend/src/components/ui.tsx`**
 
 Implement per Spec §4.4:
 - Export `localTrackArtworkUrl(trackId: string): string` escaping `[!'()*]` to uppercase `%XX` for parity with Python `quote(track_id, safe="")`.
@@ -415,7 +415,7 @@ Implement per Spec §4.4:
 - Scope failure state by `candidateKey = candidates.join("\n")` with render-time reset (zero `useEffect`).
 - Append failed URL idempotently on `onError`; render initials when no untried candidate remains.
 
-- [ ] **Step 5: Run Vitest to verify it passes**
+- [x] **Step 5: Run Vitest to verify it passes**
 
 Run:
 ```powershell
@@ -423,7 +423,7 @@ npm --prefix frontend test -- tests/artworkFallback.test.tsx
 ```
 Expected: PASS (all 8 test cases pass).
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add frontend/src/api/schema.d.ts frontend/src/components/ui.tsx frontend/tests/artworkFallback.test.tsx
@@ -440,7 +440,7 @@ git commit -m "feat(frontend): fall back from failed remote artwork to local emb
 - Modify: `docs/README.md` (add `Implemented` row for `Local Embedded Artwork` and update verified test counts)
 - Modify: `docs/superpowers/plans/2026-12-28-local-embedded-artwork.md` (check off completed steps)
 
-- [ ] **Step 1: Update documentation files (Gate 5)**
+- [x] **Step 1: Update documentation files (Gate 5)**
 - [ ] **Step 2: Run full Gate 4 verification suite**
 
 Run:
