@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from domain.entities.search import SearchFilter
 from domain.entities.track import SeedArtist
@@ -134,6 +134,39 @@ _AUDIO_STREAM_RESPONSES: dict[int | str, dict[str, Any]] = {
         },
     }
 }
+
+_ARTWORK_IMAGE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "Embedded local track cover art thumbnail.",
+        "content": {
+            "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+            "image/png": {"schema": {"type": "string", "format": "binary"}},
+            "image/webp": {"schema": {"type": "string", "format": "binary"}},
+        },
+    },
+    304: {"description": "Artwork not modified (ETag matched)."},
+    404: {"description": "Track, local file, or embedded artwork not found."},
+}
+
+
+def _if_none_match_matches(header_value: str | None, etag: str) -> bool:
+    """RFC 9110 weak comparison for GET ``If-None-Match`` against a strong ETag."""
+    if not header_value:
+        return False
+    stripped = header_value.strip()
+    if not stripped:
+        return False
+    if stripped == "*":
+        return True
+    for raw_tag in stripped.split(","):
+        token = raw_tag.strip()
+        if not token:
+            continue
+        # Case-sensitive weak prefix per RFC 9110 §8.8.3.
+        candidate = token[2:] if token.startswith("W/") else token
+        if candidate == etag:
+            return True
+    return False
 
 
 def _raise_discovery_http_error(err: Exception) -> None:
@@ -528,6 +561,50 @@ async def get_track_audio(
         path=file_path,
         filename=file_path.name,
         media_type=media_type,
+    )
+
+
+@router.get(
+    "/catalog/tracks/{track_id}/artwork",
+    response_class=Response,
+    responses=_ARTWORK_IMAGE_RESPONSES,
+)
+@router.get(
+    "/tracks/{track_id}/artwork",
+    response_class=Response,
+    responses=_ARTWORK_IMAGE_RESPONSES,
+)
+async def get_track_artwork(
+    track_id: str,
+    request: Request,
+    container: Any = Depends(get_container),
+) -> Response:
+    """Serve embedded cover art from a local audio file with ETag caching."""
+    track = await container.track_repository.get_metadata_by_id(track_id)
+    raw_local = getattr(track, "local_path", None) if track is not None else None
+    if not isinstance(raw_local, str) or not raw_local.strip():
+        raise HTTPException(
+            status_code=404, detail=f"Local artwork for track {track_id!r} not found"
+        )
+    reader = getattr(container, "local_artwork_reader", None)
+    if reader is None:
+        raise HTTPException(status_code=404, detail="Local artwork reader unavailable")
+    artwork = await reader.read_artwork(raw_local.strip())
+    if artwork is None:
+        raise HTTPException(
+            status_code=404, detail=f"Embedded artwork for track {track_id!r} not found"
+        )
+    headers = {
+        "ETag": artwork.etag,
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if _if_none_match_matches(request.headers.get("if-none-match"), artwork.etag):
+        return Response(status_code=304, headers=headers)
+    return Response(
+        content=artwork.data,
+        media_type=artwork.media_type,
+        headers=headers,
     )
 
 

@@ -3735,6 +3735,221 @@ async def test_task8_reset_embeddings_engine_all_overlap_and_muq_backfill_guards
         assert exp_calls[-1]["engine"] == "muq"
 
 
+async def test_track_and_artist_payloads_synthesize_local_artwork_url() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from domain.entities.analytics import ArtistSummary
+    from presentation.api.schemas import artist_summary_payload, track_payload
+
+    local_no_art = replace(
+        make_track("local:a", title="Cut A", artist="DJ A", local_path="C:/m/a.flac"),
+        artwork_url=None,
+    )
+    payload_a = track_payload(local_no_art)
+    assert payload_a["has_local_file"] is True
+    assert payload_a["artwork_url"] == "/api/catalog/tracks/local%3Aa/artwork"
+
+    # Whitespace artwork_url / local_path stubs (Track.__post_init__ rejects whitespace)
+    ws_art_stub = SimpleNamespace(
+        id="local:ws1",
+        title="WS Art",
+        artist="DJ WS",
+        album=None,
+        genre=None,
+        duration_seconds=None,
+        bpm=None,
+        key=None,
+        release_year=None,
+        preview_url=None,
+        artwork_url="   ",
+        store_url=None,
+        source="local",
+        local_path="C:/m/ws.flac",
+    )
+    ws_art_payload = track_payload(ws_art_stub)
+    assert ws_art_payload["has_local_file"] is True
+    assert ws_art_payload["artwork_url"] == "/api/catalog/tracks/local%3Aws1/artwork"
+
+    ws_local_stub = SimpleNamespace(
+        id="local:ws2",
+        title="WS Local",
+        artist="DJ WS",
+        album=None,
+        genre=None,
+        duration_seconds=None,
+        bpm=None,
+        key=None,
+        release_year=None,
+        preview_url=None,
+        artwork_url=None,
+        store_url=None,
+        source="local",
+        local_path="   ",
+    )
+    ws_local_payload = track_payload(ws_local_stub)
+    assert ws_local_payload["has_local_file"] is False
+    assert ws_local_payload["artwork_url"] is None
+
+    local_with_remote = replace(
+        make_track("local:b", title="Cut B", artist="DJ B", local_path="C:/m/b.m4a"),
+        artwork_url="https://cdn.test/b.jpg",
+    )
+    assert track_payload(local_with_remote)["artwork_url"] == "https://cdn.test/b.jpg"
+
+    remote_no_art = replace(
+        make_track("itunes:c", title="Cut C", artist="DJ C", local_path=None),
+        artwork_url=None,
+    )
+    assert track_payload(remote_no_art)["artwork_url"] is None
+
+    summary_local = ArtistSummary(
+        artist="Local Only",
+        track_count=2,
+        embedded_count=2,
+        genres=("Techno",),
+        sources=("local",),
+        artwork_url=None,
+        fallback_artwork_track_id="local:a",
+    )
+    assert (
+        artist_summary_payload(summary_local)["artwork_url"]
+        == "/api/catalog/tracks/local%3Aa/artwork"
+    )
+
+    summary_remote = ArtistSummary(
+        artist="Hybrid",
+        track_count=2,
+        embedded_count=2,
+        genres=("Techno",),
+        sources=("itunes", "local"),
+        artwork_url="https://cdn.test/art.jpg",
+        fallback_artwork_track_id="local:a",
+    )
+    assert (
+        artist_summary_payload(summary_remote)["artwork_url"]
+        == "https://cdn.test/art.jpg"
+    )
+
+
+async def test_get_track_artwork_caching_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from domain.interfaces import EmbeddedArtwork
+
+    art_bytes = b"\xff\xd8\xff\xe0FAKE_JPEG_THUMB"
+    fake_etag = '"deadbeef01234567"'
+
+    class _FakeArtworkReader:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.result: EmbeddedArtwork | None = EmbeddedArtwork(
+                data=art_bytes,
+                media_type="image/jpeg",
+                etag=fake_etag,
+            )
+
+        async def read_artwork(
+            self, file_path: str | Path, *, max_edge: int = 300
+        ) -> EmbeddedArtwork | None:
+            del max_edge
+            self.calls.append(str(file_path))
+            return self.result
+
+    local_track = replace(
+        make_track(
+            "local:123",
+            title="Local Art",
+            artist="Local Artist",
+            local_path="C:/music/art.flac",
+            source="local",
+        ),
+        artwork_url=None,
+    )
+    remote_track = make_track("itunes:456", title="Remote", artist="Remote Artist", local_path=None)
+    reader = _FakeArtworkReader()
+    container = make_container(
+        tracks=[local_track, remote_track],
+        local_artwork_reader=reader,
+    )
+
+    meta_calls: list[str] = []
+    real_get_meta = container.track_repository.get_metadata_by_id
+
+    async def _spy_get_meta(track_id: str) -> object:
+        meta_calls.append(track_id)
+        return await real_get_meta(track_id)
+
+    async def _fail_get_by_id(_track_id: str) -> object:
+        raise AssertionError("get_track_artwork must use get_metadata_by_id, never get_by_id")
+
+    monkeypatch.setattr(container.track_repository, "get_metadata_by_id", _spy_get_meta)
+    monkeypatch.setattr(container.track_repository, "get_by_id", _fail_get_by_id)
+
+    app = create_app(container=container)
+    # Verify OpenAPI 200 content omits application/json
+    openapi_200 = app.openapi()["paths"]["/api/catalog/tracks/{track_id}/artwork"][
+        "get"
+    ]["responses"]["200"]["content"]
+    assert "image/jpeg" in openapi_200
+    assert "application/json" not in openapi_200
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
+        res = await c.get("/api/catalog/tracks/local%3A123/artwork")
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "image/jpeg"
+        assert res.content == art_bytes
+        assert res.headers["etag"] == fake_etag
+        assert res.headers["cache-control"] == "private, max-age=86400"
+        assert res.headers["x-content-type-options"] == "nosniff"
+        assert meta_calls == ["local:123"]
+
+        # Compat alias with raw colon
+        alias_res = await c.get("/api/tracks/local:123/artwork")
+        assert alias_res.status_code == 200
+        assert alias_res.headers["etag"] == fake_etag
+        assert alias_res.headers["cache-control"] == "private, max-age=86400"
+        assert alias_res.headers["x-content-type-options"] == "nosniff"
+
+        # RFC 9110 If-None-Match 304 cases
+        for header_val in (
+            fake_etag,
+            f"W/{fake_etag}",
+            f'"other", W/{fake_etag}',
+            "*",
+        ):
+            r304 = await c.get(
+                "/api/catalog/tracks/local%3A123/artwork",
+                headers={"If-None-Match": header_val},
+            )
+            assert r304.status_code == 304, header_val
+            assert r304.content == b""
+            assert r304.headers["etag"] == fake_etag
+            assert r304.headers["cache-control"] == "private, max-age=86400"
+            assert r304.headers["x-content-type-options"] == "nosniff"
+
+        # Case-sensitive w/ and mismatched ETag -> 200
+        for header_val in (f"w/{fake_etag}", '"other"'):
+            r200 = await c.get(
+                "/api/catalog/tracks/local%3A123/artwork",
+                headers={"If-None-Match": header_val},
+            )
+            assert r200.status_code == 200, header_val
+            assert r200.content == art_bytes
+
+        # 404 cases
+        assert (await c.get("/api/catalog/tracks/local%3Amissing/artwork")).status_code == 404
+        assert (await c.get("/api/catalog/tracks/itunes%3A456/artwork")).status_code == 404
+
+        reader.result = None
+        assert (await c.get("/api/catalog/tracks/local%3A123/artwork")).status_code == 404
+
+        container.local_artwork_reader = None
+        assert (await c.get("/api/catalog/tracks/local%3A123/artwork")).status_code == 404
+
+
+
 
 
 

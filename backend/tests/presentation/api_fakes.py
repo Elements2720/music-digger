@@ -2433,6 +2433,7 @@ def make_container(
     sets: Sequence[DJSet] | None = None,
     similar_sets: Sequence[SetMatch] = (),
     index_catalog: Any | None = None,
+    local_artwork_reader: Any | None = None,
 ) -> SimpleNamespace:
     """Build a duck-typed container with real use cases over fake stores."""
     track_list = list(
@@ -2865,6 +2866,7 @@ def make_container(
         audio_decoder=decoder,
         feature_extractor=object(),
         hardware_probe=FakeHardwareProbe(),
+        local_artwork_reader=local_artwork_reader,
         worker_initializer=lambda: None,
         dns_resolver=_fake_dns_resolver,
         clock=lambda: 0.0,

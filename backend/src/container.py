@@ -35,6 +35,7 @@ from data.datasources.local.lancedb_client import (
     SET_VECTOR_SCHEMA,
     LanceDBClient,
 )
+from data.datasources.local.local_artwork_reader import MutagenLocalArtworkReader
 from data.datasources.local.local_library_scanner import LocalLibraryScanner
 from data.datasources.local.sqlite_client import SQLiteClient
 from data.datasources.remote.amdl_http_downloader import AmdlHttpTrackDownloader
@@ -72,6 +73,7 @@ from data.repositories.set_repository import HybridSetRepository
 from data.repositories.staged_review_repository import SQLiteStagedReviewRepository
 from data.repositories.track_repository import HybridTrackRepository
 from data.repositories.write_lock import CrossProcessCatalogWriteLock
+from domain.interfaces.local_library import ILocalArtworkReader
 from domain.use_cases import (
     AnalyzeDJSet,
     BuildSeedList,
@@ -495,6 +497,7 @@ class Container:
         self.index_catalog: IndexCatalog | None = None
         self.import_local_library: ImportLocalLibrary | None = None
         self.local_library_scanner: LocalLibraryScanner | None = None
+        self.local_artwork_reader: ILocalArtworkReader | None = None
         self.track_downloader: AmdlHttpTrackDownloader | None = None
         self.download_tracks: DownloadTracks | None = None
         self.dig_similar_tracks: DigSimilarTracks | None = None
@@ -855,6 +858,7 @@ class Container:
             worker_initializer=configure_analysis_worker_process,
         )
         self.local_library_scanner = local_library_scanner
+        self.local_artwork_reader = MutagenLocalArtworkReader()
         self.import_local_library = import_local_library
 
         track_downloader = AmdlHttpTrackDownloader(
@@ -967,6 +971,7 @@ class Container:
                     )
 
             self.composite_discovery = None
+            self.local_artwork_reader = None
             for attr, method_name in (
                 ("listenbrainz_provider", "aclose"),
                 ("lastfm_provider", "aclose"),

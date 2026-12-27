@@ -1098,6 +1098,11 @@ class PilotImportResponse(BaseModel):
 # ------------------------------------------------------------------ serializers
 
 
+def local_track_artwork_url(track_id: str) -> str:
+    """Return the local embedded-artwork URL for a track ID."""
+    return f"/api/catalog/tracks/{quote(track_id, safe='')}/artwork"
+
+
 def track_payload(
     track: Any,
     *,
@@ -1105,10 +1110,17 @@ def track_payload(
     liked: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Flatten a :class:`~domain.entities.track.Track` for the browser."""
-    has_local = bool(getattr(track, "local_path", None))
+    raw_local = getattr(track, "local_path", None)
+    has_local = isinstance(raw_local, str) and bool(raw_local.strip())
     preview_url = track.preview_url
     if has_local:
         preview_url = f"/api/catalog/tracks/{quote(track.id, safe='')}/audio"
+    raw_art = track.artwork_url
+    artwork_url: str | None = (
+        raw_art.strip() if isinstance(raw_art, str) and raw_art.strip() else None
+    )
+    if artwork_url is None and has_local:
+        artwork_url = local_track_artwork_url(track.id)
     return {
         "id": track.id,
         "title": track.title,
@@ -1120,7 +1132,7 @@ def track_payload(
         "key": track.key.notation if track.key is not None else None,
         "release_year": track.release_year,
         "preview_url": preview_url,
-        "artwork_url": track.artwork_url,
+        "artwork_url": artwork_url,
         "store_url": track.store_url,
         "source": track.source,
         "local_path": getattr(track, "local_path", None),
@@ -1276,6 +1288,14 @@ def key_stat_payload(stat: Any) -> dict[str, Any]:
 
 
 def artist_summary_payload(summary: Any) -> dict[str, Any]:
+    raw_art = getattr(summary, "artwork_url", None)
+    artwork_url: str | None = (
+        raw_art.strip() if isinstance(raw_art, str) and raw_art.strip() else None
+    )
+    if artwork_url is None:
+        fallback_id = getattr(summary, "fallback_artwork_track_id", None)
+        if isinstance(fallback_id, str) and fallback_id.strip():
+            artwork_url = local_track_artwork_url(fallback_id.strip())
     return {
         "artist": summary.artist,
         "track_count": summary.track_count,
@@ -1289,7 +1309,7 @@ def artist_summary_payload(summary: Any) -> dict[str, Any]:
         "taste_match_percent": getattr(summary, "taste_match_percent", None),
         "scored_track_count": getattr(summary, "scored_track_count", 0),
         "sample_preview_url": getattr(summary, "sample_preview_url", None),
-        "artwork_url": getattr(summary, "artwork_url", None),
+        "artwork_url": artwork_url,
         "is_liked": getattr(summary, "is_liked", False),
     }
 
