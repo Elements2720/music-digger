@@ -519,11 +519,20 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         try:
             async with self._sqlite.transaction(**tx_kwargs) as connection:
                 for entry_track, final_row, _ in vector_entries:
-                    emb_src = final_row.get("embed_source") or final_row.get(
-                        "muq_embed_source"
+                    default_src = (
+                        ("local_core" if entry_track.local_path else "preview")
+                        if include_embed_source
+                        else None
                     )
-                    muq_src = final_row.get("muq_embed_source") or final_row.get(
-                        "embed_source"
+                    emb_src = (
+                        final_row.get("embed_source")
+                        or final_row.get("muq_embed_source")
+                        or default_src
+                    )
+                    muq_src = (
+                        final_row.get("muq_embed_source")
+                        or final_row.get("embed_source")
+                        or default_src
                     )
                     await connection.execute(
                         """
@@ -1759,16 +1768,16 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     mulan_prior_rows.append(prior_row)
                 else:
                     mulan_fresh_ids.append(tid)
-                mulan_rows.append(
-                    {
-                        "id": tid,
-                        "bpm": bpm_val,
-                        "camelot_key": key_val,
-                        "genre": genre_val,
-                        "vector": list(item.mulan_vector.values),
-                        "embed_source": effective_src,
-                    }
-                )
+                mulan_row: dict[str, Any] = {
+                    "id": tid,
+                    "bpm": bpm_val,
+                    "camelot_key": key_val,
+                    "genre": genre_val,
+                    "vector": list(item.mulan_vector.values),
+                }
+                if mulan_include_source:
+                    mulan_row["embed_source"] = effective_src
+                mulan_rows.append(mulan_row)
             if item.large_vector is not None:
                 if meta["muq_large_embedded"] and tid in large_prior_vecs:
                     prior_row = {
@@ -1787,16 +1796,16 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     large_prior_rows.append(prior_row)
                 else:
                     large_fresh_ids.append(tid)
-                large_rows.append(
-                    {
-                        "id": tid,
-                        "bpm": bpm_val,
-                        "camelot_key": key_val,
-                        "genre": genre_val,
-                        "vector": list(item.large_vector.values),
-                        "embed_source": effective_src,
-                    }
-                )
+                large_row: dict[str, Any] = {
+                    "id": tid,
+                    "bpm": bpm_val,
+                    "camelot_key": key_val,
+                    "genre": genre_val,
+                    "vector": list(item.large_vector.values),
+                }
+                if large_include_source:
+                    large_row["embed_source"] = effective_src
+                large_rows.append(large_row)
             sqlite_params.append(
                 (
                     1 if item.mulan_vector is not None else 0,
@@ -1827,6 +1836,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     large_rows, vec_store=self._muq_large_vectors
                 )
             except BaseException as write_exc:
+                rollback_errors: list[BaseException] = []
                 try:
                     await self._await_rollback(
                         large_fresh_ids,
@@ -1834,13 +1844,23 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                         write_exc,
                         vec_store=self._muq_large_vectors,
                     )
-                finally:
-                    if mulan_rows and self._vectors is not None:
-                        await self._rollback_vector_write(
+                except BaseException as rb_exc:
+                    if rb_exc is not write_exc:
+                        rollback_errors.append(rb_exc)
+                if mulan_rows and self._vectors is not None:
+                    try:
+                        await self._await_rollback(
                             mulan_fresh_ids,
                             mulan_prior_rows,
+                            write_exc,
                             vec_store=self._vectors,
                         )
+                    except BaseException as rb_exc:
+                        if rb_exc is not write_exc:
+                            rollback_errors.append(rb_exc)
+                if rollback_errors:
+                    raise rollback_errors[0] from write_exc
+                raise
 
         tx_outcome: dict[str, bool] = {"committed": False}
         tx_kwargs: dict[str, Any] = {}
@@ -3613,7 +3633,7 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
             )
             params.append(clean_style)
         if clean_source is not None:
-            clauses.append("source = ?")
+            clauses.append("LOWER(source) = LOWER(?)")
             params.append(clean_source)
         if bpm_min is not None:
             clauses.append("bpm IS NOT NULL AND bpm >= ?")

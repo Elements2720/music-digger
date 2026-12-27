@@ -6584,3 +6584,196 @@ async def test_multi_store_repair_missing_audio_features_and_taste_fallback_col(
         await sqlite.close()
 
 
+async def test_task4_review_regressions_embed_source_schema_rollback_and_source_case(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import (
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MuqTrackEmbedding
+
+    # 1. _commit_vectors_atomically aligns SQLite embed_source/muq_embed_source with LanceDB default_embed_source
+    sqlite = SQLiteClient(tmp_path / "rev1.db")
+    mulan_src = LanceDBClient(
+        tmp_path / "mulan_src",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=True,
+    )
+    await sqlite.connect()
+    await mulan_src.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, mulan_src)
+        await repo.upsert_many(
+            [
+                _track(
+                    "itunes:def_local",
+                    title="Def Local",
+                    artist="DJ Def",
+                    source="itunes",
+                    local_path="/music/def.flac",
+                    embedding=_clap_axis(0),
+                    embed_source=None,
+                    muq_embed_source=None,
+                ),
+                _track(
+                    "itunes:def_prev",
+                    title="Def Prev",
+                    artist="DJ Def",
+                    source="itunes",
+                    local_path=None,
+                    embedding=_clap_axis(1),
+                    embed_source=None,
+                    muq_embed_source=None,
+                ),
+            ]
+        )
+        local_row = await sqlite.fetchone(
+            "SELECT embed_source, muq_embed_source FROM tracks WHERE id = 'itunes:def_local'"
+        )
+        prev_row = await sqlite.fetchone(
+            "SELECT embed_source, muq_embed_source FROM tracks WHERE id = 'itunes:def_prev'"
+        )
+        assert local_row is not None
+        assert prev_row is not None
+        assert (local_row["embed_source"], local_row["muq_embed_source"]) == (
+            "local_core",
+            "local_core",
+        )
+        assert (prev_row["embed_source"], prev_row["muq_embed_source"]) == (
+            "preview",
+            "preview",
+        )
+        lance_map = await mulan_src.fetch_vectors_with_sources(
+            ["itunes:def_local", "itunes:def_prev"]
+        )
+        assert lance_map["itunes:def_local"][1] == "local_core"
+        assert lance_map["itunes:def_prev"][1] == "preview"
+
+        # 4. get_track_taste_ranking matches source case-insensitively on a cold cache
+        await repo.get_track_taste_ranking(
+            mode="liked",
+            liked_artist_keys=frozenset({"dj def"}),
+        )
+        repo._track_taste_ranking_cache.clear()
+        upper_rank = await repo.get_track_taste_ranking(
+            mode="liked",
+            liked_artist_keys=frozenset({"dj def"}),
+            source="ITUNES",
+        )
+        assert set(upper_rank.keys()) == {"itunes:def_local", "itunes:def_prev"}
+    finally:
+        await mulan_src.close()
+        await sqlite.close()
+
+    # 2. upsert_muq_many gates "embed_source" on include_embed_source for default-schema stores
+    sqlite2 = SQLiteClient(tmp_path / "rev2.db")
+    mulan_nosrc = LanceDBClient(
+        tmp_path / "mulan_nosrc",
+        table_name="muq_mulan_vectors",
+        vector_dimension=MUQ_MULAN_DIMENSION,
+        include_embed_source=False,
+    )
+    large_nosrc = LanceDBClient(
+        tmp_path / "large_nosrc",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=False,
+    )
+    await sqlite2.connect()
+    await mulan_nosrc.connect()
+    await large_nosrc.connect()
+    try:
+        repo2 = HybridTrackRepository(
+            sqlite2, mulan_nosrc, muq_large_vectors=large_nosrc
+        )
+        await repo2.upsert_many(
+            [
+                _track("itunes:ns1", title="NoSrc 1", artist="DJ NS"),
+                _track("itunes:ns2", title="NoSrc 2", artist="DJ NS"),
+            ]
+        )
+        seen_mulan_keys: list[set[str]] = []
+        seen_large_keys: list[set[str]] = []
+        orig_mulan_upsert = mulan_nosrc.upsert_many
+        orig_large_upsert = large_nosrc.upsert_many
+
+        async def spy_mulan_upsert(rows):  # type: ignore[no-untyped-def]
+            seen_mulan_keys.extend(set(r.keys()) for r in rows)
+            return await orig_mulan_upsert(rows)
+
+        async def spy_large_upsert(rows):  # type: ignore[no-untyped-def]
+            seen_large_keys.extend(set(r.keys()) for r in rows)
+            return await orig_large_upsert(rows)
+
+        mulan_nosrc.upsert_many = spy_mulan_upsert  # type: ignore[method-assign]
+        large_nosrc.upsert_many = spy_large_upsert  # type: ignore[method-assign]
+        try:
+            written = await repo2.upsert_muq_many(
+                [
+                    MuqTrackEmbedding(
+                        track_id="itunes:ns1",
+                        mulan_vector=_clap_axis(0),
+                        large_vector=_muq_large_axis(0),
+                        embed_source="local_core",
+                    )
+                ]
+            )
+            assert written == 1
+            assert seen_mulan_keys and all("embed_source" not in k for k in seen_mulan_keys)
+            assert seen_large_keys and all("embed_source" not in k for k in seen_large_keys)
+            row_ns1 = await sqlite2.fetchone(
+                "SELECT muq_mulan_embedded, muq_large_embedded, muq_embed_source FROM tracks WHERE id = 'itunes:ns1'"
+            )
+            assert row_ns1 is not None
+            assert (
+                row_ns1["muq_mulan_embedded"],
+                row_ns1["muq_large_embedded"],
+                row_ns1["muq_embed_source"],
+            ) == (1, 1, "local_core")
+        finally:
+            mulan_nosrc.upsert_many = orig_mulan_upsert  # type: ignore[method-assign]
+            large_nosrc.upsert_many = orig_large_upsert  # type: ignore[method-assign]
+
+        # 3. large_rows failure rolls back mulan_vectors via shielded _await_rollback without masking write_exc
+        rollback_calls: list[tuple[list[str], BaseException]] = []
+        orig_await_rb = repo2._await_rollback
+
+        async def spy_await_rb(fresh_ids, prior_rows, cause, *, vec_store=None):  # type: ignore[no-untyped-def]
+            rollback_calls.append((list(fresh_ids), cause))
+            return await orig_await_rb(
+                fresh_ids, prior_rows, cause, vec_store=vec_store
+            )
+
+        async def fail_large_upsert(rows):  # type: ignore[no-untyped-def]
+            raise RuntimeError("large boom")
+
+        repo2._await_rollback = spy_await_rb  # type: ignore[method-assign]
+        large_nosrc.upsert_many = fail_large_upsert  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="large boom"):
+                await repo2.upsert_muq_many(
+                    [
+                        MuqTrackEmbedding(
+                            track_id="itunes:ns2",
+                            mulan_vector=_clap_axis(2),
+                            large_vector=_muq_large_axis(2),
+                            embed_source="preview",
+                        )
+                    ]
+                )
+        finally:
+            repo2._await_rollback = orig_await_rb  # type: ignore[method-assign]
+            large_nosrc.upsert_many = orig_large_upsert  # type: ignore[method-assign]
+
+        assert len(rollback_calls) == 2
+        assert all(isinstance(cause, RuntimeError) and str(cause) == "large boom" for _, cause in rollback_calls)
+        assert await mulan_nosrc.get_vector("itunes:ns2") is None
+        assert await large_nosrc.get_vector("itunes:ns2") is None
+    finally:
+        await large_nosrc.close()
+        await mulan_nosrc.close()
+        await sqlite2.close()
+
+
