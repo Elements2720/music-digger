@@ -243,7 +243,11 @@ class BuildSeedList:
                     interleaved_refs.append(ref_liked_roots[idx])
                 if idx < len(ref_local_roots):
                     interleaved_refs.append(ref_local_roots[idx])
-            reference_artists = tuple(_clean_roots(interleaved_refs)[:15])
+            reference_artists = tuple(
+                name
+                for name in _clean_roots(interleaved_refs)
+                if normalize_artist_key(name) not in blocked_keys
+            )[:15]
 
             llm_kwargs: dict[str, Any] = {
                 "genres": tuple(llm_genres),

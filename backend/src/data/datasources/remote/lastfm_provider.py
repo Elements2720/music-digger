@@ -31,6 +31,58 @@ _API_KEY_PARAM_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
+_REDACTED_LOG_LOGGERS: Final[tuple[str, ...]] = (
+    "httpx",
+    "httpcore",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.connection",
+)
+
+
+def _redact_log_arg(value: object) -> object:
+    if isinstance(value, str):
+        if "api_key" in value.casefold():
+            return _API_KEY_PARAM_RE.sub(r"\1[REDACTED]", value)
+        return value
+    if isinstance(value, bytes):
+        if b"api_key" in value.lower():
+            decoded = value.decode("latin-1")
+            return _API_KEY_PARAM_RE.sub(r"\1[REDACTED]", decoded).encode("latin-1")
+        return value
+    if isinstance(value, httpx.URL):
+        text = str(value)
+        if "api_key" in text.casefold():
+            return _API_KEY_PARAM_RE.sub(r"\1[REDACTED]", text)
+    return value
+
+
+class _ApiKeyRedactingFilter(logging.Filter):
+    """Stateless filter redacting ``api_key=...`` query values in httpx/httpcore logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "api_key" in record.msg.casefold():
+            record.msg = _API_KEY_PARAM_RE.sub(r"\1[REDACTED]", record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(_redact_log_arg(arg) for arg in record.args)
+            elif isinstance(record.args, Mapping):
+                record.args = {
+                    key: _redact_log_arg(val) for key, val in record.args.items()
+                }
+            else:
+                record.args = _redact_log_arg(record.args)
+        return True
+
+
+def install_lastfm_log_redactor() -> None:
+    """Idempotently attach the ``api_key=`` redaction filter to httpx/httpcore loggers."""
+    for logger_name in _REDACTED_LOG_LOGGERS:
+        target = logging.getLogger(logger_name)
+        if not any(isinstance(f, _ApiKeyRedactingFilter) for f in target.filters):
+            target.addFilter(_ApiKeyRedactingFilter())
+
+
 def _redact_secret(text: str, api_key: str | None) -> str:
     redacted = _API_KEY_PARAM_RE.sub(r"\1[REDACTED]", text)
     if api_key:
@@ -80,8 +132,12 @@ class LastFmSimilarProvider:
         self._api_key = clean_key
         self._timeout_seconds = float(timeout_seconds)
         self._rate_limiter = rate_limiter or AsyncTokenBucket(2.0, capacity=2.0)
-        self._client = http_client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        self._client: httpx.AsyncClient | None = http_client
         self._owns_client = http_client is None
+        if self.is_enabled:
+            install_lastfm_log_redactor()
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=self._timeout_seconds)
 
     @property
     def is_enabled(self) -> bool:
@@ -90,8 +146,9 @@ class LastFmSimilarProvider:
 
     async def aclose(self) -> None:
         """Close the owned HTTP client without closing an injected shared client."""
-        if self._owns_client:
+        if self._owns_client and self._client is not None:
             await self._client.aclose()
+            self._client = None
 
     async def list_similar_artists(
         self, artist_name: str, *, limit: int = 15
@@ -105,7 +162,11 @@ class LastFmSimilarProvider:
         if not clean_name or not norm_key:
             return ()
 
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self._timeout_seconds)
         await self._rate_limiter.acquire()
+        safe_request_error: str | None = None
+        response: httpx.Response | None = None
         try:
             response = await self._client.get(
                 LASTFM_API_URL,
@@ -119,11 +180,13 @@ class LastFmSimilarProvider:
                 timeout=self._timeout_seconds,
             )
         except httpx.HTTPError as exc:
-            safe_detail = _redact_secret(str(exc), self._api_key)
+            safe_request_error = _redact_secret(str(exc), self._api_key)
             LOGGER.warning(
-                "Last.fm request failed for %r: %s", clean_name, safe_detail
+                "Last.fm request failed for %r: %s", clean_name, safe_request_error
             )
-            raise ProviderError(f"Last.fm request failed: {safe_detail}") from None
+        if safe_request_error is not None:
+            raise ProviderError(f"Last.fm request failed: {safe_request_error}")
+        assert response is not None
 
         if response.status_code == 429:
             LOGGER.warning(
@@ -224,4 +287,8 @@ class LastFmSimilarProvider:
         return tuple(ordered[:limit])
 
 
-__all__ = ["LASTFM_API_URL", "LastFmSimilarProvider"]
+__all__ = [
+    "LASTFM_API_URL",
+    "LastFmSimilarProvider",
+    "install_lastfm_log_redactor",
+]

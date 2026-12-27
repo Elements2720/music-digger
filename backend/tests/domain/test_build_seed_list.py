@@ -579,4 +579,28 @@ async def test_build_seed_list_passes_up_to_15_reference_artists_when_available(
     assert len(refs) == 15
     assert refs[:4] == ("Liked 0", "Local 0", "Liked 1", "Local 1")
 
+    class BlockedOneRepo(IBlacklistRepository):
+        async def add(self, entry: BlacklistEntry) -> BlacklistEntry: return entry
+        async def remove(self, entry_id: int) -> bool: return False
+        async def list_all(self, **kwargs): return ()
+        async def count(self, **kwargs) -> int: return 1
+        async def get_blocked_artist_keys(self) -> frozenset[str]: return frozenset({"liked 0"})
+        async def get_blocked_track_keys(self) -> frozenset[str]: return frozenset()
+        async def is_artist_blocked(self, normalized_artist: str) -> bool: return normalized_artist == "liked 0"
+        async def is_track_blocked(self, normalized_track_key: str) -> bool: return False
+
+    llm_filtered = KwargSpyLLM()
+    uc_filtered = BuildSeedList(
+        discovery=None,
+        seed_repository=repo,
+        llm_service=llm_filtered,
+        liked_artist_repository=ManyLikedRepo(),
+        blacklist_repository=BlockedOneRepo(),
+        track_repository=ManyLocalTrackRepo(),
+    )
+    await uc_filtered.execute(use_deezer=False, llm_genres=("Techno",), llm_count=5)
+    filtered_refs = llm_filtered.received_kwargs[0]["reference_artists"]
+    assert len(filtered_refs) == 15
+    assert "Liked 0" not in filtered_refs
+
 

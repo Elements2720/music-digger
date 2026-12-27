@@ -167,7 +167,9 @@ class ListenBrainzSimilarProvider:
             )
             return None
 
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or not isinstance(
+            payload.get("artists"), list
+        ):
             LOGGER.warning(
                 "MusicBrainz artist lookup returned unexpected payload for %r",
                 artist_name,

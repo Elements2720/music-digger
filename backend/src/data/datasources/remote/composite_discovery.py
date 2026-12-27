@@ -31,6 +31,7 @@ class CompositeSimilarArtistDiscovery(ISeedDiscovery):
         primary: ISeedDiscovery,
         secondary_providers: Sequence[tuple[str, Any]] = (),
         *,
+        primary_label: str = "deezer-graph",
         consensus_boost: float = 0.08,
     ) -> None:
         if isinstance(consensus_boost, bool) or not isinstance(
@@ -40,8 +41,14 @@ class CompositeSimilarArtistDiscovery(ISeedDiscovery):
         boost = float(consensus_boost)
         if not math.isfinite(boost) or boost < 0.0:
             raise ValueError("consensus_boost must be a non-negative finite number")
+        clean_primary_label = (
+            primary_label.strip() if isinstance(primary_label, str) else ""
+        )
+        if not clean_primary_label:
+            raise ValueError("primary_label must not be empty")
         self._primary = primary
         self._secondary_providers = tuple(secondary_providers)
+        self._primary_label = clean_primary_label
         self._consensus_boost = boost
 
     async def discover(
@@ -118,7 +125,7 @@ class CompositeSimilarArtistDiscovery(ISeedDiscovery):
             primary_seeds = await self._primary.list_related_artists(
                 clean_name, limit=limit
             )
-            _merge(primary_seeds, None)
+            _merge(primary_seeds, self._primary_label)
         except (
             ProviderError,
             ProviderRateLimitError,

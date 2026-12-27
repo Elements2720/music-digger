@@ -295,6 +295,11 @@ async def test_lastfm_disabled_without_api_key_makes_zero_http_calls() -> None:
         called = True
         return httpx.Response(200, json={})
 
+    p_default = LastFmSimilarProvider(api_key=None)
+    assert p_default.is_enabled is False
+    assert p_default._client is None
+    assert await p_default.list_similar_artists("Solomun", limit=5) == ()
+
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         p1 = LastFmSimilarProvider(api_key=None, http_client=client)
         p2 = LastFmSimilarProvider(api_key="   ", http_client=client)
@@ -364,7 +369,7 @@ async def test_lastfm_rate_limit_429_and_error_29_redact_secret(
     def handler_net(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError(f"failed GET {request.url}", request=request)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(handler_429)
         ) as client:
@@ -393,22 +398,56 @@ async def test_lastfm_rate_limit_429_and_error_29_redact_secret(
             p = LastFmSimilarProvider(
                 api_key=secret, http_client=client, rate_limiter=_SpyBucket()
             )
+            # Re-check filter idempotency on repeated instantiations.
+            httpx_logger = logging.getLogger("httpx")
+            filter_count = len(httpx_logger.filters)
+            LastFmSimilarProvider(
+                api_key=secret, http_client=client, rate_limiter=_SpyBucket()
+            )
+            assert len(httpx_logger.filters) == filter_count
             with pytest.raises(ProviderError) as exc_net:
                 await p.list_similar_artists("Solomun")
         assert secret not in str(exc_net.value)
         assert "api_key=[REDACTED]" in str(exc_net.value)
         assert exc_net.value.__cause__ is None
+        assert exc_net.value.__context__ is None
+
+    # Verify httpx INFO URL logging is redacted even when api_key is in httpx.URL args.
+    with caplog.at_level(logging.INFO):
+        logging.getLogger("httpx").info(
+            "HTTP Request: %s %s",
+            "GET",
+            httpx.URL(f"https://ws.audioscrobbler.com/2.0/?method=artist.getSimilar&api_key={secret}"),
+        )
 
     assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_listenbrainz_musicbrainz_malformed_200_does_not_cache_null() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": "unexpected payload shape"})
+
+    cache = _FakeMbidCache()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = ListenBrainzSimilarProvider(
+            mbid_cache=cache,
+            http_client=client,
+            rate_limiter=_SpyBucket(),
+        )
+        results = await provider.list_similar_artists("Solomun", limit=5)
+
+    assert results == ()
+    assert cache.put_calls == []
 
 
 @pytest.mark.asyncio
 async def test_composite_discovery_consensus_boost_isolation_and_delegation() -> None:
     primary = _StubPrimaryDiscovery(
         related=[
-            SeedArtist("Solo Primary", 0.90, "electronic", source="deezer-graph", external_id="1"),
-            SeedArtist("Shared Two", 0.80, "electronic", source="deezer-graph", external_id="2"),
-            SeedArtist("Shared Three", 0.95, "electronic", source="deezer-graph", external_id="3"),
+            SeedArtist("Solo Primary", 0.90, "electronic", source="liked-related", external_id="1"),
+            SeedArtist("Shared Two", 0.80, "electronic", source="liked-related", external_id="2"),
+            SeedArtist("Shared Three", 0.95, "electronic", source="liked-related", external_id="3"),
         ]
     )
     lb = _StubSecondaryProvider(
