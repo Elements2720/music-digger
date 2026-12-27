@@ -21,7 +21,7 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
   - Supports `initialize_schema=False` and `read_only=True` (`uri=True`) for non-mutating inspection commands (`dig repair-features`).
 - **Explicit `BEGIN IMMEDIATE` Transactions**:
   - `SQLiteClient.transaction()` issues `BEGIN IMMEDIATE` whenever `not connection.in_transaction` so concurrent writers acquire the write lock upfront without mid-transaction `SQLITE_BUSY` deadlocks, and suppresses/logs secondary rollback exceptions in `except BaseException:` so root errors and `CancelledError`s are never masked.
-- **Ordered `PRAGMA user_version` (`1..5`) Migrations**:
+- **Ordered `PRAGMA user_version` (`1..6`) Migrations**:
   - Replaces fragile DDL substring checks with ordered, idempotent `PRAGMA user_version` steps (committing pending DML before toggling `PRAGMA foreign_keys`):
     - **Version `1`**: Ensures additive legacy columns/tables (`cleanup_runs`, `staged_review_tracks`, `colab_exports`, `cache_revisions` triggers).
     - **Version `2`**: Re-normalizes any pre-existing Nordic/Latin ligature keys (`[øØłŁæÆœŒđĐðÐþÞßẞ]`) across `tracks.normalized_key`, `blacklist.normalized_key`, `liked_artists.normalized_key`, and `seed_artists.name_normalized` (merging/resolving `UNIQUE` collisions safely so live `storage/app.db` rows match `domain/_validation.py` ligature folding) and installs the `AFTER UPDATE` revision trigger on `liked_artists`.
@@ -36,7 +36,7 @@ Covers Phase 1 storage optimizations ([spec](../superpowers/specs/2026-11-27-pha
   - `SQLiteBlacklistRepository.add()` normalizes `normalized_key` with `normalize_artist_key` only when `kind == "artist"`; `"track"` keys normalize `"|"`-split halves via `normalize_track_key`.
 - **Syntax-Error-Proof `FTS5` Track Search (`HybridTrackRepository.search_tracks`)**:
   - Splits user search strings into alphanumeric word tokens wrapped as `'"' + tok.replace('"', '""') + '"*'` so punctuation (`-`, `&`, `/`, `:`, `"`) never raises `fts5: syntax error`, and applies an escaped `LIKE ... ESCAPE '\'` filter/fallback whenever a query contains literal `%` or `_` wildcards (or zero alphanumeric tokens). `IN (...)` clauses are chunked by `900` parameters across cleanup/analytics queries, and `blacklist`/`seed`/`staged_review` `LIKE` filters escape `\` / `%` / `_`.
-- **Additive B-Tree Indexes**: `idx_tracks_artist`, `idx_tracks_artist_art`, `idx_tracks_embedded_recent`, `idx_tracks_embedded_updated`, `idx_tracks_camelot_nonempty`, `idx_tracks_genre_nonempty`, `idx_tracks_unembedded_queue`, `idx_tracks_reindex_queue` (kept strictly preview-only for Colab), `idx_tracks_local_upgrade`, `idx_liked_tracks_created`, `idx_seed_artists_source_priority`, `idx_seed_artists_status_source_priority`.
+- **Additive B-Tree Indexes**: `idx_tracks_artist`, `idx_tracks_artist_art`, `idx_tracks_embedded_recent`, `idx_tracks_embedded_updated`, `idx_tracks_camelot_nonempty`, `idx_tracks_genre_nonempty`, `idx_tracks_unembedded_queue`, `idx_tracks_reindex_queue` (kept strictly preview-only for Colab), `idx_tracks_local_upgrade`, `idx_tracks_maest_pending`, `idx_liked_tracks_created`, `idx_seed_artists_source_priority`, `idx_seed_artists_status_source_priority`.
 
 ## 2. LanceDB Storage, `NaN`/`Inf` Guards & Deferred Index Maintenance
 

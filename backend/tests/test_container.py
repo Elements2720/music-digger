@@ -163,6 +163,7 @@ async def test_container_wires_index_before_fetch_metadata_and_ml_solvers_and_cl
     assert container.build_seed_list._discovery is container.deezer_crawler
     assert container.maest_vectors is not None
     assert container.maest_embedder is not None
+    assert container.maest_embedder._requested_device == settings.device
     assert container.maest_embedder.resolved_device is None  # lazy-loaded
     assert container.index_catalog._style_embedder is container.maest_embedder
     assert container.artist_mbid_cache_repository is not None
@@ -254,12 +255,53 @@ async def test_container_maest_settings_and_pilot_facades(
         manifest_path=tmp_path / "m.jsonl",
         results_path=tmp_path / "r.json",
         storage_dir=tmp_path / "disp",
+        apply=False,
+        engine="maest",
+        maest_vectors=fake_maest_vec,
+    )
+    fake_maest_vec.connect.assert_not_awaited()
+    assert captured_import["engine"] == "maest"
+    assert captured_import["maest_vectors"] is fake_maest_vec
+
+    await Container.pilot_import_results(
+        manifest_path=tmp_path / "m.jsonl",
+        results_path=tmp_path / "r.json",
+        storage_dir=tmp_path / "disp",
+        apply=True,
         engine="maest",
         maest_vectors=fake_maest_vec,
     )
     fake_maest_vec.connect.assert_awaited_once()
-    assert captured_import["engine"] == "maest"
-    assert captured_import["maest_vectors"] is fake_maest_vec
+
+    fake_bundle_vec = MagicMock()
+    fake_bundle_vec.connect = AsyncMock()
+
+    async def fake_bundle_import(*args: object, **kwargs: object) -> object:
+        return object()
+
+    monkeypatch.setattr(bundle_mod, "import_results_bundle_to_repo", fake_bundle_import)
+    await Container.pilot_import_results_bundle(
+        object(),
+        raw_bytes=b"{}",
+        apply=False,
+        maest_vectors=fake_bundle_vec,
+    )
+    fake_bundle_vec.connect.assert_not_awaited()
+
+    await Container.pilot_import_results_bundle(
+        object(),
+        raw_bytes=b"{}",
+        apply=True,
+        maest_vectors=fake_bundle_vec,
+    )
+    fake_bundle_vec.connect.assert_awaited_once()
+
+    monkeypatch.setenv("DEVICE", "cpu")
+    cpu_settings = Settings.from_env(tmp_path)
+    assert cpu_settings.device == "cpu"
+    async with Container(cpu_settings) as cpu_container:
+        assert cpu_container.maest_embedder is not None
+        assert cpu_container.maest_embedder._requested_device == "cpu"
 
 
 async def test_container_wires_blacklist_repository_into_crawl_itunes_seeds(

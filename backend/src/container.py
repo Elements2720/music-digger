@@ -609,6 +609,7 @@ class Container:
         )
         maest_embedder = MaestAudioEmbedder(
             model_id=settings.maest_model_id,
+            device=settings.device,
             batch_size=settings.maest_batch_size,
             min_style_prob=settings.maest_style_min_prob,
             top_k_styles=settings.maest_style_top_k,
@@ -1069,10 +1070,14 @@ class Container:
         colab_tracker: Any = None,
         maest_vectors: Any = None,
     ) -> object:
-        """Validate and import a Colab results zip (or single JSON) automatically."""
+        """Validate and import a Colab results zip (or single JSON) automatically.
+
+        When ``apply=True``, ensures the ``maest_vectors`` handle attached to
+        ``track_repository`` is connected before committing MAEST vectors.
+        """
         from data.colab_pilot.bundle import import_results_bundle_to_repo
 
-        if maest_vectors is not None:
+        if apply and maest_vectors is not None:
             connect_fn = getattr(maest_vectors, "connect", None)
             if callable(connect_fn):
                 await connect_fn()
@@ -1105,7 +1110,7 @@ class Container:
         """Validate and optionally import Colab results into an explicit disposable catalog."""
         from data.colab_pilot.importer import import_results_to_catalog
 
-        if maest_vectors is not None:
+        if apply and maest_vectors is not None:
             connect_fn = getattr(maest_vectors, "connect", None)
             if callable(connect_fn):
                 await connect_fn()

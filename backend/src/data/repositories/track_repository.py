@@ -886,19 +886,19 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
                     _NOT_BLACKLISTED_SQL,
                 )
             )
-        elif reindex:
+        elif maest_backfill_only:
             clauses.extend(
                 (
+                    "maest_embedded = 0",
                     "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
                     "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))",
                     "index_failures < ?",
                     _NOT_BLACKLISTED_SQL,
                 )
             )
-        elif maest_backfill_only:
+        elif reindex:
             clauses.extend(
                 (
-                    "maest_embedded = 0",
                     "((preview_url IS NOT NULL AND TRIM(preview_url) != '') "
                     "OR (local_path IS NOT NULL AND TRIM(local_path) != ''))",
                     "index_failures < ?",

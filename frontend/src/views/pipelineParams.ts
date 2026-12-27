@@ -534,6 +534,7 @@ export function applyIndexPreset(
       liked_only: false,
       local_upgrade_only: false,
       maest_backfill_only: true,
+      reindex: false,
       artists: "",
       limit: 0,
     };

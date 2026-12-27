@@ -48,7 +48,7 @@ A live diagnostic on `storage/app.db` (`16,280` embedded tracks) and `storage/la
   - `MAEST_MODEL_SHA256 = "d6044e642b6ae295ee1164cc52b33ac663e247f03b4b100a0af1a5edfab18cdb"` (verified in Colab T4 `worker.py`; local `MaestAudioEmbedder` calls `maest_infer.get_maest(arch=...)`)
   - `MAEST_BATCH_SIZE = 8` (`>= 1`; safe OOM backoff `8 -> 4 -> 2 -> 1 -> CPU`)
   - `MAEST_STYLE_MIN_PROB = 0.15` (`0.0..1.0`)
-  - `MAEST_STYLE_TOP_K = 5` (`1..10`)
+  - `MAEST_STYLE_TOP_K = 5` (`>= 0`)
   - `MAEST_TASTE_MIN_COVERAGE = 0.90` (`0.0..1.0` — explicit activation gate preventing silent catalog collapse during partial backfill!)
   - `LASTFM_API_KEY: str | None = None`
   - `LISTENBRAINZ_USER_AGENT: str = "DigDeeperLocal/1.0 (+https://github.com/digdeeper-local)"`

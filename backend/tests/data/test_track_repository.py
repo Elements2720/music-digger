@@ -5526,6 +5526,22 @@ async def test_maest_backfill_only_queue_preview(
         )
         assert artist_q.total == 2
         assert {t.id for t in artist_q.tracks} == {"itunes:need_maest", "local:need_maest"}
+
+        # Regression: reindex=True must not shadow maest_backfill_only=True.
+        preview_with_reindex = await repo.preview_index_queue(
+            maest_backfill_only=True, reindex=True, limit=50
+        )
+        assert preview_with_reindex.total_tracks == 2
+        assert preview_with_reindex.total_artists == 1
+
+        artist_q_with_reindex = await repo.preview_index_queue_artist_tracks(
+            artist="Queue DJ", maest_backfill_only=True, reindex=True, limit=50
+        )
+        assert artist_q_with_reindex.total == 2
+        assert {t.id for t in artist_q_with_reindex.tracks} == {
+            "itunes:need_maest",
+            "local:need_maest",
+        }
     finally:
         await maest_vecs.close()
         await clap_vecs.close()

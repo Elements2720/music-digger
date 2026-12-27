@@ -1277,6 +1277,13 @@ test("Backfill Discogs Styles (N) preset disables at 0, clears artists, and disp
   const artistsInput = (await screen.findByLabelText(/Target Artists/i)) as HTMLInputElement;
   await user.type(artistsInput, "Solomun");
 
+  await user.click(screen.getByText(/Hardware & Filters/i));
+  const reindexBox = screen.getByLabelText(
+    /Re-index already-embedded/i,
+  ) as HTMLInputElement;
+  await user.click(reindexBox);
+  assert.equal(reindexBox.checked, true);
+
   const presetBtn = (await screen.findByRole("button", {
     name: /Backfill Discogs Styles \(14\)/i,
   })) as HTMLButtonElement;
@@ -1284,10 +1291,12 @@ test("Backfill Discogs Styles (N) preset disables at 0, clears artists, and disp
   await user.click(presetBtn);
 
   assert.equal(artistsInput.value, "");
+  assert.equal(reindexBox.checked, false);
   await waitFor(() => {
     const last = previewCalls[previewCalls.length - 1];
     assert.ok(last);
     assert.equal(last.maest_backfill_only, true);
+    assert.equal(last.reindex, false);
     assert.equal(last.limit, 0);
   });
 
@@ -1297,6 +1306,7 @@ test("Backfill Discogs Styles (N) preset disables at 0, clears artists, and disp
   });
   assert.equal(startJobCalls[0]!.kind, "index");
   assert.equal(startJobCalls[0]!.params.maest_backfill_only, true);
+  assert.equal(startJobCalls[0]!.params.reindex, false);
   assert.equal(startJobCalls[0]!.params.limit, 0);
   assert.equal("artists" in startJobCalls[0]!.params, false);
   assert.equal(startJobCalls[0]!.params.liked_only, false);
