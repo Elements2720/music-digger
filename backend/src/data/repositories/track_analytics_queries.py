@@ -133,6 +133,8 @@ class TrackAnalyticsQueriesMixin:
         if not track_ids:
             return 0
         await self._vectors.delete_ids(track_ids)
+        if self._maest_vectors is not None:
+            await self._maest_vectors.delete_ids(track_ids)
         return len(track_ids)
 
     async def get_cleanup_track_refs_by_ids(
@@ -176,10 +178,12 @@ class TrackAnalyticsQueriesMixin:
         if not names:
             return {}
 
+        engine, vec_store = await self._resolve_taste_backend()
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
         )
         cache_key = (
+            engine,
             mode,
             frozenset(liked_artist_keys),
             liked_track_norm,
@@ -195,6 +199,8 @@ class TrackAnalyticsQueriesMixin:
             liked_artist_keys=liked_artist_keys,
             liked_track_ids=liked_track_norm,
             liked_track_weight=liked_track_weight,
+            _engine=engine,
+            _vec_store=vec_store,
         )
         if profile.is_empty or profile.seed_count == 0:
             return {}
@@ -212,7 +218,7 @@ class TrackAnalyticsQueriesMixin:
             batch_ids.clear()
             batch_meta_by_tid.clear()
             per_cluster = [
-                await self._vectors.score_track_ids_against_vector(
+                await vec_store.score_track_ids_against_vector(
                     cluster.centroid, ids_copy, batch_size=batch_limit
                 )
                 for cluster in profile.clusters
@@ -295,6 +301,7 @@ class TrackAnalyticsQueriesMixin:
         max_failures: int = 3,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -317,6 +324,7 @@ class TrackAnalyticsQueriesMixin:
             max_failures=max_failures,
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
+            maest_backfill_only=maest_backfill_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -412,6 +420,7 @@ class TrackAnalyticsQueriesMixin:
         max_failures: int = 3,
         reindex: bool = False,
         local_upgrade_only: bool = False,
+        maest_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -438,6 +447,7 @@ class TrackAnalyticsQueriesMixin:
             max_failures=max_failures,
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
+            maest_backfill_only=maest_backfill_only,
             artists=artists,
             liked_only=liked_only,
             prioritize_liked=prioritize_liked,
@@ -548,7 +558,8 @@ class TrackAnalyticsQueriesMixin:
         if not seed_ids:
             return (0, ())
 
-        vec_map = await self._vectors.fetch_seed_vectors(seed_ids, batch_size=500)
+        _engine, vec_store = await self._resolve_taste_backend()
+        vec_map = await vec_store.fetch_seed_vectors(seed_ids, batch_size=500)
         present_vecs: list[tuple[float, ...]] = []
         present_weights: list[float] = []
         present_artists: list[str] = []
@@ -579,7 +590,7 @@ class TrackAnalyticsQueriesMixin:
             return (0, ())
 
         per_cluster = [
-            await self._vectors.compute_similarity_to_vector(cluster.centroid)
+            await vec_store.compute_similarity_to_vector(cluster.centroid)
             for cluster in profile.clusters
         ]
         track_sims = self._taste_engine.combine_cluster_scores(profile, per_cluster)
@@ -855,11 +866,13 @@ class TrackAnalyticsQueriesMixin:
         liked_artist_keys: frozenset[str],
         liked_track_ids: frozenset[str] = frozenset(),
         liked_track_weight: float = 3.0,
+        engine: Literal["maest", "clap"] = "clap",
     ) -> dict[str, float]:
         liked_track_norm = frozenset(
             tid.strip() for tid in liked_track_ids if tid and tid.strip()
         )
         cache_key = (
+            engine,
             mode,
             frozenset(liked_artist_keys),
             liked_track_norm,
@@ -938,11 +951,13 @@ class TrackAnalyticsQueriesMixin:
             taste_scores = {a: pair[0] for a, pair in taste_with_counts.items()}
             scored_counts = {a: pair[1] for a, pair in taste_with_counts.items()}
         else:
+            active_engine = await self.resolve_active_taste_model()
             taste_scores = self._get_warm_artist_taste_scores(
                 mode=taste_mode,
                 liked_artist_keys=liked_artist_keys,
                 liked_track_ids=liked_track_ids,
                 liked_track_weight=liked_track_weight,
+                engine=active_engine,
             )
             scored_counts = {}
 
@@ -1243,6 +1258,20 @@ class TrackAnalyticsQueriesMixin:
                 SUM(CASE WHEN source = 'local' THEN 1 ELSE 0 END) AS total_local,
                 SUM(CASE WHEN source = 'itunes' THEN 1 ELSE 0 END) AS total_itunes,
                 SUM(CASE WHEN is_embedded = 1 AND {_HAS_LOCAL_SQL} AND {_NOT_BLACKLISTED_SQL} THEN 1 ELSE 0 END) AS local_taste_count,
+                SUM(CASE WHEN maest_embedded = 1 THEN 1 ELSE 0 END) AS maest_embedded_count,
+                SUM(
+                    CASE
+                        WHEN maest_embedded = 0
+                         AND index_failures < 3
+                         AND (
+                             (preview_url IS NOT NULL AND TRIM(preview_url) != '')
+                             OR (local_path IS NOT NULL AND TRIM(local_path) != '')
+                         )
+                         AND {_NOT_BLACKLISTED_SQL}
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS maest_pending_count,
                 SUM(
                     CASE
                         WHEN local_path IS NOT NULL
@@ -1263,6 +1292,8 @@ class TrackAnalyticsQueriesMixin:
         total_local = int(row["total_local"] or 0) if row else 0
         total_itunes = int(row["total_itunes"] or 0) if row else 0
         local_taste_count = int(row["local_taste_count"] or 0) if row else 0
+        maest_embedded_count = int(row["maest_embedded_count"] or 0) if row else 0
+        maest_pending_count = int(row["maest_pending_count"] or 0) if row else 0
         local_upgrade_pending_count = (
             int(row["local_upgrade_pending_count"] or 0) if row else 0
         )
@@ -1353,6 +1384,8 @@ class TrackAnalyticsQueriesMixin:
             local_taste_count=local_taste_count,
             local_upgrade_pending_count=local_upgrade_pending_count,
             liked_tracks_count=liked_tracks_count,
+            maest_embedded_count=maest_embedded_count,
+            maest_pending_count=maest_pending_count,
             genres=genres,
             bpm_buckets=bpm_buckets,
             sources=sources,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -51,6 +52,23 @@ def _none_if_blank(value: Any) -> Any:
     return value
 
 
+def _parse_style_tags(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, str):
+        return ()
+    text = value.strip()
+    if not text:
+        return ()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(
+        item.strip() for item in parsed if isinstance(item, str) and item.strip()
+    )
+
+
 def row_to_track(row: Mapping[str, Any]) -> Track:
     """Build a domain track from a SQLite row, coercing legacy blank strings to None."""
     external_id = _none_if_blank(row["external_id"])
@@ -77,6 +95,8 @@ def row_to_track(row: Mapping[str, Any]) -> Track:
         local_path=_none_if_blank(_row_field(row, "local_path")),
         is_embedded=bool(_row_field(row, "is_embedded")),
         embed_source=_none_if_blank(_row_field(row, "embed_source")),
+        maest_embedded=bool(_row_field(row, "maest_embedded")),
+        style_tags=_parse_style_tags(_row_field(row, "style_tags")),
     )
 
 

@@ -18,12 +18,24 @@ from typing import Any
 import lancedb
 import numpy as np
 import pyarrow as pa
-from lancedb.index import IvfPq
+from lancedb.index import IvfFlat, IvfPq
 
 LOGGER = logging.getLogger(__name__)
 
 CLAP_DIMENSION = 512
+MAEST_DIMENSION = 519
 INDEX_THRESHOLD = 10_000
+
+
+def _select_pq_sub_vectors(dimension: int) -> int | None:
+    """Choose a valid IVF-PQ ``num_sub_vectors`` divisor, or ``None`` for IVF-Flat."""
+    if dimension >= 64 and dimension % 32 == 0:
+        return 32
+    upper = min(64, dimension)
+    for divisor in range(upper, 7, -1):
+        if dimension % divisor == 0:
+            return divisor
+    return None
 FRAGMENT_COMPACT_THRESHOLD = 20
 RERANK_OVERFETCH = 3
 RERANK_MIN_EXTRA = 50
@@ -1051,13 +1063,24 @@ class LanceDBClient:
             LOGGER.warning("Could not compact LanceDB fragments", exc_info=True)
             return False
 
+    def _build_vector_index_config(self, row_count: int) -> IvfPq | IvfFlat:
+        num_partitions = max(1, min(256, row_count // 1000))
+        num_sub_vectors = _select_pq_sub_vectors(self._vector_dimension)
+        if num_sub_vectors is None:
+            return IvfFlat(distance_type="cosine", num_partitions=num_partitions)
+        return IvfPq(
+            distance_type="cosine",
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+        )
+
     async def _run_index_maintenance(
         self,
         *,
         min_unindexed: int = 2000,
         index_threshold: int = INDEX_THRESHOLD,
     ) -> bool:
-        """Create or incrementally optimize the IVF-PQ index off the event loop."""
+        """Create or incrementally optimize the IVF-PQ / IVF-Flat index off the event loop."""
         async with self._maintenance_lock:
             if self._db is None or self._table is None:
                 return False
@@ -1072,23 +1095,20 @@ class LanceDBClient:
                 LOGGER.debug("LanceDB list_indices is unavailable", exc_info=True)
                 existing = []
 
-            num_partitions = max(1, min(256, row_count // 1000))
-            num_sub_vectors = 32 if self._vector_dimension >= 64 else 1
+            index_config = self._build_vector_index_config(row_count)
 
             if not existing:
                 try:
                     await asyncio.to_thread(
                         table.create_index,
                         "vector",
-                        config=IvfPq(
-                            distance_type="cosine",
-                            num_partitions=num_partitions,
-                            num_sub_vectors=num_sub_vectors,
-                        ),
+                        config=index_config,
                     )
                     return True
                 except Exception:
-                    LOGGER.warning("Could not create LanceDB IVF-PQ index", exc_info=True)
+                    LOGGER.warning(
+                        "Could not create LanceDB vector index", exc_info=True
+                    )
                     return False
 
             idx_obj = existing[0]
@@ -1113,18 +1133,16 @@ class LanceDBClient:
                     await asyncio.to_thread(
                         table.create_index,
                         "vector",
-                        config=IvfPq(
-                            distance_type="cosine",
-                            num_partitions=num_partitions,
-                            num_sub_vectors=num_sub_vectors,
-                        ),
+                        config=index_config,
                         replace=True,
                     )
                 else:
                     await asyncio.to_thread(table.optimize)
                 return True
             except Exception:
-                LOGGER.warning("Could not optimize LanceDB IVF-PQ index", exc_info=True)
+                LOGGER.warning(
+                    "Could not optimize LanceDB vector index", exc_info=True
+                )
                 return False
 
     async def _get_existing_table(self) -> Any | None:

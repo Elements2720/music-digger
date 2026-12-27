@@ -594,7 +594,7 @@ async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_ski
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 5
+        assert ver_row is not None and int(ver_row[0]) == 6
 
         rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
         sources = {str(r["id"]): r["embed_source"] for r in rows}
@@ -645,7 +645,7 @@ async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_ski
     await fresh.connect()
     try:
         ver_fresh = await fresh.fetchone("PRAGMA user_version")
-        assert ver_fresh is not None and int(ver_fresh[0]) == 5
+        assert ver_fresh is not None and int(ver_fresh[0]) == 6
         with pytest.raises(sqlite3.IntegrityError):
             await fresh.execute(
                 "INSERT INTO tracks (id, title, artist, normalized_key, embed_source) "
@@ -704,7 +704,7 @@ async def test_migrate_legacy_v0_db_with_tracks_adds_embed_source_and_backfills(
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 5
+        assert ver_row is not None and int(ver_row[0]) == 6
         rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
         assert {str(r["id"]): r["embed_source"] for r in rows} == {
             "itunes:old": "preview",
@@ -800,7 +800,7 @@ async def test_migrate_v3_to_v5_runs_seed_indexes_and_repair_without_skipping(
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 5
+        assert ver_row is not None and int(ver_row[0]) == 6
 
         idx_rows = await client.fetchall(
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='seed_artists'"
@@ -915,7 +915,7 @@ async def test_migrate_v4_to_v5_repairs_clobbered_sources_idempotently(
         await client.connect()
         try:
             ver_row = await client.fetchone("PRAGMA user_version")
-            assert ver_row is not None and int(ver_row[0]) == 5
+            assert ver_row is not None and int(ver_row[0]) == 6
 
             idx_rows = await client.fetchall(
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='seed_artists'"
@@ -939,5 +939,111 @@ async def test_migrate_v4_to_v5_repairs_clobbered_sources_idempotently(
                 "stream only": "liked-related",
                 "other local": "deezer-graph",
             }
+        finally:
+            await client.close()
+
+
+async def test_migrate_v5_to_v6_adds_maest_columns_mbid_cache_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    import aiosqlite
+
+    db_path = tmp_path / "v5_to_v6.db"
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0 CHECK (is_embedded IN (0, 1)),
+                is_heard INTEGER NOT NULL DEFAULT 0 CHECK (is_heard IN (0, 1)),
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                embed_source TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE colab_exports (
+                export_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL
+                    CHECK (status IN ('active', 'partial', 'completed', 'discarded', 'legacy_unattributed')),
+                total_selected INTEGER NOT NULL,
+                upload_bytes INTEGER NOT NULL DEFAULT 0,
+                batch_shas_json TEXT NOT NULL,
+                source_format TEXT NOT NULL DEFAULT 'v2_zip',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                resolved_at TEXT
+            );
+            CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                title,
+                artist,
+                content='tracks',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            INSERT INTO tracks (id, title, artist, normalized_key, is_embedded, embed_source)
+                VALUES ('itunes:1', 'Old Track', 'Old Artist', 'old artist|old track', 1, 'preview');
+            INSERT INTO colab_exports (export_id, status, total_selected, batch_shas_json)
+                VALUES ('exp-1', 'active', 10, '[]');
+            PRAGMA user_version = 5;
+            """
+        )
+        await raw.commit()
+
+    for _ in range(2):
+        client = SQLiteClient(db_path)
+        await client.connect()
+        try:
+            ver_row = await client.fetchone("PRAGMA user_version")
+            assert ver_row is not None and int(ver_row[0]) == 6
+
+            track_row = await client.fetchone(
+                "SELECT maest_embedded, style_tags FROM tracks WHERE id = 'itunes:1'"
+            )
+            assert track_row is not None
+            assert int(track_row["maest_embedded"]) == 0
+            assert track_row["style_tags"] is None
+
+            export_row = await client.fetchone(
+                "SELECT engine FROM colab_exports WHERE export_id = 'exp-1'"
+            )
+            assert export_row is not None
+            assert str(export_row["engine"]) == "clap"
+
+            idx_rows = await client.fetchall(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tracks'"
+            )
+            idx_names = {str(r["name"]) for r in idx_rows}
+            assert "idx_tracks_maest_pending" in idx_names
+            assert "idx_tracks_reindex_queue" in idx_names
+
+            cache_table = await client.fetchone(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='artist_mbid_cache'"
+            )
+            assert cache_table is not None
+
+            with pytest.raises(sqlite3.IntegrityError):
+                await client.execute(
+                    "INSERT INTO tracks (id, title, artist, normalized_key, maest_embedded) "
+                    "VALUES ('bad:maest', 'T', 'A', 'a|t', 2)"
+                )
         finally:
             await client.close()

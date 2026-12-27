@@ -885,3 +885,74 @@ async def test_nan_inf_guards_corrupt_vector_warnings_no_table_on_pure_reads_and
         assert clear_done is True
     finally:
         await client.close()
+
+
+async def test_maest_519d_index_creation_falls_back_to_ivf_flat_and_rejects_non_finite(
+    tmp_path: Path,
+) -> None:
+    from data.datasources.local.lancedb_client import (
+        CLAP_DIMENSION,
+        MAEST_DIMENSION,
+        _select_pq_sub_vectors,
+    )
+
+    assert CLAP_DIMENSION == 512
+    assert MAEST_DIMENSION == 519
+    assert _select_pq_sub_vectors(512) == 32
+    assert _select_pq_sub_vectors(64) == 32
+    assert _select_pq_sub_vectors(100) == 50
+    assert _select_pq_sub_vectors(519) is None
+    assert _select_pq_sub_vectors(4) is None
+
+    rng = np.random.default_rng(42)
+    client = LanceDBClient(
+        tmp_path / "lancedb_maest",
+        table_name="maest_vectors",
+        vector_dimension=MAEST_DIMENSION,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        bad_vec = [0.1] * MAEST_DIMENSION
+        bad_vec[10] = float("nan")
+        with pytest.raises(ValueError, match=r"non-finite|NaN|Inf"):
+            await client.upsert_many([{"id": "bad:nan", "vector": bad_vec}])
+
+        rows = [
+            {
+                "id": f"m:{i}",
+                "vector": rng.normal(size=(MAEST_DIMENSION,)).astype(np.float16).tolist(),
+            }
+            for i in range(120)
+        ]
+        await client.upsert_many(rows)
+        created = await client.ensure_index_up_to_date(
+            min_unindexed=10, index_threshold=50, wait=True
+        )
+        assert created is True
+
+        table = await client._ensure_table()
+        indices = list(table.list_indices())
+        assert indices
+        hits = await client.search(rows[0]["vector"], limit=3)
+        assert hits and hits[0].track_id == "m:0"
+
+        # 3x rebuild path also succeeds cleanly without 519 % 32 crash
+        more = [
+            {
+                "id": f"m:{120 + i}",
+                "vector": rng.normal(size=(MAEST_DIMENSION,)).astype(np.float16).tolist(),
+            }
+            for i in range(240)
+        ]
+        await client.upsert_many(more)
+        rebuilt = await client.ensure_index_up_to_date(
+            min_unindexed=10, index_threshold=50, wait=True
+        )
+        assert rebuilt is True
+        indices_after = list(table.list_indices())
+        assert indices_after
+        stats = table.index_stats(indices_after[0].name)
+        assert stats is not None and stats.num_unindexed_rows == 0
+    finally:
+        await client.close()

@@ -3481,7 +3481,7 @@ async def test_ttl_cache_cold_start_hit_upsert_no_post_refresh_tx2_coalesce_and_
         _ = await cold_repo.get_artist_taste_scores(
             mode="both", liked_artist_keys=liked_set
         )
-        assert ("both", liked_set, frozenset(), 3.0) in cold_repo._taste_scores_cache
+        assert ("clap", "both", liked_set, frozenset(), 3.0) in cold_repo._taste_scores_cache
 
         # Synced repo must NOT call vectors.refresh() after its own upsert_many,
         # and tx2 must preserve existing bpm/camelot_key via COALESCE when reindexing with None
@@ -4115,8 +4115,8 @@ async def test_liked_tracks_dual_revision_sync_and_cache_keys(
             liked_track_weight=0.0,
         )
         assert s_w3["Artist B"] > s_w0["Artist B"]
-        assert ("liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 3.0) in repo._taste_scores_cache
-        assert ("liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 0.0) in repo._taste_scores_cache
+        assert ("clap", "liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 3.0) in repo._taste_scores_cache
+        assert ("clap", "liked", frozenset({"artist a"}), frozenset({"itunes:t1"}), 0.0) in repo._taste_scores_cache
         warm_w3 = repo._get_warm_artist_taste_scores(
             mode="liked",
             liked_artist_keys=frozenset({"artist a"}),
@@ -5103,5 +5103,432 @@ async def test_preview_index_queue_artist_tracks_rejects_blank_artist_or_negativ
         await repository.preview_index_queue_artist_tracks(artist="Artist", track_limit=-1)
     with pytest.raises(ValueError, match="track_offset"):
         await repository.preview_index_queue_artist_tracks(artist="Artist", track_offset=-1)
+
+
+def _maest_axis(axis: int, dim: int = 519) -> EmbeddingVector:
+    vals = [0.0] * dim
+    vals[axis % dim] = 1.0
+    return EmbeddingVector(values=tuple(vals), dimension=dim)
+
+
+def _clap_axis(axis: int, dim: int = 512, mix_axis: int | None = None, mix: float = 0.0) -> EmbeddingVector:
+    vals = [0.0] * dim
+    vals[axis % dim] = 1.0
+    if mix_axis is not None and mix != 0.0:
+        vals[mix_axis % dim] = mix
+    return EmbeddingVector(values=tuple(vals), dimension=dim)
+
+
+async def test_maest_upsert_reset_mapper_analytics_and_dual_delete(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from data.mappers.track_mapper import row_to_track
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "maest.db")
+    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION)
+    maest_vecs = LanceDBClient(tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION)
+    await sqlite.connect()
+    await clap_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, clap_vecs, maest_vectors=maest_vecs)
+        await repo.upsert_many(
+            [
+                _track(
+                    "local:1",
+                    title="Local Cut",
+                    artist="Artist L",
+                    source="local",
+                    local_path="D:/Music/l1.flac",
+                    bpm=BPM(126.0),
+                    key=CamelotKey("8A"),
+                    genre="Techno",
+                    embed_source="local_core",
+                    embedding=_clap_axis(0),
+                ),
+                _track(
+                    "itunes:1",
+                    title="Remote Cut",
+                    artist="Artist R",
+                    bpm=BPM(128.0),
+                    key=CamelotKey("9A"),
+                    genre="House",
+                    embed_source="preview",
+                    embedding=_clap_axis(1),
+                ),
+                _track(
+                    "itunes:pending",
+                    title="Pending Cut",
+                    artist="Artist P",
+                    genre="Minimal",
+                ),
+            ]
+        )
+
+        # Mapper defensive parsing on malformed/empty style_tags
+        await sqlite.execute(
+            "UPDATE tracks SET style_tags = '{not-json' WHERE id = 'itunes:pending'"
+        )
+        malformed = await repo.get_metadata_by_id("itunes:pending")
+        assert malformed is not None and malformed.style_tags == () and malformed.maest_embedded is False
+
+        assert await repo.count_maest_embedded() == 0
+        assert await repo.count_maest_pending() == 3
+        assert await repo.get_maest_pending_ids(local_first=True) == (
+            "local:1",
+            "itunes:1",
+            "itunes:pending",
+        )
+        assert await repo.get_maest_pending_ids(local_first=False, limit=2) == (
+            "itunes:1",
+            "itunes:pending",
+        )
+
+        # Missing track ID skipped; wrong dim rejected before SQLite mutation
+        with pytest.raises(ValueError, match="dimension"):
+            await repo.upsert_maest_many(
+                [
+                    MaestTrackEmbedding(
+                        track_id="local:1",
+                        vector=_clap_axis(0),
+                        style_tags=("Electronic---Techno",),
+                    )
+                ]
+            )
+        assert await repo.count_maest_embedded() == 0
+
+        committed = await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(
+                    track_id="local:1",
+                    vector=_maest_axis(0),
+                    style_tags=("Electronic---Techno", "Electronic---Minimal"),
+                    bpm=140.0,
+                    camelot_key="1A",
+                ),
+                MaestTrackEmbedding(
+                    track_id="itunes:1",
+                    vector=_maest_axis(1),
+                    style_tags=("Electronic---House",),
+                ),
+                MaestTrackEmbedding(
+                    track_id="missing:999",
+                    vector=_maest_axis(2),
+                    style_tags=("Electronic---Trance",),
+                ),
+            ]
+        )
+        assert committed == 2
+        assert await repo.count_maest_embedded() == 2
+        assert await repo.count_maest_pending() == 1
+        assert await maest_vecs.get_vector("missing:999") is None
+
+        # CLAP flags, embed_source, BPM, Camelot key, and genre are preserved untouched
+        t_local = await repo.get_by_id("local:1")
+        assert t_local is not None
+        assert t_local.is_embedded is True
+        assert t_local.embed_source == "local_core"
+        assert t_local.bpm == BPM(126.0)
+        assert t_local.key == CamelotKey("8A")
+        assert t_local.genre == "Techno"
+        assert t_local.maest_embedded is True
+        assert t_local.style_tags == ("Electronic---Techno", "Electronic---Minimal")
+
+        mv = await repo.get_maest_vector_by_id("local:1")
+        assert mv is not None and mv.dimension == MAEST_DIMENSION
+
+        hits = await repo.find_similar_maest(_maest_axis(0), SearchFilter(limit=2))
+        assert [h.track.id for h in hits] == ["local:1", "itunes:1"]
+
+        analytics = await repo.get_catalog_analytics()
+        assert analytics.maest_embedded_count == 2
+        assert analytics.maest_pending_count == 1
+
+        # Dual delete via delete_by_ids removes from BOTH vector stores
+        await repo.delete_by_ids(["local:1"])
+        assert await clap_vecs.get_vector("local:1") is None
+        assert await maest_vecs.get_vector("local:1") is None
+
+        # Dual delete via delete_vectors_by_ids removes from BOTH vector stores
+        await repo.delete_vectors_by_ids(["itunes:1"])
+        assert await clap_vecs.get_vector("itunes:1") is None
+        assert await maest_vecs.get_vector("itunes:1") is None
+
+        # Re-add MAEST vector then reset_maest_embeddings preserves CLAP & BPM/key
+        await repo.upsert_maest_many(
+            [MaestTrackEmbedding(track_id="itunes:1", vector=_maest_axis(1), style_tags=("Electronic---House",))]
+        )
+        cleared = await repo.reset_maest_embeddings()
+        assert cleared == 1
+        assert await repo.count_maest_embedded() == 0
+        assert await maest_vecs.count() == 0
+        t_remote = await repo.get_metadata_by_id("itunes:1")
+        assert t_remote is not None
+        assert t_remote.is_embedded is True
+        assert t_remote.embed_source == "preview"
+        assert t_remote.bpm == BPM(128.0)
+        assert t_remote.key == CamelotKey("9A")
+        assert t_remote.maest_embedded is False
+        assert t_remote.style_tags == ()
+
+        # Legacy row dict without maest columns maps safely
+        legacy_track = row_to_track(
+            {
+                "id": "itunes:leg",
+                "title": "Leg",
+                "artist": "Art",
+                "source": "itunes",
+                "external_id": "leg",
+                "itunes_track_id": "leg",
+                "duration_sec": 180.0,
+                "bpm": None,
+                "camelot_key": None,
+                "genre": None,
+                "release_year": None,
+                "preview_url": None,
+                "artwork_url": None,
+                "album": None,
+                "store_url": None,
+                "isrc": None,
+            }
+        )
+        assert legacy_track.maest_embedded is False
+        assert legacy_track.style_tags == ()
+    finally:
+        await maest_vecs.close()
+        await clap_vecs.close()
+        await sqlite.close()
+
+
+async def test_maest_coverage_gate_taste_routing_and_engine_cache_keys(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "gate.db")
+    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION)
+    maest_vecs = LanceDBClient(tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION)
+    await sqlite.connect()
+    await clap_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        unwired = HybridTrackRepository(sqlite, clap_vecs)
+        assert await unwired.resolve_active_taste_model() == "clap"
+
+        repo = HybridTrackRepository(sqlite, clap_vecs, maest_vectors=maest_vecs)
+        # Empty catalog -> clap
+        assert await repo.resolve_active_taste_model() == "clap"
+
+        # 10 CLAP-embedded tracks (seed=0..9) + 5 MAEST-only tracks (must NOT inflate numerator!)
+        tracks = [
+            _track(
+                f"itunes:c{i}",
+                title=f"Track {i}",
+                artist=f"Artist {i}",
+                # In CLAP, c1 aligns closely with c0 while c2 is orthogonal.
+                embedding=(
+                    _clap_axis(0)
+                    if i == 0
+                    else (_clap_axis(0, mix_axis=1, mix=0.2) if i == 1 else _clap_axis(2))
+                ),
+            )
+            for i in range(10)
+        ]
+        maest_only = [
+            _track(f"itunes:mo{i}", title=f"MO {i}", artist=f"MO Artist {i}")
+            for i in range(5)
+        ]
+        await repo.upsert_many([*tracks, *maest_only])
+
+        # Embed 8 of 10 CLAP tracks + all 5 MAEST-only tracks => 8/10 = 0.80 (< 0.90), NOT 13/10!
+        await repo.upsert_maest_many(
+            [
+                *[
+                    MaestTrackEmbedding(
+                        track_id=f"itunes:c{i}",
+                        # Flip similarity in MAEST: c0 matches c2 closely, NOT c1!
+                        vector=_maest_axis(0 if i in (0, 2) else 3),
+                        style_tags=("Electronic---Techno",),
+                    )
+                    for i in range(8)
+                ],
+                *[
+                    MaestTrackEmbedding(
+                        track_id=f"itunes:mo{i}",
+                        vector=_maest_axis(4),
+                        style_tags=("Electronic---House",),
+                    )
+                    for i in range(5)
+                ],
+            ]
+        )
+        assert await repo.resolve_active_taste_model() == "clap"
+        liked = frozenset({"artist 0"})
+
+        clap_scores, _ = await repo.get_artist_taste_scores(mode="liked", liked_artist_keys=liked)
+        assert clap_scores["Artist 1"] > clap_scores["Artist 2"]
+        assert any(k[0] == "clap" for k in repo._taste_scores_cache)
+        assert any(k[0] == "clap" for k in repo._taste_scores_with_counts_cache)
+        assert any(k[0] == "clap" for k in repo._taste_profile_cache)
+
+        # Embed 9th CLAP track => 9/10 == 0.90 -> switches to MAEST
+        await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(
+                    track_id="itunes:c8",
+                    vector=_maest_axis(3),
+                    style_tags=("Electronic---Techno",),
+                )
+            ]
+        )
+        assert await repo.resolve_active_taste_model() == "maest"
+
+        # All taste & similarity endpoints route cleanly through 519d MAEST with zero dim mismatch
+        maest_scores, _ = await repo.get_artist_taste_scores(mode="liked", liked_artist_keys=liked)
+        assert maest_scores["Artist 2"] > maest_scores["Artist 1"]
+        assert any(k[0] == "maest" for k in repo._taste_scores_cache)
+        assert any(k[0] == "maest" for k in repo._taste_scores_with_counts_cache)
+        assert any(k[0] == "maest" for k in repo._taste_profile_cache)
+
+        for_artists = await repo.get_artist_taste_scores_for_artists(
+            ["Artist 1", "Artist 2"], mode="liked", liked_artist_keys=liked
+        )
+        assert for_artists["Artist 2"] > for_artists["Artist 1"]
+
+        # Cold cache path for get_artist_taste_scores_for_artists also uses 519d cleanly
+        repo._taste_scores_cache.clear()
+        for_artists_cold = await repo.get_artist_taste_scores_for_artists(
+            ["Artist 1", "Artist 2"], mode="liked", liked_artist_keys=liked
+        )
+        assert for_artists_cold["Artist 2"] > for_artists_cold["Artist 1"]
+
+        exact_matches = await repo.find_taste_matches(mode="liked", liked_artist_keys=liked, approx=False, limit=10)
+        assert exact_matches and exact_matches[0][0] in ("itunes:c0", "itunes:c2")
+
+        approx_matches = await repo.find_taste_matches(mode="liked", liked_artist_keys=liked, approx=True, limit=10)
+        assert approx_matches and approx_matches[0][0] in ("itunes:c0", "itunes:c2")
+
+        used, sim_artists = await repo.find_similar_artists_by_seed_keys(liked, limit=5)
+        assert used == 1
+        assert sim_artists and sim_artists[0].artist == "Artist 2"
+    finally:
+        await maest_vecs.close()
+        await clap_vecs.close()
+        await sqlite.close()
+
+
+async def test_select_taste_seeds_caps_liked_artist_at_12_and_coerces_empty_created_at(
+    repository: HybridTrackRepository,
+) -> None:
+    batch = [
+        _track(
+            f"itunes:la_{i:02d}",
+            title=f"Liked Song {i}",
+            artist="Prolific DJ",
+            duration_seconds=240.0,
+            embedding=_axis_vector(i % 8, 1.0),
+        )
+        for i in range(16)
+    ]
+    batch.append(
+        _track(
+            "local:la_extra",
+            title="Local Extra",
+            artist="Prolific DJ",
+            source="local",
+            local_path="D:/Music/extra.flac",
+            duration_seconds=240.0,
+            embedding=_axis_vector(0, 1.0),
+        )
+    )
+    batch.append(
+        _track(
+            "itunes:la_00_fav",
+            title="Explicit Fav",
+            artist="Prolific DJ",
+            duration_seconds=240.0,
+            embedding=_axis_vector(1, 1.0),
+        )
+    )
+    await repository.upsert_many(batch)
+    # Give oldest track an empty string created_at to verify empty -> None coercion;
+    # set local_extra and explicit fav older so capping strictly tests uncapped inclusion.
+    await repository._sqlite.execute(
+        "UPDATE tracks SET created_at = '' WHERE id = 'itunes:la_00'"
+    )
+    await repository._sqlite.execute(
+        "UPDATE tracks SET created_at = '2025-12-01 00:00:00' WHERE id IN ('local:la_extra', 'itunes:la_00_fav')"
+    )
+    for i in range(1, 16):
+        await repository._sqlite.execute(
+            "UPDATE tracks SET created_at = ? WHERE id = ?",
+            (f"2026-01-{i:02d} 00:00:00", f"itunes:la_{i:02d}"),
+        )
+
+    s_ids, s_weights, _s_artists, s_exempt = await repository._select_taste_seeds(
+        mode="liked",
+        liked_artist_keys=frozenset({"prolific dj"}),
+        liked_track_ids=frozenset({"itunes:la_00_fav"}),
+        liked_weight=2.0,
+        local_weight=1.0,
+        liked_track_weight=3.0,
+    )
+    by_id = {tid: (w, ex) for tid, w, ex in zip(s_ids, s_weights, s_exempt, strict=True)}
+    # 12 capped liked-artist seeds + 1 uncapped explicit liked track
+    liked_artist_only = [tid for tid, (_w, ex) in by_id.items() if not ex]
+    assert len(liked_artist_only) == 12
+    assert "itunes:la_00" not in by_id
+    assert "itunes:la_00_fav" in by_id and by_id["itunes:la_00_fav"] == (3.0, True)
+
+    b_ids, _bw, _ba, _be = await repository._select_taste_seeds(
+        mode="both",
+        liked_artist_keys=frozenset({"prolific dj"}),
+        liked_track_ids=frozenset({"itunes:la_00_fav"}),
+    )
+    assert "local:la_extra" in b_ids
+    assert "itunes:la_00_fav" in b_ids
+
+
+async def test_maest_backfill_only_queue_preview(
+    tmp_path,
+) -> None:
+    from data.datasources.local.lancedb_client import CLAP_DIMENSION, MAEST_DIMENSION
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "queue.db")
+    clap_vecs = LanceDBClient(tmp_path / "clap_db", table_name="track_vectors", vector_dimension=CLAP_DIMENSION)
+    maest_vecs = LanceDBClient(tmp_path / "maest_db", table_name="maest_vectors", vector_dimension=MAEST_DIMENSION)
+    await sqlite.connect()
+    await clap_vecs.connect()
+    await maest_vecs.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, clap_vecs, maest_vectors=maest_vecs)
+        await repo.upsert_many(
+            [
+                _track("itunes:done", title="Done", artist="Queue DJ", embedding=_clap_axis(0)),
+                _track("itunes:need_maest", title="Need", artist="Queue DJ", embedding=_clap_axis(1)),
+                _track("local:need_maest", title="Local Need", artist="Queue DJ", source="local", local_path="D:/m/ln.flac"),
+            ]
+        )
+        await repo.upsert_maest_many(
+            [MaestTrackEmbedding(track_id="itunes:done", vector=_maest_axis(0))]
+        )
+
+        preview = await repo.preview_index_queue(maest_backfill_only=True, limit=50)
+        assert preview.total_tracks == 2
+        assert preview.total_artists == 1
+
+        artist_q = await repo.preview_index_queue_artist_tracks(
+            artist="Queue DJ", maest_backfill_only=True, limit=50
+        )
+        assert artist_q.total == 2
+        assert {t.id for t in artist_q.tracks} == {"itunes:need_maest", "local:need_maest"}
+    finally:
+        await maest_vecs.close()
+        await clap_vecs.close()
+        await sqlite.close()
 
 

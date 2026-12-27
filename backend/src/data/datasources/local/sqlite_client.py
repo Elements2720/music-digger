@@ -20,7 +20,7 @@ import aiosqlite
 from domain._validation import normalize_artist_key, normalize_track_key
 
 LOGGER = logging.getLogger(__name__)
-SCHEMA_USER_VERSION = 5
+SCHEMA_USER_VERSION = 6
 _LIGATURE_CHARS = frozenset("øØłŁæÆœŒđĐðÐþÞßẞ")
 
 SCHEMA = """
@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     local_path TEXT,
     embed_source TEXT
         CHECK (embed_source IS NULL OR embed_source IN ('preview', 'local_core', 'local_segment')),
+    maest_embedded INTEGER NOT NULL DEFAULT 0
+        CHECK (maest_embedded IN (0, 1)),
+    style_tags TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -122,6 +125,7 @@ CREATE INDEX IF NOT EXISTS idx_tracks_reindex_queue
     ON tracks(created_at, id) WHERE preview_url IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tracks_local_upgrade
     ON tracks(created_at, id) WHERE local_path IS NOT NULL AND TRIM(local_path) != '';
+CREATE INDEX IF NOT EXISTS idx_tracks_maest_pending ON tracks(maest_embedded, index_failures, created_at, id);
 
 CREATE TABLE IF NOT EXISTS dj_sets (
     id TEXT PRIMARY KEY,
@@ -241,6 +245,7 @@ CREATE TABLE IF NOT EXISTS colab_exports (
     upload_bytes INTEGER NOT NULL DEFAULT 0,
     batch_shas_json TEXT NOT NULL,
     source_format TEXT NOT NULL DEFAULT 'v2_zip',
+    engine TEXT NOT NULL DEFAULT 'clap',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     resolved_at TEXT
@@ -304,6 +309,13 @@ CREATE TABLE IF NOT EXISTS cleanup_run_tracks (
 
 CREATE INDEX IF NOT EXISTS idx_cleanup_run_tracks_run_artist
     ON cleanup_run_tracks(run_id, artist);
+
+CREATE TABLE IF NOT EXISTS artist_mbid_cache (
+    normalized_key TEXT PRIMARY KEY,
+    artist_name TEXT NOT NULL,
+    mbid TEXT,
+    resolved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 
 CREATE TABLE IF NOT EXISTS catalog_write_locks (
     lock_name TEXT PRIMARY KEY,
@@ -644,8 +656,28 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
     """Apply ordered PRAGMA user_version migrations and ensure full schema."""
     async with connection.execute("PRAGMA table_info(tracks)") as cursor:
         tracks_columns = {str(row[1]) for row in await cursor.fetchall()}
+    tracks_altered = False
     if tracks_columns and "embed_source" not in tracks_columns:
         await connection.execute("ALTER TABLE tracks ADD COLUMN embed_source TEXT")
+        tracks_altered = True
+    if tracks_columns and "maest_embedded" not in tracks_columns:
+        await connection.execute(
+            "ALTER TABLE tracks ADD COLUMN maest_embedded INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (maest_embedded IN (0, 1))"
+        )
+        tracks_altered = True
+    if tracks_columns and "style_tags" not in tracks_columns:
+        await connection.execute("ALTER TABLE tracks ADD COLUMN style_tags TEXT")
+        tracks_altered = True
+    if tracks_altered and connection.in_transaction:
+        await connection.commit()
+
+    async with connection.execute("PRAGMA table_info(colab_exports)") as ce_cursor:
+        ce_columns = {str(row[1]) for row in await ce_cursor.fetchall()}
+    if ce_columns and "engine" not in ce_columns:
+        await connection.execute(
+            "ALTER TABLE colab_exports ADD COLUMN engine TEXT NOT NULL DEFAULT 'clap'"
+        )
         if connection.in_transaction:
             await connection.commit()
 
@@ -865,6 +897,29 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         await connection.execute("PRAGMA user_version = 5")
         await connection.commit()
         user_version = 5
+
+    if user_version < 6:
+        await connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_tracks_maest_pending
+                ON tracks(maest_embedded, index_failures, created_at, id)
+            """
+        )
+        await connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS artist_mbid_cache (
+                normalized_key TEXT PRIMARY KEY,
+                artist_name TEXT NOT NULL,
+                mbid TEXT,
+                resolved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        if connection.in_transaction:
+            await connection.commit()
+        await connection.execute("PRAGMA user_version = 6")
+        await connection.commit()
+        user_version = 6
 
     await connection.execute("PRAGMA foreign_keys = ON")
 
