@@ -32,7 +32,7 @@ VALID_EMBED_SOURCES: Final[frozenset[str]] = frozenset(
 LOCAL_CORE_ZONE_SECONDS: Final[float] = 30.0
 LOCAL_CORE_TOTAL_SECONDS: Final[float] = 90.0
 LOCAL_CORE_CENTERS: Final[tuple[float, float, float]] = (0.25, 0.50, 0.72)
-LOCAL_SAMPLE_RATE: Final[int] = 48_000
+LOCAL_SAMPLE_RATE: Final[int] = 24_000
 
 
 def plan_uniform_core_window(
@@ -118,7 +118,7 @@ def compute_buffer_rms(buffer: AudioBuffer) -> float:
 
     Trailing bytes smaller than one 4-byte float32 sample are ignored.
     ``NaN`` maps to ``0.0``, ``+Inf`` to ``1.0``, and ``-Inf`` to ``-1.0`` to
-    stay numerically consistent with ``ClapAudioEmbedder``.
+    stay numerically consistent across audio decoding and analysis.
     """
     pcm_bytes = buffer.pcm_bytes
     aligned_len = len(pcm_bytes) - (len(pcm_bytes) % 4)

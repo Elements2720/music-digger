@@ -103,6 +103,14 @@ class IAudioEmbedder(ABC):
         """
         raise NotImplementedError("this embedder does not support text queries")
 
+    def offload_to_cpu(self) -> None:
+        """Optionally move model weights off GPU memory between pipeline stages."""
+        return
+
+    def close(self) -> None:
+        """Optionally release model weights and device resources."""
+        return
+
 
 @dataclass(frozen=True, slots=True)
 class StyleEmbeddingResult:
@@ -139,6 +147,14 @@ class IStyleEmbedder(ABC):
         self, audios: Sequence[AudioBuffer]
     ) -> Sequence[StyleEmbeddingResult]:
         """Embed a batch of audio buffers and return vectors with style tags."""
+
+    def offload_to_cpu(self) -> None:
+        """Optionally move model weights off GPU memory between pipeline stages."""
+        return
+
+    def close(self) -> None:
+        """Optionally release model weights and device resources."""
+        return
 
 
 class IAudioSegmenter(ABC):

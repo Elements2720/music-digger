@@ -788,5 +788,194 @@ def test_related_artist_candidate_provider_sources() -> None:
         )
 
 
+def test_track_muq_fields_validation_and_is_embedded_derivation() -> None:
+    bare = Track(id="t", title="Title", artist="Artist")
+    assert bare.muq_mulan_embedded is False
+    assert bare.muq_large_embedded is False
+    assert bare.muq_embed_source is None
+    assert bare.is_embedded is False
+
+    maest_only = Track(id="t", title="Title", artist="Artist", maest_embedded=True)
+    assert maest_only.is_embedded is True
+
+    mulan_only = Track(
+        id="t",
+        title="Title",
+        artist="Artist",
+        muq_mulan_embedded=True,
+        muq_embed_source="local_core",
+    )
+    assert mulan_only.is_embedded is True
+    assert mulan_only.muq_embed_source == "local_core"
+
+    large_only = Track(
+        id="t",
+        title="Title",
+        artist="Artist",
+        muq_large_embedded=True,
+        muq_embed_source="preview",
+    )
+    assert large_only.is_embedded is True
+    assert large_only.muq_embed_source == "preview"
+
+    for src in ("preview", "local_core", "local_segment"):
+        assert (
+            Track(id="t", title="Title", artist="Artist", muq_embed_source=src).muq_embed_source
+            == src
+        )
+
+    with pytest.raises(TypeError, match="muq_mulan_embedded"):
+        Track(id="t", title="Title", artist="Artist", muq_mulan_embedded=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="muq_large_embedded"):
+        Track(id="t", title="Title", artist="Artist", muq_large_embedded="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="muq_embed_source"):
+        Track(id="t", title="Title", artist="Artist", muq_embed_source="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="muq_embed_source"):
+        Track(id="t", title="Title", artist="Artist", muq_embed_source=123)  # type: ignore[arg-type]
+
+
+def test_dj_set_embedding_model_default_and_validation() -> None:
+    from domain.entities.dj_set import DJSet
+
+    default_set = DJSet(id="set-1", title="Live Set")
+    assert default_set.embedding_model == "muq_mulan"
+
+    legacy_set = DJSet(id="set-2", title="Old Set", embedding_model="clap")
+    assert legacy_set.embedding_model == "clap"
+
+    with pytest.raises(ValueError, match="embedding_model"):
+        DJSet(id="set-3", title="Bad", embedding_model="maest")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="embedding_model"):
+        DJSet(id="set-4", title="Bad", embedding_model=42)  # type: ignore[arg-type]
+
+
+def test_search_filter_style_filter_validation_and_matching() -> None:
+    from domain.entities.search import SearchFilter
+
+    sf = SearchFilter(style_filter="  Electronic---Deep House  ")
+    assert sf.style_filter == "Electronic---Deep House"
+
+    with pytest.raises(ValueError, match="style_filter"):
+        SearchFilter(style_filter="   ")
+    with pytest.raises(TypeError, match="style_filter"):
+        SearchFilter(style_filter=123)  # type: ignore[arg-type]
+
+    match_track = Track(
+        id="t1",
+        title="One",
+        artist="A",
+        style_tags=("Electronic---Techno", "electronic---deep house"),
+    )
+    miss_track = Track(
+        id="t2",
+        title="Two",
+        artist="B",
+        style_tags=("Electronic---Minimal",),
+    )
+    no_styles = Track(id="t3", title="Three", artist="C")
+
+    assert sf.matches(match_track) is True
+    assert sf.matches(miss_track) is False
+    assert sf.matches(no_styles) is False
+    assert SearchFilter().matches(no_styles) is True
+
+
+def test_style_stat_and_catalog_analytics_muq_fields() -> None:
+    from domain.entities import CatalogAnalytics, StyleStat
+
+    stat = StyleStat(style="  Electronic---Techno  ", track_count=42)
+    assert stat.style == "Electronic---Techno"
+    assert stat.track_count == 42
+
+    with pytest.raises(ValueError, match="style"):
+        StyleStat(style="   ", track_count=1)
+    with pytest.raises(ValueError, match="track_count"):
+        StyleStat(style="Techno", track_count=-1)
+    with pytest.raises(TypeError, match="track_count"):
+        StyleStat(style="Techno", track_count=True)  # type: ignore[arg-type]
+
+    bare = CatalogAnalytics(
+        total_tracks=10,
+        total_embedded=8,
+        total_artists=3,
+        total_local=2,
+        total_itunes=8,
+        genres=(),
+        bpm_buckets=(),
+        sources=(),
+        top_keys=(),
+    )
+    assert bare.styles == ()
+    assert bare.muq_mulan_embedded_count == 0
+    assert bare.muq_large_embedded_count == 0
+    assert bare.muq_pending_count == 0
+
+    populated = CatalogAnalytics(
+        total_tracks=10,
+        total_embedded=8,
+        total_artists=3,
+        total_local=2,
+        total_itunes=8,
+        genres=(),
+        bpm_buckets=(),
+        sources=(),
+        top_keys=(),
+        styles=[stat],  # type: ignore[arg-type]
+        muq_mulan_embedded_count=7,
+        muq_large_embedded_count=6,
+        muq_pending_count=3,
+    )
+    assert populated.styles == (stat,)
+    assert isinstance(populated.styles, tuple)
+    assert populated.muq_mulan_embedded_count == 7
+    assert populated.muq_large_embedded_count == 6
+    assert populated.muq_pending_count == 3
+
+    with pytest.raises(TypeError, match="styles"):
+        CatalogAnalytics(
+            total_tracks=1,
+            total_embedded=1,
+            total_artists=1,
+            total_local=0,
+            total_itunes=1,
+            genres=(),
+            bpm_buckets=(),
+            sources=(),
+            top_keys=(),
+            styles=("Techno",),  # type: ignore[arg-type]
+        )
+    for field in (
+        "muq_mulan_embedded_count",
+        "muq_large_embedded_count",
+        "muq_pending_count",
+    ):
+        with pytest.raises(ValueError, match=field):
+            CatalogAnalytics(
+                total_tracks=1,
+                total_embedded=1,
+                total_artists=1,
+                total_local=0,
+                total_itunes=1,
+                genres=(),
+                bpm_buckets=(),
+                sources=(),
+                top_keys=(),
+                **{field: -1},
+            )
+        with pytest.raises(TypeError, match=field):
+            CatalogAnalytics(
+                total_tracks=1,
+                total_embedded=1,
+                total_artists=1,
+                total_local=0,
+                total_itunes=1,
+                genres=(),
+                bpm_buckets=(),
+                sources=(),
+                top_keys=(),
+                **{field: False},  # type: ignore[arg-type]
+            )
+
+
 
 

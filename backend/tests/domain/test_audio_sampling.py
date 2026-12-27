@@ -86,7 +86,7 @@ def test_audio_sampling_constants() -> None:
     assert LOCAL_CORE_ZONE_SECONDS == 30.0
     assert LOCAL_CORE_TOTAL_SECONDS == 90.0
     assert LOCAL_CORE_CENTERS == (0.25, 0.50, 0.72)
-    assert LOCAL_SAMPLE_RATE == 48_000
+    assert LOCAL_SAMPLE_RATE == 24_000
 
 
 def test_compute_local_core_zones_none_and_short() -> None:

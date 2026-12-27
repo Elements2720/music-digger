@@ -58,6 +58,9 @@ class Track:
     embed_source: EmbedSource | None = None
     maest_embedded: bool = False
     style_tags: tuple[str, ...] = ()
+    muq_mulan_embedded: bool = False
+    muq_large_embedded: bool = False
+    muq_embed_source: EmbedSource | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_str(self.id, "id"))
@@ -105,10 +108,6 @@ class Track:
             self.embedding, EmbeddingVector
         ):
             raise TypeError("embedding must be an EmbeddingVector or None")
-        is_embedded = require_bool(self.is_embedded, "is_embedded")
-        if self.embedding is not None:
-            is_embedded = True
-        object.__setattr__(self, "is_embedded", is_embedded)
 
         if self.embed_source is not None and (
             not isinstance(self.embed_source, str)
@@ -119,16 +118,39 @@ class Track:
                 f"got {self.embed_source!r}"
             )
 
-        object.__setattr__(
-            self,
-            "maest_embedded",
-            require_bool(self.maest_embedded, "maest_embedded"),
-        )
+        maest_embedded = require_bool(self.maest_embedded, "maest_embedded")
+        object.__setattr__(self, "maest_embedded", maest_embedded)
         object.__setattr__(
             self,
             "style_tags",
             freeze_tuple(self.style_tags, "style_tags", str),
         )
+        muq_mulan_embedded = require_bool(
+            self.muq_mulan_embedded, "muq_mulan_embedded"
+        )
+        muq_large_embedded = require_bool(
+            self.muq_large_embedded, "muq_large_embedded"
+        )
+        object.__setattr__(self, "muq_mulan_embedded", muq_mulan_embedded)
+        object.__setattr__(self, "muq_large_embedded", muq_large_embedded)
+        if self.muq_embed_source is not None and (
+            not isinstance(self.muq_embed_source, str)
+            or self.muq_embed_source not in VALID_EMBED_SOURCES
+        ):
+            raise ValueError(
+                f"muq_embed_source must be one of {sorted(VALID_EMBED_SOURCES)} or None, "
+                f"got {self.muq_embed_source!r}"
+            )
+
+        is_embedded = require_bool(self.is_embedded, "is_embedded")
+        if (
+            self.embedding is not None
+            or maest_embedded
+            or muq_mulan_embedded
+            or muq_large_embedded
+        ):
+            is_embedded = True
+        object.__setattr__(self, "is_embedded", is_embedded)
 
     @property
     def track_id(self) -> str:

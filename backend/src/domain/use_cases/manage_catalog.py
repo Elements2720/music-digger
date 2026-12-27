@@ -433,7 +433,7 @@ class ManageCatalog:
         min_year: int | None = None,
         limit: int = 24,
     ) -> SimilarArtistsResult:
-        """Rank catalog artists by CLAP audio similarity to liked/seed artists."""
+        """Rank catalog artists by audio similarity to liked/seed artists."""
         limit_val = require_int(limit, "limit")
         if limit_val < 1:
             raise ValueError("limit must be at least 1")

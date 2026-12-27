@@ -18,6 +18,8 @@ from .track import Track
 
 ExactIdSource = Literal["shazam", "comments"]
 EXACT_ID_SOURCES: Final[frozenset[str]] = frozenset({"shazam", "comments"})
+SetEmbeddingModel = Literal["muq_mulan", "clap"]
+SET_EMBEDDING_MODELS: Final[frozenset[str]] = frozenset({"muq_mulan", "clap"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +156,7 @@ class DJSet:
     bpm_min: BPM | None = None
     bpm_max: BPM | None = None
     embedding: EmbeddingVector | None = None
+    embedding_model: SetEmbeddingModel = "muq_mulan"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_str(self.id, "id"))
@@ -179,6 +182,14 @@ class DJSet:
             self.embedding, EmbeddingVector
         ):
             raise TypeError("embedding must be an EmbeddingVector or None")
+        if (
+            not isinstance(self.embedding_model, str)
+            or self.embedding_model not in SET_EMBEDDING_MODELS
+        ):
+            raise ValueError(
+                f"embedding_model must be one of {sorted(SET_EMBEDDING_MODELS)}, "
+                f"got {self.embedding_model!r}"
+            )
         object.__setattr__(
             self,
             "passages",

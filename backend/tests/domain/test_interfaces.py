@@ -562,8 +562,12 @@ def test_maest_and_online_discovery_domain_contracts() -> None:
         assert sig.parameters["maest_backfill_only"].default is False
 
     sig_outstanding = inspect.signature(IColabWorkTracker.list_outstanding_track_ids)
-    assert "engine" in sig_outstanding.parameters
-    assert sig_outstanding.parameters["engine"].default is None
+    assert "engines" in sig_outstanding.parameters
+    assert sig_outstanding.parameters["engines"].default is None
+    assert (
+        sig_outstanding.parameters["engines"].kind
+        is inspect.Parameter.KEYWORD_ONLY
+    )
 
     sig_llm = inspect.signature(ILLMService.generate_seed_artists)
     assert "reference_artists" in sig_llm.parameters
@@ -649,7 +653,7 @@ def test_maest_and_online_discovery_domain_contracts() -> None:
     assert asyncio.run(read.count_maest_embedded()) == 0
     assert asyncio.run(read.count_maest_pending()) == 0
     assert asyncio.run(read.find_similar_maest(vec, SearchFilter())) == ()
-    assert asyncio.run(DummyAnalytics().resolve_active_taste_model()) == "clap"
+    assert asyncio.run(DummyAnalytics().resolve_active_taste_model()) == "muq_mulan"
     assert asyncio.run(write.upsert_maest_many((item,))) == 0
     assert asyncio.run(write.reset_maest_embeddings()) == 0
     assert asyncio.run(
@@ -663,5 +667,237 @@ def test_maest_and_online_discovery_domain_contracts() -> None:
             provider_sources=("deezer-graph",),
         ),
     )
+
+
+def test_muq_3model_domain_interfaces_and_defaults() -> None:
+    import asyncio
+
+    from domain.entities.dj_set import TrackMatch
+    from domain.entities.search import SearchFilter
+    from domain.entities.track import Track
+    from domain.interfaces import (
+        IAudioEmbedder,
+        IStyleEmbedder,
+        MuqTrackEmbedding,
+    )
+    from domain.interfaces.repositories import (
+        ColabExportSummary,
+        ITrackAnalyticsStore,
+        ITrackReadStore,
+        ITrackWriteStore,
+    )
+    from domain.value_objects.audio_features import EmbeddingVector
+
+    mulan_vec = EmbeddingVector((1.0, 0.0))
+    large_vec = EmbeddingVector((0.0, 1.0, 0.0))
+
+    # Optional non-abstract lifecycle hooks on embedder ABCs
+    for abc_cls in (IAudioEmbedder, IStyleEmbedder):
+        for hook in ("offload_to_cpu", "close"):
+            assert hasattr(abc_cls, hook)
+            assert hook not in abc_cls.__abstractmethods__
+
+    # MuqTrackEmbedding validation
+    bundle = MuqTrackEmbedding(
+        track_id="  t1  ",
+        mulan_vector=mulan_vec,
+        large_vector=large_vec,
+        embed_source="local_core",
+        bpm=126.0,
+        camelot_key=" 8A ",
+        genre=" Techno ",
+    )
+    assert bundle.track_id == "t1"
+    assert bundle.embed_source == "local_core"
+    assert bundle.camelot_key == "8A"
+    assert bundle.genre == "Techno"
+    assert MuqTrackEmbedding(track_id="t1", mulan_vector=mulan_vec).embed_source == "preview"
+    assert MuqTrackEmbedding(track_id="t1", large_vector=large_vec).mulan_vector is None
+
+    with pytest.raises(ValueError, match="mulan_vector or large_vector"):
+        MuqTrackEmbedding(track_id="t1")
+    with pytest.raises(TypeError, match="mulan_vector"):
+        MuqTrackEmbedding(track_id="t1", mulan_vector=(1.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="large_vector"):
+        MuqTrackEmbedding(track_id="t1", large_vector=(1.0, 0.0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="embed_source"):
+        MuqTrackEmbedding(track_id="t1", mulan_vector=mulan_vec, embed_source="bad")  # type: ignore[arg-type]
+
+    # ColabExportSummary default engine
+    summary = ColabExportSummary(
+        export_id="exp-1",
+        status="active",
+        total_selected=10,
+        resolved_tracks=0,
+        pending_tracks=10,
+        error_tracks=0,
+        created_at="2026-12-27T00:00:00Z",
+        updated_at="2026-12-27T00:00:00Z",
+    )
+    assert summary.engine == "muq"
+
+    # Abstract find_by_filter remains abstract
+    assert "find_by_filter" in ITrackReadStore.__abstractmethods__
+
+    # Verify signatures on analytics store
+    sig_artists = inspect.signature(ITrackAnalyticsStore.list_artists_summary)
+    assert "style" in sig_artists.parameters
+    assert sig_artists.parameters["style"].default is None
+    for fn in (
+        ITrackAnalyticsStore.get_track_taste_ranking,
+        ITrackAnalyticsStore.find_taste_matches,
+    ):
+        sig = inspect.signature(fn)
+        assert "style_filter" in sig.parameters
+        assert sig.parameters["style_filter"].default is None
+    for fn in (
+        ITrackAnalyticsStore.preview_index_queue,
+        ITrackAnalyticsStore.preview_index_queue_artist_tracks,
+    ):
+        sig = inspect.signature(fn)
+        assert "muq_backfill_only" in sig.parameters
+        assert sig.parameters["muq_backfill_only"].default is False
+
+    sig_reset = inspect.signature(ITrackWriteStore.reset_embeddings)
+    assert "engine" in sig_reset.parameters
+    assert sig_reset.parameters["engine"].default == "all"
+
+    t_done = Track(
+        id="t-done",
+        title="Done",
+        artist="Art",
+        local_path="/music/done.flac",
+        maest_embedded=True,
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+        muq_embed_source="local_core",
+    )
+    t_legacy_only = Track(
+        id="t-legacy",
+        title="Legacy",
+        artist="Art",
+        local_path="/music/legacy.flac",
+        is_embedded=True,
+        embed_source="local_core",
+        maest_embedded=True,
+    )
+    t_missing_large = Track(
+        id="t-nolarge",
+        title="NoLarge",
+        artist="Art",
+        local_path="/music/nolarge.flac",
+        maest_embedded=True,
+        muq_mulan_embedded=True,
+        muq_embed_source="local_core",
+    )
+    sentinel_match = TrackMatch(track=t_done, similarity_score=0.9)
+
+    class StubRead(ITrackReadStore):
+        def __init__(self) -> None:
+            self.find_similar_calls = 0
+
+        async def get_by_id(self, track_id):
+            return None
+
+        async def get_by_external_id(self, source, external_id):
+            return None
+
+        async def get_many(self, track_ids):
+            return (t_done,)
+
+        async def find_similar(self, embedding, search_filter):
+            self.find_similar_calls += 1
+            return (sentinel_match,)
+
+        async def find_by_filter(self, search_filter):
+            return (t_done, t_legacy_only)
+
+        async def search_tracks(self, query, limit=30):
+            return ()
+
+        async def get_heard_ids(self):
+            return frozenset()
+
+        async def count(self):
+            return 3
+
+        async def count_embedded(self):
+            return 3
+
+        async def list_unembedded(self, limit=100, *, max_failures=3):
+            return ()
+
+        async def list_embedded(self, limit=20, *, offset=0, features_first=False):
+            return ()
+
+        async def list_reindexable(self, limit=100, *, max_failures=3):
+            return (t_done, t_legacy_only, t_missing_large)
+
+        async def get_embedded_ids(self, track_ids):
+            return frozenset({"t-done"})
+
+        async def get_embedded_local_paths(self, paths):
+            return frozenset({"/music/done.flac"})
+
+    class StubWrite(ITrackWriteStore):
+        async def upsert_many(self, tracks):
+            return 0
+
+        async def mark_heard(self, track_id):
+            return None
+
+        async def set_heard(self, track_id, heard):
+            return None
+
+        async def mark_index_failed(self, track_id):
+            return None
+
+        async def reset_embeddings(self, engine="all"):
+            return 0
+
+    class StubAnalytics(ITrackAnalyticsStore):
+        def __init__(self) -> None:
+            self.seen_style_filter: str | None = None
+
+        async def get_track_taste_ranking(self, **kwargs):  # type: ignore[override]
+            self.seen_style_filter = kwargs.get("style_filter")
+            return {}
+
+    read = StubRead()
+    sf = SearchFilter()
+    assert asyncio.run(read.find_by_filter_page(sf, offset=0)) == (t_done, t_legacy_only)
+    assert asyncio.run(read.find_by_filter_page(sf, offset=2)) == ()
+    assert asyncio.run(read.count_by_filter(sf)) == 2
+    assert asyncio.run(read.get_fully_embedded_ids(("t-done", "t-legacy"))) == frozenset({"t-done"})
+    assert asyncio.run(
+        read.get_fully_embedded_local_paths(("/music/done.flac",))
+    ) == frozenset({"/music/done.flac"})
+    assert asyncio.run(read.get_muq_pending_ids(10)) == ()
+    assert asyncio.run(read.count_muq_pending()) == 0
+    assert asyncio.run(read.count_muq_mulan_embedded()) == 0
+    assert asyncio.run(read.count_muq_large_embedded()) == 0
+    assert asyncio.run(read.get_all_models_pending_ids(10)) == ()
+    assert asyncio.run(read.count_all_models_pending()) == 0
+    assert asyncio.run(read.get_muq_mulan_vector_by_id("t-done")) is None
+    assert asyncio.run(read.get_muq_large_vector_by_id("t-done")) is None
+    assert asyncio.run(read.get_muq_mulan_vectors_by_ids(("t-done",))) == {}
+    assert asyncio.run(read.get_muq_large_vectors_by_ids(("t-done",))) == {}
+    assert asyncio.run(read.get_maest_vectors_by_ids(("t-done",))) == {}
+    assert asyncio.run(read.get_muq_mulan_domain_means()) is None
+    assert asyncio.run(read.get_muq_large_domain_means()) is None
+    assert asyncio.run(read.find_similar_muq_mulan(mulan_vec, sf)) == (sentinel_match,)
+    assert read.find_similar_calls == 1
+    assert asyncio.run(read.find_similar_muq_large(large_vec, sf)) == ()
+
+    # local_upgrade_only skips ONLY when all 3 models + muq_embed_source == 'local_core'
+    candidates = asyncio.run(read.resolve_index_candidate_ids(local_upgrade_only=True))
+    assert candidates == ("t-legacy", "t-nolarge")
+
+    assert asyncio.run(StubWrite().upsert_muq_many((bundle,))) == 0
+
+    analytics = StubAnalytics()
+    assert asyncio.run(analytics.get_top_styles()) == ()
+    asyncio.run(analytics.find_taste_matches(style_filter="Electronic---Techno"))
+    assert analytics.seen_style_filter == "Electronic---Techno"
 
 

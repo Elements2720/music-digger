@@ -30,6 +30,7 @@ from .repositories import (
     ITrackRepository,
     ITrackWriteStore,
     MaestTrackEmbedding,
+    MuqTrackEmbedding,
     TrackFeatureRepairResult,
 )
 
@@ -63,6 +64,7 @@ __all__ = [
     "ITrackWriteStore",
     "ITracklistAligner",
     "MaestTrackEmbedding",
+    "MuqTrackEmbedding",
     "StyleEmbeddingResult",
     "TrackDownloadResult",
     "TrackFeatureRepairResult",

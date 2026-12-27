@@ -41,6 +41,7 @@ class SearchFilter:
     has_local: bool | None = None
     source_filter: str | None = None
     include_unknown_key: bool = False
+    style_filter: str | None = None
 
     def __post_init__(self) -> None:
         minimum = self._normalize_bpm_bound(self.bpm_min, "bpm_min")
@@ -118,6 +119,11 @@ class SearchFilter:
             "include_unknown_key",
             require_bool(self.include_unknown_key, "include_unknown_key"),
         )
+        object.__setattr__(
+            self,
+            "style_filter",
+            optional_str(self.style_filter, "style_filter"),
+        )
 
     @staticmethod
     def _normalize_bpm_bound(value: object | None, field: str) -> float | None:
@@ -178,6 +184,10 @@ class SearchFilter:
             return False
         if self.has_local is False and track.local_path:
             return False
+        if self.style_filter is not None:
+            target_style = self.style_filter.casefold()
+            if not any(tag.strip().casefold() == target_style for tag in track.style_tags):
+                return False
         return not (
             self.source_filter is not None
             and track.source.casefold() != self.source_filter.casefold()

@@ -19,6 +19,7 @@ from .analytics import (
     SimilarArtistMatch,
     SimilarArtistsResult,
     SourceStat,
+    StyleStat,
 )
 from .dj_set import DJSet, DownloadedSet, Passage, SetMatch, TrackMatch
 from .search import SearchFilter
@@ -83,6 +84,7 @@ __all__ = [
     "SimilarArtistMatch",
     "SimilarArtistsResult",
     "SourceStat",
+    "StyleStat",
     "Track",
     "TrackMatch",
     "TrackReference",

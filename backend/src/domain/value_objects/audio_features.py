@@ -207,7 +207,8 @@ class EmbeddingVector:
     ``dimension`` is optional at construction: when omitted it is inferred from
     ``values``; when supplied it must match. Dimension consistency is also
     enforced when comparing vectors. Use :meth:`validate_dimension` when a model
-    has a known output width (for example CLAP's 512-dimensional embeddings).
+    has a known output width (for example MuQ-MuLan's 512-dimensional or
+    Discogs-MAEST's 519-dimensional embeddings).
     """
 
     values: tuple[float, ...]

@@ -37,6 +37,21 @@ class GenreStat:
 
 
 @dataclass(frozen=True, slots=True)
+class StyleStat:
+    """Track count for a Discogs-MAEST style tag."""
+
+    style: str
+    track_count: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "style", require_str(self.style, "style"))
+        cnt = require_int(self.track_count, "track_count")
+        if cnt < 0:
+            raise ValueError("track_count must be non-negative")
+        object.__setattr__(self, "track_count", cnt)
+
+
+@dataclass(frozen=True, slots=True)
 class BpmBucketStat:
     """Track count within a BPM range bucket."""
 
@@ -170,7 +185,7 @@ class ArtistSummary:
 
 @dataclass(frozen=True, slots=True)
 class SimilarArtistMatch:
-    """Artist ranked by CLAP audio similarity to a seed/liked artist profile."""
+    """Artist ranked by audio similarity to a seed/liked artist profile."""
 
     artist: str
     similarity_percent: float
@@ -213,7 +228,7 @@ class SimilarArtistMatch:
 
 @dataclass(frozen=True, slots=True)
 class SimilarArtistsResult:
-    """Artists ranked by CLAP similarity to seed/liked artists."""
+    """Artists ranked by audio similarity to seed/liked artists."""
 
     seed_artists: tuple[str, ...]
     seed_tracks_used: int
@@ -253,6 +268,10 @@ class CatalogAnalytics:
     liked_tracks_count: int = 0
     maest_embedded_count: int = 0
     maest_pending_count: int = 0
+    styles: tuple[StyleStat, ...] = ()
+    muq_mulan_embedded_count: int = 0
+    muq_large_embedded_count: int = 0
+    muq_pending_count: int = 0
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -266,6 +285,9 @@ class CatalogAnalytics:
             "liked_tracks_count",
             "maest_embedded_count",
             "maest_pending_count",
+            "muq_mulan_embedded_count",
+            "muq_large_embedded_count",
+            "muq_pending_count",
         ):
             val = require_int(getattr(self, field_name), field_name)
             if val < 0:
@@ -285,6 +307,9 @@ class CatalogAnalytics:
         )
         object.__setattr__(
             self, "top_keys", freeze_tuple(self.top_keys, "top_keys", KeyStat)
+        )
+        object.__setattr__(
+            self, "styles", freeze_tuple(self.styles, "styles", StyleStat)
         )
 
 

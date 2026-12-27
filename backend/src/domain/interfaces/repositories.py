@@ -24,6 +24,7 @@ from .._validation import (
     require_int,
     require_str,
 )
+from ..audio_sampling import VALID_EMBED_SOURCES, EmbedSource
 from ..entities.analytics import (
     ArtistSummary,
     CatalogAnalytics,
@@ -34,6 +35,7 @@ from ..entities.analytics import (
     SeedBreakdown,
     SeedWriteSummary,
     SimilarArtistMatch,
+    StyleStat,
 )
 from ..entities.dj_set import DJSet, SetMatch, TrackMatch
 from ..entities.search import SearchFilter
@@ -47,6 +49,7 @@ from ..entities.track import (
     Track,
 )
 from ..genres import track_passes_backlog_gate
+from ..similarity_math import DomainMeans
 from ..value_objects.audio_features import EmbeddingVector
 
 
@@ -99,6 +102,48 @@ class MaestTrackEmbedding:
             "style_tags",
             freeze_tuple(self.style_tags, "style_tags", str),
         )
+        if self.bpm is not None:
+            object.__setattr__(self, "bpm", require_float(self.bpm, "bpm"))
+        object.__setattr__(
+            self, "camelot_key", optional_str(self.camelot_key, "camelot_key")
+        )
+        object.__setattr__(self, "genre", optional_str(self.genre, "genre"))
+
+
+@dataclass(frozen=True, slots=True)
+class MuqTrackEmbedding:
+    """One OpenMuQ embedding bundle (MuQ-MuLan and/or MuQ-large) for persistence."""
+
+    track_id: str
+    mulan_vector: EmbeddingVector | None = None
+    large_vector: EmbeddingVector | None = None
+    embed_source: EmbedSource = "preview"
+    bpm: float | None = None
+    camelot_key: str | None = None
+    genre: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "track_id", require_str(self.track_id, "track_id"))
+        if self.mulan_vector is not None and not isinstance(
+            self.mulan_vector, EmbeddingVector
+        ):
+            raise TypeError("mulan_vector must be an EmbeddingVector or None")
+        if self.large_vector is not None and not isinstance(
+            self.large_vector, EmbeddingVector
+        ):
+            raise TypeError("large_vector must be an EmbeddingVector or None")
+        if self.mulan_vector is None and self.large_vector is None:
+            raise ValueError(
+                "at least one of mulan_vector or large_vector must be provided"
+            )
+        if (
+            not isinstance(self.embed_source, str)
+            or self.embed_source not in VALID_EMBED_SOURCES
+        ):
+            raise ValueError(
+                f"embed_source must be one of {sorted(VALID_EMBED_SOURCES)}, "
+                f"got {self.embed_source!r}"
+            )
         if self.bpm is not None:
             object.__setattr__(self, "bpm", require_float(self.bpm, "bpm"))
         object.__setattr__(
@@ -168,9 +213,136 @@ class ITrackReadStore(ABC):
         del embedding, search_filter
         return ()
 
+    async def get_muq_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        local_first: bool = True,
+        exclude_local_path: bool = False,
+    ) -> tuple[str, ...]:
+        """Return track IDs awaiting MuQ embeddings."""
+        del limit, max_failures, local_first, exclude_local_path
+        return ()
+
+    async def count_muq_pending(
+        self,
+        max_failures: int = 3,
+        exclude_local_path: bool = False,
+    ) -> int:
+        """Return the number of tracks still pending MuQ embedding."""
+        del max_failures, exclude_local_path
+        return 0
+
+    async def count_muq_mulan_embedded(self) -> int:
+        """Return the number of tracks with a stored MuQ-MuLan embedding."""
+        return 0
+
+    async def count_muq_large_embedded(self) -> int:
+        """Return the number of tracks with a stored MuQ-large embedding."""
+        return 0
+
+    async def get_all_models_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        *,
+        exclude_local_path: bool = True,
+    ) -> tuple[str, ...]:
+        """Return track IDs missing any model embedding across the 3-model stack."""
+        del limit, max_failures, exclude_local_path
+        return ()
+
+    async def count_all_models_pending(
+        self,
+        max_failures: int = 3,
+        *,
+        exclude_local_path: bool = True,
+    ) -> int:
+        """Return the number of tracks missing any model embedding."""
+        del max_failures, exclude_local_path
+        return 0
+
+    async def get_muq_mulan_vector_by_id(
+        self, track_id: str
+    ) -> EmbeddingVector | None:
+        """Return the stored MuQ-MuLan embedding for ``track_id``, if present."""
+        del track_id
+        return None
+
+    async def get_muq_large_vector_by_id(
+        self, track_id: str
+    ) -> EmbeddingVector | None:
+        """Return the stored MuQ-large embedding for ``track_id``, if present."""
+        del track_id
+        return None
+
+    async def get_muq_mulan_vectors_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, tuple[EmbeddingVector, EmbedSource | None]]:
+        """Return ``{track_id: (vector, embed_source)}`` from MuQ-MuLan store."""
+        del track_ids
+        return {}
+
+    async def get_muq_large_vectors_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, tuple[EmbeddingVector, EmbedSource | None]]:
+        """Return ``{track_id: (vector, embed_source)}`` from MuQ-large store."""
+        del track_ids
+        return {}
+
+    async def get_maest_vectors_by_ids(
+        self, track_ids: Sequence[str]
+    ) -> dict[str, EmbeddingVector]:
+        """Return ``{track_id: vector}`` from the MAEST store."""
+        del track_ids
+        return {}
+
+    async def get_muq_mulan_domain_means(self) -> DomainMeans | None:
+        """Return catalog domain-mean vectors for MuQ-MuLan centering."""
+        return None
+
+    async def get_muq_large_domain_means(self) -> DomainMeans | None:
+        """Return catalog domain-mean vectors for MuQ-large centering."""
+        return None
+
+    async def find_similar_muq_mulan(
+        self,
+        embedding: EmbeddingVector,
+        search_filter: SearchFilter,
+    ) -> Sequence[TrackMatch]:
+        """Return nearest catalog tracks in the MuQ-MuLan embedding space."""
+        return await self.find_similar(embedding, search_filter)
+
+    async def find_similar_muq_large(
+        self,
+        embedding: EmbeddingVector,
+        search_filter: SearchFilter,
+    ) -> Sequence[TrackMatch]:
+        """Return nearest catalog tracks in the MuQ-large embedding space."""
+        del embedding, search_filter
+        return ()
+
     @abstractmethod
     async def find_by_filter(self, search_filter: SearchFilter) -> Sequence[Track]:
         """Return metadata-only matches without running a vector query."""
+
+    async def find_by_filter_page(
+        self,
+        search_filter: SearchFilter,
+        *,
+        offset: int = 0,
+    ) -> Sequence[Track]:
+        """Return one page of metadata-only matches starting at ``offset``."""
+        offset_val = require_int(offset, "offset")
+        if offset_val < 0:
+            raise ValueError("offset must not be negative")
+        if offset_val == 0:
+            return await self.find_by_filter(search_filter)
+        return ()
+
+    async def count_by_filter(self, search_filter: SearchFilter) -> int:
+        """Return total count of tracks matching ``search_filter``."""
+        return len(await self.find_by_filter(search_filter))
 
     @abstractmethod
     async def search_tracks(self, query: str, limit: int = 30) -> Sequence[Track]:
@@ -230,6 +402,30 @@ class ITrackReadStore(ABC):
     async def get_embedded_local_paths(self, paths: Collection[str]) -> frozenset[str]:
         """Return the subset of ``paths`` that already belong to embedded tracks."""
         return frozenset()
+
+    async def get_fully_embedded_ids(
+        self,
+        track_ids: Sequence[str],
+        *,
+        require_local_core: bool = False,
+        require_maest: bool = True,
+        require_muq_large: bool = True,
+    ) -> frozenset[str]:
+        """Return IDs embedded across the requested active vector stores."""
+        del require_local_core, require_maest, require_muq_large
+        return await self.get_embedded_ids(track_ids)
+
+    async def get_fully_embedded_local_paths(
+        self,
+        local_paths: Collection[str],
+        *,
+        require_local_core: bool = False,
+        require_maest: bool = True,
+        require_muq_large: bool = True,
+    ) -> frozenset[str]:
+        """Return local paths embedded across the requested active vector stores."""
+        del require_local_core, require_maest, require_muq_large
+        return await self.get_embedded_local_paths(local_paths)
 
     async def get_artists_with_local_tracks(self) -> frozenset[str]:
         """Return normalized artist keys for artists who have local tracks."""
@@ -402,7 +598,13 @@ class ITrackReadStore(ABC):
             if local_upgrade_only:
                 if not has_local_path:
                     continue
-                if not reindex and track.is_embedded and track.embed_source == "local_core":
+                if (
+                    not reindex
+                    and track.muq_mulan_embedded
+                    and track.muq_large_embedded
+                    and track.maest_embedded
+                    and track.muq_embed_source == "local_core"
+                ):
                     continue
             elif reindex:
                 if track.preview_url is None and not has_local_path:
@@ -478,13 +680,21 @@ class ITrackWriteStore(ABC):
         """
 
     @abstractmethod
-    async def reset_embeddings(self) -> int:
-        """Drop every stored embedding, keeping track metadata.
+    async def reset_embeddings(
+        self,
+        engine: Literal["all", "maest", "muq"] = "all",
+    ) -> int:
+        """Drop stored embeddings for ``engine``, keeping track metadata.
 
-        Clears the vector index and the embedded/BPM/key columns in SQLite so
-        a fresh ``dig index`` run re-embeds the catalog from scratch. Returns
-        the number of tracks that had embeddings.
+        Clears the target vector index(es) and corresponding SQLite flags so
+        a fresh indexing run re-embeds cleanly. Returns the number of tracks
+        that had embeddings cleared.
         """
+
+    async def upsert_muq_many(self, items: Sequence[MuqTrackEmbedding]) -> int:
+        """Persist OpenMuQ embeddings (MuQ-MuLan and/or MuQ-large), returning count written."""
+        del items
+        return 0
 
     async def upsert_maest_many(self, items: Sequence[MaestTrackEmbedding]) -> int:
         """Persist MAEST embeddings and predicted style tags, returning count written."""
@@ -520,9 +730,9 @@ class ITrackWriteStore(ABC):
 class ITrackAnalyticsStore(ABC):
     """Artist summaries, taste scoring, catalog analytics, and cache invalidation."""
 
-    async def resolve_active_taste_model(self) -> Literal["maest", "clap"]:
+    async def resolve_active_taste_model(self) -> Literal["maest", "muq_mulan"]:
         """Return the active embedding engine used for taste matching."""
-        return "clap"
+        return "muq_mulan"
 
     async def list_artists_summary(
         self,
@@ -531,6 +741,7 @@ class ITrackAnalyticsStore(ABC):
         genre: str | None = None,
         genres: Sequence[str] = (),
         genre_mode: Literal["any", "only", "none"] = "any",
+        style: str | None = None,
         source: str | None = None,
         min_year: int | None = None,
         max_year: int | None = None,
@@ -620,6 +831,7 @@ class ITrackAnalyticsStore(ABC):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
@@ -643,6 +855,7 @@ class ITrackAnalyticsStore(ABC):
         liked_artist_keys: frozenset[str] = frozenset(),
         liked_track_ids: frozenset[str] = frozenset(),
         genre: str | None = None,
+        style_filter: str | None = None,
         source: str | None = None,
         liked_weight: float = 2.0,
         local_weight: float = 1.0,
@@ -666,6 +879,7 @@ class ITrackAnalyticsStore(ABC):
             liked_artist_keys=liked_artist_keys,
             liked_track_ids=liked_track_ids,
             genre=genre,
+            style_filter=style_filter,
             source=source,
             liked_weight=liked_weight,
             local_weight=local_weight,
@@ -704,6 +918,7 @@ class ITrackAnalyticsStore(ABC):
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -723,6 +938,7 @@ class ITrackAnalyticsStore(ABC):
             reindex,
             local_upgrade_only,
             maest_backfill_only,
+            muq_backfill_only,
             artists,
             liked_only,
             prioritize_liked,
@@ -746,6 +962,7 @@ class ITrackAnalyticsStore(ABC):
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         artists: Sequence[str] = (),
         liked_only: bool = False,
         prioritize_liked: bool = False,
@@ -764,6 +981,7 @@ class ITrackAnalyticsStore(ABC):
             reindex,
             local_upgrade_only,
             maest_backfill_only,
+            muq_backfill_only,
             artists,
             liked_only,
             prioritize_liked,
@@ -779,6 +997,11 @@ class ITrackAnalyticsStore(ABC):
 
     async def get_top_genres(self, limit: int = 50) -> Sequence[GenreStat]:
         """Return top genres ordered by descending track count."""
+        return ()
+
+    async def get_top_styles(self, limit: int = 100) -> Sequence[StyleStat]:
+        """Return top Discogs-MAEST styles ordered by descending track count."""
+        del limit
         return ()
 
     async def get_cached_catalog_analytics(self) -> CatalogAnalytics | None:
@@ -1318,7 +1541,7 @@ class ColabExportSummary:
     error_tracks: int
     created_at: str
     updated_at: str
-    engine: Literal["clap", "maest"] = "clap"
+    engine: Literal["muq", "maest", "all", "clap"] = "muq"
 
 
 class IArtistMbidCacheRepository(ABC):
@@ -1340,7 +1563,9 @@ class IColabWorkTracker(ABC):
 
     @abstractmethod
     async def list_outstanding_track_ids(
-        self, engine: Literal["clap", "maest"] | None = None
+        self,
+        *,
+        engines: Collection[Literal["muq", "maest", "all", "clap"]] | None = None,
     ) -> frozenset[str]:
         """Return all track IDs belonging to unresolved Colab exports (fail-closed)."""
 
