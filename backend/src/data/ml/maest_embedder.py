@@ -13,6 +13,7 @@ Critical hardware/precision invariants (verified on GTX 1660 Super):
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import threading
@@ -119,6 +120,9 @@ class MaestAudioEmbedder(IStyleEmbedder):
         self._model: Any | None = None
         self._labels: tuple[str, ...] | None = None
         self._device: Any | None = None
+        self._target_device: Any | None = None
+        self._offloaded_to_cpu: bool = False
+        self._cpu_fallback_permanent: bool = False
         self._oom_retries: int = 0
         self._cpu_fallbacks: int = 0
 
@@ -146,6 +150,21 @@ class MaestAudioEmbedder(IStyleEmbedder):
             ):
                 self._torch.cuda.empty_cache()
 
+    def offload_to_cpu(self) -> None:
+        """Move model weights to CPU RAM to free VRAM between sequential stages."""
+        with self._infer_lock:
+            if self._model is None or self._torch is None:
+                return
+            was_cuda = getattr(self._device, "type", None) == "cuda"
+            if was_cuda:
+                cpu_device = self._torch.device("cpu")
+                self._model = self._model.to(cpu_device)
+                self._device = cpu_device
+            self._offloaded_to_cpu = True
+            if was_cuda:
+                gc.collect()
+                self._torch.cuda.empty_cache()
+
     def close(self) -> None:
         """Release the loaded model and clear CUDA cache if active on GPU."""
         with self._infer_lock:
@@ -157,7 +176,10 @@ class MaestAudioEmbedder(IStyleEmbedder):
             self._model = None
             self._labels = None
             self._device = None
+            self._target_device = None
             self._torch = None
+            self._offloaded_to_cpu = False
+            self._cpu_fallback_permanent = False
             self._working_batch_size = self._batch_size
 
     def embed_batch_with_styles(
@@ -201,6 +223,8 @@ class MaestAudioEmbedder(IStyleEmbedder):
                             model = model.to(cpu_device)
                             self._model = model
                             self._device = cpu_device
+                            self._cpu_fallback_permanent = True
+                            self._offloaded_to_cpu = False
                             self._cpu_fallbacks += 1
                             continue
                         next_bs = max(1, chunk_len // 2)
@@ -322,7 +346,12 @@ class MaestAudioEmbedder(IStyleEmbedder):
         ]
 
     def _ensure_loaded(self) -> tuple[Any, Any, tuple[str, ...], Any]:
-        if self._torch is not None and self._model is not None and self._labels is not None:
+        if (
+            self._torch is not None
+            and self._model is not None
+            and self._labels is not None
+            and (not self._offloaded_to_cpu or self._cpu_fallback_permanent)
+        ):
             return self._torch, self._model, self._labels, self._device
         with self._lock:
             if (
@@ -330,6 +359,10 @@ class MaestAudioEmbedder(IStyleEmbedder):
                 and self._model is not None
                 and self._labels is not None
             ):
+                if self._offloaded_to_cpu and not self._cpu_fallback_permanent:
+                    self._model = self._model.to(self._target_device)
+                    self._device = self._target_device
+                    self._offloaded_to_cpu = False
                 return self._torch, self._model, self._labels, self._device
 
             import torch
@@ -360,7 +393,10 @@ class MaestAudioEmbedder(IStyleEmbedder):
             self._torch = torch
             self._model = model
             self._labels = labels
+            self._target_device = device
             self._device = device
+            self._offloaded_to_cpu = False
+            self._cpu_fallback_permanent = False
             return torch, model, labels, device
 
     def _resolve_device(self, torch: Any) -> Any:

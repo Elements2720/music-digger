@@ -2,7 +2,7 @@
 
 Streams audio in-process through PyAV (``thread_count = 1``, zero ``ffmpeg``
 subprocesses), computes a single STFT + log-Mel spectrogram per block (or
-incrementally embeds 10 s CLAP windows in bounded micro-batches ``<= 16``),
+incrementally embeds 10 s MuQ-MuLan windows in bounded micro-batches ``<= 16``),
 and detects passage boundaries with ``ruptures.KernelCPD(kernel="linear")``.
 """
 
@@ -38,7 +38,7 @@ StftHop = 512
 StftNfft = 2048
 _MFCC_DIM = 13
 _MFCC_SCALE = 50.0
-_SEMANTIC_SAMPLE_RATE = 48_000
+_SEMANTIC_SAMPLE_RATE = 24_000
 _SEMANTIC_WINDOW_SECONDS = 10.0
 _SEMANTIC_HOP_SECONDS = 15.0
 _SEMANTIC_MAX_BATCH = 16
@@ -207,7 +207,7 @@ class SetSegmenter(IAudioSegmenter):
         window_seconds: float = _SEMANTIC_WINDOW_SECONDS,
         hop_seconds: float = _SEMANTIC_HOP_SECONDS,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Stream 48 kHz mono PCM, frame exact windows, and embed incrementally in batches <= 16."""
+        """Stream 24 kHz mono PCM, frame exact windows, and embed incrementally in batches <= 16."""
         if self._embedder is None:
             return np.zeros((0, 0), dtype=np.float32), np.zeros(0, dtype=np.float64)
 

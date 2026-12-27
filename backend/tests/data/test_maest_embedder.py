@@ -432,3 +432,123 @@ def test_invalid_pcm_byte_length_raises_value_error() -> None:
 
     with pytest.raises(ValueError, match="float32"):
         embedder.embed_batch_with_styles([bad])
+
+
+def test_offload_to_cpu_reloads_back_to_cuda_on_next_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_calls = 0
+
+    def spy_empty() -> None:
+        nonlocal empty_calls
+        empty_calls += 1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", spy_empty)
+
+    class FakeDeviceTensor:
+        def __init__(self, inner: torch.Tensor, device_type: str = "cpu") -> None:
+            self._inner = inner
+            self._device_type = device_type
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return tuple(int(d) for d in self._inner.shape)
+
+        @property
+        def dtype(self) -> torch.dtype:
+            return self._inner.dtype
+
+        def to(self, device: Any) -> FakeDeviceTensor | torch.Tensor:
+            dev_type = getattr(device, "type", str(device))
+            if dev_type == "cpu":
+                return self._inner
+            return FakeDeviceTensor(self._inner, dev_type)
+
+    orig_from_numpy = torch.from_numpy
+    monkeypatch.setattr(
+        torch, "from_numpy", lambda arr: FakeDeviceTensor(orig_from_numpy(arr))
+    )
+
+    class DeviceUnwrappingModel(FakeMaestModel):
+        def __call__(self, x: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            inner = x._inner if isinstance(x, FakeDeviceTensor) else x
+            return super().__call__(inner)
+
+    model = DeviceUnwrappingModel()
+    embedder = MaestAudioEmbedder(device="auto", model_loader=lambda _: model)
+
+    embedder.embed_batch_with_styles([_make_audio(0.5)])
+    assert embedder.resolved_device == torch.device("cuda")
+    assert empty_calls == 0
+
+    embedder.offload_to_cpu()
+    assert embedder.resolved_device == torch.device("cpu")
+    assert embedder._offloaded_to_cpu is True
+    assert embedder._cpu_fallback_permanent is False
+    assert empty_calls == 1
+
+    embedder.embed_batch_with_styles([_make_audio(0.5)])
+    assert embedder.resolved_device == torch.device("cuda")
+    assert embedder._offloaded_to_cpu is False
+    assert model.call_order == [
+        "init_melspectrogram",
+        "eval",
+        "to:cuda",
+        "to:cpu",
+        "to:cuda",
+    ]
+
+
+def test_offload_to_cpu_after_permanent_oom_fallback_stays_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    class FakeDeviceTensor:
+        def __init__(self, inner: torch.Tensor, device_type: str = "cpu") -> None:
+            self._inner = inner
+            self._device_type = device_type
+
+        def to(self, device: Any) -> FakeDeviceTensor | torch.Tensor:
+            dev_type = getattr(device, "type", str(device))
+            if dev_type == "cpu":
+                return self._inner
+            return FakeDeviceTensor(self._inner, dev_type)
+
+    orig_from_numpy = torch.from_numpy
+    monkeypatch.setattr(
+        torch, "from_numpy", lambda arr: FakeDeviceTensor(orig_from_numpy(arr))
+    )
+
+    class CudaAlwaysOomModel(FakeMaestModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.device_type = "cpu"
+
+        def to(self, device: Any) -> CudaAlwaysOomModel:
+            self.device_type = getattr(device, "type", str(device))
+            return super().to(device)
+
+        def __call__(self, x: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            if self.device_type == "cuda":
+                raise torch.cuda.OutOfMemoryError("cuda exhausted at bs=1")
+            inner = x._inner if isinstance(x, FakeDeviceTensor) else x
+            return super().__call__(inner)
+
+    model = CudaAlwaysOomModel()
+    embedder = MaestAudioEmbedder(device="auto", batch_size=1, model_loader=lambda _: model)
+
+    embedder.embed_batch_with_styles([_make_audio(0.5)])
+    assert embedder.resolved_device == torch.device("cpu")
+    assert embedder._cpu_fallback_permanent is True
+
+    model.moved_to.clear()
+    embedder.offload_to_cpu()
+    assert embedder._cpu_fallback_permanent is True
+
+    embedder.embed_batch_with_styles([_make_audio(0.5)])
+    assert model.moved_to == []
+    assert embedder.resolved_device == torch.device("cpu")
+

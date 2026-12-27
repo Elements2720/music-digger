@@ -206,8 +206,8 @@ def test_semantic_segmentation_with_embedder() -> None:
     from domain.interfaces.audio_engine import IAudioEmbedder
     from domain.value_objects.audio_features import EmbeddingVector
 
-    class FakeClapEmbedder(IAudioEmbedder):
-        model_id = "fake-clap"
+    class FakeMuqMulanEmbedder(IAudioEmbedder):
+        model_id = "fake-muq-mulan"
         embedding_dimension = 512
 
         def __init__(self) -> None:
@@ -225,19 +225,19 @@ def test_semantic_segmentation_with_embedder() -> None:
             self, batch: Sequence[AudioBuffer]
         ) -> Sequence[EmbeddingVector]:
             for buf in batch:
-                assert buf.sample_rate == 48_000, (
-                    f"CLAP embedder requires 48_000 Hz, got {buf.sample_rate}"
+                assert buf.sample_rate == 24_000, (
+                    f"MuQ-MuLan embedder requires 24_000 Hz, got {buf.sample_rate}"
                 )
             return [self.embed(b) for b in batch]
 
-    # 48 kHz mono float32 for 120 seconds (60s tone A, 60s tone B)
-    sample_rate = 48_000
+    # 24 kHz mono float32 for 120 seconds (60s tone A, 60s tone B)
+    sample_rate = 24_000
     n_half = int(60.0 * sample_rate)
     tone_a = np.full(n_half, fill_value=2.0, dtype=np.float32)
     tone_b = np.full(n_half, fill_value=3.0, dtype=np.float32)
     pcm = np.concatenate([tone_a, tone_b]).tobytes()
 
-    embedder = FakeClapEmbedder()
+    embedder = FakeMuqMulanEmbedder()
     segmenter = SetSegmenter(
         stream_factory=_factory(pcm),
         embedder=embedder,
@@ -250,7 +250,7 @@ def test_semantic_segmentation_with_embedder() -> None:
     assert passages[0].start_seconds == 0.0
     assert passages[-1].end_seconds <= 120.0
     assert len(embedder.received_buffers) >= 4
-    assert all(b.sample_rate == 48_000 for b in embedder.received_buffers)
+    assert all(b.sample_rate == 24_000 for b in embedder.received_buffers)
 
 
 def test_single_stft_per_block_passes_log_mel_to_mfcc_and_onset_strength(
@@ -313,7 +313,7 @@ def test_semantic_streaming_batches_at_most_16_and_has_zero_drift_across_odd_chu
     from domain.value_objects.audio_features import EmbeddingVector
 
     class BatchSpyEmbedder(IAudioEmbedder):
-        model_id = "spy-clap"
+        model_id = "spy-muq-mulan"
         embedding_dimension = 512
 
         def __init__(self) -> None:
@@ -328,8 +328,9 @@ def test_semantic_streaming_batches_at_most_16_and_has_zero_drift_across_odd_chu
             self.batch_lengths.append(len(batch))
             out: list[EmbeddingVector] = []
             for buf in batch:
+                assert buf.sample_rate == 24_000
                 arr = np.frombuffer(buf.pcm_bytes, dtype=np.float32)
-                assert arr.size == 480_000
+                assert arr.size == 240_000
                 val = float(arr[0])
                 self.window_first_values.append(val)
                 if val < 150.0:
@@ -338,9 +339,9 @@ def test_semantic_streaming_batches_at_most_16_and_has_zero_drift_across_odd_chu
                     out.append(EmbeddingVector(tuple([0.0, 1.0] + [0.0] * 510)))
             return out
 
-    # 300 seconds at 48 kHz: 20 windows at 15s hop (0, 15, ..., 285 -> batches of 16 and 4).
+    # 300 seconds at 24 kHz: 20 windows at 15s hop (0, 15, ..., 285 -> batches of 16 and 4).
     # Fill each second s with float(s) so window k starting at 15*k MUST have arr[0] == 15.0 * k!
-    sr = 48_000
+    sr = 24_000
     total_sec = 300
     per_sec = np.repeat(np.arange(total_sec, dtype=np.float32), sr)
     raw_bytes = per_sec.tobytes()
@@ -359,7 +360,7 @@ def test_semantic_streaming_batches_at_most_16_and_has_zero_drift_across_odd_chu
     )
     passages = segmenter.detect_passages(Path("fake.m4a"), float(total_sec))
 
-    # Zero drift: window k MUST start at sample 15 * k * 48_000 -> value 15.0 * k!
+    # Zero drift: window k MUST start at sample 15 * k * 24_000 -> value 15.0 * k!
     assert spy.batch_lengths == [16, 4]
     assert spy.window_first_values == [float(15 * k) for k in range(20)]
     boundaries = [p.end_seconds for p in passages[:-1]]
