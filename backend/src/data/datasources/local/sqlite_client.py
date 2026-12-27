@@ -20,7 +20,7 @@ import aiosqlite
 from domain._validation import normalize_artist_key, normalize_track_key
 
 LOGGER = logging.getLogger(__name__)
-SCHEMA_USER_VERSION = 6
+SCHEMA_USER_VERSION = 7
 _LIGATURE_CHARS = frozenset("øØłŁæÆœŒđĐðÐþÞßẞ")
 
 SCHEMA = """
@@ -78,6 +78,12 @@ CREATE TABLE IF NOT EXISTS tracks (
     maest_embedded INTEGER NOT NULL DEFAULT 0
         CHECK (maest_embedded IN (0, 1)),
     style_tags TEXT,
+    muq_mulan_embedded INTEGER NOT NULL DEFAULT 0
+        CHECK (muq_mulan_embedded IN (0, 1)),
+    muq_large_embedded INTEGER NOT NULL DEFAULT 0
+        CHECK (muq_large_embedded IN (0, 1)),
+    muq_embed_source TEXT
+        CHECK (muq_embed_source IS NULL OR muq_embed_source IN ('preview', 'local_core', 'local_segment')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -126,6 +132,7 @@ CREATE INDEX IF NOT EXISTS idx_tracks_reindex_queue
 CREATE INDEX IF NOT EXISTS idx_tracks_local_upgrade
     ON tracks(created_at, id) WHERE local_path IS NOT NULL AND TRIM(local_path) != '';
 CREATE INDEX IF NOT EXISTS idx_tracks_maest_pending ON tracks(maest_embedded, index_failures, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_tracks_muq_pending ON tracks(muq_mulan_embedded, muq_large_embedded, index_failures, created_at, id);
 
 CREATE TABLE IF NOT EXISTS dj_sets (
     id TEXT PRIMARY KEY,
@@ -136,6 +143,7 @@ CREATE TABLE IF NOT EXISTS dj_sets (
     thumbnail_url TEXT,
     bpm_min REAL,
     bpm_max REAL,
+    embedding_model TEXT NOT NULL DEFAULT 'clap',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -669,8 +677,35 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
     if tracks_columns and "style_tags" not in tracks_columns:
         await connection.execute("ALTER TABLE tracks ADD COLUMN style_tags TEXT")
         tracks_altered = True
+    if tracks_columns and "muq_mulan_embedded" not in tracks_columns:
+        await connection.execute(
+            "ALTER TABLE tracks ADD COLUMN muq_mulan_embedded INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (muq_mulan_embedded IN (0, 1))"
+        )
+        tracks_altered = True
+    if tracks_columns and "muq_large_embedded" not in tracks_columns:
+        await connection.execute(
+            "ALTER TABLE tracks ADD COLUMN muq_large_embedded INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (muq_large_embedded IN (0, 1))"
+        )
+        tracks_altered = True
+    if tracks_columns and "muq_embed_source" not in tracks_columns:
+        await connection.execute(
+            "ALTER TABLE tracks ADD COLUMN muq_embed_source TEXT "
+            "CHECK (muq_embed_source IS NULL OR muq_embed_source IN ('preview', 'local_core', 'local_segment'))"
+        )
+        tracks_altered = True
     if tracks_altered and connection.in_transaction:
         await connection.commit()
+
+    async with connection.execute("PRAGMA table_info(dj_sets)") as ds_cursor:
+        dj_sets_columns = {str(row[1]) for row in await ds_cursor.fetchall()}
+    if dj_sets_columns and "embedding_model" not in dj_sets_columns:
+        await connection.execute(
+            "ALTER TABLE dj_sets ADD COLUMN embedding_model TEXT NOT NULL DEFAULT 'clap'"
+        )
+        if connection.in_transaction:
+            await connection.commit()
 
     async with connection.execute("PRAGMA table_info(colab_exports)") as ce_cursor:
         ce_columns = {str(row[1]) for row in await ce_cursor.fetchall()}
@@ -920,6 +955,35 @@ async def _migrate(connection: aiosqlite.Connection) -> None:
         await connection.execute("PRAGMA user_version = 6")
         await connection.commit()
         user_version = 6
+
+    if user_version < 7:
+        await connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_tracks_muq_pending
+                ON tracks(muq_mulan_embedded, muq_large_embedded, index_failures, created_at, id)
+            """
+        )
+        await connection.execute(
+            """
+            UPDATE tracks
+            SET is_embedded = CASE
+                WHEN maest_embedded = 1 OR muq_mulan_embedded = 1 OR muq_large_embedded = 1 THEN 1
+                ELSE 0
+            END
+            """
+        )
+        await connection.execute(
+            """
+            UPDATE set_passages
+            SET embedding = NULL
+            WHERE set_id IN (SELECT id FROM dj_sets WHERE embedding_model = 'clap')
+            """
+        )
+        if connection.in_transaction:
+            await connection.commit()
+        await connection.execute("PRAGMA user_version = 7")
+        await connection.commit()
+        user_version = 7
 
     await connection.execute("PRAGMA foreign_keys = ON")
 

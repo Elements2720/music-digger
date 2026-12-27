@@ -1,4 +1,4 @@
-"""Disk-backed LanceDB wrapper for CLAP embedding vectors.
+"""Disk-backed LanceDB wrapper for audio embedding vectors.
 
 Vectors are stored as fixed-size ``float16`` lists. The table is never loaded
 into memory as a whole; searches use LanceDB's on-disk index.
@@ -20,15 +20,20 @@ import numpy as np
 import pyarrow as pa
 from lancedb.index import IvfFlat, IvfPq
 
+from domain.audio_sampling import VALID_EMBED_SOURCES
+
 LOGGER = logging.getLogger(__name__)
 
-CLAP_DIMENSION = 512
+MUQ_MULAN_DIMENSION = 512
+MUQ_LARGE_DIMENSION = 1024
 MAEST_DIMENSION = 519
 INDEX_THRESHOLD = 10_000
 
 
 def _select_pq_sub_vectors(dimension: int) -> int | None:
     """Choose a valid IVF-PQ ``num_sub_vectors`` divisor, or ``None`` for IVF-Flat."""
+    if dimension >= 1024 and dimension % 64 == 0:
+        return 64
     if dimension >= 64 and dimension % 32 == 0:
         return 32
     upper = min(64, dimension)
@@ -145,7 +150,7 @@ SET_VECTOR_SCHEMA = pa.schema(
         pa.field("bpm_max", pa.float32()),
         pa.field(
             "vector",
-            pa.list_(pa.float16(), CLAP_DIMENSION),
+            pa.list_(pa.float16(), MUQ_MULAN_DIMENSION),
         ),
     ]
 )
@@ -159,19 +164,45 @@ class VectorMatch:
     similarity: float
 
 
-def _build_track_vector_schema(dimension: int) -> Any:
-    return pa.schema(
-        [
-            pa.field("id", pa.string()),
-            pa.field("bpm", pa.float32()),
-            pa.field("camelot_key", pa.string()),
-            pa.field("genre", pa.string()),
-            pa.field(
-                "vector",
-                pa.list_(pa.float16(), dimension),
-            ),
-        ]
-    )
+@dataclass(frozen=True, slots=True)
+class DomainMeansSnapshot:
+    """Streaming L2-normalized domain means computed from one LanceDB table."""
+
+    preview_mean: tuple[float, ...] | None
+    local_mean: tuple[float, ...] | None
+    global_mean: tuple[float, ...] | None
+    preview_count: int
+    local_count: int
+
+
+def _unit_mean(total: np.ndarray, count: int) -> tuple[float, ...] | None:
+    if count <= 0:
+        return None
+    mean_vec = total / float(count)
+    norm = float(np.linalg.norm(mean_vec))
+    if not math.isfinite(norm) or norm <= 1e-9:
+        return None
+    return tuple(float(v) for v in (mean_vec / norm))
+
+
+def _build_track_vector_schema(
+    dimension: int,
+    *,
+    include_embed_source: bool = False,
+) -> Any:
+    fields = [
+        pa.field("id", pa.string()),
+        pa.field("bpm", pa.float32()),
+        pa.field("camelot_key", pa.string()),
+        pa.field("genre", pa.string()),
+        pa.field(
+            "vector",
+            pa.list_(pa.float16(), dimension),
+        ),
+    ]
+    if include_embed_source:
+        fields.append(pa.field("embed_source", pa.string()))
+    return pa.schema(fields)
 
 
 class LanceDBClient:
@@ -182,10 +213,11 @@ class LanceDBClient:
         db_path: str | Path,
         *,
         table_name: str = "track_vectors",
-        vector_dimension: int = CLAP_DIMENSION,
+        vector_dimension: int = MUQ_MULAN_DIMENSION,
         schema: Any | None = None,
         auto_index_on_upsert: bool = True,
         read_only: bool = False,
+        include_embed_source: bool = False,
     ) -> None:
         self._path = Path(db_path)
         self._table_name = table_name
@@ -193,6 +225,7 @@ class LanceDBClient:
         self._schema = schema
         self._auto_index_on_upsert = auto_index_on_upsert
         self._read_only = read_only
+        self._include_embed_source = bool(include_embed_source)
         self._db: Any | None = None
         self._table: Any | None = None
         self._table_lock = asyncio.Lock()
@@ -208,6 +241,11 @@ class LanceDBClient:
     def vector_dimension(self) -> int:
         """Expected embedding width."""
         return self._vector_dimension
+
+    @property
+    def include_embed_source(self) -> bool:
+        """Whether this table requires and stores the ``embed_source`` column."""
+        return self._include_embed_source
 
     async def connect(self) -> None:
         """Open the database and prepare the table if it already exists."""
@@ -299,6 +337,13 @@ class LanceDBClient:
                 raise ValueError(
                     f"vector row {row.get('id')!r} overflows float16 to non-finite (Inf)"
                 )
+            if self._include_embed_source:
+                raw_source = row.get("embed_source")
+                if not isinstance(raw_source, str) or raw_source not in VALID_EMBED_SOURCES:
+                    raise ValueError(
+                        f"vector row {row.get('id')!r} must include valid non-blank "
+                        f"embed_source in {sorted(VALID_EMBED_SOURCES)}, got {raw_source!r}"
+                    )
 
         async with self._maintenance_lock:
             table = await self._ensure_table()
@@ -412,6 +457,196 @@ class LanceDBClient:
             )
             return None
         return vals
+
+    async def compute_domain_means(
+        self,
+        *,
+        batch_size: int = 2048,
+    ) -> DomainMeansSnapshot | None:
+        """Stream unit-normalized domain means in float64 without loading the table."""
+        table = await self._get_existing_table()
+        if table is None or await self.count() == 0:
+            return None
+        return await asyncio.to_thread(
+            self._compute_domain_means_sync,
+            table,
+            max(1, batch_size),
+        )
+
+    def _compute_domain_means_sync(
+        self,
+        table: Any,
+        batch_size: int,
+    ) -> DomainMeansSnapshot | None:
+        lance_ds = table.to_lance()
+        schema = getattr(lance_ds, "schema", None)
+        schema_names = getattr(schema, "names", ()) if schema is not None else ()
+        has_source = "embed_source" in schema_names
+        columns = ["vector", "embed_source"] if has_source else ["vector"]
+
+        preview_sum = np.zeros(self._vector_dimension, dtype=np.float64)
+        local_sum = np.zeros(self._vector_dimension, dtype=np.float64)
+        preview_count = 0
+        local_count = 0
+
+        scanner = lance_ds.scanner(columns=columns, batch_size=batch_size)
+        for record_batch in scanner.to_batches():
+            batch_arr, valid_mask = _vector_column_to_numpy(
+                record_batch.column("vector"), self._vector_dimension
+            )
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null vector(s) during domain mean scan",
+                    int(np.count_nonzero(~valid_mask)),
+                )
+            if batch_arr.shape[0] == 0:
+                continue
+
+            valid_sources: list[Any] | None = None
+            if has_source:
+                raw_sources = record_batch.column("embed_source").to_pylist()
+                valid_sources = [
+                    src for src, ok in zip(raw_sources, valid_mask, strict=False) if ok
+                ]
+
+            arr64 = batch_arr.astype(np.float64, copy=False)
+            finite_rows = np.all(np.isfinite(arr64), axis=1)
+            norms = np.zeros(arr64.shape[0], dtype=np.float64)
+            if np.any(finite_rows):
+                norms[finite_rows] = np.linalg.norm(arr64[finite_rows], axis=1)
+            keep = finite_rows & np.isfinite(norms) & (norms > 1e-9)
+            if not np.all(keep):
+                LOGGER.warning(
+                    "Skipping %d zero or non-finite vector(s) during domain mean scan",
+                    int(np.count_nonzero(~keep)),
+                )
+            if not np.any(keep):
+                continue
+
+            unit_rows = arr64[keep] / norms[keep, None]
+            if valid_sources is None:
+                preview_sum += np.sum(unit_rows, axis=0)
+                preview_count += int(unit_rows.shape[0])
+                continue
+
+            kept_sources = [
+                src for src, ok in zip(valid_sources, keep, strict=False) if ok
+            ]
+            is_local = np.array(
+                [
+                    isinstance(src, str)
+                    and src.strip() in ("local_core", "local_segment")
+                    for src in kept_sources
+                ],
+                dtype=bool,
+            )
+            if np.any(is_local):
+                local_sum += np.sum(unit_rows[is_local], axis=0)
+                local_count += int(np.count_nonzero(is_local))
+            is_preview = ~is_local
+            if np.any(is_preview):
+                preview_sum += np.sum(unit_rows[is_preview], axis=0)
+                preview_count += int(np.count_nonzero(is_preview))
+
+        total_count = preview_count + local_count
+        if total_count == 0:
+            return None
+        return DomainMeansSnapshot(
+            preview_mean=_unit_mean(preview_sum, preview_count),
+            local_mean=_unit_mean(local_sum, local_count),
+            global_mean=_unit_mean(preview_sum + local_sum, total_count),
+            preview_count=preview_count,
+            local_count=local_count,
+        )
+
+    async def fetch_vectors_with_sources(
+        self,
+        track_ids: Sequence[str],
+        *,
+        batch_size: int = 500,
+    ) -> dict[str, tuple[tuple[float, ...], str | None]]:
+        """Fetch vectors and optional ``embed_source`` tags in bounded batches."""
+        if not track_ids:
+            return {}
+        table = await self._get_existing_table()
+        if table is None:
+            return {}
+        unique_ids = list(dict.fromkeys(str(tid) for tid in track_ids if tid))
+        if not unique_ids:
+            return {}
+        return await asyncio.to_thread(
+            self._fetch_vectors_with_sources_sync,
+            table,
+            unique_ids,
+            max(1, batch_size),
+        )
+
+    def _fetch_vectors_with_sources_sync(
+        self,
+        table: Any,
+        track_ids: Sequence[str],
+        batch_size: int,
+    ) -> dict[str, tuple[tuple[float, ...], str | None]]:
+        lance_ds = table.to_lance()
+        schema = getattr(lance_ds, "schema", None)
+        schema_names = getattr(schema, "names", ()) if schema is not None else ()
+        has_source = "embed_source" in schema_names
+        columns = ["id", "vector", "embed_source"] if has_source else ["id", "vector"]
+
+        results: dict[str, tuple[tuple[float, ...], str | None]] = {}
+        for i in range(0, len(track_ids), batch_size):
+            chunk = track_ids[i : i + batch_size]
+            quoted_chunk = ", ".join(self._quote(tid) for tid in chunk)
+            try:
+                sub_table = lance_ds.to_table(
+                    filter=f"id IN ({quoted_chunk})",
+                    columns=columns,
+                )
+            except Exception:
+                continue
+            ids = sub_table.column("id").to_pylist()
+            mat, valid_mask = _vector_column_to_numpy(
+                sub_table.column("vector"), self._vector_dimension
+            )
+            if not np.all(valid_mask):
+                LOGGER.warning(
+                    "Skipping %d null vector(s) from LanceDB",
+                    int(np.count_nonzero(~valid_mask)),
+                )
+            if mat.shape[0] == 0:
+                continue
+            valid_ids = [
+                str(tid) for tid, ok in zip(ids, valid_mask, strict=False) if ok
+            ]
+            if has_source:
+                raw_sources = sub_table.column("embed_source").to_pylist()
+                valid_sources = [
+                    src for src, ok in zip(raw_sources, valid_mask, strict=False) if ok
+                ]
+            else:
+                valid_sources = [None] * len(valid_ids)
+            finite_mask = np.all(np.isfinite(mat), axis=1)
+            if not np.all(finite_mask):
+                LOGGER.warning(
+                    "Skipping %d corrupt non-finite vector(s) from LanceDB",
+                    int(np.count_nonzero(~finite_mask)),
+                )
+            if not np.any(finite_mask):
+                continue
+            kept_ids = [
+                tid for tid, ok in zip(valid_ids, finite_mask, strict=False) if ok
+            ]
+            kept_sources = [
+                src for src, ok in zip(valid_sources, finite_mask, strict=False) if ok
+            ]
+            for tid, row_vec, src in zip(
+                kept_ids, mat[finite_mask].tolist(), kept_sources, strict=False
+            ):
+                clean_src = (
+                    src.strip() if isinstance(src, str) and src.strip() else None
+                )
+                results[tid] = (tuple(float(v) for v in row_vec), clean_src)
+        return results
 
     async def fetch_seed_vectors(
         self,
@@ -1178,7 +1413,10 @@ class LanceDBClient:
                     self._db.open_table, self._table_name
                 )
                 return self._table
-            schema = self._schema or _build_track_vector_schema(self._vector_dimension)
+            schema = self._schema or _build_track_vector_schema(
+                self._vector_dimension,
+                include_embed_source=self._include_embed_source,
+            )
             self._table = await asyncio.to_thread(
                 self._db.create_table,
                 self._table_name,

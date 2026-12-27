@@ -594,7 +594,7 @@ async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_ski
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 6
+        assert ver_row is not None and int(ver_row[0]) == 7
 
         rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
         sources = {str(r["id"]): r["embed_source"] for r in rows}
@@ -645,7 +645,7 @@ async def test_migrate_v3_to_v4_backfills_embed_source_adds_liked_tracks_and_ski
     await fresh.connect()
     try:
         ver_fresh = await fresh.fetchone("PRAGMA user_version")
-        assert ver_fresh is not None and int(ver_fresh[0]) == 6
+        assert ver_fresh is not None and int(ver_fresh[0]) == 7
         with pytest.raises(sqlite3.IntegrityError):
             await fresh.execute(
                 "INSERT INTO tracks (id, title, artist, normalized_key, embed_source) "
@@ -704,7 +704,7 @@ async def test_migrate_legacy_v0_db_with_tracks_adds_embed_source_and_backfills(
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 6
+        assert ver_row is not None and int(ver_row[0]) == 7
         rows = await client.fetchall("SELECT id, embed_source FROM tracks ORDER BY id")
         assert {str(r["id"]): r["embed_source"] for r in rows} == {
             "itunes:old": "preview",
@@ -800,7 +800,7 @@ async def test_migrate_v3_to_v5_runs_seed_indexes_and_repair_without_skipping(
     await client.connect()
     try:
         ver_row = await client.fetchone("PRAGMA user_version")
-        assert ver_row is not None and int(ver_row[0]) == 6
+        assert ver_row is not None and int(ver_row[0]) == 7
 
         idx_rows = await client.fetchall(
             "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='seed_artists'"
@@ -915,7 +915,7 @@ async def test_migrate_v4_to_v5_repairs_clobbered_sources_idempotently(
         await client.connect()
         try:
             ver_row = await client.fetchone("PRAGMA user_version")
-            assert ver_row is not None and int(ver_row[0]) == 6
+            assert ver_row is not None and int(ver_row[0]) == 7
 
             idx_rows = await client.fetchall(
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='seed_artists'"
@@ -1013,7 +1013,7 @@ async def test_migrate_v5_to_v6_adds_maest_columns_mbid_cache_and_is_idempotent(
         await client.connect()
         try:
             ver_row = await client.fetchone("PRAGMA user_version")
-            assert ver_row is not None and int(ver_row[0]) == 6
+            assert ver_row is not None and int(ver_row[0]) == 7
 
             track_row = await client.fetchone(
                 "SELECT maest_embedded, style_tags FROM tracks WHERE id = 'itunes:1'"
@@ -1047,3 +1047,283 @@ async def test_migrate_v5_to_v6_adds_maest_columns_mbid_cache_and_is_idempotent(
                 )
         finally:
             await client.close()
+
+
+async def test_migrate_v6_to_v7_preserves_maest_nulls_clap_passages_and_keeps_colab_exports(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    import aiosqlite
+
+    db_path = tmp_path / "v6_to_v7.db"
+    legacy_blob = bytes([0, 1]) * 512  # 1024-byte 512xfloat16 legacy CLAP BLOB
+    async with aiosqlite.connect(db_path) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                itunes_track_id TEXT UNIQUE,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                normalized_key TEXT NOT NULL UNIQUE,
+                album TEXT,
+                genre TEXT,
+                duration_sec REAL,
+                release_year INTEGER,
+                preview_url TEXT,
+                artwork_url TEXT,
+                store_url TEXT,
+                bpm REAL,
+                camelot_key TEXT,
+                is_embedded INTEGER NOT NULL DEFAULT 0 CHECK (is_embedded IN (0, 1)),
+                is_heard INTEGER NOT NULL DEFAULT 0 CHECK (is_heard IN (0, 1)),
+                index_failures INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'itunes',
+                external_id TEXT,
+                isrc TEXT,
+                local_path TEXT,
+                embed_source TEXT
+                    CHECK (embed_source IS NULL OR embed_source IN ('preview', 'local_core', 'local_segment')),
+                maest_embedded INTEGER NOT NULL DEFAULT 0 CHECK (maest_embedded IN (0, 1)),
+                style_tags TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE dj_sets (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                source_url TEXT,
+                duration_sec REAL,
+                artist TEXT,
+                thumbnail_url TEXT,
+                bpm_min REAL,
+                bpm_max REAL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE set_passages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                set_id TEXT NOT NULL REFERENCES dj_sets(id) ON DELETE CASCADE,
+                start_sec REAL NOT NULL,
+                end_sec REAL NOT NULL,
+                bpm REAL,
+                camelot_key TEXT,
+                exact_id_match INTEGER NOT NULL DEFAULT 0 CHECK (exact_id_match IN (0, 1)),
+                exact_id_title TEXT,
+                exact_id_artist TEXT,
+                exact_id_source TEXT,
+                embedding BLOB,
+                closest_matches_json TEXT NOT NULL DEFAULT '[]',
+                UNIQUE (set_id, start_sec, end_sec)
+            );
+            CREATE TABLE colab_exports (
+                export_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL
+                    CHECK (status IN ('active', 'partial', 'completed', 'discarded', 'legacy_unattributed')),
+                total_selected INTEGER NOT NULL,
+                upload_bytes INTEGER NOT NULL DEFAULT 0,
+                batch_shas_json TEXT NOT NULL,
+                source_format TEXT NOT NULL DEFAULT 'v2_zip',
+                engine TEXT NOT NULL DEFAULT 'clap',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                resolved_at TEXT
+            );
+            CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                title,
+                artist,
+                content='tracks',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            INSERT INTO tracks (id, title, artist, normalized_key, is_embedded, embed_source, maest_embedded)
+                VALUES
+                    ('itunes:maest', 'Keep Me', 'Artist A', 'artist a|keep me', 1, 'preview', 1),
+                    ('itunes:clap_only', 'Drop Flag', 'Artist B', 'artist b|drop flag', 1, 'preview', 0),
+                    ('itunes:pending', 'Not Ready', 'Artist C', 'artist c|not ready', 0, NULL, 0);
+            INSERT INTO dj_sets (id, title, duration_sec, bpm_min, bpm_max)
+                VALUES ('set-clap-1', 'Legacy Mix', 3670.08, 120.0, 126.0);
+            INSERT INTO colab_exports (export_id, status, total_selected, batch_shas_json, engine)
+                VALUES
+                    ('exp-clap', 'discarded', 100, '[]', 'clap'),
+                    ('exp-maest', 'completed', 200, '[]', 'maest');
+            """
+        )
+        await raw.execute(
+            """
+            INSERT INTO set_passages (
+                set_id, start_sec, end_sec, bpm, camelot_key,
+                exact_id_match, exact_id_title, exact_id_artist, exact_id_source,
+                embedding, closest_matches_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "set-clap-1",
+                12.5,
+                42.5,
+                123.0,
+                "8A",
+                1,
+                "Identified Track",
+                "Identified Artist",
+                "shazam",
+                legacy_blob,
+                '[{"track_id":"itunes:maest","similarity":0.91}]',
+            ),
+        )
+        await raw.execute("PRAGMA user_version = 6")
+        await raw.commit()
+
+    # First connect migrates v6 -> v7; second connect checks idempotency and preserves new muq_mulan passages.
+    for run in range(2):
+        client = SQLiteClient(db_path)
+        await client.connect()
+        try:
+            ver_row = await client.fetchone("PRAGMA user_version")
+            assert ver_row is not None and int(ver_row[0]) == 7
+
+            track_rows = await client.fetchall(
+                "SELECT id, is_embedded, maest_embedded, muq_mulan_embedded, muq_large_embedded, muq_embed_source "
+                "FROM tracks ORDER BY id"
+            )
+            by_id = {str(r["id"]): dict(r) for r in track_rows}
+            assert by_id["itunes:maest"]["is_embedded"] == 1
+            assert by_id["itunes:maest"]["maest_embedded"] == 1
+            assert by_id["itunes:maest"]["muq_mulan_embedded"] == 0
+            assert by_id["itunes:maest"]["muq_large_embedded"] == 0
+            assert by_id["itunes:maest"]["muq_embed_source"] is None
+            assert by_id["itunes:clap_only"]["is_embedded"] == 0
+            assert by_id["itunes:pending"]["is_embedded"] == 0
+
+            idx_row = await client.fetchone(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tracks' AND name='idx_tracks_muq_pending'"
+            )
+            assert idx_row is not None
+
+            dj_row = await client.fetchone(
+                "SELECT embedding_model FROM dj_sets WHERE id = 'set-clap-1'"
+            )
+            assert dj_row is not None and str(dj_row["embedding_model"]) == "clap"
+
+            passage_row = await client.fetchone(
+                "SELECT start_sec, end_sec, bpm, camelot_key, exact_id_match, "
+                "exact_id_title, exact_id_artist, exact_id_source, embedding, closest_matches_json "
+                "FROM set_passages WHERE set_id = 'set-clap-1'"
+            )
+            assert passage_row is not None
+            assert passage_row["embedding"] is None
+            assert float(passage_row["start_sec"]) == pytest.approx(12.5)
+            assert float(passage_row["end_sec"]) == pytest.approx(42.5)
+            assert float(passage_row["bpm"]) == pytest.approx(123.0)
+            assert str(passage_row["camelot_key"]) == "8A"
+            assert int(passage_row["exact_id_match"]) == 1
+            assert str(passage_row["exact_id_title"]) == "Identified Track"
+            assert str(passage_row["exact_id_artist"]) == "Identified Artist"
+            assert str(passage_row["exact_id_source"]) == "shazam"
+            assert (
+                str(passage_row["closest_matches_json"])
+                == '[{"track_id":"itunes:maest","similarity":0.91}]'
+            )
+
+            exports = {
+                str(r["export_id"]): (str(r["status"]), str(r["engine"]))
+                for r in await client.fetchall(
+                    "SELECT export_id, status, engine FROM colab_exports"
+                )
+            }
+            assert exports["exp-clap"] == ("discarded", "clap")
+            assert exports["exp-maest"] == ("completed", "maest")
+
+            if run == 0:
+                # No SQL CHECK on colab_exports.engine
+                await client.execute(
+                    "INSERT INTO colab_exports (export_id, status, total_selected, batch_shas_json, engine) "
+                    "VALUES ('exp-clap-2', 'discarded', 5, '[]', 'clap')"
+                )
+                # Insert a new muq_mulan set & passage BLOB; run == 1 must leave it untouched.
+                await client.execute(
+                    "INSERT INTO dj_sets (id, title, embedding_model) "
+                    "VALUES ('set-muq-1', 'MuQ Mix', 'muq_mulan')"
+                )
+                await client.execute(
+                    "INSERT INTO set_passages (set_id, start_sec, end_sec, embedding) "
+                    "VALUES ('set-muq-1', 0.0, 30.0, ?)",
+                    (legacy_blob,),
+                )
+                # CHECK constraints on new MuQ columns
+                with pytest.raises(sqlite3.IntegrityError):
+                    await client.execute(
+                        "INSERT INTO tracks (id, title, artist, normalized_key, muq_mulan_embedded) "
+                        "VALUES ('bad:mulan', 'T', 'A', 'a|t1', 2)"
+                    )
+                with pytest.raises(sqlite3.IntegrityError):
+                    await client.execute(
+                        "INSERT INTO tracks (id, title, artist, normalized_key, muq_large_embedded) "
+                        "VALUES ('bad:large', 'T', 'A', 'a|t2', 2)"
+                    )
+                with pytest.raises(sqlite3.IntegrityError):
+                    await client.execute(
+                        "INSERT INTO tracks (id, title, artist, normalized_key, muq_embed_source) "
+                        "VALUES ('bad:muqsrc', 'T', 'A', 'a|t3', 'bogus_source')"
+                    )
+            else:
+                muq_passage = await client.fetchone(
+                    "SELECT embedding FROM set_passages WHERE set_id = 'set-muq-1'"
+                )
+                assert muq_passage is not None and bytes(muq_passage["embedding"]) == legacy_blob
+        finally:
+            await client.close()
+
+
+async def test_fresh_db_has_v7_schema_columns_index_and_constraints(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from data.datasources.local.sqlite_client import SCHEMA_USER_VERSION
+
+    assert SCHEMA_USER_VERSION == 7
+    client = SQLiteClient(tmp_path / "fresh_v7.db")
+    await client.connect()
+    try:
+        ver_row = await client.fetchone("PRAGMA user_version")
+        assert ver_row is not None and int(ver_row[0]) == 7
+
+        track_cols = {
+            str(r[1]) for r in await client.fetchall("PRAGMA table_info(tracks)")
+        }
+        assert {
+            "muq_mulan_embedded",
+            "muq_large_embedded",
+            "muq_embed_source",
+        } <= track_cols
+
+        dj_set_cols = {
+            str(r[1]) for r in await client.fetchall("PRAGMA table_info(dj_sets)")
+        }
+        assert "embedding_model" in dj_set_cols
+
+        idx_names = {
+            str(r["name"])
+            for r in await client.fetchall(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tracks'"
+            )
+        }
+        assert "idx_tracks_muq_pending" in idx_names
+
+        # colab_exports accepts historical 'clap' and active engine labels without SQL CHECK
+        for eng in ("clap", "muq", "maest", "all"):
+            await client.execute(
+                "INSERT INTO colab_exports (export_id, status, total_selected, batch_shas_json, engine) "
+                "VALUES (?, 'active', 1, '[]', ?)",
+                (f"exp-{eng}", eng),
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            await client.execute(
+                "INSERT INTO tracks (id, title, artist, normalized_key, muq_embed_source) "
+                "VALUES ('bad:src', 'T', 'A', 'a|src', 'invalid')"
+            )
+    finally:
+        await client.close()

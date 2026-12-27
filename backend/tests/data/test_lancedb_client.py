@@ -890,19 +890,52 @@ async def test_nan_inf_guards_corrupt_vector_warnings_no_table_on_pure_reads_and
 async def test_maest_519d_index_creation_falls_back_to_ivf_flat_and_rejects_non_finite(
     tmp_path: Path,
 ) -> None:
+    import pyarrow as pa
+    from lancedb.index import IvfPq
+
+    from data.datasources import local as local_pkg
+    from data.datasources.local import lancedb_client as lancedb_mod
     from data.datasources.local.lancedb_client import (
-        CLAP_DIMENSION,
         MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+        SET_VECTOR_SCHEMA,
+        DomainMeansSnapshot,
         _select_pq_sub_vectors,
     )
 
-    assert CLAP_DIMENSION == 512
+    assert not hasattr(lancedb_mod, "CLAP_DIMENSION")
+    assert not hasattr(local_pkg, "CLAP_DIMENSION")
+    assert local_pkg.MUQ_MULAN_DIMENSION == 512
+    assert local_pkg.MUQ_LARGE_DIMENSION == 1024
+    assert local_pkg.DomainMeansSnapshot is DomainMeansSnapshot
+    assert MUQ_MULAN_DIMENSION == 512
+    assert MUQ_LARGE_DIMENSION == 1024
     assert MAEST_DIMENSION == 519
+    assert SET_VECTOR_SCHEMA.field("vector").type == pa.list_(
+        pa.float16(), MUQ_MULAN_DIMENSION
+    )
+    assert _select_pq_sub_vectors(1024) == 64
     assert _select_pq_sub_vectors(512) == 32
     assert _select_pq_sub_vectors(64) == 32
     assert _select_pq_sub_vectors(100) == 50
     assert _select_pq_sub_vectors(519) is None
     assert _select_pq_sub_vectors(4) is None
+
+    large_client = LanceDBClient(
+        tmp_path / "lancedb_large_cfg",
+        table_name="muq_large_vectors",
+        vector_dimension=MUQ_LARGE_DIMENSION,
+        include_embed_source=True,
+        auto_index_on_upsert=False,
+    )
+    large_cfg = large_client._build_vector_index_config(15_000)
+    assert isinstance(large_cfg, IvfPq)
+    assert getattr(large_cfg, "num_sub_vectors", None) == 64 or (
+        large_cfg.to_dict().get("num_sub_vectors") == 64
+        if hasattr(large_cfg, "to_dict")
+        else False
+    )
 
     rng = np.random.default_rng(42)
     client = LanceDBClient(
@@ -956,3 +989,300 @@ async def test_maest_519d_index_creation_falls_back_to_ivf_flat_and_rejects_non_
         assert stats is not None and stats.num_unindexed_rows == 0
     finally:
         await client.close()
+
+
+async def test_include_embed_source_property_schema_and_upsert_validation(
+    tmp_path: Path,
+) -> None:
+    default_client = LanceDBClient(tmp_path / "default_db", vector_dimension=4)
+    assert default_client.include_embed_source is False
+    with pytest.raises(AttributeError):
+        default_client.include_embed_source = True  # type: ignore[misc]
+
+    client = LanceDBClient(
+        tmp_path / "muq_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=4,
+        include_embed_source=True,
+        auto_index_on_upsert=False,
+    )
+    assert client.include_embed_source is True
+    await client.connect()
+    try:
+        for bad_row in (
+            {"id": "t:missing", "vector": [1.0, 0.0, 0.0, 0.0]},
+            {"id": "t:none", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": None},
+            {"id": "t:empty", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": ""},
+            {"id": "t:ws", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": "   "},
+            {
+                "id": "t:padded",
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "embed_source": " preview ",
+            },
+            {"id": "t:bad", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": "bogus"},
+            {"id": "t:int", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": 123},
+        ):
+            with pytest.raises(ValueError, match="embed_source"):
+                await client.upsert_many([bad_row])
+        assert client._list_tables() == []
+
+        await client.upsert_many(
+            [
+                {"id": "t:p", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": "preview"},
+                {
+                    "id": "t:c",
+                    "vector": [0.0, 1.0, 0.0, 0.0],
+                    "embed_source": "local_core",
+                },
+                {
+                    "id": "t:s",
+                    "vector": [0.0, 0.0, 1.0, 0.0],
+                    "embed_source": "local_segment",
+                },
+            ]
+        )
+        table = await client._ensure_table()
+        assert "embed_source" in table.schema.names
+    finally:
+        await client.close()
+
+
+async def test_compute_domain_means_streaming_skips_invalid_and_maps_local_segment(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    from data.datasources.local.lancedb_client import DomainMeansSnapshot
+
+    empty_client = LanceDBClient(
+        tmp_path / "empty_means",
+        vector_dimension=4,
+        include_embed_source=True,
+        auto_index_on_upsert=False,
+    )
+    await empty_client.connect()
+    try:
+        assert await empty_client.compute_domain_means() is None
+    finally:
+        await empty_client.close()
+
+    client = LanceDBClient(
+        tmp_path / "means_db",
+        table_name="muq_mulan_vectors",
+        vector_dimension=4,
+        include_embed_source=True,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        await client.upsert_many(
+            [
+                {"id": "t:p1", "vector": [2.0, 0.0, 0.0, 0.0], "embed_source": "preview"},
+                {"id": "t:p2", "vector": [0.0, 2.0, 0.0, 0.0], "embed_source": "preview"},
+                {
+                    "id": "t:lc",
+                    "vector": [0.0, 0.0, 3.0, 0.0],
+                    "embed_source": "local_core",
+                },
+                {
+                    "id": "t:ls",
+                    "vector": [0.0, 0.0, 0.0, 4.0],
+                    "embed_source": "local_segment",
+                },
+            ]
+        )
+        snap = await client.compute_domain_means(batch_size=2)
+        assert isinstance(snap, DomainMeansSnapshot)
+        assert snap.preview_count == 2
+        assert snap.local_count == 2
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        assert np.allclose(snap.preview_mean, [inv_sqrt2, inv_sqrt2, 0.0, 0.0], atol=1e-6)
+        assert np.allclose(snap.local_mean, [0.0, 0.0, inv_sqrt2, inv_sqrt2], atol=1e-6)
+        assert np.allclose(snap.global_mean, [0.5, 0.5, 0.5, 0.5], atol=1e-6)
+
+        # Inject null, NaN, Inf, zero-norm, None source, and cancelling vectors
+        schema = pa.schema(
+            [
+                pa.field("vector", pa.list_(pa.float16(), 4)),
+                pa.field("embed_source", pa.string()),
+            ]
+        )
+        corrupt_arrow = pa.Table.from_pydict(
+            {
+                "vector": [
+                    None,
+                    [float("nan"), 0.0, 0.0, 0.0],
+                    [float("inf"), 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 5.0, 0.0, 0.0],
+                ],
+                "embed_source": [
+                    "preview",
+                    "preview",
+                    "local_core",
+                    "local_segment",
+                    "preview",
+                    None,
+                    "local_segment",
+                ],
+            },
+            schema=schema,
+        )
+
+        class _MockScanner:
+            def to_batches(self):
+                return corrupt_arrow.to_batches(max_chunksize=2)
+
+        class _MockDataset:
+            schema = corrupt_arrow.schema
+
+            def scanner(self, **kwargs):
+                assert kwargs["columns"] == ["vector", "embed_source"]
+                return _MockScanner()
+
+        table = await client._ensure_table()
+        orig_to_lance = table.to_lance
+        table.to_lance = lambda: _MockDataset()  # type: ignore[method-assign]
+        try:
+            corrupt_snap = await client.compute_domain_means(batch_size=2)
+        finally:
+            table.to_lance = orig_to_lance  # type: ignore[method-assign]
+
+        assert corrupt_snap is not None
+        assert corrupt_snap.preview_count == 2
+        assert corrupt_snap.local_count == 1
+        assert corrupt_snap.preview_mean is None  # [1,0,0,0] + [-1,0,0,0] == 0
+        assert np.allclose(corrupt_snap.local_mean, [0.0, 1.0, 0.0, 0.0], atol=1e-6)
+        assert np.allclose(corrupt_snap.global_mean, [0.0, 1.0, 0.0, 0.0], atol=1e-6)
+    finally:
+        await client.close()
+
+    # Fallback when embed_source column is absent (e.g., maest_vectors)
+    no_src_client = LanceDBClient(
+        tmp_path / "no_src_means",
+        vector_dimension=4,
+        include_embed_source=False,
+        auto_index_on_upsert=False,
+    )
+    await no_src_client.connect()
+    try:
+        await no_src_client.upsert_many(
+            [
+                {"id": "a", "vector": [3.0, 0.0, 0.0, 0.0]},
+                {"id": "b", "vector": [0.0, 4.0, 0.0, 0.0]},
+            ]
+        )
+        fb = await no_src_client.compute_domain_means(batch_size=1)
+        assert fb is not None
+        assert fb.preview_count == 2
+        assert fb.local_count == 0
+        assert fb.local_mean is None
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        assert np.allclose(fb.preview_mean, [inv_sqrt2, inv_sqrt2, 0.0, 0.0], atol=1e-6)
+        assert np.allclose(fb.global_mean, [inv_sqrt2, inv_sqrt2, 0.0, 0.0], atol=1e-6)
+    finally:
+        await no_src_client.close()
+
+
+async def test_fetch_vectors_with_sources_bounded_and_guards_invalid(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    client = LanceDBClient(
+        tmp_path / "fetch_src_db",
+        table_name="muq_large_vectors",
+        vector_dimension=4,
+        include_embed_source=True,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        assert await client.fetch_vectors_with_sources([]) == {}
+        assert await client.fetch_vectors_with_sources(["t:1"]) == {}
+
+        await client.upsert_many(
+            [
+                {"id": "t:1", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": "preview"},
+                {
+                    "id": "t:2",
+                    "vector": [0.0, 1.0, 0.0, 0.0],
+                    "embed_source": "local_core",
+                },
+                {
+                    "id": "t:3",
+                    "vector": [0.0, 0.0, 1.0, 0.0],
+                    "embed_source": "local_segment",
+                },
+            ]
+        )
+        got = await client.fetch_vectors_with_sources(
+            ["t:1", "t:2", "t:2", "t:3", "t:missing"], batch_size=2
+        )
+        assert set(got.keys()) == {"t:1", "t:2", "t:3"}
+        assert got["t:1"][1] == "preview"
+        assert got["t:2"][1] == "local_core"
+        assert got["t:3"][1] == "local_segment"
+        assert np.allclose(got["t:1"][0], [1.0, 0.0, 0.0, 0.0], atol=1e-4)
+
+        schema = pa.schema(
+            [
+                pa.field("id", pa.string()),
+                pa.field("vector", pa.list_(pa.float16(), 4)),
+                pa.field("embed_source", pa.string()),
+            ]
+        )
+        corrupt = pa.Table.from_pydict(
+            {
+                "id": ["t:null", "t:nan", "t:blank", "t:ok"],
+                "vector": [
+                    None,
+                    [float("nan"), 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                ],
+                "embed_source": ["preview", "preview", "   ", "local_core"],
+            },
+            schema=schema,
+        )
+
+        class _CorruptDataset:
+            schema = corrupt.schema
+
+            def to_table(self, **_kwargs):
+                return corrupt
+
+        table = await client._ensure_table()
+        orig_to_lance = table.to_lance
+        table.to_lance = lambda: _CorruptDataset()  # type: ignore[method-assign]
+        try:
+            filtered = await client.fetch_vectors_with_sources(
+                ["t:null", "t:nan", "t:blank", "t:ok"]
+            )
+        finally:
+            table.to_lance = orig_to_lance  # type: ignore[method-assign]
+
+        assert set(filtered.keys()) == {"t:blank", "t:ok"}
+        assert filtered["t:blank"][1] is None
+        assert filtered["t:ok"][1] == "local_core"
+    finally:
+        await client.close()
+
+    # Fallback when embed_source column is absent
+    legacy = LanceDBClient(
+        tmp_path / "fetch_no_src",
+        vector_dimension=4,
+        include_embed_source=False,
+        auto_index_on_upsert=False,
+    )
+    await legacy.connect()
+    try:
+        await legacy.upsert_many([{"id": "x:1", "vector": [0.5, 0.5, 0.0, 0.0]}])
+        res = await legacy.fetch_vectors_with_sources(["x:1"])
+        assert set(res.keys()) == {"x:1"}
+        assert res["x:1"][1] is None
+        assert np.allclose(res["x:1"][0], [0.5, 0.5, 0.0, 0.0], atol=1e-3)
+    finally:
+        await legacy.close()
