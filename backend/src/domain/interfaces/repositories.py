@@ -241,6 +241,13 @@ class ITrackReadStore(ABC):
         """Return the number of tracks with a stored MuQ-large embedding."""
         return 0
 
+    async def count_muq_any_embedded(self) -> int:
+        """Return the number of tracks with either MuQ-MuLan or MuQ-large embedded."""
+        return max(
+            await self.count_muq_mulan_embedded(),
+            await self.count_muq_large_embedded(),
+        )
+
     async def get_all_models_pending_ids(
         self,
         limit: int = 500,

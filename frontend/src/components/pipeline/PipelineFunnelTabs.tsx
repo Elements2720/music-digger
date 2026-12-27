@@ -61,7 +61,7 @@ export function PipelineFunnelTabs({
         <Tabs.List
           ref={listRef}
           aria-label="Pipeline stages"
-          className="no-scrollbar relative flex overflow-x-auto scroll-px-2 border-b border-line sm:grid sm:grid-cols-3 sm:overflow-visible"
+          className="relative grid grid-cols-3 border-b border-line"
         >
           <Tabs.Trigger
             ref={(el) => {
@@ -69,12 +69,12 @@ export function PipelineFunnelTabs({
             }}
             value="add"
             onClick={(e) => ensureTriggerVisible(e.currentTarget)}
-            className="tab flex-none min-h-14 flex-col !items-start !justify-center gap-0.5 whitespace-nowrap !px-4 !py-2.5 text-left sm:min-w-0 sm:border-r sm:border-line"
+            className="tab min-h-14 min-w-0 flex-col !items-start !justify-center gap-0.5 border-r border-line !px-2 !py-2.5 text-left sm:!px-4"
           >
-            <span className="font-mono text-[11px] font-semibold tracking-[0.12em]">
+            <span className="font-mono text-[10px] font-semibold leading-tight tracking-[0.05em] sm:whitespace-nowrap sm:text-[11px] sm:tracking-[0.12em]">
               1. ADD MUSIC
             </span>
-            <span className="font-sans text-[11px] font-normal tracking-normal normal-case text-ink-faint">
+            <span className="font-sans text-[11px] font-normal leading-tight tracking-normal normal-case text-ink-faint">
               Local folder · Artists
             </span>
           </Tabs.Trigger>
@@ -85,12 +85,12 @@ export function PipelineFunnelTabs({
             }}
             value="fetch"
             onClick={(e) => ensureTriggerVisible(e.currentTarget)}
-            className="tab flex-none min-h-14 flex-col !items-start !justify-center gap-0.5 whitespace-nowrap !px-4 !py-2.5 text-left sm:min-w-0 sm:border-r sm:border-line"
+            className="tab min-h-14 min-w-0 flex-col !items-start !justify-center gap-0.5 border-r border-line !px-2 !py-2.5 text-left sm:!px-4"
           >
-            <span className="font-mono text-[11px] font-semibold tracking-[0.12em]">
+            <span className="font-mono text-[10px] font-semibold leading-tight tracking-[0.05em] sm:whitespace-nowrap sm:text-[11px] sm:tracking-[0.12em]">
               2. FETCH TRACKS
             </span>
-            <span className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] font-normal tracking-normal normal-case text-ink-faint">
+            <span className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] font-normal leading-tight tracking-normal normal-case text-ink-faint">
               <span className="font-num">{fmtCount(trustedPending)} ready</span>
               {untrustedPending > 0 && trustedPending === 0 ? (
                 <span className="font-num text-ink-faint/80">
@@ -106,20 +106,20 @@ export function PipelineFunnelTabs({
             }}
             value="index"
             onClick={(e) => ensureTriggerVisible(e.currentTarget)}
-            className="tab flex-none min-h-14 flex-col !items-start !justify-center gap-0.5 whitespace-nowrap !px-4 !py-2.5 text-left sm:min-w-0"
+            className="tab min-h-14 min-w-0 flex-col !items-start !justify-center gap-0.5 !px-2 !py-2.5 text-left sm:!px-4"
           >
-            <span className="font-mono text-[11px] font-semibold tracking-[0.12em]">
+            <span className="font-mono text-[10px] font-semibold leading-tight tracking-[0.05em] sm:whitespace-nowrap sm:text-[11px] sm:tracking-[0.12em]">
               3. INDEX AUDIO
             </span>
-            <span className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] font-normal tracking-normal normal-case text-ink-faint">
+            <span className="flex flex-wrap items-center gap-1.5 font-sans text-[11px] font-normal leading-tight tracking-normal normal-case text-ink-faint">
               <span className="font-num">{fmtCount(eligiblePending)} pending</span>
               {eligiblePending === 0 && muqPendingCount > 0 ? (
-                <span className="pill font-num !px-1.5 !py-0 !text-[9px] pill-active">
+                <span className="pill font-num whitespace-nowrap !px-1 !py-0 !text-[9px] pill-active sm:!px-1.5">
                   {fmtCount(muqPendingCount)} MuQ pending
                 </span>
               ) : null}
               {localUpgradePending > 0 ? (
-                <span className="pill font-num !px-1.5 !py-0 !text-[9px] pill-active">
+                <span className="pill font-num whitespace-nowrap !px-1 !py-0 !text-[9px] pill-active sm:!px-1.5">
                   {fmtCount(localUpgradePending)} local HD
                 </span>
               ) : null}

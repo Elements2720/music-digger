@@ -602,7 +602,12 @@ class LanceDBClient:
                     filter=f"id IN ({quoted_chunk})",
                     columns=columns,
                 )
-            except Exception:
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed to fetch vector chunk from %s: %s",
+                    self._table_name,
+                    exc,
+                )
                 continue
             ids = sub_table.column("id").to_pylist()
             mat, valid_mask = _vector_column_to_numpy(

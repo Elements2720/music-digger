@@ -624,13 +624,13 @@ export function IndexAudioStage({
                   Engine
                 </span>
                 <div
-                  className="seg no-scrollbar max-w-full overflow-x-auto"
+                  className="seg flex w-full flex-wrap sm:inline-flex sm:w-auto sm:flex-nowrap"
                   role="group"
                   aria-label="Colab embedding engine"
                 >
                   <button
                     type="button"
-                    className="min-h-11 flex-1 whitespace-nowrap px-2 text-[10px] sm:min-h-8"
+                    className="min-h-11 flex-auto whitespace-nowrap !px-1.5 !text-[9.5px] !tracking-[0.03em] sm:min-h-8 sm:!px-2.5 sm:!text-[10px] sm:!tracking-[0.1em]"
                     aria-pressed={pilotEngine === "muq"}
                     onClick={() => onPilotEngineChange("muq")}
                   >
@@ -638,7 +638,7 @@ export function IndexAudioStage({
                   </button>
                   <button
                     type="button"
-                    className="min-h-11 flex-1 whitespace-nowrap px-2 text-[10px] sm:min-h-8"
+                    className="min-h-11 flex-auto whitespace-nowrap !px-1.5 !text-[9.5px] !tracking-[0.03em] sm:min-h-8 sm:!px-2.5 sm:!text-[10px] sm:!tracking-[0.1em]"
                     aria-pressed={pilotEngine === "maest"}
                     onClick={() => onPilotEngineChange("maest")}
                   >
@@ -646,7 +646,7 @@ export function IndexAudioStage({
                   </button>
                   <button
                     type="button"
-                    className="min-h-11 flex-1 whitespace-nowrap px-2 text-[10px] sm:min-h-8"
+                    className="min-h-11 flex-auto whitespace-nowrap !px-1.5 !text-[9.5px] !tracking-[0.03em] sm:min-h-8 sm:!px-2.5 sm:!text-[10px] sm:!tracking-[0.1em]"
                     aria-pressed={pilotEngine === "all"}
                     onClick={() => onPilotEngineChange("all")}
                   >
@@ -728,10 +728,10 @@ export function IndexAudioStage({
             <div className="flex flex-col gap-3 rounded-console border border-line bg-panel-2/40 p-3.5">
               <span className="eyebrow">STEP 2 — RUN NOTEBOOK IN COLAB</span>
               <p className="text-xs leading-relaxed text-ink-dim">
-                Open the notebook on a T4 runtime, upload your exported ZIP in Step 4, and download the finished results bundle.
+                Open the notebook on an L4 or T4 runtime, upload your exported ZIP in Step 4, and download the finished results bundle.
               </p>
               <div className="flex items-center justify-between gap-2 rounded border border-line bg-black/30 px-2.5 py-2">
-                <code className="min-w-0 break-all font-mono text-[11px] text-heading">
+                <code className="min-w-0 overflow-x-auto whitespace-nowrap font-mono text-[11px] text-heading">
                   {COLAB_NOTEBOOK_PATH}
                 </code>
                 <button

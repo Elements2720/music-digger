@@ -47,7 +47,10 @@ export function SeedCard({ track, onVibe }: { track: Track; onVibe: () => void }
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             <span className="pill font-num">{fmtBpm(track.bpm)} BPM</span>
             <KeyPill k={track.key} />
-            <LocalBadge has={track.has_local_file} embedSource={track.embed_source} />
+            <LocalBadge
+              has={track.has_local_file}
+              embedSource={track.muq_embed_source ?? track.embed_source}
+            />
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">

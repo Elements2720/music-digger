@@ -1009,6 +1009,7 @@ class Container:
 
         Returns ``(rows, total_bytes)`` where each row is ``(table_name, row_count_or_none, size_bytes)``.
         """
+        import gc
         import shutil
 
         import lancedb
@@ -1018,19 +1019,27 @@ class Container:
         targets: list[tuple[str, Path, int | None, int]] = []
         if lancedb_dir.is_dir():
             db = lancedb.connect(str(lancedb_dir))
-            for name in legacy_names:
-                table_dir = lancedb_dir / f"{name}.lance"
-                if not table_dir.exists():
-                    continue
-                row_count: int | None = None
-                try:
-                    row_count = int(db.open_table(name).count_rows())
-                except Exception:
-                    row_count = None
-                size_bytes = sum(
-                    p.stat().st_size for p in table_dir.rglob("*") if p.is_file()
-                )
-                targets.append((name, table_dir, row_count, size_bytes))
+            try:
+                for name in legacy_names:
+                    table_dir = lancedb_dir / f"{name}.lance"
+                    if not table_dir.exists():
+                        continue
+                    row_count: int | None = None
+                    tbl: Any | None = None
+                    try:
+                        tbl = db.open_table(name)
+                        row_count = int(tbl.count_rows())
+                    except Exception:
+                        row_count = None
+                    finally:
+                        del tbl
+                    size_bytes = sum(
+                        p.stat().st_size for p in table_dir.rglob("*") if p.is_file()
+                    )
+                    targets.append((name, table_dir, row_count, size_bytes))
+            finally:
+                del db
+                gc.collect()
 
         total_bytes = sum(item[3] for item in targets)
         if apply and targets:
@@ -1045,9 +1054,32 @@ class Container:
                     sqlite, settings.storage_dir / "catalog.write.lock"
                 )
                 async with lock.acquire("purge_legacy_clap_vectors", wait_seconds=0.0):
-                    for _name, table_dir, _rows, _sz in targets:
+                    drop_db = lancedb.connect(str(lancedb_dir))
+                    try:
+                        for name, table_dir, _rows, _sz in targets:
+                            if not table_dir.exists():
+                                continue
+                            try:
+                                drop_db.drop_table(name)
+                            except Exception as exc:
+                                LOGGER.warning(
+                                    "drop_table('%s') failed (%s); falling back to directory removal",
+                                    name,
+                                    exc,
+                                )
+                    finally:
+                        del drop_db
+                        gc.collect()
+                    for name, table_dir, _rows, _sz in targets:
                         if table_dir.exists():
-                            shutil.rmtree(table_dir)
+                            try:
+                                shutil.rmtree(table_dir)
+                            except OSError as exc:
+                                raise OSError(
+                                    f"Failed to delete legacy LanceDB table '{name}' "
+                                    f"at {table_dir}: {exc}. Stop any running process "
+                                    "holding files open and retry."
+                                ) from exc
             finally:
                 await sqlite.close()
 

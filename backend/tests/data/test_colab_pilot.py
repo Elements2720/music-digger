@@ -2313,3 +2313,40 @@ async def test_benchmark_verify_snapshot_per_engine_flags(tmp_path: Path) -> Non
         await _verify_snapshot_frozen_workload(snap, rows, engine="all")
     assert await _verify_snapshot_frozen_workload(snap, rows, engine="maest") == set()
 
+
+async def test_ensure_legacy_migrated_preserves_v2_engines(tmp_path: Path) -> None:
+    """Migrating a v2 JSON ledger preserves per-export and orphan manifest engines."""
+    ledger_path = tmp_path / ".colab_pilot_manifests.json"
+    ledger_payload = {
+        "version": 2,
+        "manifests": {
+            "sha_muq": {"track_ids": ["t1"], "export_id": "exp_muq", "engine": "muq"},
+            "sha_maest": {"track_ids": ["t2"], "export_id": "exp_maest", "engine": "maest"},
+            "sha_all": {"track_ids": ["t3"], "export_id": "exp_all", "engine": "all"},
+            "sha_orphan_muq": {"track_ids": ["t4"], "export_id": None, "engine": "muq"},
+            "sha_orphan_none": {"track_ids": ["t5"], "export_id": None, "engine": None},
+        },
+        "exports": {
+            "exp_muq": {"total_selected": 1, "batch_shas": ["sha_muq"], "upload_bytes": 100, "engine": "muq"},
+            "exp_maest": {"total_selected": 1, "batch_shas": ["sha_maest"], "upload_bytes": 200, "engine": "maest"},
+            "exp_all": {"total_selected": 1, "batch_shas": ["sha_all"], "upload_bytes": 300, "engine": "all"},
+        },
+    }
+    ledger_path.write_text(json.dumps(ledger_payload), encoding="utf-8")
+
+    sqlite = SQLiteClient(tmp_path / "migrate_engines.db")
+    await sqlite.connect()
+    try:
+        store = ColabExportLedgerStore(sqlite, ledger_path)
+        await store.ensure_legacy_migrated()
+        rows = await sqlite.fetchall("SELECT export_id, engine, source_format FROM colab_exports")
+        by_id = {row["export_id"]: (row["engine"], row["source_format"]) for row in rows}
+        assert by_id["exp_muq"] == ("muq", "v2_legacy")
+        assert by_id["exp_maest"] == ("maest", "v2_legacy")
+        assert by_id["exp_all"] == ("all", "v2_legacy")
+        assert by_id["legacy_manifest_sha_orphan_muq"] == ("muq", "v1_legacy")
+        assert by_id["legacy_manifest_sha_orphan_none"] == ("clap", "v1_legacy")
+    finally:
+        await sqlite.close()
+
+

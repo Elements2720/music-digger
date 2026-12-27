@@ -627,3 +627,84 @@ async def test_container_pilot_import_connects_all_three_handles(
     mulan.connect.assert_awaited_once()
     large.connect.assert_awaited_once()
     maest.connect.assert_awaited_once()
+
+
+async def test_purge_legacy_clap_vectors_drops_table_and_reports_os_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    import sqlite3
+
+    import lancedb
+    import pyarrow as pa
+
+    storage_dir = tmp_path / "purge_win"
+    lancedb_dir = storage_dir / "lancedb"
+    lancedb_dir.mkdir(parents=True)
+    db_path = storage_dir / "app.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE tracks (id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    db = lancedb.connect(str(lancedb_dir))
+    db.create_table(
+        "track_vectors",
+        schema=pa.schema([pa.field("id", pa.string()), pa.field("vector", pa.list_(pa.float16(), 4))]),
+    ).add([{"id": "legacy:1", "vector": [0.5, 0.5, 0.5, 0.5]}])
+    del db
+
+    settings = Settings.from_env(tmp_path).replace(
+        storage_dir=storage_dir,
+        sqlite_path=db_path,
+        lancedb_path=lancedb_dir,
+    )
+
+    dropped: list[str] = []
+    orig_connect = lancedb.connect
+
+    class _SpyDB:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def open_table(self, name: str):
+            return self._inner.open_table(name)  # type: ignore[attr-defined]
+
+        def drop_table(self, name: str) -> None:
+            dropped.append(name)
+            self._inner.drop_table(name)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(lancedb, "connect", lambda path: _SpyDB(orig_connect(path)))
+    rows, total_bytes = await Container.purge_legacy_clap_vectors(settings, apply=True)
+    assert [r[0] for r in rows] == ["track_vectors"]
+    assert total_bytes > 0
+    assert dropped == ["track_vectors"]
+    assert not (lancedb_dir / "track_vectors.lance").exists()
+
+    # Fallback rmtree OSError surfaces a clear actionable message when drop_table fails
+    real_db = orig_connect(str(lancedb_dir))
+    real_db.create_table(
+        "set_vectors",
+        schema=pa.schema([pa.field("id", pa.string()), pa.field("vector", pa.list_(pa.float16(), 4))]),
+    ).add([{"id": "set:1", "vector": [0.5, 0.5, 0.5, 0.5]}])
+    del real_db
+
+    class _FailDropDB:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def open_table(self, name: str):
+            return self._inner.open_table(name)  # type: ignore[attr-defined]
+
+        def drop_table(self, name: str) -> None:
+            raise PermissionError(f"locked {name}")
+
+    def _fail_rmtree(path: object) -> None:
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(lancedb, "connect", lambda path: _FailDropDB(orig_connect(path)))
+    monkeypatch.setattr(shutil, "rmtree", _fail_rmtree)
+    with pytest.raises(OSError, match="set_vectors"):
+        await Container.purge_legacy_clap_vectors(settings, apply=True)
+

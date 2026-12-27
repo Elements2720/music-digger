@@ -516,15 +516,16 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 await conn.execute(
                     """
                     INSERT OR IGNORE INTO colab_exports (
-                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format
+                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format, engine
                     )
-                    VALUES (?, 'legacy_unattributed', ?, ?, ?, 'v2_legacy')
+                    VALUES (?, 'legacy_unattributed', ?, ?, ?, 'v2_legacy', ?)
                     """,
                     (
                         exp_id,
                         g.total_selected,
                         g.upload_bytes,
                         orjson.dumps(list(g.batch_shas)).decode("utf-8"),
+                        g.engine or "clap",
                     ),
                 )
                 for idx, bsha in enumerate(g.batch_shas, start=1):
@@ -558,14 +559,15 @@ class ColabExportLedgerStore(IColabWorkTracker):
                 await conn.execute(
                     """
                     INSERT OR IGNORE INTO colab_exports (
-                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format
+                        export_id, status, total_selected, upload_bytes, batch_shas_json, source_format, engine
                     )
-                    VALUES (?, 'legacy_unattributed', ?, 0, ?, 'v1_legacy')
+                    VALUES (?, 'legacy_unattributed', ?, 0, ?, 'v1_legacy', ?)
                     """,
                     (
                         synth_id,
                         len(entry.track_ids),
                         orjson.dumps([sha]).decode("utf-8"),
+                        entry.engine or "clap",
                     ),
                 )
                 await conn.execute(

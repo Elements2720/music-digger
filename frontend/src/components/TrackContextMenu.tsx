@@ -431,7 +431,7 @@ function TrackMenuItems({
             <span className="flex-1">{downloadLabel}</span>
             {track.has_local_file ? (
               <span className="font-mono text-[9px]" style={{ color: "var(--color-ok)" }}>
-                {track.embed_source === "local_core" ? "LOCAL HD" : "LOCAL"}
+                {(track.muq_embed_source ?? track.embed_source) === "local_core" ? "LOCAL HD" : "LOCAL"}
               </span>
             ) : null}
           </Item>

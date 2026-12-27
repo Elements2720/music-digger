@@ -648,4 +648,71 @@ def test_dig_purge_legacy_clap_vectors_dry_run_and_apply(tmp_path: Path) -> None
     assert not (lancedb_dir / "set_vectors.lance").exists()
 
 
+def test_dig_purge_legacy_clap_vectors_handles_lock_and_os_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import presentation.cli.pipeline_commands as pipeline_mod
+    from domain.interfaces.repositories import (
+        CatalogWriteBusyError,
+        DirtyCleanupRecoveryError,
+    )
+
+    runner = CliRunner()
+    for exc, expected in [
+        (CatalogWriteBusyError("catalog write lock held"), "Catalog is busy"),
+        (DirtyCleanupRecoveryError("run-42"), "run-42"),
+        (OSError("file in use"), "file in use"),
+    ]:
+        async def _fail(*_a: Any, _exc: BaseException = exc, **_kw: Any) -> Any:
+            raise _exc
+
+        monkeypatch.setattr(
+            pipeline_mod.Container,
+            "purge_legacy_clap_vectors",
+            staticmethod(_fail),
+        )
+        res = runner.invoke(
+            cli_app,
+            ["purge-legacy-clap-vectors", "--storage-dir", str(tmp_path), "--apply"],
+        )
+        assert res.exit_code == 1
+        assert expected in res.output
+
+
+def test_dig_reset_embeddings_muq_counts_union_of_half_embedded_tracks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = make_container()
+    t1 = fake.track_repository.tracks["itunes:1"]
+    t2 = t1.__class__(
+        **{
+            **{f: getattr(t1, f) for f in t1.__dataclass_fields__},
+            "id": "itunes:2",
+            "title": "Large Only",
+            "muq_mulan_embedded": False,
+            "muq_large_embedded": True,
+        }
+    )
+    fake.track_repository.tracks["itunes:1"] = t1.__class__(
+        **{
+            **{f: getattr(t1, f) for f in t1.__dataclass_fields__},
+            "muq_mulan_embedded": True,
+            "muq_large_embedded": False,
+        }
+    )
+    fake.track_repository.tracks["itunes:2"] = t2
+    _patch_cli_container(monkeypatch, fake)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        ["reset-embeddings", "--engine", "muq"],
+        input="n\n",
+    )
+    assert res.exit_code == 1  # aborted by user declining confirmation
+    assert "Delete 2 stored muq embedding(s)?" in res.output
+
+
+
 

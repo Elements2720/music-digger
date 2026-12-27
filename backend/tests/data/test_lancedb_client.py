@@ -1293,3 +1293,54 @@ async def test_fetch_vectors_with_sources_bounded_and_guards_invalid(
         assert np.allclose(res["x:1"][0], [0.5, 0.5, 0.0, 0.0], atol=1e-3)
     finally:
         await legacy.close()
+
+
+async def test_fetch_vectors_with_sources_logs_warning_on_chunk_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    client = LanceDBClient(
+        tmp_path / "fetch_warn_db",
+        table_name="muq_large_vectors",
+        vector_dimension=4,
+        include_embed_source=True,
+        auto_index_on_upsert=False,
+    )
+    await client.connect()
+    try:
+        await client.upsert_many(
+            [
+                {"id": "t:1", "vector": [1.0, 0.0, 0.0, 0.0], "embed_source": "preview"},
+                {"id": "t:2", "vector": [0.0, 1.0, 0.0, 0.0], "embed_source": "local_core"},
+            ]
+        )
+        table = await client._ensure_table()
+        orig_ds = table.to_lance()
+
+        class _FlakyDataset:
+            schema = orig_ds.schema
+
+            def to_table(self, *, filter: str, columns: list[str]):
+                if "'t:1'" in filter:
+                    raise RuntimeError("corrupt fragment")
+                return orig_ds.to_table(filter=filter, columns=columns)
+
+        orig_to_lance = table.to_lance
+        table.to_lance = lambda: _FlakyDataset()  # type: ignore[method-assign]
+        try:
+            with caplog.at_level(logging.WARNING, logger="data.datasources.local.lancedb_client"):
+                got = await client.fetch_vectors_with_sources(["t:1", "t:2"], batch_size=1)
+        finally:
+            table.to_lance = orig_to_lance  # type: ignore[method-assign]
+
+        assert set(got.keys()) == {"t:2"}
+        assert any(
+            "Failed to fetch vector chunk from muq_large_vectors" in rec.message
+            and "corrupt fragment" in rec.message
+            for rec in caplog.records
+        )
+    finally:
+        await client.close()
+

@@ -671,6 +671,13 @@ class FakeTrackRepository(ITrackRepository):
     async def count_muq_large_embedded(self) -> int:
         return sum(1 for t in self.tracks.values() if t.muq_large_embedded)
 
+    async def count_muq_any_embedded(self) -> int:
+        return sum(
+            1
+            for t in self.tracks.values()
+            if t.muq_mulan_embedded or t.muq_large_embedded
+        )
+
     async def count_all_models_pending(
         self, max_failures: int = 3, *, exclude_local_path: bool = True
     ) -> int:

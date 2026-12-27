@@ -20,6 +20,10 @@ from rich.table import Table
 
 from container import Container, Settings
 from domain.errors import IndexRunAbortedError
+from domain.interfaces.repositories import (
+    CatalogWriteBusyError,
+    DirtyCleanupRecoveryError,
+)
 from domain.use_cases import (
     DEFAULT_TECHNO_TERMS,
 )
@@ -460,10 +464,7 @@ def reset_embeddings(
         async with Container() as container:
             assert container.track_repository is not None
             if norm_engine == "muq":
-                embedded = max(
-                    await container.track_repository.count_muq_mulan_embedded(),
-                    await container.track_repository.count_muq_large_embedded(),
-                )
+                embedded = await container.track_repository.count_muq_any_embedded()
             elif norm_engine == "maest":
                 embedded = await container.track_repository.count_maest_embedded()
             else:
@@ -527,9 +528,23 @@ def purge_legacy_clap_vectors(
         )
 
     async def run_purge() -> None:
-        rows, total_bytes = await Container.purge_legacy_clap_vectors(
-            settings, apply=apply
-        )
+        try:
+            rows, total_bytes = await Container.purge_legacy_clap_vectors(
+                settings, apply=apply
+            )
+        except CatalogWriteBusyError as exc:
+            console.print(
+                f"[red]Catalog is busy — stop any running server or CLI job and retry.[/] ({exc})"
+            )
+            raise typer.Exit(1) from exc
+        except DirtyCleanupRecoveryError as exc:
+            console.print(
+                f"[red]Cannot purge while interrupted cleanup requires recovery:[/] {exc}"
+            )
+            raise typer.Exit(1) from exc
+        except OSError as exc:
+            console.print(f"[red]Failed to remove legacy CLAP LanceDB table:[/] {exc}")
+            raise typer.Exit(1) from exc
         if not rows:
             console.print("No legacy CLAP LanceDB tables found.")
             return

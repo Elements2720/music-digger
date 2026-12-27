@@ -14,6 +14,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { Toaster } from "sonner";
 import { afterEach, beforeEach, test } from "vitest";
+import { SeedCard } from "../src/components/SeedCard.tsx";
 import { TrackSelectionBar } from "../src/components/TrackContextMenu.tsx";
 import { AppTooltipProvider, PaginationBar, TrackRow } from "../src/components/ui.tsx";
 import { setActiveQueryClient } from "../src/lib/queryClient.ts";
@@ -862,3 +863,38 @@ test("PaginationBar displays range, Page X / Y, disables boundary buttons, and i
   await user.click(screen.getByRole("button", { name: /PREV/i }));
   assert.deepEqual(calls, [2, 3]);
 });
+
+test("SeedCard and TrackContextMenu prefer muq_embed_source over legacy or null embed_source for LOCAL HD badge", async () => {
+  const localHdMuqOnly = makeTrack("muq-hd-1", {
+    title: "MuQ Core Track",
+    artist: "Quelza",
+    has_local_file: true,
+    local_path: "D:/Music/quelza.flac",
+    is_embedded: true,
+    embed_source: null,
+    muq_embed_source: "local_core",
+  });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setActiveQueryClient(qc);
+
+  render(
+    <QueryClientProvider client={qc}>
+      <AppTooltipProvider>
+        <MemoryRouter>
+          <SeedCard track={localHdMuqOnly} onVibe={() => {}} />
+          <TrackRow track={localHdMuqOnly} />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  // Neither SeedCard nor TrackRow should fall back to plain "LOCAL" when muq_embed_source is local_core
+  assert.equal(screen.queryByText("LOCAL"), null);
+  assert.ok(screen.getAllByText("LOCAL HD").length >= 3);
+
+  const row = screen.getAllByText("MuQ Core Track")[1]!.closest(".density-row") as HTMLElement;
+  fireEvent.contextMenu(row, { clientX: 40, clientY: 40 });
+  const menu = await screen.findByRole("menu");
+  assert.ok(within(menu).getByText("LOCAL HD"));
+});
+

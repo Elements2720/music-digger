@@ -1446,6 +1446,13 @@ class HybridTrackRepository(TrackAnalyticsQueriesMixin, ITrackRepository):
         )
         return int(row["total"]) if row is not None else 0
 
+    async def count_muq_any_embedded(self) -> int:
+        row = await self._sqlite.fetchone(
+            "SELECT COUNT(*) AS total FROM tracks "
+            "WHERE muq_mulan_embedded = 1 OR muq_large_embedded = 1"
+        )
+        return int(row["total"]) if row is not None else 0
+
     async def get_all_models_pending_ids(
         self,
         limit: int = 500,

@@ -6777,3 +6777,83 @@ async def test_task4_review_regressions_embed_source_schema_rollback_and_source_
         await sqlite2.close()
 
 
+async def test_count_muq_any_embedded_counts_disjoint_half_embedded(tmp_path) -> None:
+    from data.datasources.local.lancedb_client import (
+        MAEST_DIMENSION,
+        MUQ_LARGE_DIMENSION,
+        MUQ_MULAN_DIMENSION,
+    )
+    from domain.interfaces.repositories import MuqTrackEmbedding
+
+    sqlite = SQLiteClient(tmp_path / "muq_union.db")
+    mulan, large, maest = (
+        LanceDBClient(
+            tmp_path / "lancedb",
+            table_name="muq_mulan_vectors",
+            vector_dimension=MUQ_MULAN_DIMENSION,
+            include_embed_source=True,
+            auto_index_on_upsert=False,
+        ),
+        LanceDBClient(
+            tmp_path / "lancedb",
+            table_name="muq_large_vectors",
+            vector_dimension=MUQ_LARGE_DIMENSION,
+            include_embed_source=True,
+            auto_index_on_upsert=False,
+        ),
+        LanceDBClient(
+            tmp_path / "lancedb",
+            table_name="maest_vectors",
+            vector_dimension=MAEST_DIMENSION,
+            auto_index_on_upsert=False,
+        ),
+    )
+    await sqlite.connect()
+    await mulan.connect()
+    await large.connect()
+    await maest.connect()
+    try:
+        repo = HybridTrackRepository(
+            sqlite, mulan, maest_vectors=maest, muq_large_vectors=large
+        )
+        await repo.upsert_many(
+            [
+                Track(id="m:only", title="M Only", artist="A1", preview_url="https://cdn.test/1.m4a"),
+                Track(id="l:only", title="L Only", artist="A2", preview_url="https://cdn.test/2.m4a"),
+                Track(id="both:1", title="Both", artist="A3", preview_url="https://cdn.test/3.m4a"),
+                Track(id="none:1", title="None", artist="A4", preview_url="https://cdn.test/4.m4a"),
+            ]
+        )
+        await repo.upsert_muq_many(
+            [
+                MuqTrackEmbedding(
+                    track_id="m:only",
+                    mulan_vector=_clap_axis(0),
+                    large_vector=None,
+                    embed_source="preview",
+                ),
+                MuqTrackEmbedding(
+                    track_id="l:only",
+                    mulan_vector=None,
+                    large_vector=_muq_large_axis(1),
+                    embed_source="preview",
+                ),
+                MuqTrackEmbedding(
+                    track_id="both:1",
+                    mulan_vector=_clap_axis(2),
+                    large_vector=_muq_large_axis(2),
+                    embed_source="preview",
+                ),
+            ]
+        )
+        assert await repo.count_muq_mulan_embedded() == 2
+        assert await repo.count_muq_large_embedded() == 2
+        assert await repo.count_muq_any_embedded() == 3
+    finally:
+        await maest.close()
+        await large.close()
+        await mulan.close()
+        await sqlite.close()
+
+
+
