@@ -624,7 +624,7 @@ export function IndexAudioStage({
                   Engine
                 </span>
                 <div
-                  className="seg flex w-full flex-wrap sm:inline-flex sm:w-auto sm:flex-nowrap"
+                  className="seg no-scrollbar flex w-full max-w-full flex-wrap"
                   role="group"
                   aria-label="Colab embedding engine"
                 >
