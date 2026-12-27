@@ -967,16 +967,190 @@ test("DigSeedPanel clamps server-backed page when catalog shrinks below current 
   );
 
   shrunk = true;
+  const beforeShrink = filterOffsets.length;
   await client.invalidateQueries({ queryKey: ["tracks", "dig-seeds"] });
 
   await waitFor(() => {
-    assert.ok(filterOffsets.includes(120));
+    assert.ok(filterOffsets.slice(beforeShrink).includes(120));
     assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("Shrink Track 121"));
     assert.ok(
       within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByText(
         "Page 4 / 4",
       ),
     );
+  });
+});
+
+test("DigSeedPanel drops placeholderData on digSeedsPageSize change and keeps source page range on short-last-page PREV", async () => {
+  let deferPage4 = false;
+  let resolvePage4!: (res: Response) => void;
+  const page4Deferred = new Promise<Response>((resolve) => {
+    resolvePage4 = resolve;
+  });
+  let deferSize20 = false;
+  let resolveSize20!: (res: Response) => void;
+  const size20Deferred = new Promise<Response>((resolve) => {
+    resolveSize20 = resolve;
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = toUrl(input);
+    if (url.includes("/api/catalog/styles")) {
+      return new Response(JSON.stringify({ styles: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/api/catalog/filter")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      const limit = Number(parsed.searchParams.get("limit") ?? "40");
+      if (deferSize20 && limit === 20) {
+        return size20Deferred;
+      }
+      if (deferPage4 && limit === 40 && offset === 120) {
+        return page4Deferred;
+      }
+      const count = Math.max(0, Math.min(limit, 181 - offset));
+      const tracks = Array.from({ length: count }, (_, i) =>
+        makeDigTrack(`ph-${limit}-${offset + i + 1}`, {
+          title: `PH ${limit} Track ${offset + i + 1}`,
+          source: "local",
+          has_local_file: true,
+        }),
+      );
+      return new Response(
+        JSON.stringify({ tracks, total: 181, offset, limit }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  useSettingsStore.setState({ digSeedsPageSize: 40, digSeedsViewStyle: "row" });
+  useDigTrailStore.setState({ seeds: [], activeId: null, source: "local" });
+
+  const user = userEvent.setup();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { act } = await import("@testing-library/react");
+  render(
+    <QueryClientProvider client={client}>
+      <AppTooltipProvider>
+        <MemoryRouter initialEntries={["/dig?mode=match"]}>
+          <DigView />
+        </MemoryRouter>
+      </AppTooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() =>
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("PH 40 Track 1")),
+  );
+
+  // Navigate to short last page (page 5: 1 item, 161–161 / 181)
+  for (let i = 0; i < 4; i += 1) {
+    await waitFor(() => {
+      const btn = within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByRole(
+        "button",
+        { name: /NEXT/i },
+      ) as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    });
+    await user.click(
+      within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByRole(
+        "button",
+        { name: /NEXT/i },
+      ),
+    );
+    await waitFor(() => {
+      assert.ok(
+        within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByText(
+          `Page ${i + 2} / 5`,
+        ),
+      );
+    });
+  }
+  await waitFor(() => {
+    const nav = screen.getByRole("navigation", { name: "Dig seeds pagination" });
+    assert.ok(within(nav).getByText("161–181 / 181"));
+    assert.ok(within(nav).getByText("Page 5 / 5"));
+  });
+
+  // Evict page 4 and defer its refetch, then step < PREV
+  client.removeQueries({ queryKey: ["tracks", "dig-seeds", "local", 40, 4] });
+  deferPage4 = true;
+  await user.click(
+    within(screen.getByRole("navigation", { name: "Dig seeds pagination" })).getByRole(
+      "button",
+      { name: /PREV/i },
+    ),
+  );
+
+  await waitFor(() => {
+    const nav = screen.getByRole("navigation", { name: "Dig seeds pagination" });
+    assert.ok(within(nav).getByText("161–181 / 181"));
+    assert.ok(within(nav).getByText("Page 5 / 5"));
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("PH 40 Track 161"));
+  });
+
+  resolvePage4(
+    new Response(
+      JSON.stringify({
+        tracks: Array.from({ length: 40 }, (_, i) =>
+          makeDigTrack(`ph-40-${120 + i + 1}`, {
+            title: `PH 40 Track ${120 + i + 1}`,
+            source: "local",
+            has_local_file: true,
+          }),
+        ),
+        total: 181,
+        offset: 120,
+        limit: 40,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await waitFor(() => {
+    const nav = screen.getByRole("navigation", { name: "Dig seeds pagination" });
+    assert.ok(within(nav).getByText("121–160 / 181"));
+    assert.ok(within(nav).getByText("Page 4 / 5"));
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("PH 40 Track 121"));
+  });
+
+  // Changing digSeedsPageSize mid-session must drop previous 40/page tracks & total immediately
+  deferSize20 = true;
+  await act(async () => {
+    useSettingsStore.setState({ digSeedsPageSize: 20 });
+  });
+
+  await waitFor(() => {
+    assert.equal(screen.queryByText("PH 40 Track 121"), null);
+    assert.equal(screen.queryByRole("navigation", { name: "Dig seeds pagination" }), null);
+    assert.ok(within(screen.getByRole("complementary", { name: "Dig seeds" })).getByText("—"));
+  });
+
+  resolveSize20(
+    new Response(
+      JSON.stringify({
+        tracks: Array.from({ length: 20 }, (_, i) =>
+          makeDigTrack(`ph-20-${i + 1}`, {
+            title: `PH 20 Track ${i + 1}`,
+            source: "local",
+            has_local_file: true,
+          }),
+        ),
+        total: 181,
+        offset: 0,
+        limit: 20,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await waitFor(() => {
+    const nav = screen.getByRole("navigation", { name: "Dig seeds pagination" });
+    assert.ok(within(nav).getByText("1–20 / 181"));
+    assert.ok(within(nav).getByText("Page 1 / 10"));
+    assert.ok(within(screen.getByTestId("dig-seeds-list")).getByText("PH 20 Track 1"));
   });
 });
 
