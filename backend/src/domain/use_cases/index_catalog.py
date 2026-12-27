@@ -1,9 +1,10 @@
 """Use case: streaming catalog indexing with overlapped download, CPU, and embed stages.
 
-Previews remain strictly in RAM (decoded to 48 kHz mono float32 PCM) and each
-``AudioBuffer`` reference is discarded immediately after ``embed_batch()`` returns.
-Pipeline track grouping (``batch_size`` tracks) is kept distinct from CLAP's
-10-second inference window batching inside ``IAudioEmbedder``.
+Previews remain strictly in RAM (decoded directly to 24 kHz mono float32 PCM)
+and each ``AudioBuffer`` reference is discarded immediately after the OpenMuQ
+embedders finish (and before ``MAEST`` runs). Pipeline track grouping
+(``batch_size`` tracks) is kept distinct from each embedder's 10-second
+inference window batching inside ``IAudioEmbedder``.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from typing import Any, Literal, NoReturn
 
 from .._validation import normalize_artist_key, normalize_track_key
 from ..audio_sampling import (
+    LOCAL_SAMPLE_RATE,
     EmbedSource,
     compute_buffer_rms,
     compute_local_core_zones,
@@ -52,6 +54,7 @@ from ..interfaces.repositories import (
     ILikedArtistRepository,
     ITrackRepository,
     MaestTrackEmbedding,
+    MuqTrackEmbedding,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -135,6 +138,9 @@ class _CandidateSource:
         track_ids: Sequence[str] | None,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
+        has_acoustic_embedder: bool = False,
+        has_style_embedder: bool = False,
         blacklist_repository: IBlacklistRepository | None = None,
         retry_failed: bool = False,
         min_year: int | None = None,
@@ -149,6 +155,9 @@ class _CandidateSource:
         self._reindex = reindex
         self._local_upgrade_only = local_upgrade_only
         self._maest_backfill_only = maest_backfill_only
+        self._muq_backfill_only = muq_backfill_only
+        self._has_acoustic_embedder = has_acoustic_embedder
+        self._has_style_embedder = has_style_embedder
         self._track_ids = track_ids
         self._blacklist_repository = blacklist_repository
         self._retry_failed = retry_failed
@@ -170,19 +179,33 @@ class _CandidateSource:
             or self._electronic_only
             or not self._allow_missing_genre
         )
-        if self._maest_backfill_only and self._track_ids is None:
+        if (
+            self._maest_backfill_only or self._muq_backfill_only
+        ) and self._track_ids is None:
             if self._limit > 0 and not has_backlog_gate:
                 fetch_limit = self._limit
+            elif self._muq_backfill_only:
+                pending_total = await self._repository.count_muq_pending(
+                    max_failures=self._max_failures
+                )
+                fetch_limit = max(pending_total, self._limit, self._page_size)
             else:
                 pending_total = await self._repository.count_maest_pending(
                     max_failures=self._max_failures
                 )
                 fetch_limit = max(pending_total, self._limit, self._page_size)
-            pending_ids = await self._repository.get_maest_pending_ids(
-                limit=fetch_limit,
-                max_failures=self._max_failures,
-                local_first=True,
-            )
+            if self._muq_backfill_only:
+                pending_ids = await self._repository.get_muq_pending_ids(
+                    limit=fetch_limit,
+                    max_failures=self._max_failures,
+                    local_first=True,
+                )
+            else:
+                pending_ids = await self._repository.get_maest_pending_ids(
+                    limit=fetch_limit,
+                    max_failures=self._max_failures,
+                    local_first=True,
+                )
             emitted = 0
             chunk_size = 500
             for start in range(0, len(pending_ids), chunk_size):
@@ -235,6 +258,7 @@ class _CandidateSource:
                     not self._reindex
                     and not self._local_upgrade_only
                     and not self._maest_backfill_only
+                    and not self._muq_backfill_only
                 ):
                     embedded = await self._repository.get_embedded_ids(id_chunk)
                     id_chunk = [tid for tid in id_chunk if tid not in embedded]
@@ -264,13 +288,27 @@ class _CandidateSource:
                             in blocked_tracks
                         ):
                             continue
+                    if (
+                        self._muq_backfill_only
+                        and track.muq_mulan_embedded
+                        and track.muq_large_embedded
+                    ):
+                        continue
                     if self._local_upgrade_only:
                         if not track.local_path:
                             continue
                         if (
                             not self._reindex
-                            and track.is_embedded
-                            and track.embed_source == "local_core"
+                            and track.muq_mulan_embedded
+                            and (
+                                not self._has_acoustic_embedder
+                                or track.muq_large_embedded
+                            )
+                            and (
+                                not self._has_style_embedder
+                                or track.maest_embedded
+                            )
+                            and track.muq_embed_source == "local_core"
                         ):
                             continue
                     elif track.preview_url is None and not track.local_path:
@@ -380,15 +418,9 @@ def _shutdown_executor_sync(executor: Executor) -> None:
     executor.shutdown(wait=True, cancel_futures=True)
 
 
-def _embed_and_release(
-    embedder: IAudioEmbedder,
-    payload_box: list[tuple[AudioBuffer, ...]],
-) -> Sequence[Any]:
-    buffers = payload_box.pop()
-    try:
-        return embedder.embed_batch(buffers)
-    finally:
-        del buffers
+def _offload_embedder(embedder: Any) -> None:
+    if embedder is not None and hasattr(embedder, "offload_to_cpu"):
+        embedder.offload_to_cpu()
 
 
 def _embed_styles_and_release(
@@ -444,7 +476,7 @@ async def _decode_local_core_for_dual_embed(
             buf = await audio_decoder.decode_segment(
                 path,
                 zone,
-                sample_rate=48_000,
+                sample_rate=LOCAL_SAMPLE_RATE,
                 channels=1,
             )
         except AudioFileMissingError:
@@ -527,7 +559,7 @@ async def _decode_track_audio(
                     audio_decoder,
                     Path(track.local_path),
                     track.duration_seconds,
-                    sample_rate=48_000,
+                    sample_rate=LOCAL_SAMPLE_RATE,
                     channels=1,
                 )
                 maest_buf = None
@@ -549,7 +581,11 @@ async def _decode_track_audio(
         raise AudioDecodeError(
             f"Track {track.id} has neither preview_url nor local_path"
         )
-    buf = await audio_decoder.decode_url(track.preview_url)
+    buf = await audio_decoder.decode_url(
+        track.preview_url,
+        sample_rate=LOCAL_SAMPLE_RATE,
+        channels=1,
+    )
     return (buf, buf, buf if want_maest else None, "preview")
 
 
@@ -600,7 +636,9 @@ class IndexCatalog:
         audio_decoder: IAudioDecoder,
         feature_extractor: IFeatureExtractor,
         audio_embedder: IAudioEmbedder,
+        acoustic_embedder: IAudioEmbedder | None = None,
         style_embedder: IStyleEmbedder | None = None,
+        sequential_gpu_offload: bool = False,
         liked_artist_repository: ILikedArtistRepository | None = None,
         blacklist_repository: IBlacklistRepository | None = None,
         cpu_executor: Executor | None = None,
@@ -627,7 +665,9 @@ class IndexCatalog:
         self._audio_decoder = audio_decoder
         self._feature_extractor = feature_extractor
         self._audio_embedder = audio_embedder
+        self._acoustic_embedder = acoustic_embedder
         self._style_embedder = style_embedder
+        self._sequential_gpu_offload = bool(sequential_gpu_offload)
         self._liked_artist_repository = liked_artist_repository
         self._blacklist_repository = blacklist_repository
         self._cpu_executor = cpu_executor
@@ -666,6 +706,7 @@ class IndexCatalog:
         reindex: bool = False,
         local_upgrade_only: bool = False,
         maest_backfill_only: bool = False,
+        muq_backfill_only: bool = False,
         track_ids: Sequence[str] | None = None,
         artists: Sequence[str] = (),
         liked_only: bool = False,
@@ -678,11 +719,13 @@ class IndexCatalog:
     ) -> IndexResult:
         """Stream pending tracks through concurrent decode, CPU extraction, and embedding.
 
-        ``batch_size`` controls tracks per pipeline flush batch (independent of the
-        embedder's CLAP 10 s window batching). ``limit`` caps candidates fed when
+        ``batch_size`` controls tracks per pipeline flush batch (independent of each
+        embedder's 10 s window batching). ``limit`` caps candidates fed when
         ``limit > 0`` (`0` processes all pending tracks). ``maest_backfill_only=True``
-        skips CLAP and CPU feature extraction to embed uniform 30 s 16 kHz clips
-        directly with ``style_embedder``.
+        skips MuQ and CPU feature extraction to embed uniform 30 s 16 kHz clips
+        directly with ``style_embedder``. ``muq_backfill_only=True`` skips MAEST
+        and CPU feature extraction to backfill 24 kHz OpenMuQ embeddings (allowing
+        targeted ``track_ids``).
         """
         if limit < 0:
             raise ValueError("limit must not be negative")
@@ -690,10 +733,16 @@ class IndexCatalog:
             raise ValueError("max_failures must not be negative")
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
+        if maest_backfill_only and muq_backfill_only:
+            raise ValueError(
+                "muq_backfill_only cannot be combined with maest_backfill_only"
+            )
         if maest_backfill_only and self._style_embedder is None:
             raise ValueError(
                 "maest_backfill_only requires style_embedder to be configured"
             )
+        if maest_backfill_only and reindex:
+            raise ValueError("maest_backfill_only cannot be combined with reindex=True")
         if maest_backfill_only and (
             len(artists) > 0
             or liked_only
@@ -704,6 +753,18 @@ class IndexCatalog:
                 "maest_backfill_only cannot be combined with artists, liked_only, "
                 "prioritize_liked, or local_upgrade_only"
             )
+        if muq_backfill_only and reindex:
+            raise ValueError("muq_backfill_only cannot be combined with reindex=True")
+        if muq_backfill_only and (
+            len(artists) > 0
+            or liked_only
+            or prioritize_liked
+            or local_upgrade_only
+        ):
+            raise ValueError(
+                "muq_backfill_only cannot be combined with artists, liked_only, "
+                "prioritize_liked, or local_upgrade_only"
+            )
 
         loop = asyncio.get_running_loop()
         clock = self._clock or loop.time
@@ -712,10 +773,23 @@ class IndexCatalog:
         if not maest_backfill_only and hasattr(self._audio_embedder, "reset_run_stats"):
             self._audio_embedder.reset_run_stats()  # type: ignore[attr-defined]
 
+        # Offload inactive GPU embedders at start of run (all modes).
+        if self._sequential_gpu_offload:
+            if maest_backfill_only:
+                await asyncio.to_thread(_offload_embedder, self._audio_embedder)
+                await asyncio.to_thread(_offload_embedder, self._acoustic_embedder)
+            elif muq_backfill_only:
+                await asyncio.to_thread(_offload_embedder, self._style_embedder)
+                await asyncio.to_thread(_offload_embedder, self._acoustic_embedder)
+            else:
+                await asyncio.to_thread(_offload_embedder, self._acoustic_embedder)
+                await asyncio.to_thread(_offload_embedder, self._style_embedder)
+
         clean_artists = tuple(a.strip() for a in artists if a and a.strip())
         effective_track_ids: Sequence[str] | None = track_ids
         if (
             not maest_backfill_only
+            and not muq_backfill_only
             and effective_track_ids is None
             and (
                 len(artists) > 0
@@ -872,6 +946,9 @@ class IndexCatalog:
             reindex=reindex,
             local_upgrade_only=local_upgrade_only,
             maest_backfill_only=maest_backfill_only,
+            muq_backfill_only=muq_backfill_only,
+            has_acoustic_embedder=self._acoustic_embedder is not None,
+            has_style_embedder=self._style_embedder is not None,
             track_ids=effective_track_ids,
             blacklist_repository=self._blacklist_repository,
             retry_failed=retry_failed,
@@ -881,7 +958,8 @@ class IndexCatalog:
             allow_missing_genre=allow_missing_genre,
         )
 
-        want_maest = self._style_embedder is not None
+        skip_cpu_stage = maest_backfill_only or muq_backfill_only
+        want_maest = self._style_embedder is not None and not muq_backfill_only
 
         async def run_feeder() -> None:
             await source.feed(fetch_queue.put, stop_check=stop_event.is_set)
@@ -983,6 +1061,11 @@ class IndexCatalog:
                 if stop_event.is_set():
                     del track, embed_buf, feat_buf, maest_buf
                     return
+                if muq_backfill_only:
+                    del feat_buf, maest_buf
+                    await embed_queue.put((track, embed_buf, None, embed_source))
+                    del track, embed_buf
+                    continue
                 await decode_queue.put(
                     (track, embed_buf, feat_buf, maest_buf, embed_source)
                 )
@@ -1002,7 +1085,7 @@ class IndexCatalog:
                 await asyncio.gather(*workers, return_exceptions=True)
                 raise
             if not stop_event.is_set():
-                if maest_backfill_only:
+                if skip_cpu_stage:
                     await embed_queue.put(_SENTINEL)
                 else:
                     for _ in range(self._cpu_workers):
@@ -1236,7 +1319,7 @@ class IndexCatalog:
                         f"MAEST embedding/persistence batch failed: {exc}", exc
                     )
                 LOGGER.warning(
-                    "MAEST dual-embed failed for batch (%d tracks); leaving CLAP intact for backfill: %s",
+                    "MAEST dual-embed failed for batch (%d tracks); leaving MuQ intact for backfill: %s",
                     len(tracks),
                     exc,
                 )
@@ -1275,7 +1358,9 @@ class IndexCatalog:
                     break
 
                 tracks = [item[0] for item in batch]
-                payload_box = [tuple(item[1] for item in batch)]
+                buffers_24k: tuple[AudioBuffer, ...] | None = tuple(
+                    item[1] for item in batch
+                )
                 maest_buffers: list[AudioBuffer | None] = [item[2] for item in batch]
                 embed_sources = [item[3] for item in batch]
                 batch.clear()
@@ -1284,15 +1369,26 @@ class IndexCatalog:
                     embed_executor = ThreadPoolExecutor(
                         max_workers=1, thread_name_prefix="index-embed"
                     )
+
+                def _run_muq_pair(
+                    bufs: tuple[AudioBuffer, ...],
+                ) -> tuple[Sequence[Any], Sequence[Any] | None]:
+                    mulan_vecs = self._audio_embedder.embed_batch(bufs)
+                    large_vecs: Sequence[Any] | None = None
+                    if self._acoustic_embedder is not None:
+                        if self._sequential_gpu_offload:
+                            _offload_embedder(self._audio_embedder)
+                        large_vecs = self._acoustic_embedder.embed_batch(bufs)
+                    return (mulan_vecs, large_vecs)
+
                 t_emb0 = clock()
-                embed_future = embed_executor.submit(
-                    _embed_and_release, self._audio_embedder, payload_box
-                )
-                del payload_box
+                embed_future = embed_executor.submit(_run_muq_pair, buffers_24k)
+                # Drop parent reference immediately; worker owns buffers_24k until both MuQ calls finish.
+                buffers_24k = None
                 wrapped_embed = asyncio.wrap_future(embed_future)
 
                 try:
-                    embeddings = await wrapped_embed
+                    mulan_embeddings, large_embeddings = await wrapped_embed
                 except asyncio.CancelledError:
                     embed_future.cancel()
                     raise
@@ -1311,16 +1407,39 @@ class IndexCatalog:
                     maest_buffers.clear()
                     break
 
-                hydrated = [
-                    track.with_embedding(embedding, embed_source=embed_source)
-                    for track, embedding, embed_source in zip(
-                        tracks, embeddings, embed_sources, strict=True
+                canonical_ids = await _resolve_batch_canonical_ids(
+                    self._track_repository, tracks
+                )
+                seen_ids: set[str] = set()
+                muq_items: list[MuqTrackEmbedding] = []
+                for idx, (canonical_id, track, mulan_vec, embed_source) in enumerate(
+                    zip(canonical_ids, tracks, mulan_embeddings, embed_sources, strict=True)
+                ):
+                    if canonical_id in seen_ids:
+                        continue
+                    seen_ids.add(canonical_id)
+                    large_vec = (
+                        large_embeddings[idx]
+                        if large_embeddings is not None
+                        else None
                     )
-                ]
+                    muq_items.append(
+                        MuqTrackEmbedding(
+                            track_id=canonical_id,
+                            mulan_vector=mulan_vec,
+                            large_vector=large_vec,
+                            embed_source=embed_source,
+                            bpm=track.bpm.value if track.bpm is not None else None,
+                            camelot_key=(
+                                track.key.notation if track.key is not None else None
+                            ),
+                            genre=track.genre,
+                        )
+                    )
 
                 t_db0 = clock()
                 persist_task = asyncio.create_task(
-                    self._track_repository.upsert_many(hydrated)
+                    self._track_repository.upsert_muq_many(muq_items)
                 )
                 active_persist_task = persist_task
                 try:
@@ -1332,7 +1451,7 @@ class IndexCatalog:
                     tracks.clear()
                     maest_buffers.clear()
                     embed_sources.clear()
-                    hydrated.clear()
+                    muq_items.clear()
                     abort_run(
                         f"Failed persisting indexed batch: {exc}",
                         exc,
@@ -1346,10 +1465,31 @@ class IndexCatalog:
                     counters.cold_start_seconds = max(0.0, clock() - run_start)
                 counters.processed += max(0, int(committed))
 
-                if self._style_embedder is not None and not stop_event.is_set():
-                    await run_maest_batch(
-                        hydrated, maest_buffers, abort_on_error=False
-                    )
+                if (
+                    self._style_embedder is not None
+                    and not muq_backfill_only
+                    and not stop_event.is_set()
+                ):
+                    if self._sequential_gpu_offload:
+                        offload_target = (
+                            self._acoustic_embedder
+                            if self._acoustic_embedder is not None
+                            else self._audio_embedder
+                        )
+                        await asyncio.wrap_future(
+                            embed_executor.submit(_offload_embedder, offload_target)
+                        )
+                    try:
+                        await run_maest_batch(
+                            tracks, maest_buffers, abort_on_error=False
+                        )
+                    finally:
+                        if self._sequential_gpu_offload and not saw_sentinel:
+                            await asyncio.wrap_future(
+                                embed_executor.submit(
+                                    _offload_embedder, self._style_embedder
+                                )
+                            )
                 maest_buffers.clear()
                 notify()
 
@@ -1372,6 +1512,15 @@ class IndexCatalog:
                 )
                 embed_stage_task = asyncio.create_task(
                     run_maest_backfill_stage(), name="index-maest-backfill"
+                )
+                await asyncio.gather(feeder_task, decode_task, embed_stage_task)
+            elif muq_backfill_only:
+                feeder_task = asyncio.create_task(run_feeder(), name="index-feeder")
+                decode_task = asyncio.create_task(
+                    run_decode_stage(), name="index-decode-stage"
+                )
+                embed_stage_task = asyncio.create_task(
+                    run_embed_persist_stage(), name="index-muq-backfill"
                 )
                 await asyncio.gather(feeder_task, decode_task, embed_stage_task)
             else:
@@ -1417,6 +1566,20 @@ class IndexCatalog:
                 _drain_queue_nowait(embed_queue)
                 if owns_executor and executor is not None:
                     await asyncio.to_thread(_shutdown_executor_sync, executor)
+                if self._sequential_gpu_offload:
+                    for emb in (
+                        self._acoustic_embedder,
+                        self._style_embedder,
+                        self._audio_embedder,
+                    ):
+                        if emb is None:
+                            continue
+                        try:
+                            await asyncio.to_thread(_offload_embedder, emb)
+                        except Exception:
+                            LOGGER.warning(
+                                "offload_to_cpu failed during cleanup", exc_info=True
+                            )
 
             cancelled_in_finally = False
             cleanup_task = asyncio.ensure_future(_settle_and_drain())
@@ -1445,11 +1608,12 @@ class IndexCatalog:
             if counters.cold_start_seconds is not None
             else (elapsed if counters.processed > 0 else 0.0)
         )
-        embedded_total = (
-            await self._track_repository.count_maest_embedded()
-            if maest_backfill_only
-            else await self._track_repository.count_embedded()
-        )
+        if maest_backfill_only:
+            embedded_total = await self._track_repository.count_maest_embedded()
+        elif muq_backfill_only:
+            embedded_total = await self._track_repository.count_muq_mulan_embedded()
+        else:
+            embedded_total = await self._track_repository.count_embedded()
         embedder_stats = (
             self._audio_embedder.inference_stats()  # type: ignore[attr-defined]
             if not maest_backfill_only
@@ -1466,7 +1630,7 @@ class IndexCatalog:
             input_wait_seconds=counters.input_wait_seconds,
             embed_call_seconds=counters.embed_call_seconds,
             persist_seconds=counters.persist_seconds,
-            effective_cpu_workers=0 if maest_backfill_only else self._cpu_workers,
+            effective_cpu_workers=0 if skip_cpu_stage else self._cpu_workers,
             effective_decode_workers=num_decode_workers,
             oom_retries=int(embedder_stats.get("oom_retries", 0)),
             cpu_fallbacks=int(embedder_stats.get("cpu_fallbacks", 0)),

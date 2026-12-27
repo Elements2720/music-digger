@@ -7,9 +7,9 @@ Pipeline (memory-bounded for 16 GB RAM / 6 GB VRAM):
 2. ``IAudioSegmenter.detect_passages`` streams a 16 kHz mono view to find
    musically coherent passages — the full set is never decoded into RAM.
 3. For every passage, only a clean 30 s window from its middle (skipping
-   crossfade edges) is decoded at a time; BPM/key extraction runs on the
-   bounded CPU pool and the 30 s buffers are embedded on GPU in FP16
-   micro-batches, then released immediately.
+   crossfade edges) is decoded at ``24 kHz``; BPM/key extraction runs on the
+   bounded CPU pool and the 30 s buffers are embedded on GPU in FP32
+   ``MuQ-MuLan`` micro-batches, then released immediately.
 4. Exact IDs come from two sources: comment timestamps parsed by the local
    LLM (matched within ±45 s of a passage) and async fingerprinting
    (Shazam) for passages the comments could not name.
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .._validation import normalize_artist_key, normalize_key
+from ..audio_sampling import LOCAL_SAMPLE_RATE
 from ..entities.dj_set import DJSet, DownloadedSet, Passage, TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.track import SeedArtist, TrackReference
@@ -267,7 +268,7 @@ class AnalyzeDJSet:
                     await self._audio_decoder.decode_segment(
                         downloaded.audio_path,
                         core,
-                        sample_rate=48_000,
+                        sample_rate=LOCAL_SAMPLE_RATE,
                         channels=1,
                     )
                 )
@@ -376,7 +377,9 @@ class AnalyzeDJSet:
             bpm_max=bpm_max,
         )
         return tuple(
-            await self._track_repository.find_similar(passage.embedding, search_filter)
+            await self._track_repository.find_similar_muq_mulan(
+                passage.embedding, search_filter
+            )
         )
 
     # --------------------------------------------------------- exact IDs
@@ -700,6 +703,7 @@ class AnalyzeDJSet:
             bpm_min=BPM(min(bpms)) if bpms else None,
             bpm_max=BPM(max(bpms)) if bpms else None,
             embedding=embedding,
+            embedding_model="muq_mulan",
             passages=tuple(clamped_passages),
         )
 

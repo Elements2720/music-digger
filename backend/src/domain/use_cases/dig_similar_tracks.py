@@ -1,16 +1,19 @@
 """Use case: find the closest catalog tracks to one indexed track.
 
-Given a reference track id and a :class:`SearchFilter`, the use case loads the
-reference's stored CLAP vector, queries the disk-backed vector index for the
-nearest neighbours (cosine similarity), removes the reference itself, and
-applies optional BPM-tolerance and harmonic (Camelot wheel) constraints
-before returning ordered matches.
+Given a reference track id and a :class:`SearchFilter`, the use case queries
+the primary vector index (``Discogs-MAEST`` first, then ``MuQ-MuLan``, then
+``MuQ-large``). When ``MAEST`` supplies the Stage A pool and usable OpenMuQ
+vectors cover at least 50% of the pool, Stage B applies query-time
+domain-centered ``40/30/30 + SoftBPM`` fusion (or ``50/50 + SoftBPM`` when
+only one MuQ model is available), partitioning hybrid matches strictly ahead
+of any raw ``maest`` tail so score scales are never inverted.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -19,11 +22,36 @@ from ..entities.dj_set import TrackMatch
 from ..entities.search import SearchFilter
 from ..entities.track import Track
 from ..interfaces.repositories import ITrackRepository
+from ..similarity_math import (
+    center_and_normalize,
+    dot_unit,
+    select_domain_mean,
+    soft_bpm_bonus,
+)
+from ..taste_hygiene import canonical_base_song_key
 from ..value_objects.audio_features import BPM_MAX, BPM_MIN, CamelotKey
 
 LOGGER = logging.getLogger(__name__)
 
+SimilarityModel = Literal[
+    "hybrid_3model",
+    "hybrid_maest_mulan",
+    "hybrid_maest_large",
+    "maest",
+    "muq_mulan",
+    "muq_large",
+]
+
 _MAX_FILTER_LIMIT = 500
+_MIN_HYBRID_COVERAGE = 0.5
+_MODE_PREFERENCE: tuple[SimilarityModel, ...] = (
+    "hybrid_3model",
+    "hybrid_maest_mulan",
+    "hybrid_maest_large",
+    "maest",
+    "muq_mulan",
+    "muq_large",
+)
 # Harmonic reach of each named mode, as a maximum ``CamelotKey.distance_to``.
 _HARMONIC_MODE_DISTANCE = {"strict": 1, "energy_boost": 2}
 _HARMONIC_MODES = tuple(_HARMONIC_MODE_DISTANCE)
@@ -48,7 +76,7 @@ class DigResult:
 
     reference: Track
     matches: tuple[TrackMatch, ...]
-    similarity_model: Literal["maest", "clap"] = "clap"
+    similarity_model: SimilarityModel = "maest"
 
 
 class DigSimilarTracks:
@@ -68,6 +96,7 @@ class DigSimilarTracks:
         max_per_artist: int = 0,
         max_key_distance: int | None = None,
         include_unknown_key: bool = False,
+        dedupe_versions: bool = True,
     ) -> DigResult:
         """Return the closest tracks to ``track_id``.
 
@@ -81,9 +110,9 @@ class DigSimilarTracks:
         ``max_key_distance`` (0–7), when given, replaces the distance implied
         by ``harmonic_mode``. ``include_unknown_key`` keeps tracks without a
         key when the harmonic allow-list applies. ``max_per_artist`` keeps at
-        most that many matches per artist (0 = unlimited). One extra neighbour
-        is fetched so removing the reference itself still leaves
-        ``filter.limit`` results.
+        most that many matches per artist (0 = unlimited). ``dedupe_versions``
+        collapses alternate edits/remixes via ``canonical_base_song_key`` and
+        excludes same-song edits of the reference.
         """
         if harmonic_mode not in _HARMONIC_MODES:
             raise ValueError(
@@ -98,27 +127,47 @@ class DigSimilarTracks:
                     f"max_key_distance must be between 0 and {_MAX_KEY_DISTANCE}"
                 )
         require_bool(include_unknown_key, "include_unknown_key")
+        require_bool(dedupe_versions, "dedupe_versions")
         if max_per_artist < 0:
             raise ValueError("max_per_artist must be >= 0")
         reference = await self._track_repository.get_by_id(track_id)
         if reference is None:
             raise TrackNotFoundError(f"track {track_id!r} is not in the catalog")
 
-        maest_vec = None
-        if reference.maest_embedded:
-            maest_vec = await self._track_repository.get_maest_vector_by_id(track_id)
+        maest_vec = (
+            await self._track_repository.get_maest_vector_by_id(track_id)
+            if reference.maest_embedded
+            else None
+        )
 
-        similarity_model: Literal["maest", "clap"]
+        stage_a_model: Literal["maest", "muq_mulan", "muq_large"]
         if maest_vec is not None:
             query_vec = maest_vec
-            similarity_model = "maest"
-        elif reference.embedding is not None:
-            query_vec = reference.embedding
-            similarity_model = "clap"
+            stage_a_model = "maest"
         else:
-            raise TrackNotEmbeddedError(
-                f"track {track_id!r} has no embedding yet; run `dig index` first"
+            mulan_vec = (
+                await self._track_repository.get_muq_mulan_vector_by_id(track_id)
+                if reference.muq_mulan_embedded
+                else None
             )
+            if mulan_vec is None and reference.embedding is not None:
+                mulan_vec = reference.embedding
+            if mulan_vec is not None:
+                query_vec = mulan_vec
+                stage_a_model = "muq_mulan"
+            else:
+                large_vec = (
+                    await self._track_repository.get_muq_large_vector_by_id(track_id)
+                    if reference.muq_large_embedded
+                    else None
+                )
+                if large_vec is not None:
+                    query_vec = large_vec
+                    stage_a_model = "muq_large"
+                else:
+                    raise TrackNotEmbeddedError(
+                        f"track {track_id!r} has no embedding yet; run `dig index` first"
+                    )
 
         base = search_filter or SearchFilter()
         effective = self._effective_filter(
@@ -130,47 +179,216 @@ class DigSimilarTracks:
             include_unknown_key=include_unknown_key,
         )
 
-        # Over-fetch by one so dropping the reference still fills the limit;
-        # a per-artist cap needs a deeper pool to still reach it.
-        fetch_limit = min(_MAX_FILTER_LIMIT, effective.limit + 1)
+        # Stage A: retrieve a deep primary pool so fusion, version dedup, and
+        # per-artist caps still fill ``effective.limit``.
+        pool_limit = min(_MAX_FILTER_LIMIT, max((effective.limit + 1) * 5, 150))
         if max_per_artist > 0:
-            fetch_limit = min(
-                _MAX_FILTER_LIMIT, max(fetch_limit, (effective.limit + 1) * 8)
+            pool_limit = min(
+                _MAX_FILTER_LIMIT, max(pool_limit, (effective.limit + 1) * 10)
             )
-        if similarity_model == "maest":
-            matches = await self._track_repository.find_similar_maest(
-                query_vec,
-                replace(effective, limit=fetch_limit),
+        pool_filter = replace(effective, limit=pool_limit)
+        if stage_a_model == "maest":
+            raw_matches = await self._track_repository.find_similar_maest(
+                query_vec, pool_filter
+            )
+        elif stage_a_model == "muq_mulan":
+            raw_matches = await self._track_repository.find_similar_muq_mulan(
+                query_vec, pool_filter
             )
         else:
-            matches = await self._track_repository.find_similar(
-                query_vec,
-                replace(effective, limit=fetch_limit),
-            )
-        candidates = (match for match in matches if match.track.id != reference.id)
-        if max_per_artist <= 0:
-            filtered = tuple(candidates)[: effective.limit]
-            return DigResult(
-                reference=reference,
-                matches=filtered,
-                similarity_model=similarity_model,
+            raw_matches = await self._track_repository.find_similar_muq_large(
+                query_vec, pool_filter
             )
 
-        seen_per_artist: dict[str, int] = {}
-        picked: list[TrackMatch] = []
-        for match in candidates:
-            artist_key = normalize_artist_key(match.track.artist)
-            if seen_per_artist.get(artist_key, 0) >= max_per_artist:
-                continue
-            seen_per_artist[artist_key] = seen_per_artist.get(artist_key, 0) + 1
-            picked.append(match)
-            if len(picked) >= effective.limit:
-                break
+        pool = [match for match in raw_matches if match.track.id != reference.id]
+        if stage_a_model != "maest":
+            picked = self._select_matches(
+                reference,
+                [(match, stage_a_model) for match in pool],
+                limit=effective.limit,
+                max_per_artist=max_per_artist,
+                dedupe_versions=dedupe_versions,
+            )
+            return DigResult(
+                reference=reference,
+                matches=tuple(match for match, _ in picked),
+                similarity_model=stage_a_model,
+            )
+
+        if not pool:
+            return DigResult(
+                reference=reference,
+                matches=(),
+                similarity_model="maest",
+            )
+
+        ranked_with_modes = await self._fuse_stage_b(reference, pool)
+        picked = self._select_matches(
+            reference,
+            ranked_with_modes,
+            limit=effective.limit,
+            max_per_artist=max_per_artist,
+            dedupe_versions=dedupe_versions,
+        )
         return DigResult(
             reference=reference,
-            matches=tuple(picked),
-            similarity_model=similarity_model,
+            matches=tuple(match for match, _ in picked),
+            similarity_model=_derive_similarity_model(mode for _, mode in picked),
         )
+
+    async def _fuse_stage_b(
+        self,
+        reference: Track,
+        pool: Sequence[TrackMatch],
+    ) -> list[tuple[TrackMatch, SimilarityModel]]:
+        """Score a MAEST pool with domain-centered MuQ fusion when coverage >= 50%."""
+        ids_to_fetch = [reference.id, *(match.track.id for match in pool)]
+        mulan_map = await self._track_repository.get_muq_mulan_vectors_by_ids(
+            ids_to_fetch
+        )
+        large_map = await self._track_repository.get_muq_large_vectors_by_ids(
+            ids_to_fetch
+        )
+        mulan_means = await self._track_repository.get_muq_mulan_domain_means()
+        large_means = await self._track_repository.get_muq_large_domain_means()
+
+        ref_fallback_src = reference.muq_embed_source or reference.embed_source
+        ref_mulan_c: tuple[float, ...] | None = None
+        ref_mulan_entry = mulan_map.get(reference.id)
+        if ref_mulan_entry is not None:
+            ref_mulan_vec, ref_mulan_src = ref_mulan_entry
+            mean = select_domain_mean(mulan_means, ref_mulan_src or ref_fallback_src)
+            ref_mulan_c = center_and_normalize(ref_mulan_vec.values, mean)
+
+        ref_large_c: tuple[float, ...] | None = None
+        ref_large_entry = large_map.get(reference.id)
+        if ref_large_entry is not None:
+            ref_large_vec, ref_large_src = ref_large_entry
+            mean = select_domain_mean(large_means, ref_large_src or ref_fallback_src)
+            ref_large_c = center_and_normalize(ref_large_vec.values, mean)
+
+        maest_only = [
+            TrackMatch(
+                track=match.track,
+                similarity_score=max(0.0, min(1.0, float(match.similarity_score))),
+            )
+            for match in pool
+        ]
+        maest_only.sort(key=lambda m: (-m.similarity_score, m.track.id))
+
+        # 0% usable MuQ coverage -> uniform raw maest_01
+        if ref_mulan_c is None and ref_large_c is None:
+            return [(match, "maest") for match in maest_only]
+
+        scored_rows: list[tuple[TrackMatch, float, float | None, float | None]] = []
+        usable_count = 0
+        for match in pool:
+            maest_01 = max(0.0, min(1.0, float(match.similarity_score)))
+            cand_fallback_src = (
+                match.track.muq_embed_source or match.track.embed_source
+            )
+            mulan_01: float | None = None
+            if ref_mulan_c is not None and match.track.id in mulan_map:
+                cand_vec, cand_src = mulan_map[match.track.id]
+                cand_mean = select_domain_mean(
+                    mulan_means, cand_src or cand_fallback_src
+                )
+                cand_c = center_and_normalize(cand_vec.values, cand_mean)
+                if cand_c is not None and len(cand_c) == len(ref_mulan_c):
+                    mulan_01 = (dot_unit(ref_mulan_c, cand_c) + 1.0) / 2.0
+
+            large_01: float | None = None
+            if ref_large_c is not None and match.track.id in large_map:
+                cand_vec, cand_src = large_map[match.track.id]
+                cand_mean = select_domain_mean(
+                    large_means, cand_src or cand_fallback_src
+                )
+                cand_c = center_and_normalize(cand_vec.values, cand_mean)
+                if cand_c is not None and len(cand_c) == len(ref_large_c):
+                    large_01 = (dot_unit(ref_large_c, cand_c) + 1.0) / 2.0
+
+            if mulan_01 is not None or large_01 is not None:
+                usable_count += 1
+            scored_rows.append((match, maest_01, mulan_01, large_01))
+
+        # < 50% usable MuQ coverage -> skip Stage B entirely to avoid scale inversion
+        if (usable_count / len(pool)) < _MIN_HYBRID_COVERAGE:
+            return [(match, "maest") for match in maest_only]
+
+        ref_bpm = reference.bpm.value if reference.bpm is not None else None
+        hybrids: list[tuple[TrackMatch, SimilarityModel]] = []
+        maest_tail: list[TrackMatch] = []
+        for match, maest_01, mulan_01, large_01 in scored_rows:
+            cand_bpm = match.track.bpm.value if match.track.bpm is not None else None
+            bpm_b = soft_bpm_bonus(ref_bpm, cand_bpm)
+            if large_01 is not None and mulan_01 is not None:
+                score = min(
+                    1.0, 0.40 * maest_01 + 0.30 * large_01 + 0.30 * mulan_01 + bpm_b
+                )
+                hybrids.append(
+                    (TrackMatch(track=match.track, similarity_score=score), "hybrid_3model")
+                )
+            elif mulan_01 is not None:
+                score = min(1.0, 0.50 * maest_01 + 0.50 * mulan_01 + bpm_b)
+                hybrids.append(
+                    (
+                        TrackMatch(track=match.track, similarity_score=score),
+                        "hybrid_maest_mulan",
+                    )
+                )
+            elif large_01 is not None:
+                score = min(1.0, 0.50 * maest_01 + 0.50 * large_01 + bpm_b)
+                hybrids.append(
+                    (
+                        TrackMatch(track=match.track, similarity_score=score),
+                        "hybrid_maest_large",
+                    )
+                )
+            else:
+                maest_tail.append(
+                    TrackMatch(track=match.track, similarity_score=maest_01)
+                )
+
+        # Partition strictly: hybrids descending ahead of maest_tail descending.
+        hybrids.sort(key=lambda item: (-item[0].similarity_score, item[0].track.id))
+        maest_tail.sort(key=lambda match: (-match.similarity_score, match.track.id))
+        return [*hybrids, *((match, "maest") for match in maest_tail)]
+
+    @staticmethod
+    def _select_matches(
+        reference: Track,
+        candidates: Sequence[tuple[TrackMatch, SimilarityModel]],
+        *,
+        limit: int,
+        max_per_artist: int,
+        dedupe_versions: bool,
+    ) -> list[tuple[TrackMatch, SimilarityModel]]:
+        ref_song_key = (
+            canonical_base_song_key(reference.artist, reference.title)
+            if dedupe_versions
+            else ""
+        )
+        seen_songs: set[str] = set()
+        seen_per_artist: dict[str, int] = {}
+        picked: list[tuple[TrackMatch, SimilarityModel]] = []
+        for match, mode in candidates:
+            if dedupe_versions:
+                song_key = canonical_base_song_key(match.track.artist, match.track.title)
+                if song_key == ref_song_key or song_key in seen_songs:
+                    continue
+            if max_per_artist > 0:
+                artist_key = normalize_artist_key(match.track.artist)
+                if seen_per_artist.get(artist_key, 0) >= max_per_artist:
+                    continue
+                seen_per_artist[artist_key] = seen_per_artist.get(artist_key, 0) + 1
+            if dedupe_versions:
+                seen_songs.add(
+                    canonical_base_song_key(match.track.artist, match.track.title)
+                )
+            picked.append((match, mode))
+            if len(picked) >= limit:
+                break
+        return picked
 
     @staticmethod
     def _effective_filter(
@@ -221,6 +439,19 @@ class DigSimilarTracks:
         )
 
 
+def _derive_similarity_model(
+    modes: Iterable[SimilarityModel],
+) -> SimilarityModel:
+    counts = Counter(modes)
+    if not counts:
+        return "maest"
+    best_count = max(counts.values())
+    for candidate in _MODE_PREFERENCE:
+        if counts.get(candidate, 0) == best_count:
+            return candidate
+    return "maest"
+
+
 def _all_camelot_keys() -> Sequence[CamelotKey]:
     return tuple(
         CamelotKey(f"{number}{letter}")
@@ -233,6 +464,7 @@ __all__ = [
     "DigLookupError",
     "DigResult",
     "DigSimilarTracks",
+    "SimilarityModel",
     "TrackNotEmbeddedError",
     "TrackNotFoundError",
 ]

@@ -477,12 +477,17 @@ class _MaestAwareTrackRepository:
         self,
         tracks: Sequence[Track],
         maest_vectors: dict[str, object] | None = None,
+        mulan_vectors: dict[str, object] | None = None,
+        large_vectors: dict[str, object] | None = None,
     ) -> None:
         from domain.entities.dj_set import TrackMatch
 
         self._tracks = {t.id: t for t in tracks}
         self._maest_vectors = dict(maest_vectors or {})
-        self.clap_calls = 0
+        self._mulan_vectors = dict(mulan_vectors or {})
+        self._large_vectors = dict(large_vectors or {})
+        self.mulan_calls = 0
+        self.large_calls = 0
         self.maest_calls = 0
         self._match_cls = TrackMatch
 
@@ -492,10 +497,46 @@ class _MaestAwareTrackRepository:
     async def get_maest_vector_by_id(self, track_id: str):
         return self._maest_vectors.get(track_id)
 
-    async def find_similar(self, embedding: object, search_filter: object):
-        self.clap_calls += 1
+    async def get_muq_mulan_vector_by_id(self, track_id: str):
+        return self._mulan_vectors.get(track_id)
+
+    async def get_muq_large_vector_by_id(self, track_id: str):
+        return self._large_vectors.get(track_id)
+
+    async def get_muq_mulan_vectors_by_ids(self, track_ids: Sequence[str]):
+        return {
+            tid: (self._mulan_vectors[tid], "preview")
+            for tid in track_ids
+            if tid in self._mulan_vectors
+        }
+
+    async def get_muq_large_vectors_by_ids(self, track_ids: Sequence[str]):
+        return {
+            tid: (self._large_vectors[tid], "preview")
+            for tid in track_ids
+            if tid in self._large_vectors
+        }
+
+    async def get_muq_mulan_domain_means(self):
+        return None
+
+    async def get_muq_large_domain_means(self):
+        return None
+
+    async def find_similar(self, embedding: object, search_filter: object):  # pragma: no cover
+        raise AssertionError("Use find_similar_muq_mulan / find_similar_maest")
+
+    async def find_similar_muq_mulan(self, embedding: object, search_filter: object):
+        self.mulan_calls += 1
         return [
             self._match_cls(track=t, similarity_score=0.8)
+            for t in self._tracks.values()
+        ]
+
+    async def find_similar_muq_large(self, embedding: object, search_filter: object):
+        self.large_calls += 1
+        return [
+            self._match_cls(track=t, similarity_score=0.75)
             for t in self._tracks.values()
         ]
 
@@ -507,7 +548,7 @@ class _MaestAwareTrackRepository:
         ]
 
 
-async def test_dig_similar_tracks_prefers_maest_even_without_clap_embedding() -> None:
+async def test_dig_similar_tracks_prefers_maest_even_without_muq_embedding() -> None:
     from domain.use_cases import DigSimilarTracks
     from domain.value_objects.audio_features import EmbeddingVector
 
@@ -521,37 +562,46 @@ async def test_dig_similar_tracks_prefers_maest_even_without_clap_embedding() ->
 
     assert result.similarity_model == "maest"
     assert repo.maest_calls == 1
-    assert repo.clap_calls == 0
+    assert repo.mulan_calls == 0
     assert [m.track.id for m in result.matches] == ["other"]
 
 
-async def test_dig_similar_tracks_falls_back_to_clap_when_maest_missing_or_disabled() -> None:
+async def test_dig_similar_tracks_falls_back_to_muq_mulan_and_muq_large() -> None:
     from domain.use_cases import DigSimilarTracks
     from domain.value_objects.audio_features import EmbeddingVector
 
-    clap_vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+    mulan_vec = EmbeddingVector(values=(1.0, 0.0), dimension=2)
+    large_vec = EmbeddingVector(values=(0.0, 1.0, 0.0), dimension=3)
     ref_flag_but_missing = replace(
-        _track("ref-missing"), embedding=clap_vec, maest_embedded=True
+        _track("ref-missing"), embedding=mulan_vec, maest_embedded=True
     )
     ref_disabled = replace(
-        _track("ref-off"), embedding=clap_vec, maest_embedded=False
+        _track("ref-off"), embedding=mulan_vec, maest_embedded=False
+    )
+    ref_large_only = replace(
+        _track("ref-large"), embedding=None, maest_embedded=False, muq_large_embedded=True
     )
     other = _track("other")
     repo = _MaestAwareTrackRepository(
-        [ref_flag_but_missing, ref_disabled, other], maest_vectors={}
+        [ref_flag_but_missing, ref_disabled, ref_large_only, other],
+        maest_vectors={},
+        large_vectors={"ref-large": large_vec},
     )
     uc = DigSimilarTracks(track_repository=repo)  # type: ignore[arg-type]
 
     res_missing = await uc.execute("ref-missing")
     res_off = await uc.execute("ref-off")
+    res_large = await uc.execute("ref-large")
 
-    assert res_missing.similarity_model == "clap"
-    assert res_off.similarity_model == "clap"
+    assert res_missing.similarity_model == "muq_mulan"
+    assert res_off.similarity_model == "muq_mulan"
+    assert res_large.similarity_model == "muq_large"
     assert repo.maest_calls == 0
-    assert repo.clap_calls == 2
+    assert repo.mulan_calls == 2
+    assert repo.large_calls == 1
 
 
-async def test_dig_similar_tracks_raises_when_neither_vector_exists() -> None:
+async def test_dig_similar_tracks_raises_when_no_vector_exists() -> None:
     from domain.use_cases import DigSimilarTracks, TrackNotEmbeddedError
 
     ref = replace(_track("ref"), embedding=None, maest_embedded=True)
@@ -562,26 +612,26 @@ async def test_dig_similar_tracks_raises_when_neither_vector_exists() -> None:
         await uc.execute("ref")
 
 
-async def test_vibe_search_remains_on_clap() -> None:
+async def test_vibe_search_uses_muq_mulan() -> None:
     from domain.use_cases import VibeSearch
     from domain.value_objects.audio_features import EmbeddingVector
 
-    clap_vec = EmbeddingVector(values=(0.0, 1.0), dimension=2)
+    mulan_vec = EmbeddingVector(values=(0.0, 1.0), dimension=2)
 
-    class TextClapEmbedder:
+    class TextMulanEmbedder:
         def embed_text(self, query: str) -> EmbeddingVector:
             assert query == "hypnotic techno"
-            return clap_vec
+            return mulan_vec
 
     other = _track("other")
     repo = _MaestAwareTrackRepository(
         [other],
         maest_vectors={"other": EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3)},
     )
-    uc = VibeSearch(embedder=TextClapEmbedder(), track_repository=repo)  # type: ignore[arg-type]
+    uc = VibeSearch(embedder=TextMulanEmbedder(), track_repository=repo)  # type: ignore[arg-type]
 
     matches = await uc.execute("hypnotic techno")
 
-    assert repo.clap_calls == 1
+    assert repo.mulan_calls == 1
     assert repo.maest_calls == 0
     assert [m.track.id for m in matches] == ["other"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -96,10 +97,69 @@ class FakeTrackRepo(ITrackRepository):
     def __init__(self, embedded_ids: Sequence[str] = ()) -> None:
         self.saved: list[Track] = []
         self.embedded_ids = set(embedded_ids)
+        self.call_order: list[str] = []
+        self.muq_items: list[Any] = []
+        self.maest_items: list[Any] = []
+        self.fully_embedded_calls: list[dict[str, Any]] = []
+        self.fully_embedded_path_calls: list[dict[str, Any]] = []
 
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        self.call_order.append(
+            "upsert_many_meta"
+            if all(t.embedding is None for t in tracks)
+            else "upsert_many"
+        )
         self.saved.extend(tracks)
         return len(tracks)
+
+    async def resolve_canonical_ids(self, tracks: Sequence[Track]) -> tuple[str, ...]:
+        self.call_order.append("resolve_canonical_ids")
+        return tuple(dict.fromkeys(t.id for t in tracks if t.id))
+
+    async def upsert_muq_many(self, items: Sequence[Any]) -> int:
+        self.call_order.append("upsert_muq_many")
+        self.muq_items.extend(items)
+        by_id = {t.id: idx for idx, t in enumerate(self.saved)}
+        committed = 0
+        for item in items:
+            idx = by_id.get(item.track_id)
+            if idx is None:
+                continue
+            track = self.saved[idx]
+            self.saved[idx] = replace(
+                track,
+                bpm=BPM(item.bpm) if item.bpm is not None else track.bpm,
+                key=CamelotKey(item.camelot_key)
+                if item.camelot_key is not None
+                else track.key,
+                embedding=item.mulan_vector
+                if item.mulan_vector is not None
+                else track.embedding,
+                embed_source=item.embed_source,
+                muq_embed_source=item.embed_source,
+                muq_mulan_embedded=track.muq_mulan_embedded
+                or item.mulan_vector is not None,
+                muq_large_embedded=track.muq_large_embedded
+                or item.large_vector is not None,
+                is_embedded=True,
+            )
+            committed += 1
+        return committed
+
+    async def upsert_maest_many(self, items: Sequence[Any]) -> int:
+        self.call_order.append("upsert_maest_many")
+        self.maest_items.extend(items)
+        by_id = {t.id: idx for idx, t in enumerate(self.saved)}
+        for item in items:
+            idx = by_id.get(item.track_id)
+            if idx is None:
+                continue
+            self.saved[idx] = replace(
+                self.saved[idx],
+                maest_embedded=True,
+                style_tags=item.style_tags,
+            )
+        return len(items)
 
     async def get_by_id(self, track_id: str) -> Track | None:
         return next((t for t in self.saved if t.id == track_id), None)
@@ -112,6 +172,42 @@ class FakeTrackRepo(ITrackRepository):
 
     async def get_embedded_ids(self, track_ids: Sequence[str]) -> frozenset[str]:
         return frozenset(t_id for t_id in track_ids if t_id in self.embedded_ids)
+
+    async def get_fully_embedded_ids(
+        self,
+        track_ids: Sequence[str],
+        *,
+        require_local_core: bool = False,
+        require_maest: bool = True,
+        require_muq_large: bool = True,
+    ) -> frozenset[str]:
+        self.fully_embedded_calls.append(
+            {
+                "track_ids": tuple(track_ids),
+                "require_local_core": require_local_core,
+                "require_maest": require_maest,
+                "require_muq_large": require_muq_large,
+            }
+        )
+        return await self.get_embedded_ids(track_ids)
+
+    async def get_fully_embedded_local_paths(
+        self,
+        local_paths: Sequence[str],
+        *,
+        require_local_core: bool = False,
+        require_maest: bool = True,
+        require_muq_large: bool = True,
+    ) -> frozenset[str]:
+        self.fully_embedded_path_calls.append(
+            {
+                "local_paths": tuple(local_paths),
+                "require_local_core": require_local_core,
+                "require_maest": require_maest,
+                "require_muq_large": require_muq_large,
+            }
+        )
+        return await self.get_embedded_local_paths(local_paths)
 
     async def find_similar(self, *args: Any, **kwargs: Any) -> Any:
         return ()
@@ -149,7 +245,8 @@ class FakeTrackRepo(ITrackRepository):
     async def list_reindexable(self, *args: Any, **kwargs: Any) -> Any:
         return ()
 
-    async def reset_embeddings(self) -> int:
+    async def reset_embeddings(self, engine: str = "all") -> int:
+        del engine
         return 0
 
 
@@ -690,4 +787,132 @@ async def test_import_local_library_filters_blacklisted_and_skips_seeding_on_noo
     assert res_noop.imported == 0
     assert res_noop.artists_seeded == 0
     assert seed_noop.recorded_discoveries == []
+
+
+@pytest.mark.asyncio
+async def test_import_local_library_3model_persistence_24k_skip_flags_and_offload() -> None:
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+
+    events: list[str] = []
+    decode_rates: list[int] = []
+
+    class RecordingDecoder(FakeDecoder):
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: TimeRange,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            decode_rates.append(sample_rate)
+            return AudioBuffer(pcm_bytes=b"\x00" * 48, sample_rate=sample_rate)
+
+    class RecordingEmbedder(IAudioEmbedder):
+        def __init__(self, tag: str, dim: int) -> None:
+            self.tag = tag
+            self._model_id = f"fake-{tag}"
+            self._dim = dim
+
+        @property
+        def model_id(self) -> str:
+            return self._model_id
+
+        @property
+        def embedding_dimension(self) -> int:
+            return self._dim
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return EmbeddingVector(
+                values=(1.0,) + (0.0,) * (self.embedding_dimension - 1),
+                dimension=self.embedding_dimension,
+            )
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            events.append(f"run_{self.tag}")
+            assert all(a.sample_rate == 24_000 for a in audios)
+            return [self.embed(a) for a in audios]
+
+        def offload_to_cpu(self) -> None:
+            events.append(f"offload_{self.tag}")
+
+    class RecordingStyleEmbedder(IStyleEmbedder):
+        model_id = "fake-maest"
+        embedding_dimension = 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            events.append("run_maest")
+            return [
+                StyleEmbeddingResult(
+                    vector=EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3),
+                    style_tags=("Melodic Techno",),
+                )
+                for _ in audios
+            ]
+
+        def offload_to_cpu(self) -> None:
+            events.append("offload_maest")
+
+    new_track = Track(
+        id="local:brand_new",
+        title="Brand New",
+        artist="Artist New",
+        duration_seconds=300.0,
+        source="local",
+        local_path="/music/brand_new.flac",
+    )
+    repo = FakeTrackRepo()
+    use_case = ImportLocalLibrary(
+        scanner=FakeScanner([new_track]),
+        audio_decoder=RecordingDecoder(),
+        feature_extractor=FakeFeatureExtractor(),
+        audio_embedder=RecordingEmbedder("mulan", 2),
+        acoustic_embedder=RecordingEmbedder("large", 3),
+        style_embedder=RecordingStyleEmbedder(),
+        sequential_gpu_offload=True,
+        track_repository=repo,
+        seed_repository=FakeSeedRepo(),
+        cpu_workers=1,
+    )
+
+    res = await use_case.execute("/music", seed_artists=False)
+
+    assert res.imported == 1
+    assert res.embedded == 1
+    assert decode_rates == [24_000, 24_000, 24_000]
+    assert repo.fully_embedded_calls == [
+        {
+            "track_ids": ("local:brand_new",),
+            "require_local_core": True,
+            "require_maest": True,
+            "require_muq_large": True,
+        }
+    ]
+    assert repo.fully_embedded_path_calls == [
+        {
+            "local_paths": ("/music/brand_new.flac",),
+            "require_local_core": True,
+            "require_maest": True,
+            "require_muq_large": True,
+        }
+    ]
+    assert repo.call_order == [
+        "upsert_many_meta",
+        "resolve_canonical_ids",
+        "upsert_muq_many",
+        "upsert_maest_many",
+    ]
+    assert len(repo.muq_items) == 1
+    assert repo.muq_items[0].embed_source == "local_core"
+    assert repo.muq_items[0].large_vector is not None
+    assert len(repo.maest_items) == 1
+    assert repo.saved[0].muq_mulan_embedded is True
+    assert repo.saved[0].muq_large_embedded is True
+    assert repo.saved[0].maest_embedded is True
+    assert repo.saved[0].muq_embed_source == "local_core"
+    assert events.index("offload_mulan") < events.index("run_large")
+    assert events.index("offload_large") < events.index("run_maest")
+    assert events[-3:] == ["offload_large", "offload_maest", "offload_mulan"]
 

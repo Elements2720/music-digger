@@ -65,6 +65,7 @@ class FakeDecoder:
     """Returns a small deterministic buffer tagged by the segment start."""
 
     buffers: list[AudioBuffer] = field(default_factory=list)
+    sample_rates: list[int] = field(default_factory=list)
 
     async def decode_segment(
         self,
@@ -74,9 +75,10 @@ class FakeDecoder:
         sample_rate: int = 48_000,
         channels: int = 1,
     ) -> AudioBuffer:
-        del sample_rate, channels
+        del path, channels
+        self.sample_rates.append(sample_rate)
         pcm = struct.pack("<f", time_range.start_seconds) + b"\x00" * 2044
-        buffer = AudioBuffer(pcm_bytes=pcm, sample_rate=16_000)
+        buffer = AudioBuffer(pcm_bytes=pcm, sample_rate=sample_rate)
         self.buffers.append(buffer)
         return buffer
 
@@ -107,6 +109,11 @@ class FakeTrackRepository:
     filters: list[SearchFilter] = field(default_factory=list)
 
     async def find_similar(
+        self, embedding: EmbeddingVector, search_filter: SearchFilter
+    ) -> Sequence[TrackMatch]:  # pragma: no cover
+        raise AssertionError("AnalyzeDJSet must call find_similar_muq_mulan")
+
+    async def find_similar_muq_mulan(
         self, embedding: EmbeddingVector, search_filter: SearchFilter
     ) -> Sequence[TrackMatch]:
         del embedding
@@ -193,13 +200,14 @@ def _use_case(
     track_repository = FakeTrackRepository()
     set_repository = FakeSetRepository()
     seed_repository = FakeSeedRepository()
+    decoder = FakeDecoder()
     executor = ThreadPoolExecutor(max_workers=2)
     _EXECUTORS.append(executor)
     downloader = FakeDownloader(downloaded)
     use_case = AnalyzeDJSet(
         set_downloader=downloader,  # type: ignore[arg-type]
         audio_segmenter=FakeSegmenter(ranges),  # type: ignore[arg-type]
-        audio_decoder=FakeDecoder(),  # type: ignore[arg-type]
+        audio_decoder=decoder,  # type: ignore[arg-type]
         feature_extractor=FakeFeatureExtractor(),  # type: ignore[arg-type]
         audio_embedder=FakeEmbedder(),  # type: ignore[arg-type]
         track_repository=track_repository,  # type: ignore[arg-type]
@@ -215,6 +223,7 @@ def _use_case(
         "set_repository": set_repository,
         "seed_repository": seed_repository,
         "set_downloader": downloader,
+        "decoder": decoder,
     }
 
 
@@ -257,6 +266,9 @@ async def test_full_pipeline_identifies_and_persists(tmp_path) -> None:
     assert dj_set.passages[1].exact_id_display_name == "ID'd Artist - ID'd Track"
 
     # Set-level aggregates (per-passage BPM 128 / 130 from the fake extractor).
+    assert dj_set.embedding_model == "muq_mulan"
+    assert stores["decoder"].sample_rates[:2] == [24_000, 24_000]
+    assert 16_000 in stores["decoder"].sample_rates[2:]
     assert dj_set.bpm_min == BPM(128.0)
     assert dj_set.bpm_max == BPM(130.0)
     assert dj_set.embedding is not None

@@ -47,6 +47,13 @@ class FakeTrackRepository:
         self,
         embedding: EmbeddingVector,
         search_filter: SearchFilter,
+    ) -> Sequence[TrackMatch]:  # pragma: no cover
+        raise AssertionError("VibeSearch must call find_similar_muq_mulan")
+
+    async def find_similar_muq_mulan(
+        self,
+        embedding: EmbeddingVector,
+        search_filter: SearchFilter,
     ) -> Sequence[TrackMatch]:
         self.calls.append((embedding, search_filter))
         return self._matches

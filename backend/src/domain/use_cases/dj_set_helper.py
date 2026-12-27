@@ -25,15 +25,23 @@ from ..value_objects.audio_features import CamelotKey, EmbeddingVector
 from .dig_similar_tracks import TrackNotEmbeddedError, TrackNotFoundError
 
 
-def _pair_audio_similarity(from_track: Track, to_track: Track) -> float | None:
-    """Return clamped ``[0.0, 100.0]`` CLAP cosine percentage when both vectors exist."""
-    if from_track.embedding is None or to_track.embedding is None:
+def _vec_pair_audio_similarity(
+    from_vec: EmbeddingVector | None,
+    to_vec: EmbeddingVector | None,
+) -> float | None:
+    """Return clamped ``[0.0, 100.0]`` cosine percentage when dimensions match."""
+    if from_vec is None or to_vec is None or from_vec.dimension != to_vec.dimension:
         return None
     try:
-        cos = from_track.embedding.cosine_similarity(to_track.embedding)
+        cos = from_vec.cosine_similarity(to_vec)
     except ValueError:
         return None
     return round(max(0.0, min(1.0, cos)) * 100.0, 1)
+
+
+def _pair_audio_similarity(from_track: Track, to_track: Track) -> float | None:
+    """Return clamped ``[0.0, 100.0]`` cosine percentage when both vectors exist."""
+    return _vec_pair_audio_similarity(from_track.embedding, to_track.embedding)
 
 
 def _greedy_sequence_fallback(
@@ -190,14 +198,48 @@ class DJSetHelper:
         self._sequence_optimizer = sequence_optimizer
 
     async def _hydrate_embeddings(self, tracks: Sequence[Track]) -> dict[str, Track]:
+        """Hydrate tracks from ``muq_mulan`` first, falling back to ``maest`` if none exist."""
         by_id: dict[str, Track] = {t.id: t for t in tracks}
         missing = [tid for tid, t in by_id.items() if t.embedding is None]
-        if missing and hasattr(self._track_repo, "get_embeddings_map"):
+        if not missing:
+            return by_id
+
+        has_any_mulan = any(t.embedding is not None for t in by_id.values())
+        emb_map: dict[str, EmbeddingVector] = {}
+        if hasattr(self._track_repo, "get_embeddings_map"):
             emb_map = await self._track_repo.get_embeddings_map(missing)
             for tid, emb in emb_map.items():
                 if tid in by_id and emb is not None:
                     by_id[tid] = by_id[tid].with_embedding(emb)
+                    has_any_mulan = True
+
+        # Never mix 512d MuQ-MuLan and 519d MAEST vectors inside the same sequence.
+        if not has_any_mulan and hasattr(self._track_repo, "get_maest_vectors_by_ids"):
+            maest_map = await self._track_repo.get_maest_vectors_by_ids(missing)
+            for tid, emb in maest_map.items():
+                if tid in by_id and emb is not None:
+                    by_id[tid] = by_id[tid].with_embedding(emb)
         return by_id
+
+    async def _resolve_track_vector(
+        self, track: Track
+    ) -> tuple[EmbeddingVector | None, str | None]:
+        """Return ``(vector, space)`` preferring ``muq_mulan`` then ``maest``."""
+        if track.embedding is not None:
+            return (track.embedding, "muq_mulan")
+        if track.muq_mulan_embedded and hasattr(
+            self._track_repo, "get_muq_mulan_vector_by_id"
+        ):
+            mulan_vec = await self._track_repo.get_muq_mulan_vector_by_id(track.id)
+            if mulan_vec is not None:
+                return (mulan_vec, "muq_mulan")
+        if track.maest_embedded and hasattr(
+            self._track_repo, "get_maest_vector_by_id"
+        ):
+            maest_vec = await self._track_repo.get_maest_vector_by_id(track.id)
+            if maest_vec is not None:
+                return (maest_vec, "maest")
+        return (None, None)
 
     async def suggest_next(
         self,
@@ -218,7 +260,8 @@ class DJSetHelper:
         from_track = await self._track_repo.get_by_id(from_track_id)
         if from_track is None:
             raise TrackNotFoundError(f"Track '{from_track_id}' not found")
-        if from_track.embedding is None:
+        query_vec, space = await self._resolve_track_vector(from_track)
+        if query_vec is None or space is None:
             raise TrackNotEmbeddedError(
                 f"Track '{from_track_id}' has not been embedded yet"
             )
@@ -238,19 +281,20 @@ class DJSetHelper:
             source_filter=source_filter,
         )
 
-        matches = await self._track_repo.find_similar(
-            from_track.embedding, search_filter=search_filter
+        search_fn = (
+            self._track_repo.find_similar_muq_mulan
+            if space == "muq_mulan"
+            else self._track_repo.find_similar_maest
         )
+        matches = await search_fn(query_vec, search_filter=search_filter)
 
-        # Fallback to broader search if BPM window produced too few matches
+        # Fallback to broader search in the same embedding space
         if len(matches) < limit and bpm_min is not None:
             broad_filter = SearchFilter(
                 limit=candidate_pool_limit,
                 source_filter=source_filter,
             )
-            matches = await self._track_repo.find_similar(
-                from_track.embedding, search_filter=broad_filter
-            )
+            matches = await search_fn(query_vec, search_filter=broad_filter)
 
         blocked_artists = frozenset()
         blocked_tracks = frozenset()
@@ -303,18 +347,53 @@ class DJSetHelper:
         if track_b is None:
             raise TrackNotFoundError(f"Track '{track_b_id}' not found")
 
-        if track_a.embedding is None:
+        mulan_a = track_a.embedding
+        if mulan_a is None and track_a.muq_mulan_embedded and hasattr(
+            self._track_repo, "get_muq_mulan_vector_by_id"
+        ):
+            mulan_a = await self._track_repo.get_muq_mulan_vector_by_id(track_a_id)
+        mulan_b = track_b.embedding
+        if mulan_b is None and track_b.muq_mulan_embedded and hasattr(
+            self._track_repo, "get_muq_mulan_vector_by_id"
+        ):
+            mulan_b = await self._track_repo.get_muq_mulan_vector_by_id(track_b_id)
+
+        space: str
+        vec_a: EmbeddingVector | None = None
+        vec_b: EmbeddingVector | None = None
+        if mulan_a is not None and mulan_b is not None and mulan_a.dimension == mulan_b.dimension:
+            space = "muq_mulan"
+            vec_a, vec_b = mulan_a, mulan_b
+        elif (
+            track_a.maest_embedded
+            and track_b.maest_embedded
+            and hasattr(self._track_repo, "get_maest_vector_by_id")
+        ):
+            maest_a = await self._track_repo.get_maest_vector_by_id(track_a_id)
+            maest_b = await self._track_repo.get_maest_vector_by_id(track_b_id)
+            if (
+                maest_a is not None
+                and maest_b is not None
+                and maest_a.dimension == maest_b.dimension
+            ):
+                space = "maest"
+                vec_a, vec_b = maest_a, maest_b
+            else:
+                raise TrackNotEmbeddedError(
+                    f"Tracks '{track_a_id}' and '{track_b_id}' do not share an embedding space"
+                )
+        elif mulan_a is None:
             raise TrackNotEmbeddedError(f"Track '{track_a_id}' is not embedded")
-        if track_b.embedding is None:
+        else:
             raise TrackNotEmbeddedError(f"Track '{track_b_id}' is not embedded")
 
-        va = track_a.embedding.values
-        vb = track_b.embedding.values
+        va = vec_a.values
+        vb = vec_b.values
         midpoint_vec = tuple((a + b) / 2.0 for a, b in zip(va, vb, strict=True))
         norm = math.hypot(*midpoint_vec)
         if norm > 0:
             midpoint_vec = tuple(x / norm for x in midpoint_vec)
-        midpoint_embedding = EmbeddingVector(midpoint_vec)
+        midpoint_embedding = EmbeddingVector(midpoint_vec, dimension=vec_a.dimension)
 
         # BPM bracket around both tracks
         bpm_min = None
@@ -329,9 +408,12 @@ class DJSetHelper:
             bpm_max=bpm_max,
             source_filter="local" if local_only else None,
         )
-        matches = await self._track_repo.find_similar(
-            midpoint_embedding, search_filter=search_filter
+        search_fn = (
+            self._track_repo.find_similar_muq_mulan
+            if space == "muq_mulan"
+            else self._track_repo.find_similar_maest
         )
+        matches = await search_fn(midpoint_embedding, search_filter=search_filter)
 
         blocked_artists = frozenset()
         blocked_tracks = frozenset()
@@ -355,20 +437,38 @@ class DJSetHelper:
                 continue
             eligible.append(c)
 
-        hydrated_candidates = await self._hydrate_embeddings(eligible)
+        cand_vecs: dict[str, EmbeddingVector] = {}
+        if space == "muq_mulan":
+            missing_ids: list[str] = []
+            for c in eligible:
+                if c.embedding is not None:
+                    cand_vecs[c.id] = c.embedding
+                else:
+                    missing_ids.append(c.id)
+            if missing_ids and hasattr(self._track_repo, "get_embeddings_map"):
+                cand_vecs.update(
+                    await self._track_repo.get_embeddings_map(missing_ids)
+                )
+        elif eligible and hasattr(self._track_repo, "get_maest_vectors_by_ids"):
+            cand_vecs.update(
+                await self._track_repo.get_maest_vectors_by_ids(
+                    [c.id for c in eligible]
+                )
+            )
+
         bridges: list[BridgeSuggestion] = []
-        for raw_c in eligible:
-            c = hydrated_candidates.get(raw_c.id, raw_c)
+        for c in eligible:
+            c_vec = cand_vecs.get(c.id)
             eval_a = evaluate_transition(
                 track_a,
                 c,
-                audio_similarity=_pair_audio_similarity(track_a, c),
+                audio_similarity=_vec_pair_audio_similarity(vec_a, c_vec),
                 flow="steady",
             )
             eval_b = evaluate_transition(
                 c,
                 track_b,
-                audio_similarity=_pair_audio_similarity(c, track_b),
+                audio_similarity=_vec_pair_audio_similarity(c_vec, vec_b),
                 flow="steady",
             )
             combined_score = round((eval_a.score + eval_b.score) / 2.0, 1)

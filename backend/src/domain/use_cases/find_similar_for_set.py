@@ -83,6 +83,8 @@ class FindSimilarForSet:
         reference = await self._set_repository.get_by_id(set_id)
         if reference is None:
             raise SetNotFoundError(f"DJ set {set_id!r} is not stored locally")
+        if reference.embedding_model != "muq_mulan":
+            return SetDigResult(reference=reference, matches=())
 
         base = search_filter or SearchFilter()
         effective_limit = min(limit, _MAX_FILTER_LIMIT)
@@ -100,7 +102,7 @@ class FindSimilarForSet:
             if passage_filter is None:
                 continue  # tolerance window does not overlap the filter bounds
             try:
-                matches = await self._track_repository.find_similar(
+                matches = await self._track_repository.find_similar_muq_mulan(
                     passage.embedding,
                     replace(passage_filter, limit=per_passage_limit),
                 )
@@ -134,9 +136,10 @@ class FindSimilarForSet:
         reference = await self._set_repository.get_by_id(set_id)
         if reference is None:
             raise SetNotFoundError(f"DJ set {set_id!r} is not stored locally")
-        if reference.embedding is None:
+        if reference.embedding_model != "muq_mulan" or reference.embedding is None:
             raise SetNotEmbeddedError(
-                f"DJ set {set_id!r} has no embedding yet; run `dig analyze-set` first"
+                f"DJ set {set_id!r} has no MuQ-MuLan embedding yet; "
+                "re-analyze this DJ set with MuQ-MuLan"
             )
         matches = await self._set_repository.find_similar_sets(
             reference.embedding,

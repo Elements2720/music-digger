@@ -36,6 +36,7 @@ def _set(
     *,
     passages: tuple[Passage, ...] | None = None,
     embedding: EmbeddingVector | None = None,
+    embedding_model: str = "muq_mulan",
 ) -> DJSet:
     if passages is None:
         passages = ()
@@ -45,6 +46,7 @@ def _set(
         duration_seconds=600.0,
         passages=passages,
         embedding=embedding,
+        embedding_model=embedding_model,  # type: ignore[arg-type]
     )
 
 
@@ -56,6 +58,11 @@ class FakeTrackRepository:
     filters: list[SearchFilter] = field(default_factory=list)
 
     async def find_similar(
+        self, embedding: EmbeddingVector, search_filter: SearchFilter
+    ) -> Sequence[TrackMatch]:  # pragma: no cover
+        raise AssertionError("FindSimilarForSet must call find_similar_muq_mulan")
+
+    async def find_similar_muq_mulan(
         self, embedding: EmbeddingVector, search_filter: SearchFilter
     ) -> Sequence[TrackMatch]:
         self.filters.append(search_filter)
@@ -253,3 +260,30 @@ async def test_invalid_limits_are_rejected() -> None:
         await use_case.similar_tracks("set-a", limit=0)
     with pytest.raises(ValueError, match="limit"):
         await use_case.similar_sets("set-a", limit=0)
+
+
+async def test_legacy_clap_set_is_isolated_from_muq_mulan_search() -> None:
+    track_repository = FakeTrackRepository(
+        responses={0: (TrackMatch(track=_track("itunes:1"), similarity_score=0.99),)}
+    )
+    legacy_set = _set(
+        "set-legacy",
+        passages=(_passage(0.0, 300.0, 0.0),),
+        embedding=_vector(0.0),
+        embedding_model="clap",
+    )
+    set_repository = FakeSetRepository(sets={"set-legacy": legacy_set})
+    use_case = FindSimilarForSet(
+        track_repository=track_repository,  # type: ignore[arg-type]
+        set_repository=set_repository,  # type: ignore[arg-type]
+    )
+
+    dig_result = await use_case.similar_tracks("set-legacy")
+    assert dig_result.reference.id == "set-legacy"
+    assert dig_result.matches == ()
+    assert track_repository.filters == []
+
+    with pytest.raises(
+        SetNotEmbeddedError, match="re-analyze this DJ set with MuQ-MuLan"
+    ):
+        await use_case.similar_sets("set-legacy")

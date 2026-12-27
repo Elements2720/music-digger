@@ -1,11 +1,11 @@
 """Use case: natural-language ("vibe") search over the local catalog.
 
-The CLAP model embeds text and audio into the same space, so a free-text
-description such as ``"dark hypnotic peak-time techno"`` can be compared
-directly against stored track embeddings. The query is embedded once, then the
-disk-backed vector index is searched with the caller's
+The ``MuQ-MuLan`` model embeds text and audio into the same 512d space, so a
+free-text description such as ``"dark hypnotic peak-time techno"`` can be
+compared directly against stored ``muq_mulan_vectors`` embeddings. The query is
+embedded once, then the disk-backed vector index is searched with the caller's
 :class:`~domain.entities.search.SearchFilter` (BPM bounds, Camelot allow-list,
-heard/genre filters).
+heard/genre/style filters).
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class VibeSearch:
             raise ValueError("query must not be empty")
 
         embedding = await asyncio.to_thread(self._embedder.embed_text, text)
-        return await self._track_repository.find_similar(
+        return await self._track_repository.find_similar_muq_mulan(
             embedding,
             search_filter or SearchFilter(),
         )

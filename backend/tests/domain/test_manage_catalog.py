@@ -108,7 +108,8 @@ class FakeTrackRepository(ITrackRepository):
     ) -> Sequence[Track]:
         return ()
 
-    async def reset_embeddings(self) -> int:
+    async def reset_embeddings(self, engine: str = "all") -> int:
+        del engine
         return 0
 
     async def delete_by_ids(self, track_ids: Sequence[str]) -> int:
@@ -513,7 +514,10 @@ class FakeColabWorkTracker(IColabWorkTracker):
     def __init__(self, track_ids: Sequence[str] = ()) -> None:
         self._track_ids = frozenset(track_ids)
 
-    async def list_outstanding_track_ids(self) -> frozenset[str]:
+    async def list_outstanding_track_ids(
+        self, *, engines: object = None
+    ) -> frozenset[str]:
+        del engines
         return self._track_ids
 
     async def list_exports(self) -> Sequence[ColabExportSummary]:

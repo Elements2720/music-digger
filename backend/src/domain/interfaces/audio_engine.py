@@ -70,12 +70,12 @@ class IFeatureExtractor(ABC):
 
 
 class IAudioEmbedder(ABC):
-    """Produces CLAP audio embeddings for similarity search."""
+    """Produces audio embeddings for similarity search (e.g. MuQ-MuLan / MuQ-large)."""
 
     @property
     @abstractmethod
     def model_id(self) -> str:
-        """Hugging Face model identifier, for example ``laion/clap-htsat-unfused``."""
+        """Hugging Face model identifier, for example ``OpenMuQ/MuQ-MuLan-large``."""
 
     @property
     @abstractmethod

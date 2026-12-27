@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from domain._validation import normalize_artist_key, normalize_track_key
 from domain.entities.dj_set import TrackMatch
 from domain.entities.track import Track
+from domain.use_cases.dig_similar_tracks import TrackNotEmbeddedError
 from domain.use_cases.dj_set_helper import DJSetHelper, evaluate_transition
 from domain.value_objects.audio_features import BPM, CamelotKey, EmbeddingVector
 
@@ -294,7 +297,10 @@ class _SuggestionRepo:
     async def get_by_id(self, tid: str) -> Track | None:
         return self._tracks.get(tid)
 
-    async def find_similar(self, embedding, *, search_filter=None):
+    async def find_similar(self, embedding, *, search_filter=None):  # pragma: no cover
+        raise AssertionError("DJSetHelper must call find_similar_muq_mulan or find_similar_maest")
+
+    async def find_similar_muq_mulan(self, embedding, *, search_filter=None):
         return self._matches
 
 
@@ -459,7 +465,10 @@ async def test_dj_set_helper_dedupes_uses_clap_similarity_delegates_optimizer_lo
         async def get_many(self, tids: list[str]) -> list[Track]:
             return [tracks[tid] for tid in tids if tid in tracks]
 
-        async def find_similar(self, embedding, *, search_filter: SearchFilter):
+        async def find_similar(self, embedding, *, search_filter: SearchFilter):  # pragma: no cover
+            raise AssertionError("DJSetHelper must call find_similar_muq_mulan")
+
+        async def find_similar_muq_mulan(self, embedding, *, search_filter: SearchFilter):
             seen_filters.append(search_filter)
             return (TrackMatch(tracks["bridge"], 0.71),)
 
@@ -508,4 +517,108 @@ async def test_dj_set_helper_dedupes_uses_clap_similarity_delegates_optimizer_lo
     assert lines[0] == "#EXTM3U"
     assert lines[1].startswith("#PLAYLIST:")
     assert lines[2].startswith("#EXTINF:")
+
+
+async def test_dj_set_helper_falls_back_to_maest_and_never_mixes_dimensions() -> None:
+    # Pre-backfill scenario: tracks only have 519d-style MAEST vectors (3d here).
+    maest_vecs = {
+        "a": EmbeddingVector((1.0, 0.0, 0.0), dimension=3),
+        "b": EmbeddingVector((0.0, 1.0, 0.0), dimension=3),
+        "c": EmbeddingVector((0.70710678, 0.70710678, 0.0), dimension=3),
+    }
+    tracks = {
+        tid: replace(
+            _make_track(tid, title=f"T {tid}", artist=f"Art {tid}", bpm=126.0, key="8A", embedding=()),
+            maest_embedded=True,
+        )
+        for tid in ("a", "b", "c")
+    }
+
+    class MaestOnlyRepo:
+        def __init__(self) -> None:
+            self.maest_search_calls = 0
+            self.mulan_search_calls = 0
+
+        async def get_by_id(self, tid: str) -> Track | None:
+            return tracks.get(tid)
+
+        async def get_many(self, tids: list[str]) -> list[Track]:
+            return [tracks[tid] for tid in tids if tid in tracks]
+
+        async def get_embeddings_map(self, tids: list[str]) -> dict[str, EmbeddingVector]:
+            return {}
+
+        async def get_maest_vector_by_id(self, tid: str) -> EmbeddingVector | None:
+            return maest_vecs.get(tid)
+
+        async def get_maest_vectors_by_ids(
+            self, tids: list[str]
+        ) -> dict[str, EmbeddingVector]:
+            return {tid: maest_vecs[tid] for tid in tids if tid in maest_vecs}
+
+        async def find_similar_muq_mulan(self, embedding, search_filter):
+            self.mulan_search_calls += 1
+            return ()
+
+        async def find_similar_maest(self, embedding, search_filter):
+            self.maest_search_calls += 1
+            return (TrackMatch(tracks["c"], 0.85),)
+
+    repo = MaestOnlyRepo()
+    helper = DJSetHelper(repo)  # type: ignore[arg-type]
+
+    # suggest_next falls back to MAEST (limit=1 avoids BPM-window broadening fallback)
+    suggestions = await helper.suggest_next("a", limit=1)
+    assert [s.track.id for s in suggestions] == ["c"]
+    assert repo.maest_search_calls == 1
+    assert repo.mulan_search_calls == 0
+
+    # find_bridge falls back to MAEST and evaluates candidates in MAEST space
+    bridges = await helper.find_bridge("a", "b")
+    assert [b.bridge_track.id for b in bridges] == ["c"]
+    assert bridges[0].eval_from_a.audio_score == 70.7
+    assert bridges[0].eval_to_b.audio_score == 70.7
+    assert repo.maest_search_calls == 2
+
+    # evaluate_sequence & auto_sequence hydrate from MAEST when MuQ-MuLan is empty
+    evals = await helper.evaluate_sequence(["a", "b"], flow="steady")
+    assert len(evals) == 1
+    assert evals[0].audio_score == 0.0  # orthogonal 3d MAEST vectors, not fallback
+    ordered, avg = await helper.auto_sequence(["a", "b", "c"], flow="steady")
+    assert len(ordered) == 3
+    assert avg > 0.0
+
+    # Mixed spaces: a has 2d MuQ-MuLan, b has ONLY 3d MAEST -> never mix!
+    mixed_tracks = {
+        "m1": _make_track("m1", bpm=126.0, key="8A", embedding=(1.0, 0.0)),
+        "m2": replace(
+            _make_track("m2", bpm=126.0, key="8A", embedding=()),
+            maest_embedded=True,
+        ),
+    }
+
+    class MixedRepo:
+        async def get_by_id(self, tid: str) -> Track | None:
+            return mixed_tracks.get(tid)
+
+        async def get_many(self, tids: list[str]) -> list[Track]:
+            return [mixed_tracks[tid] for tid in tids if tid in mixed_tracks]
+
+        async def get_embeddings_map(self, tids: list[str]) -> dict[str, EmbeddingVector]:
+            return {"m1": EmbeddingVector((1.0, 0.0), dimension=2)} if "m1" in tids else {}
+
+        async def get_maest_vector_by_id(self, tid: str) -> EmbeddingVector | None:
+            return EmbeddingVector((0.0, 1.0, 0.0), dimension=3) if tid == "m2" else None
+
+        async def get_maest_vectors_by_ids(
+            self, tids: list[str]
+        ) -> dict[str, EmbeddingVector]:
+            return {"m2": EmbeddingVector((0.0, 1.0, 0.0), dimension=3)} if "m2" in tids else {}
+
+    mixed_helper = DJSetHelper(MixedRepo())  # type: ignore[arg-type]
+    with pytest.raises(TrackNotEmbeddedError):
+        await mixed_helper.find_bridge("m1", "m2")
+    mixed_evals = await mixed_helper.evaluate_sequence(["m1", "m2"], flow="steady")
+    # Harmonic=100, BPM=100 -> audio_score fallback = 100.0 (not mixed-dim cosine crash)
+    assert mixed_evals[0].audio_score == 100.0
 

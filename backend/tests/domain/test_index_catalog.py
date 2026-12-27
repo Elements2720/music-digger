@@ -55,12 +55,84 @@ class FakeTrackRepository(ITrackRepository):
         self._tracks: dict[str, Track] = {track.id: track for track in tracks}
         self.failures: dict[str, int] = {}
         self.upsert_batches: list[Sequence[Track]] = []
+        self.muq_batches: list[Sequence[Any]] = []
 
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
         self.upsert_batches.append(tuple(tracks))
         for track in tracks:
             self._tracks[track.id] = track
         return len(tracks)
+
+    async def upsert_muq_many(self, items: Sequence[Any]) -> int:
+        self.muq_batches.append(tuple(items))
+        hydrated_batch: list[Track] = []
+        for item in items:
+            track = self._tracks.get(item.track_id)
+            if track is None:
+                continue
+            updated = replace(
+                track,
+                bpm=BPM(item.bpm) if item.bpm is not None else track.bpm,
+                key=CamelotKey(item.camelot_key)
+                if item.camelot_key is not None
+                else track.key,
+                genre=item.genre if item.genre is not None else track.genre,
+                embedding=item.mulan_vector
+                if item.mulan_vector is not None
+                else track.embedding,
+                embed_source=(
+                    "local_core"
+                    if track.embed_source == "local_core"
+                    else item.embed_source
+                ),
+                muq_embed_source=(
+                    "local_core"
+                    if track.muq_embed_source == "local_core"
+                    else item.embed_source
+                ),
+                muq_mulan_embedded=track.muq_mulan_embedded
+                or item.mulan_vector is not None,
+                muq_large_embedded=track.muq_large_embedded
+                or item.large_vector is not None,
+                is_embedded=True,
+            )
+            self._tracks[item.track_id] = updated
+            hydrated_batch.append(updated)
+        if hydrated_batch:
+            self.upsert_batches.append(tuple(hydrated_batch))
+        return len(hydrated_batch)
+
+    async def count_muq_mulan_embedded(self) -> int:
+        return sum(1 for track in self._tracks.values() if track.muq_mulan_embedded)
+
+    async def count_muq_pending(
+        self, max_failures: int = 3, exclude_local_path: bool = False
+    ) -> int:
+        return sum(
+            1
+            for track in self._tracks.values()
+            if (not track.muq_mulan_embedded or not track.muq_large_embedded)
+            and (not exclude_local_path or not track.local_path)
+            and self.failures.get(track.id, 0) < max_failures
+        )
+
+    async def get_muq_pending_ids(
+        self,
+        limit: int = 500,
+        max_failures: int = 3,
+        local_first: bool = True,
+        exclude_local_path: bool = False,
+    ) -> tuple[str, ...]:
+        pending = [
+            track
+            for track in self._tracks.values()
+            if (not track.muq_mulan_embedded or not track.muq_large_embedded)
+            and (not exclude_local_path or not track.local_path)
+            and self.failures.get(track.id, 0) < max_failures
+        ]
+        if local_first:
+            pending.sort(key=lambda t: (0 if t.local_path else 1, t.id))
+        return tuple(t.id for t in pending[: max(0, limit)])
 
     async def get_by_id(self, track_id: str) -> Track | None:
         return self._tracks.get(track_id)
@@ -146,7 +218,8 @@ class FakeTrackRepository(ITrackRepository):
         ]
         return selected[: max(0, limit)]
 
-    async def reset_embeddings(self) -> int:
+    async def reset_embeddings(self, engine: str = "all") -> int:
+        del engine
         cleared = sum(1 for track in self._tracks.values() if track.embedding)
         for track_id, track in self._tracks.items():
             if track.embedding is not None:
@@ -163,6 +236,9 @@ class FailingUpsertRepository(FakeTrackRepository):
         self.marked_failed: list[str] = []
 
     async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        raise RuntimeError("LanceDB write failed")
+
+    async def upsert_muq_many(self, items: Sequence[Any]) -> int:
         raise RuntimeError("LanceDB write failed")
 
     async def mark_index_failed(self, track_id: str) -> None:
@@ -647,10 +723,10 @@ async def test_targeted_track_ids_indexes_local_file_without_preview_url() -> No
     assert result.failed == 0
     assert decoder.decoded_urls == []
     assert decoder.decoded_segments == [
-        (Path("tracks/cut.flac"), TimeRange(35.0, 65.0), 48_000, 1),
-        (Path("tracks/cut.flac"), TimeRange(85.0, 115.0), 48_000, 1),
-        (Path("tracks/cut.flac"), TimeRange(129.0, 159.0), 48_000, 1),
-        (Path("tracks/tiny.flac"), TimeRange(0.0, 0.001), 48_000, 1),
+        (Path("tracks/cut.flac"), TimeRange(35.0, 65.0), 24_000, 1),
+        (Path("tracks/cut.flac"), TimeRange(85.0, 115.0), 24_000, 1),
+        (Path("tracks/cut.flac"), TimeRange(129.0, 159.0), 24_000, 1),
+        (Path("tracks/tiny.flac"), TimeRange(0.0, 0.001), 24_000, 1),
     ]
     persisted = [t for batch in repository.upsert_batches for t in batch]
     assert {t.embed_source for t in persisted} == {"local_core"}
@@ -698,7 +774,7 @@ async def test_local_file_without_duration_decodes_initial_thirty_seconds() -> N
     assert result.processed == 1
     assert result.failed == 0
     assert decoder.decoded_segments == [
-        (Path("tracks/short.flac"), TimeRange(0.0, 90.0), 48_000, 1),
+        (Path("tracks/short.flac"), TimeRange(0.0, 90.0), 24_000, 1),
     ]
     persisted = [t for batch in repository.upsert_batches for t in batch]
     assert persisted[0].embed_source == "local_core"
@@ -813,9 +889,9 @@ async def test_slow_straggler_flushes_ready_batch_via_linger_timeout() -> None:
     commit_order: list[list[str]] = []
 
     class OrderTrackingRepo(FakeTrackRepository):
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
-            commit_order.append([t.id for t in tracks])
-            return await super().upsert_many(tracks)
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
+            commit_order.append([i.track_id for i in items])
+            return await super().upsert_muq_many(items)
 
     class StragglerDecoder(IAudioDecoder):
         def __init__(self, release_slow: asyncio.Event) -> None:
@@ -921,9 +997,9 @@ async def test_bottleneck_timings_report_separate_measures_and_zero_on_empty() -
             return super().embed_batch(audios)
 
     class TimedRepo(FakeTrackRepository):
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
             tick[0] += 0.25
-            return await super().upsert_many(tracks)
+            return await super().upsert_muq_many(items)
 
     empty_uc = IndexCatalog(
         track_repository=FakeTrackRepository([]),
@@ -988,14 +1064,14 @@ async def test_cancel_and_restart_leaves_event_loop_responsive_and_isolated(
             super().__init__(tracks)
             self.job2_started = False
 
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
             nonlocal job1_late_write
             if stall_stage == "persist" and not self.job2_started and not entered.is_set():
                 entered.set()
                 await release_async.wait()
-            if self.job2_started and any(t.id.startswith("job1-") for t in tracks):
+            if self.job2_started and any(i.track_id.startswith("job1-") for i in items):
                 job1_late_write = True
-            return await super().upsert_many(tracks)
+            return await super().upsert_muq_many(items)
 
     class InstrumentedDecoder(IAudioDecoder):
         async def decode(self, source: Any, *, sample_rate: int = 48_000, channels: int = 1) -> AudioBuffer:
@@ -1161,9 +1237,9 @@ async def test_targeted_33000_ids_with_limit_1_and_alias_committed_count() -> No
     assert 0 < repo.max_lookup_chunk <= 500
 
     class AliasCollapsingRepo(FakeTrackRepository):
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
             # Simulate canonical alias collapse: 2 input tracks commit as 1 canonical row.
-            await super().upsert_many(tracks[:1])
+            await super().upsert_muq_many(items[:1])
             return 1
 
     alias_repo = AliasCollapsingRepo([make_track(10), make_track(11)])
@@ -1238,11 +1314,11 @@ async def test_double_cancel_while_persisting_waits_for_drain_and_keeps_loop_res
     persist_finished = asyncio.Event()
 
     class SlowPersistRepo(FakeTrackRepository):
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
             persist_entered.set()
             await persist_release.wait()
             try:
-                return await super().upsert_many(tracks)
+                return await super().upsert_muq_many(items)
             finally:
                 persist_finished.set()
 
@@ -1303,12 +1379,12 @@ async def test_pcm_buffers_released_before_persistence() -> None:
             return buf
 
     class TrackingPersistRepo(FakeTrackRepository):
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
             gc.collect()
             saw_live_refs_in_persist.append(
                 sum(1 for ref in buffer_refs if ref() is not None)
             )
-            return await super().upsert_many(tracks)
+            return await super().upsert_muq_many(items)
 
     uc = IndexCatalog(
         track_repository=TrackingPersistRepo([make_track(1), make_track(2)]),
@@ -1388,10 +1464,10 @@ async def test_index_catalog_aborts_on_infrastructure_errors_without_failing_tra
             return super().embed_batch(audios)
 
     class FailingPersistRepo(FakeTrackRepository):
-        async def upsert_many(self, tracks: Sequence[Track]) -> int:
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
             if kind == "persist":
                 raise OSError("disk full")
-            return await super().upsert_many(tracks)
+            return await super().upsert_muq_many(items)
 
     tracks = [make_track(1), make_track(2), make_track(3)]
     repo = FailingPersistRepo(tracks)
@@ -1874,6 +1950,8 @@ async def test_local_first_decode_fallback_no_fallback_on_upgrade_and_queue_caps
         source="local",
         embedding=vec,
         embed_source="local_core",
+        muq_mulan_embedded=True,
+        muq_embed_source="local_core",
     )
     many_upg = [
         Track(
@@ -2280,6 +2358,15 @@ async def test_dual_embed_reuses_preview_buffer_and_uses_canonical_ids() -> None
             self.call_order.append("upsert_many")
             return await super().upsert_many(tracks)
 
+        async def upsert_muq_many(self, items: Sequence[Any]) -> int:
+            self.call_order.append("upsert_muq_many")
+            for item in items:
+                if item.track_id not in self._tracks:
+                    self._tracks[item.track_id] = replace(
+                        self._tracks["track-1"], id=item.track_id
+                    )
+            return await super().upsert_muq_many(items)
+
         async def resolve_canonical_ids(
             self, tracks: Sequence[Track]
         ) -> tuple[str, ...]:
@@ -2322,7 +2409,7 @@ async def test_dual_embed_reuses_preview_buffer_and_uses_canonical_ids() -> None
     assert decoder.decoded_urls == ["https://example.test/preview-1.m4a"]
     # Healthy 3-zone local track reuses zone 1 directly (no 4th decode_segment call).
     assert len(decoder.decoded_segments) == 3
-    assert repo.call_order == ["upsert_many", "upsert_maest_many"]
+    assert repo.call_order == ["upsert_muq_many", "upsert_maest_many"]
     by_id = {item.track_id: item for item in repo.maest_items}
     assert set(by_id) == {"canon-1", "local:ok"}
     assert by_id["canon-1"].style_tags == ("Melodic House & Techno",)
@@ -2715,6 +2802,342 @@ async def test_maest_backfill_only_rejects_incompatible_scope_flags(
 
     with pytest.raises(ValueError, match="maest_backfill_only"):
         await uc.execute(maest_backfill_only=True, **bad_kwargs)
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"maest_backfill_only": True},
+        {"artists": ("Solomun",)},
+        {"liked_only": True},
+        {"prioritize_liked": True},
+        {"local_upgrade_only": True},
+        {"reindex": True},
+    ],
+)
+async def test_muq_backfill_only_and_maest_backfill_mutual_exclusions(
+    bad_kwargs: dict[str, Any],
+) -> None:
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+
+    class StubStyleEmbedder(IStyleEmbedder):
+        model_id = "fake-maest"
+        embedding_dimension = 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            return []
+
+    uc = IndexCatalog(
+        track_repository=FakeTrackRepository([make_track(1)]),
+        audio_decoder=FakeDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=FakeEmbedder(),
+        style_embedder=StubStyleEmbedder(),
+        cpu_executor=InlineExecutor(),
+    )
+
+    with pytest.raises(ValueError, match="muq_backfill_only"):
+        await uc.execute(muq_backfill_only=True, **bad_kwargs)
+
+    with pytest.raises(ValueError, match="maest_backfill_only"):
+        await uc.execute(maest_backfill_only=True, reindex=True)
+
+
+async def test_muq_backfill_only_skips_cpu_retains_24k_and_allows_targeted_track_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import domain.use_cases.index_catalog as ic_mod
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+
+    class BoomProcessPool:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("ProcessPoolExecutor must not run during MuQ backfill")
+
+    class BoomExtractor(IFeatureExtractor):
+        def extract(self, audio: AudioBuffer) -> AudioFeatures:
+            raise AssertionError("Feature extractor must not run during MuQ backfill")
+
+    class RecordingAcousticEmbedder(IAudioEmbedder):
+        model_id = "fake-muq-large"
+        embedding_dimension = 3
+
+        def __init__(self) -> None:
+            self.seen_sample_rates: list[int] = []
+            self.events: list[str] = []
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return EmbeddingVector(values=(0.0, 0.0, 1.0), dimension=3)
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            self.events.append("large")
+            self.seen_sample_rates.extend(a.sample_rate for a in audios)
+            return [EmbeddingVector(values=(0.0, 0.0, 1.0), dimension=3) for _ in audios]
+
+        def offload_to_cpu(self) -> None:
+            self.events.append("offload_large")
+
+    class SpyStyleEmbedder(IStyleEmbedder):
+        model_id = "fake-maest"
+        embedding_dimension = 3
+
+        def __init__(self, events: list[str]) -> None:
+            self._events = events
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            raise AssertionError("MAEST must not run during MuQ backfill")
+
+        def offload_to_cpu(self) -> None:
+            self._events.append("offload_maest")
+
+    class SpyMulanEmbedder(FakeEmbedder):
+        def __init__(self, events: list[str]) -> None:
+            super().__init__()
+            self._events = events
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            self._events.append("mulan")
+            assert all(a.sample_rate == 24_000 for a in audios)
+            return super().embed_batch(audios)
+
+        def offload_to_cpu(self) -> None:
+            self._events.append("offload_mulan")
+
+    class Recording24kDecoder(FakeDecoder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.url_rates: list[int] = []
+            self.seg_rates: list[int] = []
+
+        async def decode_url(
+            self, url: str, *, sample_rate: int = 48_000, channels: int = 1
+        ) -> AudioBuffer:
+            self.url_rates.append(sample_rate)
+            return AudioBuffer(pcm_bytes=b"P" * 24, sample_rate=sample_rate)
+
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            self.seg_rates.append(sample_rate)
+            return AudioBuffer(pcm_bytes=b"L" * 24, sample_rate=sample_rate)
+
+    class MuqBackfillRepo(FakeTrackRepository):
+        def __init__(self, tracks: Sequence[Track]) -> None:
+            super().__init__(tracks)
+            self.count_muq_pending_calls = 0
+
+        async def count_muq_pending(
+            self, max_failures: int = 3, exclude_local_path: bool = False
+        ) -> int:
+            self.count_muq_pending_calls += 1
+            return await super().count_muq_pending(max_failures, exclude_local_path)
+
+    monkeypatch.setattr(ic_mod, "ProcessPoolExecutor", BoomProcessPool)
+
+    events: list[str] = []
+    mulan = SpyMulanEmbedder(events)
+    large = RecordingAcousticEmbedder()
+    large.events = events
+    style = SpyStyleEmbedder(events)
+    decoder = Recording24kDecoder()
+
+    t_done = replace(
+        make_track(0),
+        maest_embedded=True,
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+    )
+    t_local = Track(
+        id="local:p1",
+        title="Local Pending",
+        artist="Artist",
+        duration_seconds=200.0,
+        preview_url=None,
+        local_path="tracks/p1.flac",
+        source="local",
+        maest_embedded=True,
+    )
+    t_prev = replace(make_track(1), release_year=2024, genre="Techno", maest_embedded=True)
+    repo = MuqBackfillRepo([t_done, t_local, t_prev])
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=decoder,
+        feature_extractor=BoomExtractor(),
+        audio_embedder=mulan,
+        acoustic_embedder=large,
+        style_embedder=style,
+        sequential_gpu_offload=True,
+        cpu_executor=None,
+    )
+
+    # Backlog gate triggers full count_muq_pending() scan; limit=2 covers local_first + preview
+    res = await uc.execute(
+        muq_backfill_only=True, limit=2, min_year=2020, batch_size=2
+    )
+    assert repo.count_muq_pending_calls == 1
+    assert res.processed == 2
+    assert res.embedded_total == 3  # count_muq_mulan_embedded (t_done + t_local + t_prev)
+    assert res.effective_cpu_workers == 0
+    assert decoder.url_rates == [24_000]
+    assert len(decoder.seg_rates) == 3
+    assert all(r == 24_000 for r in decoder.seg_rates)
+    assert all(r == 24_000 for r in large.seen_sample_rates)
+    assert events[0] in ("offload_maest", "offload_large")
+    assert "mulan" in events and "large" in events
+    assert events.index("offload_mulan") < events.index("large")
+    assert events[-3:] == ["offload_large", "offload_maest", "offload_mulan"]
+
+    # Targeted track_ids allowed with muq_backfill_only, skipping already-complete MuQ track
+    repo2 = MuqBackfillRepo([t_done, t_local])
+    events.clear()
+    decoder2 = Recording24kDecoder()
+    uc2 = IndexCatalog(
+        track_repository=repo2,
+        audio_decoder=decoder2,
+        feature_extractor=BoomExtractor(),
+        audio_embedder=mulan,
+        acoustic_embedder=large,
+        style_embedder=style,
+        sequential_gpu_offload=True,
+        cpu_executor=None,
+    )
+    res2 = await uc2.execute(
+        muq_backfill_only=True, track_ids=["track-0", "local:p1"], batch_size=2
+    )
+    assert res2.processed == 1
+    assert len(decoder2.seg_rates) == 3
+    assert all(r == 24_000 for r in decoder2.seg_rates)
+    assert repo2.muq_batches[0][0].track_id == "local:p1"
+    assert repo2.muq_batches[0][0].large_vector is not None
+
+
+async def test_local_upgrade_only_checks_all_configured_models_and_offloads_in_finally() -> None:
+    from domain.interfaces.audio_engine import IStyleEmbedder, StyleEmbeddingResult
+
+    events: list[str] = []
+
+    class RecordingEmbedder(IAudioEmbedder):
+        def __init__(self, tag: str, dim: int) -> None:
+            self.tag = tag
+            self._model_id = f"fake-{tag}"
+            self._dim = dim
+
+        @property
+        def model_id(self) -> str:
+            return self._model_id
+
+        @property
+        def embedding_dimension(self) -> int:
+            return self._dim
+
+        def embed(self, audio: AudioBuffer) -> EmbeddingVector:
+            return EmbeddingVector(values=(1.0,) + (0.0,) * (self.embedding_dimension - 1), dimension=self.embedding_dimension)
+
+        def embed_batch(self, audios: Sequence[AudioBuffer]) -> Sequence[EmbeddingVector]:
+            events.append(f"run_{self.tag}")
+            if self.tag == "mulan" and self._boom:
+                raise RuntimeError("boom")
+            return [self.embed(a) for a in audios]
+
+        def offload_to_cpu(self) -> None:
+            events.append(f"offload_{self.tag}")
+
+        _boom = False
+
+    class RecordingStyle(IStyleEmbedder):
+        model_id = "fake-maest"
+        embedding_dimension = 3
+
+        def embed_batch_with_styles(
+            self, audios: Sequence[AudioBuffer]
+        ) -> Sequence[StyleEmbeddingResult]:
+            events.append("run_maest")
+            return [
+                StyleEmbeddingResult(
+                    vector=EmbeddingVector(values=(1.0, 0.0, 0.0), dimension=3),
+                    style_tags=("Techno",),
+                )
+                for _ in audios
+            ]
+
+        def offload_to_cpu(self) -> None:
+            events.append("offload_maest")
+
+    class Seg24kDecoder(FakeDecoder):
+        async def decode_segment(
+            self,
+            path: Path,
+            time_range: Any,
+            *,
+            sample_rate: int = 48_000,
+            channels: int = 1,
+        ) -> AudioBuffer:
+            assert sample_rate in (24_000, 16_000)
+            return AudioBuffer(pcm_bytes=b"0" * 16, sample_rate=sample_rate)
+
+    class UpgradeRepo(FakeTrackRepository):
+        async def upsert_maest_many(self, items: Sequence[Any]) -> int:
+            for item in items:
+                self._tracks[item.track_id] = replace(
+                    self._tracks[item.track_id], maest_embedded=True
+                )
+            return len(items)
+
+    complete = Track(
+        id="local:complete",
+        title="Complete",
+        artist="A",
+        local_path="/m/complete.flac",
+        duration_seconds=180.0,
+        source="local",
+        muq_mulan_embedded=True,
+        muq_large_embedded=True,
+        maest_embedded=True,
+        muq_embed_source="local_core",
+    )
+    missing_large = Track(
+        id="local:missing_large",
+        title="Missing Large",
+        artist="A",
+        local_path="/m/ml.flac",
+        duration_seconds=180.0,
+        source="local",
+        muq_mulan_embedded=True,
+        muq_large_embedded=False,
+        maest_embedded=True,
+        muq_embed_source="local_core",
+    )
+    repo = UpgradeRepo([complete, missing_large])
+    mulan = RecordingEmbedder("mulan", 2)
+    large = RecordingEmbedder("large", 3)
+    style = RecordingStyle()
+    uc = IndexCatalog(
+        track_repository=repo,
+        audio_decoder=Seg24kDecoder(),
+        feature_extractor=FakeExtractor(),
+        audio_embedder=mulan,
+        acoustic_embedder=large,
+        style_embedder=style,
+        sequential_gpu_offload=True,
+        cpu_executor=InlineExecutor(),
+    )
+    res = await uc.execute(
+        track_ids=["local:complete", "local:missing_large"],
+        local_upgrade_only=True,
+    )
+    assert res.processed == 1
+    assert repo.muq_batches[0][0].track_id == "local:missing_large"
+    assert events.index("offload_mulan") < events.index("run_large")
+    assert events.index("offload_large") < events.index("run_maest")
+    assert events[-3:] == ["offload_large", "offload_maest", "offload_mulan"]
 
 
 
