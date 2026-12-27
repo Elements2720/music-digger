@@ -1318,6 +1318,7 @@ class ColabExportSummary:
     error_tracks: int
     created_at: str
     updated_at: str
+    engine: Literal["clap", "maest"] = "clap"
 
 
 class IArtistMbidCacheRepository(ABC):

@@ -2685,4 +2685,678 @@ async def test_import_results_bundle_protects_local_core_and_sets_preview_embed_
         await sqlite.close()
 
 
+# ---------------------------------------------------------------------------
+# Task 6: Discogs-MAEST 519-style Colab backfill tests
+# ---------------------------------------------------------------------------
+
+
+def _make_maest_unit_vec(seed: int = 0) -> list[float]:
+    raw = [0.05 + 0.01 * ((i + seed) % 13) for i in range(519)]
+    norm = math.hypot(*raw)
+    return [float(torch.tensor(v / norm, dtype=torch.float16).item()) for v in raw]
+
+
+class _FakeMaestModel:
+    """Minimal MAEST fake tracking init_melspectrogram -> eval -> to order and precision."""
+
+    def __init__(self, *, track_calls: list[str] | None = None) -> None:
+        self.call_order: list[str] = track_calls if track_calls is not None else []
+        self.melspectrogram: Any = None
+        self.distilled_type = "mean"
+        self.labels = [f"Electronic---Style {i}" for i in range(519)]
+        self.labels[3] = "Electronic---Melodic House & Techno"
+        self.labels[7] = "Electronic---Deep Techno"
+        self.labels[11] = "Electronic---Dub Techno"
+        self.labels[15] = "Electronic---Minimal"
+        self.labels[19] = "Electronic---Progressive House"
+        self.labels[23] = "Electronic---Trance"
+        self.labels[27] = "Electronic---Ambient"
+        self._device = torch.device("cpu")
+        self.mel_autocast_enabled: list[bool] = []
+        self.vit_autocast_dtypes: list[Any] = []
+        self.forward_features_called = False
+
+    def init_melspectrogram(self) -> None:
+        self.call_order.append("init_melspectrogram")
+
+        def _mel(x: torch.Tensor) -> torch.Tensor:
+            if x.device.type == "cuda":
+                self.mel_autocast_enabled.append(torch.is_autocast_enabled())
+            # Produce a small deterministic (B, 96, 16) spectrogram tensor.
+            return x[:, :16].unsqueeze(1).expand(x.shape[0], 96, 16).float()
+
+        self.melspectrogram = _mel
+
+    def eval(self) -> _FakeMaestModel:
+        self.call_order.append("eval")
+        return self
+
+    def to(self, device: Any) -> _FakeMaestModel:
+        self.call_order.append(f"to:{torch.device(device).type}")
+        self._device = torch.device(device)
+        return self
+
+    def _build_logits(self, batch: int, device: torch.device) -> torch.Tensor:
+        logits = torch.full((batch, 519), -4.0, dtype=torch.float32, device=device)
+        # 6 classes >= sigmoid threshold (0.15 -> logit >= -1.735), plus 1 below.
+        logits[:, 3] = 2.5   # highest
+        logits[:, 7] = 2.0
+        logits[:, 11] = 1.5
+        logits[:, 15] = 1.0
+        logits[:, 19] = 0.5  # 5th
+        logits[:, 23] = 0.0  # 6th (dropped by top-5 cap)
+        logits[:, 27] = -2.5  # prob ~0.076 (< 0.15)
+        return logits
+
+    def forward_features(self, mel: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        self.forward_features_called = True
+        if mel.device.type == "cuda":
+            self.vit_autocast_dtypes.append(
+                torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+            )
+        dummy = torch.zeros((mel.shape[0], 8), dtype=mel.dtype, device=mel.device)
+        return dummy, dummy
+
+    def head(self, features: torch.Tensor) -> torch.Tensor:
+        return self._build_logits(features.shape[0], features.device)
+
+    def __call__(self, inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.melspectrogram is None:
+            self.init_melspectrogram()
+        mel = self.melspectrogram(inputs)
+        if inputs.device.type == "cuda":
+            self.vit_autocast_dtypes.append(
+                torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else None
+            )
+        logits = self._build_logits(mel.shape[0], mel.device)
+        return logits, torch.zeros((mel.shape[0], 8), dtype=torch.float32, device=mel.device)
+
+
+def test_validate_maest_results_checks_schema_and_vectors() -> None:
+    from data.colab_pilot.results_format import (
+        EXPECTED_MAEST_DIMENSION,
+        EXPECTED_MAEST_MODEL_ID,
+        EXPECTED_MAEST_MODEL_SHA256,
+        MAEST_RESULT_FORMAT_VERSION,
+        validate_maest_results,
+    )
+
+    sha = "a" * 64
+    vec = _make_maest_unit_vec(1)
+    valid = {
+        "format_version": MAEST_RESULT_FORMAT_VERSION,
+        "manifest_sha256": sha,
+        "manifest_track_count": 2,
+        "model": {
+            "model_id": EXPECTED_MAEST_MODEL_ID,
+            "model_sha256": EXPECTED_MAEST_MODEL_SHA256,
+            "embedding_dimension": EXPECTED_MAEST_DIMENSION,
+            "dtype": "float16",
+        },
+        "preprocessing": {"sample_rate": 16_000, "channels": 1},
+        "runtime": {"counts": {"succeeded": 1, "failed": 1, "skipped": 0}},
+        "outcomes": [
+            {
+                "track_id": "t1",
+                "status": "ok",
+                "embedding": vec,
+                "style_tags": ["Melodic House & Techno", "Deep Techno"],
+            },
+            {
+                "track_id": "t2",
+                "status": "error",
+                "error": "404 not found",
+            },
+        ],
+    }
+    parsed = validate_maest_results(
+        valid, expected_manifest_sha256=sha, expected_track_ids=["t1", "t2"]
+    )
+    assert parsed.engine == "maest"
+    assert len(parsed.outcomes) == 2
+    assert parsed.outcomes[0].embedding is not None
+    assert parsed.outcomes[0].embedding.dimension == 519
+    assert parsed.outcomes[0].style_tags == ("Melodic House & Techno", "Deep Techno")
+
+    # Reject bad cases
+    bad_mutations: list[tuple[str, Any]] = []
+    m = copy.deepcopy(valid)
+    m["format_version"] = RESULT_FORMAT_VERSION
+    bad_mutations.append(("wrong_format", m))
+
+    m = copy.deepcopy(valid)
+    m["model"]["model_id"] = "laion/clap-htsat-unfused"
+    bad_mutations.append(("wrong_model", m))
+
+    m = copy.deepcopy(valid)
+    m["model"]["model_sha256"] = "0" * 64
+    bad_mutations.append(("wrong_sha", m))
+
+    m = copy.deepcopy(valid)
+    m["model"]["embedding_dimension"] = 512
+    m["outcomes"][0]["embedding"] = [1.0 / math.sqrt(512.0)] * 512
+    bad_mutations.append(("wrong_dim", m))
+
+    m = copy.deepcopy(valid)
+    m["outcomes"][0]["embedding"] = [0.0] * 519
+    bad_mutations.append(("zero_vec", m))
+
+    m = copy.deepcopy(valid)
+    m["outcomes"][0]["embedding"] = [1.0] * 519
+    bad_mutations.append(("unnorm_vec", m))
+
+    m = copy.deepcopy(valid)
+    m["outcomes"][0]["embedding"][0] = float("nan")
+    bad_mutations.append(("nan_vec", m))
+
+    m = copy.deepcopy(valid)
+    m["outcomes"][0]["embedding"][0] = float("inf")
+    bad_mutations.append(("inf_vec", m))
+
+    m = copy.deepcopy(valid)
+    m["outcomes"][0]["style_tags"] = [123]
+    bad_mutations.append(("bad_style_tags", m))
+
+    for _label, mutated in bad_mutations:
+        with pytest.raises(ValueError, match=r"."):
+            validate_maest_results(
+                mutated,
+                expected_manifest_sha256=sha,
+                expected_track_ids=["t1", "t2"],
+            )
+
+
+def test_worker_maest_checkpoint_sha256_verification(tmp_path: Path) -> None:
+    from data.colab_pilot.worker import verify_file_sha256
+
+    ckpt = tmp_path / "model.ckpt"
+    ckpt.write_bytes(b"maest-weights-bytes")
+    actual = hashlib.sha256(b"maest-weights-bytes").hexdigest()
+    assert verify_file_sha256(ckpt, actual) == actual
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_file_sha256(ckpt, "0" * 64)
+
+
+async def test_maest_export_worker_import_bundle_and_engine_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import zipfile
+
+    from data.colab_pilot.bundle import ColabExportLedgerStore
+    from data.colab_pilot.results_format import (
+        EXPECTED_DTYPE,
+        EXPECTED_EMBEDDING_DIMENSION,
+        EXPECTED_MAEST_MODEL_ID,
+        EXPECTED_MAEST_MODEL_SHA256,
+        EXPECTED_MODEL_ID,
+        EXPECTED_PREPROCESSING,
+        MAEST_RESULT_FORMAT_VERSION,
+    )
+    from data.colab_pilot.worker import WorkerMaestEmbedder
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    db_path = tmp_path / "maest_app.db"
+    lance_path = tmp_path / "maest_lancedb"
+    sqlite = SQLiteClient(db_path)
+    clap_vectors = LanceDBClient(
+        lance_path, table_name="track_vectors", vector_dimension=512, auto_index_on_upsert=False
+    )
+    maest_vectors = LanceDBClient(
+        lance_path, table_name="maest_vectors", vector_dimension=519, auto_index_on_upsert=False
+    )
+    await sqlite.connect()
+    await clap_vectors.connect()
+    await maest_vectors.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, clap_vectors, maest_vectors=maest_vectors)
+        tracker = ColabExportLedgerStore(sqlite, tmp_path / "ledger.json")
+        clap_sentinel = EmbeddingVector(
+            values=tuple(1.0 if i == 0 else 0.0 for i in range(512)),
+            dimension=512,
+        )
+        maest_existing = EmbeddingVector(
+            values=tuple(_make_maest_unit_vec(9)),
+            dimension=519,
+        )
+
+        # t_clap_done: CLAP embedded (local_core) & BPM/key set, MAEST pending -> MUST be exported!
+        # t_both_pending: both CLAP & MAEST pending -> exported for both engines
+        # t_maest_done: MAEST already embedded, CLAP pending -> skipped by MAEST export, selected by CLAP export
+        # t_local_only: local source -> skipped by Colab preview export
+        await repo.upsert_many(
+            [
+                Track(
+                    id="t_clap_done",
+                    title="CLAP Done",
+                    artist="Artist A",
+                    genre="Techno",
+                    release_year=2024,
+                    preview_url="https://audio-ssl.itunes.apple.com/preview/clap_done.m4a",
+                    source="itunes",
+                    external_id="1",
+                    bpm=BPM(126.0),
+                    key=CamelotKey("8A"),
+                    embedding=clap_sentinel,
+                    embed_source="local_core",
+                ),
+                Track(
+                    id="t_both_pending",
+                    title="Both Pending",
+                    artist="Artist B",
+                    genre="Deep House",
+                    release_year=2025,
+                    preview_url="https://audio-ssl.itunes.apple.com/preview/both.m4a",
+                    source="itunes",
+                    external_id="2",
+                ),
+                Track(
+                    id="t_maest_done",
+                    title="MAEST Done",
+                    artist="Artist C",
+                    genre="Techno",
+                    release_year=2023,
+                    preview_url="https://audio-ssl.itunes.apple.com/preview/maest_done.m4a",
+                    source="itunes",
+                    external_id="3",
+                ),
+                Track(
+                    id="t_local_only",
+                    title="Local Only",
+                    artist="Local DJ",
+                    source="local",
+                    local_path="C:/music/track.mp3",
+                    preview_url="https://audio-ssl.itunes.apple.com/preview/local.m4a",
+                ),
+            ]
+        )
+        await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(
+                    track_id="t_maest_done",
+                    vector=maest_existing,
+                    style_tags=("Existing Style",),
+                )
+            ]
+        )
+
+        # 1. Export MAEST bundle -> selects t_clap_done & t_both_pending (NOT t_maest_done or t_local_only).
+        maest_export = await export_upload_bundle_from_repo(
+            repo,
+            total_limit=10,
+            batch_size=10,
+            engine="maest",
+            colab_tracker=tracker,
+        )
+        assert maest_export.engine == "maest"
+        assert maest_export.total_selected == 2
+        with zipfile.ZipFile(io.BytesIO(maest_export.zip_bytes), "r") as zf:
+            idx_obj = json.loads(zf.read("batches_index.json").decode("utf-8"))
+            assert idx_obj["engine"] == "maest"
+            rows = [
+                json.loads(line)
+                for line in zf.read(idx_obj["batches"][0]["filename"]).decode("utf-8").splitlines()
+            ]
+            assert {r["track_id"] for r in rows} == {"t_clap_done", "t_both_pending"}
+
+        # 2. Export CLAP bundle -> selects t_both_pending & t_maest_done (NOT t_clap_done).
+        clap_export = await export_upload_bundle_from_repo(
+            repo,
+            total_limit=10,
+            batch_size=10,
+            engine="clap",
+            colab_tracker=tracker,
+        )
+        assert clap_export.engine == "clap"
+        assert clap_export.total_selected == 2
+
+        # 3. Verify list_outstanding_track_ids(engine=...) isolation + list_exports().engine
+        assert await tracker.list_outstanding_track_ids(engine="maest") == frozenset(
+            {"t_clap_done", "t_both_pending"}
+        )
+        assert await tracker.list_outstanding_track_ids(engine="clap") == frozenset(
+            {"t_both_pending", "t_maest_done"}
+        )
+        assert await tracker.list_outstanding_track_ids(engine=None) == frozenset(
+            {"t_clap_done", "t_both_pending", "t_maest_done"}
+        )
+        exports_by_id = {e.export_id: e for e in await tracker.list_exports()}
+        assert exports_by_id[maest_export.export_id].engine == "maest"
+        assert exports_by_id[clap_export.export_id].engine == "clap"
+
+        # 4. Run worker in MAEST mode: must read engine from batches_index.json,
+        #    call init_melspectrogram before eval/to, skip analyze_pcm, and emit 519d + top-5 tags.
+        fake_maest = _FakeMaestModel()
+        analyze_called = False
+
+        def fail_if_analyze_called(*args: Any, **kwargs: Any) -> Any:
+            nonlocal analyze_called
+            analyze_called = True
+            raise AssertionError("Librosa analyze_pcm must be skipped in MAEST mode")
+
+        monkeypatch.setattr("data.colab_pilot.worker.analyze_pcm", fail_if_analyze_called)
+
+        pcm_16k = struct.pack("<16000f", *[0.05 * math.sin(i * 0.1) for i in range(16000)])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"audio")
+
+        async def fake_ffmpeg(bin_name: str, args: Any, payload: bytes) -> bytes:
+            return pcm_16k
+
+        upload_zip = tmp_path / "maest_upload.zip"
+        upload_zip.write_bytes(maest_export.zip_bytes)
+        results_zip = tmp_path / "maest_results.zip"
+        summary = await run_bundle(
+            upload_path=upload_zip,
+            output_zip_path=results_zip,
+            device="cpu",
+            require_gpu=False,
+            cuda_available=False,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            process_runner=fake_ffmpeg,
+            model_factory=lambda: fake_maest,
+        )
+        assert not analyze_called
+        assert summary["engine"] == "maest"
+        assert summary["succeeded"] == 2
+        assert fake_maest.call_order[:3] == ["init_melspectrogram", "eval", "to:cpu"]
+
+        results_bytes = results_zip.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(results_bytes), "r") as zf:
+            ridx = json.loads(zf.read("results_index.json").decode("utf-8"))
+            assert ridx["engine"] == "maest"
+            b_payload = json.loads(zf.read(ridx["results_files"][0]).decode("utf-8"))
+            assert b_payload["format_version"] == MAEST_RESULT_FORMAT_VERSION
+            assert b_payload["model"]["model_id"] == EXPECTED_MAEST_MODEL_ID
+            assert b_payload["model"]["model_sha256"] == EXPECTED_MAEST_MODEL_SHA256
+            assert b_payload["model"]["embedding_dimension"] == 519
+            for outcome in b_payload["outcomes"]:
+                assert outcome["status"] == "ok"
+                assert len(outcome["embedding"]) == 519
+                assert "bpm" not in outcome
+                assert "camelot_key" not in outcome
+                assert outcome["style_tags"] == [
+                    "Melodic House & Techno",
+                    "Deep Techno",
+                    "Dub Techno",
+                    "Minimal",
+                    "Progressive House",
+                ]
+
+        # Direct CUDA precision check if CUDA is available
+        if _HAS_CUDA:
+            cuda_fake = _FakeMaestModel()
+            emb_cuda = WorkerMaestEmbedder(
+                device="cuda",
+                require_gpu=True,
+                cuda_available=True,
+                model_factory=lambda: cuda_fake,
+            )
+            from data.colab_pilot.worker import WorkerAudioBuffer
+
+            out_cuda = emb_cuda.embed_batch(
+                [WorkerAudioBuffer(pcm_bytes=pcm_16k, sample_rate=16_000)]
+            )
+            assert len(out_cuda) == 1
+            assert cuda_fake.call_order[:3] == ["init_melspectrogram", "eval", "to:cuda"]
+            assert cuda_fake.forward_features_called is True
+            assert cuda_fake.mel_autocast_enabled == [False]
+            assert cuda_fake.vit_autocast_dtypes == [torch.float16]
+
+        # 5. Engine mismatch rejections (zero DB writes)
+        # 5a. MAEST upload ZIP paired with CLAP result JSON -> ValueError
+        clap_fake_res = {
+            "format_version": RESULT_FORMAT_VERSION,
+            "manifest_sha256": maest_export.batch_shas[0],
+            "manifest_track_count": 2,
+            "model": {
+                "model_id": EXPECTED_MODEL_ID,
+                "model_revision": EXPECTED_MODEL_REVISION,
+                "embedding_dimension": EXPECTED_EMBEDDING_DIMENSION,
+                "dtype": EXPECTED_DTYPE,
+            },
+            "preprocessing": dict(EXPECTED_PREPROCESSING),
+            "runtime": {"counts": {"succeeded": 2, "failed": 0, "skipped": 0}},
+            "outcomes": [
+                {
+                    "track_id": "t_clap_done",
+                    "status": "ok",
+                    "embedding": [1.0 / math.sqrt(512.0)] * 512,
+                },
+                {
+                    "track_id": "t_both_pending",
+                    "status": "ok",
+                    "embedding": [1.0 / math.sqrt(512.0)] * 512,
+                },
+            ],
+        }
+        clap_res_zip = io.BytesIO()
+        with zipfile.ZipFile(clap_res_zip, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(clap_fake_res))
+        with pytest.raises(ValueError, match="Engine mismatch"):
+            await import_results_bundle_to_repo(
+                repo,
+                clap_res_zip.getvalue(),
+                upload_bytes=maest_export.zip_bytes,
+                colab_tracker=tracker,
+            )
+
+        # 5b. CLAP upload ZIP paired with MAEST result JSON -> ValueError
+        maest_for_clap = {
+            "format_version": MAEST_RESULT_FORMAT_VERSION,
+            "manifest_sha256": clap_export.batch_shas[0],
+            "manifest_track_count": 2,
+            "model": {
+                "model_id": EXPECTED_MAEST_MODEL_ID,
+                "model_sha256": EXPECTED_MAEST_MODEL_SHA256,
+                "embedding_dimension": 519,
+                "dtype": "float16",
+            },
+            "preprocessing": {"sample_rate": 16_000, "channels": 1},
+            "runtime": {"counts": {"succeeded": 2, "failed": 0, "skipped": 0}},
+            "outcomes": [
+                {
+                    "track_id": "t_both_pending",
+                    "status": "ok",
+                    "embedding": _make_maest_unit_vec(2),
+                    "style_tags": ["Minimal"],
+                },
+                {
+                    "track_id": "t_maest_done",
+                    "status": "ok",
+                    "embedding": _make_maest_unit_vec(3),
+                    "style_tags": ["Techno"],
+                },
+            ],
+        }
+        maest_for_clap_zip = io.BytesIO()
+        with zipfile.ZipFile(maest_for_clap_zip, "w") as zf:
+            zf.writestr("batch_001_results.json", json.dumps(maest_for_clap))
+        with pytest.raises(ValueError, match="Engine mismatch"):
+            await import_results_bundle_to_repo(
+                repo,
+                maest_for_clap_zip.getvalue(),
+                upload_bytes=clap_export.zip_bytes,
+                colab_tracker=tracker,
+            )
+        assert await repo.count_maest_embedded() == 1
+
+        # 6. Import valid MAEST results bundle -> commits 519d + style_tags,
+        #    leaves CLAP vector / embed_source / BPM / key untouched!
+        import_rep = await import_results_bundle_to_repo(
+            repo,
+            results_bytes,
+            upload_bytes=maest_export.zip_bytes,
+            colab_tracker=tracker,
+        )
+        assert import_rep.engine == "maest"
+        assert import_rep.imported == 2
+        assert import_rep.duplicates_skipped == 0
+        assert import_rep.remaining == await repo.count_maest_pending()
+        assert import_rep.remaining == 1  # t_local_only still maest_embedded=0
+
+        t_cd = await repo.get_by_id("t_clap_done")
+        assert t_cd is not None
+        assert t_cd.maest_embedded is True
+        assert t_cd.embed_source == "local_core"
+        assert t_cd.is_embedded is True
+        assert t_cd.bpm == BPM(126.0)
+        assert t_cd.key == CamelotKey("8A")
+        assert t_cd.style_tags == (
+            "Melodic House & Techno",
+            "Deep Techno",
+            "Dub Techno",
+            "Minimal",
+            "Progressive House",
+        )
+        # CLAP sentinel vector untouched!
+        clap_stored = await clap_vectors.fetch_seed_vectors(["t_clap_done"])
+        assert EmbeddingVector(values=clap_stored["t_clap_done"], dimension=512).cosine_similarity(
+            clap_sentinel
+        ) >= 0.99999
+        # MAEST vector persisted!
+        assert await repo.get_maest_vector_by_id("t_clap_done") is not None
+
+        # Re-import is idempotent (skips maest_embedded=1 duplicates).
+        repeat_rep = await import_results_bundle_to_repo(
+            repo,
+            results_bytes,
+            upload_bytes=maest_export.zip_bytes,
+            colab_tracker=tracker,
+        )
+        assert repeat_rep.imported == 0
+        assert repeat_rep.duplicates_skipped == 2
+
+        # MAEST export is now completed, CLAP export stays active with its tracks!
+        assert await tracker.list_outstanding_track_ids(engine="maest") == frozenset()
+        assert await tracker.list_outstanding_track_ids(engine="clap") == frozenset(
+            {"t_both_pending", "t_maest_done"}
+        )
+    finally:
+        await maest_vectors.close()
+        await clap_vectors.close()
+        await sqlite.close()
+
+
+async def test_maest_snapshot_exporter_and_importer(tmp_path: Path) -> None:
+    from data.colab_pilot.results_format import (
+        EXPECTED_MAEST_MODEL_ID,
+        EXPECTED_MAEST_MODEL_SHA256,
+        MAEST_RESULT_FORMAT_VERSION,
+    )
+    from domain.interfaces.repositories import MaestTrackEmbedding
+
+    snapshot_dir = tmp_path / "snapshot"
+    await _seed_synthetic_snapshot(snapshot_dir)
+
+    # Export MAEST manifest from snapshot -> MUST include itunes:300_done (CLAP done, MAEST pending).
+    manifest_path = tmp_path / "maest_manifest.jsonl"
+    exp = await export_manifest_from_snapshot(
+        snapshot_dir,
+        manifest_path,
+        limit=10,
+        allow_fewer=True,
+        engine="maest",
+    )
+    rows, sha = read_manifest(manifest_path)
+    ids = [r.track_id for r in rows]
+    assert exp.selected_count == 5
+    assert "itunes:300_done" in ids
+    assert "local:201" not in ids
+
+    # Batch export records engine="maest" in batches_index.json
+    batches_dir = tmp_path / "maest_batches"
+    await export_batches_from_snapshot(
+        snapshot_dir,
+        batches_dir,
+        total_limit=10,
+        batch_size=3,
+        allow_fewer=True,
+        engine="maest",
+    )
+    bidx = json.loads((batches_dir / "batches_index.json").read_text(encoding="utf-8"))
+    assert bidx["engine"] == "maest"
+
+    # Build a valid MAEST results payload covering all 5 tracks, apply into a copy.
+    target_dir = tmp_path / "target"
+    shutil.copytree(snapshot_dir, target_dir)
+    # Pre-mark itunes:101 maest_embedded=1 to verify skip of maest_embedded=1 duplicates.
+    sqlite = SQLiteClient(target_dir / "app.db")
+    mv = LanceDBClient(
+        target_dir / "lancedb", table_name="maest_vectors", vector_dimension=519, auto_index_on_upsert=False
+    )
+    cv = LanceDBClient(
+        target_dir / "lancedb", table_name="track_vectors", vector_dimension=512, auto_index_on_upsert=False
+    )
+    await sqlite.connect()
+    await mv.connect()
+    await cv.connect()
+    try:
+        repo = HybridTrackRepository(sqlite, cv, maest_vectors=mv)
+        await repo.upsert_maest_many(
+            [
+                MaestTrackEmbedding(
+                    track_id="itunes:101",
+                    vector=EmbeddingVector(values=tuple(_make_maest_unit_vec(0)), dimension=519),
+                    style_tags=("Seed Style",),
+                )
+            ]
+        )
+    finally:
+        await cv.close()
+        await mv.close()
+        await sqlite.close()
+
+    results_path = tmp_path / "maest_results.json"
+    results_path.write_text(
+        json.dumps(
+            {
+                "format_version": MAEST_RESULT_FORMAT_VERSION,
+                "manifest_sha256": sha,
+                "manifest_track_count": len(ids),
+                "model": {
+                    "model_id": EXPECTED_MAEST_MODEL_ID,
+                    "model_sha256": EXPECTED_MAEST_MODEL_SHA256,
+                    "embedding_dimension": 519,
+                    "dtype": "float16",
+                },
+                "preprocessing": {"sample_rate": 16_000, "channels": 1},
+                "runtime": {"counts": {"succeeded": len(ids), "failed": 0, "skipped": 0}},
+                "outcomes": [
+                    {
+                        "track_id": tid,
+                        "status": "ok",
+                        "embedding": _make_maest_unit_vec(i + 1),
+                        "style_tags": ["Techno", "Minimal"],
+                    }
+                    for i, tid in enumerate(ids)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = await import_results_to_catalog(manifest_path, results_path, target_dir, apply=True)
+    assert rep.newly_committed == 4  # itunes:101 skipped (maest_embedded=1), itunes:300_done imported!
+    assert rep.already_embedded == 1
+    assert rep.embedded_before == 1
+    assert rep.embedded_after == 5
+
+    # Verify CLAP metadata untouched on itunes:300_done
+    conn = sqlite3.connect(target_dir / "app.db")
+    try:
+        row = conn.execute(
+            "SELECT bpm, camelot_key, is_embedded, maest_embedded, style_tags FROM tracks WHERE id = 'itunes:300_done'"
+        ).fetchone()
+        assert row == (124.0, "8B", 1, 1, '["Techno", "Minimal"]')
+        row_101 = conn.execute(
+            "SELECT style_tags FROM tracks WHERE id = 'itunes:101'"
+        ).fetchone()
+        assert row_101 == ('["Seed Style"]',)
+    finally:
+        conn.close()
+
+
+
 

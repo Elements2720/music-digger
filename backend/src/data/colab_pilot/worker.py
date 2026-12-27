@@ -49,6 +49,25 @@ MAX_WINDOW_SAMPLES = 480_000
 MIN_TAIL_SAMPLES = 24_000
 DEFAULT_AUTO_START_WINDOWS = 24
 _AUTO_WINDOW_SCHEDULE = (24, 32, 48, 64, 96, 128, 192, 256)
+
+MAEST_RESULT_FORMAT_VERSION = "digdeeper.colab_maest_result.v1"
+DEFAULT_MAEST_MODEL_ID = "discogs-maest-30s-pw-129e-519l"
+EXPECTED_MAEST_MODEL_SHA256 = (
+    "d6044e642b6ae295ee1164cc52b33ac663e247f03b4b100a0af1a5edfab18cdb"
+)
+MAEST_CHECKPOINT_URL = (
+    "https://github.com/palonso/MAEST/releases/download/"
+    "v0.0.0-beta/discogs-maest-30s-pw-129e-519l-swa.ckpt"
+)
+MAEST_CHECKPOINT_FILENAME = "discogs-maest-30s-pw-129e-519l-swa.ckpt"
+MAEST_PACKAGE_SPEC = "maest-infer==0.2.0"
+MAEST_EMBEDDING_DIMENSION = 519
+MAEST_SAMPLE_RATE = 16_000
+MAEST_CLIP_SECONDS = 30.0
+MAEST_CLIP_SAMPLES = 480_000
+MAEST_MIN_STYLE_PROB = 0.15
+MAEST_TOP_K_STYLES = 5
+DEFAULT_MAEST_BATCH_SIZE = 16
 _MAX_PAYLOAD_BYTES = 33_554_432
 _MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -1204,14 +1223,386 @@ class WorkerClapEmbedder:
 
 
 # ---------------------------------------------------------------------------
+# MAEST Embedder (Mel FP32 + ViT FP16 on CUDA, SHA-256 verified checkpoint)
+# ---------------------------------------------------------------------------
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> str:
+    """Stream-hash ``path`` and raise ``ValueError`` if its SHA-256 disagrees."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if actual != expected_sha256:
+        raise ValueError(
+            f"Checkpoint SHA-256 mismatch for {path.name}: "
+            f"expected {expected_sha256}, got {actual}"
+        )
+    return actual
+
+
+def _ensure_maest_package_installed() -> None:
+    import importlib
+    import sys
+
+    try:
+        importlib.import_module("maest_infer")
+    except ImportError:
+        LOGGER.info("Installing %s for MAEST mode", MAEST_PACKAGE_SPEC)
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "-q", MAEST_PACKAGE_SPEC]
+        )
+
+
+def _download_and_verify_maest_checkpoint(
+    *,
+    url: str = MAEST_CHECKPOINT_URL,
+    expected_sha256: str = EXPECTED_MAEST_MODEL_SHA256,
+    checkpoint_dir: Path | None = None,
+) -> Path:
+    import torch
+
+    hub_dir = checkpoint_dir or (Path(torch.hub.get_dir()) / "checkpoints")
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = hub_dir / MAEST_CHECKPOINT_FILENAME
+    if not ckpt_path.is_file():
+        torch.hub.download_url_to_file(url, str(ckpt_path), progress=True)
+    try:
+        verify_file_sha256(ckpt_path, expected_sha256)
+    except ValueError:
+        with contextlib.suppress(OSError):
+            ckpt_path.unlink()
+        raise
+    return ckpt_path
+
+
+def _extract_maest_style_tags(
+    probabilities: Sequence[float],
+    labels: Sequence[str],
+    *,
+    min_style_prob: float = MAEST_MIN_STYLE_PROB,
+    top_k_styles: int = MAEST_TOP_K_STYLES,
+) -> list[str]:
+    if top_k_styles <= 0:
+        return []
+    candidates = [
+        (prob, labels[idx])
+        for idx, prob in enumerate(probabilities)
+        if prob >= min_style_prob
+    ]
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    tags: list[str] = []
+    seen: set[str] = set()
+    for _prob, raw_label in candidates:
+        short = str(raw_label).split("---")[-1].strip()
+        if not short or short in seen:
+            continue
+        seen.add(short)
+        tags.append(short)
+        if len(tags) >= top_k_styles:
+            break
+    return tags
+
+
+class WorkerMaestEmbedder:
+    """Discogs-MAEST 519-style embedder running Mel FP32 + ViT FP16 on CUDA."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_MAEST_MODEL_ID,
+        expected_sha256: str = EXPECTED_MAEST_MODEL_SHA256,
+        device: str = "cuda",
+        batch_size: int | Literal["auto"] = "auto",
+        min_style_prob: float = MAEST_MIN_STYLE_PROB,
+        top_k_styles: int = MAEST_TOP_K_STYLES,
+        require_gpu: bool = True,
+        model_factory: Any | None = None,
+        cuda_available: bool | None = None,
+    ) -> None:
+        self._model_id = model_id
+        self._expected_sha256 = expected_sha256
+        self._requested_device = device
+        self._batch_size = (
+            DEFAULT_MAEST_BATCH_SIZE if batch_size == "auto" else max(1, int(batch_size))
+        )
+        self._working_batch_size = self._batch_size
+        self._min_style_prob = min_style_prob
+        self._top_k_styles = top_k_styles
+        self._require_gpu = require_gpu
+        self._model_factory = model_factory
+        self._cuda_available = cuda_available
+        self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._torch: Any | None = None
+        self._model: Any | None = None
+        self._labels: tuple[str, ...] | None = None
+        self._device: Any | None = None
+        self._oom_retries = 0
+        self._cpu_fallbacks = 0
+        self._batch_sizes_used: list[int] = []
+        self._gpu_name: str | None = None
+        self._cuda_version: str | None = None
+        self._cuda_ready_at_load = False
+
+    def ensure_loaded(self) -> tuple[Any, Any, tuple[str, ...], Any]:
+        if self._torch is not None and self._model is not None and self._labels is not None:
+            return self._torch, self._model, self._labels, self._device
+        with self._lock:
+            if (
+                self._torch is not None
+                and self._model is not None
+                and self._labels is not None
+            ):
+                return self._torch, self._model, self._labels, self._device
+            import torch
+
+            cuda_ready = (
+                torch.cuda.is_available()
+                if self._cuda_available is None
+                else self._cuda_available
+            )
+            self._cuda_ready_at_load = bool(cuda_ready)
+            if self._require_gpu and not cuda_ready:
+                raise RuntimeError(
+                    "No CUDA GPU assigned in this runtime; aborting before MAEST run "
+                    "(switch runtime to GPU and re-run)."
+                )
+            requested = self._requested_device
+            if requested in (None, "", "auto"):
+                requested = "cuda" if cuda_ready else "cpu"
+            device = torch.device(requested)
+            if device.type == "cuda" and not cuda_ready:
+                LOGGER.warning("CUDA requested but unavailable; falling back to CPU")
+                device = torch.device("cpu")
+                self._cpu_fallbacks += 1
+
+            if cuda_ready and self._cuda_available is None:
+                self._gpu_name = torch.cuda.get_device_name(0)
+                self._cuda_version = str(getattr(torch.version, "cuda", None))
+            elif cuda_ready:
+                self._gpu_name = "mock-cuda-gpu"
+                self._cuda_version = str(getattr(torch.version, "cuda", "mock"))
+
+            if self._model_factory is not None:
+                model = self._model_factory()
+            else:
+                _ensure_maest_package_installed()
+                ckpt_path = _download_and_verify_maest_checkpoint(
+                    expected_sha256=self._expected_sha256
+                )
+                from maest_infer import get_maest
+                from maest_infer.loading import checkpoint_filter_fn
+
+                model = get_maest(
+                    arch=self._model_id,
+                    pretrained=False,
+                    n_classes=MAEST_EMBEDDING_DIMENSION,
+                )
+                state_dict = torch.load(
+                    ckpt_path, map_location="cpu", weights_only=True
+                )
+                if isinstance(state_dict, dict) and "state_dict" in state_dict:
+                    state_dict = state_dict["state_dict"]
+                state_dict = checkpoint_filter_fn(state_dict, model)
+                model.load_state_dict(state_dict, strict=True)
+
+            raw_labels = getattr(model, "labels", None)
+            if raw_labels is None or len(raw_labels) != MAEST_EMBEDDING_DIMENSION:
+                actual = None if raw_labels is None else len(raw_labels)
+                raise ValueError(
+                    f"MAEST model must expose {MAEST_EMBEDDING_DIMENSION} style labels, "
+                    f"got {actual}"
+                )
+            labels = tuple(str(label) for label in raw_labels)
+
+            # Order invariant: init_melspectrogram() MUST precede eval() and .to(device).
+            model.init_melspectrogram()
+            model.eval()
+            model = model.to(device)
+
+            self._torch = torch
+            self._model = model
+            self._labels = labels
+            self._device = device
+            return torch, model, labels, device
+
+    def stats(self) -> dict[str, Any]:
+        with self._infer_lock:
+            resolved_type = getattr(self._device, "type", None)
+            return {
+                "device_requested": self._requested_device,
+                "device_resolved": resolved_type,
+                "cuda_available": self._cuda_ready_at_load,
+                "gpu_name": self._gpu_name,
+                "cuda_version": self._cuda_version,
+                "cpu_fallback": bool(
+                    self._cpu_fallbacks > 0
+                    or (self._requested_device == "cuda" and resolved_type != "cuda")
+                ),
+                "oom_retries": self._oom_retries,
+                "cpu_fallbacks": self._cpu_fallbacks,
+                "window_batch_sizes": list(self._batch_sizes_used),
+            }
+
+    def release_cache(self) -> None:
+        with self._infer_lock:
+            if (
+                self._torch is not None
+                and getattr(self._device, "type", None) == "cuda"
+                and hasattr(self._torch.cuda, "empty_cache")
+            ):
+                self._torch.cuda.empty_cache()
+
+    @staticmethod
+    def _prepare_clip(audio: WorkerAudioBuffer) -> Any:
+        import numpy as np
+
+        if len(audio.pcm_bytes) % 4 != 0:
+            raise ValueError(
+                "pcm_bytes length must be a multiple of 4 for float32 mono PCM"
+            )
+        wav = np.frombuffer(audio.pcm_bytes, dtype=np.float32)
+        if wav.size == 0:
+            raise ValueError("audio buffer contains no float32 samples")
+        if audio.sample_rate != MAEST_SAMPLE_RATE:
+            from scipy.signal import resample_poly
+
+            gcd = math.gcd(MAEST_SAMPLE_RATE, audio.sample_rate)
+            wav = resample_poly(
+                wav, MAEST_SAMPLE_RATE // gcd, audio.sample_rate // gcd
+            ).astype(np.float32, copy=False)
+        if wav.size > MAEST_CLIP_SAMPLES:
+            start = (wav.size - MAEST_CLIP_SAMPLES) // 2
+            wav = wav[start : start + MAEST_CLIP_SAMPLES]
+        elif wav.size < MAEST_CLIP_SAMPLES:
+            wav = np.pad(wav, (0, MAEST_CLIP_SAMPLES - wav.size), mode="constant")
+        return wav.astype(np.float32, copy=False)
+
+    def _run_forward(
+        self, torch: Any, model: Any, device: Any, inputs: Any
+    ) -> Any:
+        # On CUDA, keep MelSpectrogram strictly FP32 and run the ViT tower in FP16
+        # matching maest_infer.model.MAEST.forward verbatim.
+        if (
+            device.type == "cuda"
+            and hasattr(model, "melspectrogram")
+            and hasattr(model, "forward_features")
+            and hasattr(model, "head")
+        ):
+            if model.melspectrogram is None:
+                model.init_melspectrogram()
+            with torch.amp.autocast("cuda", enabled=False):
+                mel = model.melspectrogram(inputs.float()).unsqueeze(1)
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                feats = model.forward_features(mel)
+                distilled_type = getattr(model, "distilled_type", "mean")
+                if distilled_type == "mean":
+                    emb = (feats[0] + feats[1]) / 2
+                    return model.head(emb)
+                if distilled_type == "separated":
+                    return model.head(feats[0])
+                return model.head(feats)
+        output = model(inputs)
+        return output[0] if isinstance(output, (tuple, list)) and output else output
+
+    def embed_batch(
+        self, audios: Sequence[WorkerAudioBuffer]
+    ) -> list[tuple[list[float], list[str]]]:
+        if not audios:
+            return []
+        import numpy as np
+
+        clips = [self._prepare_clip(audio) for audio in audios]
+        with self._infer_lock:
+            torch, model, labels, device = self.ensure_loaded()
+            results: list[tuple[list[float], list[str]]] = []
+            offset = 0
+            with torch.inference_mode():
+                while offset < len(clips):
+                    active_device = self._device or device
+                    chunk_len = min(self._working_batch_size, len(clips) - offset)
+                    subclips = clips[offset : offset + chunk_len]
+                    batch_array = np.stack(subclips, axis=0).astype(
+                        np.float32, copy=False
+                    )
+                    try:
+                        inputs = torch.from_numpy(batch_array).to(active_device)
+                        logits = self._run_forward(torch, model, active_device, inputs)
+                    except torch.cuda.OutOfMemoryError:
+                        if (
+                            chunk_len <= 1
+                            and getattr(active_device, "type", "cpu") != "cuda"
+                        ):
+                            raise
+                        self._oom_retries += 1
+                        torch.cuda.empty_cache()
+                        if (
+                            chunk_len <= 1
+                            and getattr(active_device, "type", "cpu") == "cuda"
+                        ):
+                            LOGGER.warning(
+                                "CUDA OOM at MAEST batch_size=1; falling back to CPU"
+                            )
+                            cpu_device = torch.device("cpu")
+                            model = model.to(cpu_device)
+                            self._model = model
+                            self._device = cpu_device
+                            self._cpu_fallbacks += 1
+                            continue
+                        self._working_batch_size = max(1, chunk_len // 2)
+                        continue
+                    finally:
+                        del batch_array, subclips
+
+                    if logits.ndim == 1 and chunk_len == 1:
+                        logits = logits.unsqueeze(0)
+                    expected_shape = (chunk_len, MAEST_EMBEDDING_DIMENSION)
+                    if tuple(logits.shape) != expected_shape:
+                        raise RuntimeError(
+                            f"MAEST logits have shape {tuple(logits.shape)}, "
+                            f"expected {expected_shape}"
+                        )
+                    logits_f32 = logits.to(torch.float32)
+                    if not bool(torch.isfinite(logits_f32).all().item()):
+                        raise ValueError("MAEST logits contain NaN or Inf values")
+                    probs = torch.sigmoid(logits_f32)
+                    probs_cpu = probs.detach().cpu()
+                    norms = torch.linalg.vector_norm(probs_cpu, dim=-1, keepdim=True)
+                    if not bool((torch.isfinite(norms) & (norms > 0.0)).all().item()):
+                        raise ValueError(
+                            "MAEST style probability vector has zero or non-finite norm"
+                        )
+                    normalized_fp16 = (probs_cpu / norms).to(torch.float16)
+                    if not bool(torch.isfinite(normalized_fp16).all().item()):
+                        raise ValueError(
+                            "MAEST normalized float16 embedding contains NaN or Inf"
+                        )
+                    raw_rows = probs_cpu.tolist()
+                    norm_rows = normalized_fp16.tolist()
+                    for raw_row, norm_row in zip(raw_rows, norm_rows, strict=True):
+                        tags = _extract_maest_style_tags(
+                            raw_row,
+                            labels,
+                            min_style_prob=self._min_style_prob,
+                            top_k_styles=self._top_k_styles,
+                        )
+                        results.append(([float(x) for x in norm_row], tags))
+                    self._batch_sizes_used.append(chunk_len)
+                    offset += chunk_len
+            return results
+
+
+# ---------------------------------------------------------------------------
 # Streaming batch orchestrator
 # ---------------------------------------------------------------------------
 
 
 def _embed_and_release(
-    embedder: WorkerClapEmbedder,
+    embedder: Any,
     payload_box: list[tuple[WorkerAudioBuffer, ...]],
-) -> list[list[float]]:
+) -> Any:
     buffers = payload_box.pop()
     try:
         return embedder.embed_batch(buffers)
@@ -1223,9 +1614,9 @@ async def _process_manifest_with_runtime(
     *,
     items: Sequence[ManifestItem],
     manifest_sha256: str,
-    embedder: WorkerClapEmbedder,
+    embedder: Any,
     decoder: PreviewDecoder,
-    executor: Executor,
+    executor: Executor | None,
     embed_executor: ThreadPoolExecutor,
     dep_versions: Mapping[str, str | None],
     model_id: str,
@@ -1238,11 +1629,13 @@ async def _process_manifest_with_runtime(
     model_load_seconds: float,
     setup_total_s: float,
     upload_wait_seconds: float | None,
+    engine: Literal["clap", "maest"] = "clap",
     stop_new_work_at: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     progress_callback: Callable[[int, int, int], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Process one manifest reusing an already-loaded CLAP model and worker pools."""
+    """Process one manifest reusing an already-loaded model and worker pools."""
+    is_maest = engine == "maest"
     outcomes_by_id: dict[str, dict[str, Any]] = {}
     outcomes_lock = threading.Lock()
     counters = {"ok": 0, "err": 0, "skip": 0}
@@ -1307,14 +1700,22 @@ async def _process_manifest_with_runtime(
                     }
                 )
                 continue
-            await decode_queue.put((item.track_id, buf))
+            if is_maest:
+                # Skip Librosa BPM/key extraction completely in MAEST mode.
+                await embed_queue.put((item.track_id, None, None, buf))
+            else:
+                await decode_queue.put((item.track_id, buf))
 
     async def run_decode_stage() -> None:
         await asyncio.gather(*(decode_worker() for _ in range(decode_workers)))
-        for _ in range(cpu_workers):
-            await decode_queue.put(_SENTINEL)
+        if is_maest:
+            await embed_queue.put(_SENTINEL)
+        else:
+            for _ in range(cpu_workers):
+                await decode_queue.put(_SENTINEL)
 
     async def cpu_worker() -> None:
+        assert executor is not None
         while True:
             item = await decode_queue.get()
             if item is _SENTINEL:
@@ -1337,6 +1738,8 @@ async def _process_manifest_with_runtime(
             await embed_queue.put((tid, bpm, key, buf))
 
     async def run_cpu_stage() -> None:
+        if is_maest:
+            return
         await asyncio.gather(*(cpu_worker() for _ in range(cpu_workers)))
         await embed_queue.put(_SENTINEL)
 
@@ -1380,7 +1783,7 @@ async def _process_manifest_with_runtime(
 
             t_emb0 = clock()
             try:
-                vectors = await asyncio.wrap_future(
+                outputs = await asyncio.wrap_future(
                     embed_executor.submit(_embed_and_release, embedder, payload_box)
                 )
             except Exception as exc:
@@ -1397,16 +1800,27 @@ async def _process_manifest_with_runtime(
                 continue
             embed_call_seconds += max(0.0, clock() - t_emb0)
 
-            for (tid, bpm, key), vec in zip(meta, vectors, strict=True):
-                record_outcome(
-                    {
-                        "track_id": tid,
-                        "status": "ok",
-                        "bpm": bpm,
-                        "camelot_key": key,
-                        "embedding": vec,
-                    }
-                )
+            if is_maest:
+                for (tid, _bpm, _key), (vec, tags) in zip(meta, outputs, strict=True):
+                    record_outcome(
+                        {
+                            "track_id": tid,
+                            "status": "ok",
+                            "embedding": vec,
+                            "style_tags": tags,
+                        }
+                    )
+            else:
+                for (tid, bpm, key), vec in zip(meta, outputs, strict=True):
+                    record_outcome(
+                        {
+                            "track_id": tid,
+                            "status": "ok",
+                            "bpm": bpm,
+                            "camelot_key": key,
+                            "embedding": vec,
+                        }
+                    )
             if saw_sentinel:
                 break
 
@@ -1427,18 +1841,35 @@ async def _process_manifest_with_runtime(
     )
 
     embed_stats = embedder.stats()
-    payload: dict[str, Any] = {
-        "format_version": RESULT_FORMAT_VERSION,
-        "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "manifest_sha256": manifest_sha256,
-        "manifest_track_count": len(items),
-        "model": {
+    if is_maest:
+        format_version = MAEST_RESULT_FORMAT_VERSION
+        model_block: dict[str, Any] = {
+            "model_id": model_id,
+            "model_sha256": model_revision,
+            "embedding_dimension": MAEST_EMBEDDING_DIMENSION,
+            "dtype": "float16",
+        }
+        preprocessing_block: dict[str, Any] = {
+            "sample_rate": MAEST_SAMPLE_RATE,
+            "channels": 1,
+            "clip_seconds": int(MAEST_CLIP_SECONDS),
+            "max_clip_samples": MAEST_CLIP_SAMPLES,
+            "mel_precision": "float32",
+            "vit_precision": (
+                "float16" if embed_stats["device_resolved"] == "cuda" else "float32"
+            ),
+            "min_style_prob": MAEST_MIN_STYLE_PROB,
+            "top_k_styles": MAEST_TOP_K_STYLES,
+        }
+    else:
+        format_version = RESULT_FORMAT_VERSION
+        model_block = {
             "model_id": model_id,
             "model_revision": model_revision,
             "embedding_dimension": CLAP_EMBEDDING_DIMENSION,
             "dtype": "float16",
-        },
-        "preprocessing": {
+        }
+        preprocessing_block = {
             "sample_rate": CLAP_SAMPLE_RATE,
             "channels": CLAP_CHANNELS,
             "window_seconds": 10,
@@ -1447,7 +1878,14 @@ async def _process_manifest_with_runtime(
             "analysis_sample_rate": ANALYSIS_SAMPLE_RATE,
             "tempo_fold_low": TEMPO_FOLD_LOW,
             "tempo_fold_high": TEMPO_FOLD_HIGH,
-        },
+        }
+    payload: dict[str, Any] = {
+        "format_version": format_version,
+        "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "manifest_sha256": manifest_sha256,
+        "manifest_track_count": len(items),
+        "model": model_block,
+        "preprocessing": preprocessing_block,
         "runtime": {
             "provider": provider,
             "python_version": platform.python_version(),
@@ -1491,8 +1929,9 @@ async def run_worker(
     manifest_path: Path,
     output_path: Path,
     provider: str = "colab",
-    model_id: str = DEFAULT_MODEL_ID,
-    model_revision: str = DEFAULT_MODEL_REVISION,
+    engine: Literal["clap", "maest"] = "clap",
+    model_id: str | None = None,
+    model_revision: str | None = None,
     device: str = "cuda",
     batch_size: int | Literal["auto"] = "auto",
     track_batch_size: int = 16,
@@ -1512,17 +1951,46 @@ async def run_worker(
     """Run the full streaming preview indexing pipeline on one frozen JSONL manifest."""
     import httpx
 
+    if engine not in ("clap", "maest"):
+        raise ValueError(f"Unsupported engine {engine!r}; expected 'clap' or 'maest'")
+    is_maest = engine == "maest"
+    effective_model_id = (
+        DEFAULT_MAEST_MODEL_ID
+        if is_maest and model_id in (None, DEFAULT_MODEL_ID)
+        else (model_id or (DEFAULT_MAEST_MODEL_ID if is_maest else DEFAULT_MODEL_ID))
+    )
+    effective_model_revision = (
+        EXPECTED_MAEST_MODEL_SHA256
+        if is_maest and model_revision in (None, DEFAULT_MODEL_REVISION)
+        else (
+            model_revision
+            or (EXPECTED_MAEST_MODEL_SHA256 if is_maest else DEFAULT_MODEL_REVISION)
+        )
+    )
+
     items, manifest_sha256 = load_manifest_jsonl(manifest_path)
     effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
 
-    embedder = WorkerClapEmbedder(
-        model_id=model_id,
-        model_revision=model_revision,
-        device=device,
-        batch_size=batch_size,
-        require_gpu=require_gpu,
-        model_factory=model_factory,
-        cuda_available=cuda_available,
+    embedder: Any = (
+        WorkerMaestEmbedder(
+            model_id=effective_model_id,
+            expected_sha256=effective_model_revision,
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=model_factory,
+            cuda_available=cuda_available,
+        )
+        if is_maest
+        else WorkerClapEmbedder(
+            model_id=effective_model_id,
+            model_revision=effective_model_revision,
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=model_factory,
+            cuda_available=cuda_available,
+        )
     )
 
     t_load0 = time.monotonic()
@@ -1541,13 +2009,21 @@ async def run_worker(
     )
     decoder = PreviewDecoder(
         http_client=client,
+        sample_rate=MAEST_SAMPLE_RATE if is_maest else CLAP_SAMPLE_RATE,
         download_concurrency=decode_workers,
         process_runner=process_runner,
     )
-    owns_executor = cpu_executor is None
-    executor: Executor = cpu_executor or ProcessPoolExecutor(
-        max_workers=effective_cpu_workers,
-        initializer=configure_analysis_worker_process,
+    owns_executor = (not is_maest) and (cpu_executor is None)
+    executor: Executor | None = (
+        None
+        if is_maest
+        else (
+            cpu_executor
+            or ProcessPoolExecutor(
+                max_workers=effective_cpu_workers,
+                initializer=configure_analysis_worker_process,
+            )
+        )
     )
     embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
     dep_versions = _collect_dependency_versions()
@@ -1561,8 +2037,8 @@ async def run_worker(
             executor=executor,
             embed_executor=embed_executor,
             dep_versions=dep_versions,
-            model_id=model_id,
-            model_revision=model_revision,
+            model_id=effective_model_id,
+            model_revision=effective_model_revision,
             provider=provider,
             track_batch_size=track_batch_size,
             decode_workers=decode_workers,
@@ -1571,12 +2047,13 @@ async def run_worker(
             model_load_seconds=model_load_seconds,
             setup_total_s=setup_total_s,
             upload_wait_seconds=upload_wait_seconds,
+            engine=engine,
             progress_callback=progress_callback,
         )
     finally:
         embedder.release_cache()
         embed_executor.shutdown(wait=True, cancel_futures=True)
-        if owns_executor:
+        if owns_executor and executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         if owns_http:
             await client.aclose()
@@ -1589,24 +2066,50 @@ async def run_worker(
     return result_payload
 
 
-def _read_upload_export_id(upload_path: Path) -> str | None:
-    """Read ``export_id`` from ``batches_index.json`` inside an upload zip, if present."""
+def _read_upload_metadata(upload_path: Path) -> tuple[str | None, Literal["clap", "maest"]]:
+    """Read ``(export_id, engine)`` from ``batches_index.json`` inside an upload zip."""
     try:
         raw_bytes = upload_path.read_bytes()
     except Exception:
-        return None
+        return None, "clap"
     if raw_bytes[:4] != b"PK\x03\x04":
-        return None
+        return None, "clap"
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
             if "batches_index.json" not in zf.namelist():
-                return None
+                return None, "clap"
             idx_bytes = _read_zip_member_bounded(zf, "batches_index.json")
             idx_obj = json.loads(idx_bytes.decode("utf-8"))
             exp_id = idx_obj.get("export_id")
-            return str(exp_id).strip() if isinstance(exp_id, str) and exp_id.strip() else None
+            clean_exp_id = (
+                str(exp_id).strip()
+                if isinstance(exp_id, str) and exp_id.strip()
+                else None
+            )
+            raw_engine = idx_obj.get("engine")
+            if raw_engine is None or raw_engine == "":
+                engine: Literal["clap", "maest"] = "clap"
+            elif isinstance(raw_engine, str) and raw_engine.strip().lower() in (
+                "clap",
+                "maest",
+            ):
+                engine = raw_engine.strip().lower()  # type: ignore[assignment]
+            else:
+                raise ValueError(
+                    f"Unsupported engine {raw_engine!r} in batches_index.json; "
+                    "expected 'clap' or 'maest'"
+                )
+            return clean_exp_id, engine
+    except ValueError:
+        raise
     except Exception:
-        return None
+        return None, "clap"
+
+
+def _read_upload_export_id(upload_path: Path) -> str | None:
+    """Read ``export_id`` from ``batches_index.json`` inside an upload zip, if present."""
+    exp_id, _ = _read_upload_metadata(upload_path)
+    return exp_id
 
 
 def _write_results_bundle_zip(
@@ -1616,12 +2119,14 @@ def _write_results_bundle_zip(
     upload_bundle_bytes: int,
     summary_runtime: dict[str, Any],
     export_id: str | None = None,
+    engine: Literal["clap", "maest"] = "clap",
 ) -> None:
     import tempfile
 
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     index_payload: dict[str, Any] = {
         "bundle_version": "digdeeper.colab_results_bundle.v1",
+        "engine": engine,
         "upload_bundle_bytes": upload_bundle_bytes,
         "batches_completed": len(batch_results),
         "results_files": [f"{name}_results.json" for name, _ in batch_results],
@@ -1680,8 +2185,9 @@ async def run_bundle(
     output_zip_path: Path,
     checkpoint_zip_path: Path | None = None,
     provider: str = "colab",
-    model_id: str = DEFAULT_MODEL_ID,
-    model_revision: str = DEFAULT_MODEL_REVISION,
+    engine: Literal["clap", "maest"] | None = None,
+    model_id: str | None = None,
+    model_revision: str | None = None,
     device: str = "cuda",
     batch_size: int | Literal["auto"] = "auto",
     track_batch_size: int = 16,
@@ -1716,19 +2222,52 @@ async def run_bundle(
     )
 
     batches, upload_bytes = load_upload_bundle(upload_path)
-    export_id = _read_upload_export_id(upload_path)
+    export_id, detected_engine = _read_upload_metadata(upload_path)
+    resolved_engine: Literal["clap", "maest"] = (
+        engine if engine is not None else detected_engine
+    )
+    if resolved_engine not in ("clap", "maest"):
+        raise ValueError(
+            f"Unsupported engine {resolved_engine!r}; expected 'clap' or 'maest'"
+        )
+    is_maest = resolved_engine == "maest"
+    effective_model_id = (
+        DEFAULT_MAEST_MODEL_ID
+        if is_maest and model_id in (None, DEFAULT_MODEL_ID)
+        else (model_id or (DEFAULT_MAEST_MODEL_ID if is_maest else DEFAULT_MODEL_ID))
+    )
+    effective_model_revision = (
+        EXPECTED_MAEST_MODEL_SHA256
+        if is_maest and model_revision in (None, DEFAULT_MODEL_REVISION)
+        else (
+            model_revision
+            or (EXPECTED_MAEST_MODEL_SHA256 if is_maest else DEFAULT_MODEL_REVISION)
+        )
+    )
     total_tracks = sum(len(items) for _, items, _ in batches)
     effective_cpu_workers = cpu_workers or max(1, min(6, os.cpu_count() or 2))
 
-    embedder = WorkerClapEmbedder(
-        model_id=model_id,
-        model_revision=model_revision,
-        device=device,
-        batch_size=batch_size,
-        require_gpu=require_gpu,
-        model_factory=model_factory,
-        cuda_available=cuda_available,
-        clock=clk,
+    embedder: Any = (
+        WorkerMaestEmbedder(
+            model_id=effective_model_id,
+            expected_sha256=effective_model_revision,
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=model_factory,
+            cuda_available=cuda_available,
+        )
+        if is_maest
+        else WorkerClapEmbedder(
+            model_id=effective_model_id,
+            model_revision=effective_model_revision,
+            device=device,
+            batch_size=batch_size,
+            require_gpu=require_gpu,
+            model_factory=model_factory,
+            cuda_available=cuda_available,
+            clock=clk,
+        )
     )
 
     t_load0 = clk()
@@ -1747,13 +2286,21 @@ async def run_bundle(
     )
     decoder = PreviewDecoder(
         http_client=client,
+        sample_rate=MAEST_SAMPLE_RATE if is_maest else CLAP_SAMPLE_RATE,
         download_concurrency=decode_workers,
         process_runner=process_runner,
     )
-    owns_executor = cpu_executor is None
-    executor: Executor = cpu_executor or ProcessPoolExecutor(
-        max_workers=effective_cpu_workers,
-        initializer=configure_analysis_worker_process,
+    owns_executor = (not is_maest) and (cpu_executor is None)
+    executor: Executor | None = (
+        None
+        if is_maest
+        else (
+            cpu_executor
+            or ProcessPoolExecutor(
+                max_workers=effective_cpu_workers,
+                initializer=configure_analysis_worker_process,
+            )
+        )
     )
     embed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-embed")
     dep_versions = _collect_dependency_versions()
@@ -1825,8 +2372,8 @@ async def run_bundle(
                 executor=executor,
                 embed_executor=embed_executor,
                 dep_versions=dep_versions,
-                model_id=model_id,
-                model_revision=model_revision,
+                model_id=effective_model_id,
+                model_revision=effective_model_revision,
                 provider=provider,
                 track_batch_size=track_batch_size,
                 decode_workers=decode_workers,
@@ -1835,6 +2382,7 @@ async def run_bundle(
                 model_load_seconds=model_load_seconds,
                 setup_total_s=setup_total_s,
                 upload_wait_seconds=upload_wait_seconds,
+                engine=resolved_engine,
                 stop_new_work_at=stop_new_work_at,
                 clock=clk,
                 progress_callback=_on_batch_progress,
@@ -1849,6 +2397,7 @@ async def run_bundle(
 
             elapsed_so_far = max(1e-6, clk() - proc_t0)
             summary_rt = {
+                "engine": resolved_engine,
                 "gpu_name": payload["runtime"]["gpu_name"],
                 "cpu_fallback": payload["runtime"]["cpu_fallback"],
                 "batches_completed": len(batch_results),
@@ -1869,6 +2418,7 @@ async def run_bundle(
                 upload_bundle_bytes=upload_bytes,
                 summary_runtime=summary_rt,
                 export_id=export_id,
+                engine=resolved_engine,
             )
             now = clk()
             if (
@@ -1886,17 +2436,18 @@ async def run_bundle(
     finally:
         embedder.release_cache()
         embed_executor.shutdown(wait=True, cancel_futures=True)
-        if owns_executor:
+        if owns_executor and executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         if owns_http:
             await client.aclose()
 
     total_proc_s = max(1e-6, clk() - proc_t0)
     final_summary = {
+        "engine": resolved_engine,
         "gpu_name": embedder.stats()["gpu_name"],
         "cpu_fallback": embedder.stats()["cpu_fallback"],
-        "model_id": model_id,
-        "model_revision": model_revision,
+        "model_id": effective_model_id,
+        "model_revision": effective_model_revision,
         "decode_workers": decode_workers,
         "track_batch_size": track_batch_size,
         "batch_size": batch_size,
@@ -1919,6 +2470,7 @@ async def run_bundle(
         upload_bundle_bytes=upload_bytes,
         summary_runtime=final_summary,
         export_id=export_id,
+        engine=resolved_engine,
     )
     return final_summary
 
@@ -1930,8 +2482,9 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--provider", type=str, default="colab")
-    parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
-    parser.add_argument("--model-revision", type=str, default=DEFAULT_MODEL_REVISION)
+    parser.add_argument("--engine", type=str, choices=("clap", "maest"), default=None)
+    parser.add_argument("--model-id", type=str, default=None)
+    parser.add_argument("--model-revision", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--batch-size", type=str, default="auto")
     parser.add_argument("--track-batch-size", type=int, default=16)
@@ -1970,6 +2523,7 @@ def main() -> int:
                 upload_path=args.manifest,
                 output_zip_path=args.output,
                 provider=args.provider,
+                engine=args.engine,
                 model_id=args.model_id,
                 model_revision=args.model_revision,
                 device=args.device,
@@ -2004,6 +2558,7 @@ def main() -> int:
             manifest_path=args.manifest,
             output_path=args.output,
             provider=args.provider,
+            engine=args.engine or "clap",
             model_id=args.model_id,
             model_revision=args.model_revision,
             device=args.device,

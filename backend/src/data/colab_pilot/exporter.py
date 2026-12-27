@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import orjson
 
@@ -17,7 +17,11 @@ from .manifest import (
     read_manifest,
     write_manifest,
 )
-from .results_format import validate_results_payload
+from .results_format import (
+    MAEST_RESULT_FORMAT_VERSION,
+    validate_maest_results,
+    validate_results_payload,
+)
 from .storage_guard import (
     refuse_existing_or_protected_output,
     refuse_live_storage,
@@ -80,20 +84,24 @@ class RetryExportReport:
 
 
 async def _load_embedded_ids_readonly(
-    catalog_dir: Path, *, repo_root: Path | None = None
+    catalog_dir: Path,
+    *,
+    engine: Literal["clap", "maest"] = "clap",
+    repo_root: Path | None = None,
 ) -> set[str]:
     _, sqlite_path, _ = resolve_explicit_storage_paths(catalog_dir, repo_root=repo_root)
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"Catalog SQLite database not found: {sqlite_path}")
+    embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
     sqlite = SQLiteClient(
         sqlite_path,
         read_only=True,
         initialize_schema=False,
-        required_tracks_columns=("id", "is_embedded"),
+        required_tracks_columns=("id", embedded_col),
     )
     await sqlite.connect()
     try:
-        rows = await sqlite.fetchall("SELECT id FROM tracks WHERE is_embedded = 1")
+        rows = await sqlite.fetchall(f"SELECT id FROM tracks WHERE {embedded_col} = 1")
         return {str(row["id"]) for row in rows}
     finally:
         await sqlite.close()
@@ -106,9 +114,14 @@ async def _select_pending_manifest_rows(
     max_failures: int,
     allow_fewer: bool,
     excluded_ids: set[str] | None = None,
+    engine: Literal["clap", "maest"] = "clap",
 ) -> tuple[list[ManifestRow], int, int, int]:
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"Snapshot SQLite database not found: {sqlite_path}")
+
+    if engine not in ("clap", "maest"):
+        raise ValueError(f"Unsupported Colab engine {engine!r}; expected 'clap' or 'maest'")
+    embedded_col = "maest_embedded" if engine == "maest" else "is_embedded"
 
     sqlite = SQLiteClient(
         sqlite_path,
@@ -117,7 +130,7 @@ async def _select_pending_manifest_rows(
         required_tracks_columns=(
             "id",
             "preview_url",
-            "is_embedded",
+            embedded_col,
             "source",
             "local_path",
             "index_failures",
@@ -126,10 +139,10 @@ async def _select_pending_manifest_rows(
     await sqlite.connect()
     try:
         rows = await sqlite.fetchall(
-            """
+            f"""
             SELECT id, preview_url
             FROM tracks
-            WHERE is_embedded = 0
+            WHERE {embedded_col} = 0
               AND index_failures < ?
               AND preview_url IS NOT NULL
               AND TRIM(preview_url) != ''
@@ -181,6 +194,7 @@ async def export_manifest_from_snapshot(
     max_failures: int = 3,
     allow_fewer: bool = False,
     exclude_embedded_from: Path | None = None,
+    engine: Literal["clap", "maest"] = "clap",
     repo_root: Path | None = None,
 ) -> ExportReport:
     """Export ``limit`` unique pending non-local tracks with public HTTPS preview URLs."""
@@ -188,6 +202,8 @@ async def export_manifest_from_snapshot(
         raise ValueError("limit must be at least 1")
     if max_failures < 0:
         raise ValueError("max_failures must not be negative")
+    if engine not in ("clap", "maest"):
+        raise ValueError(f"Unsupported Colab engine {engine!r}; expected 'clap' or 'maest'")
 
     resolved_snapshot, sqlite_path, _ = resolve_explicit_storage_paths(
         snapshot_dir, repo_root=repo_root
@@ -202,7 +218,7 @@ async def export_manifest_from_snapshot(
     excluded_ids: set[str] = set()
     if exclude_embedded_from is not None:
         excluded_ids = await _load_embedded_ids_readonly(
-            exclude_embedded_from, repo_root=repo_root
+            exclude_embedded_from, engine=engine, repo_root=repo_root
         )
 
     selected, scanned, skipped_non_public, _ = await _select_pending_manifest_rows(
@@ -211,6 +227,7 @@ async def export_manifest_from_snapshot(
         max_failures=max_failures,
         allow_fewer=allow_fewer,
         excluded_ids=excluded_ids,
+        engine=engine,
     )
 
     sha256 = write_manifest(selected, resolved_output)
@@ -234,6 +251,7 @@ async def export_batches_from_snapshot(
     max_failures: int = 3,
     allow_fewer: bool = False,
     exclude_embedded_from: Path | None = None,
+    engine: Literal["clap", "maest"] = "clap",
     repo_root: Path | None = None,
 ) -> BatchExportReport:
     """Export up to ``total_limit`` tracks split into resumable batch JSONL manifests."""
@@ -243,6 +261,8 @@ async def export_batches_from_snapshot(
         raise ValueError("batch_size must be at least 1")
     if max_failures < 0:
         raise ValueError("max_failures must not be negative")
+    if engine not in ("clap", "maest"):
+        raise ValueError(f"Unsupported Colab engine {engine!r}; expected 'clap' or 'maest'")
 
     resolved_snapshot, sqlite_path, _ = resolve_explicit_storage_paths(
         snapshot_dir, repo_root=repo_root
@@ -257,7 +277,7 @@ async def export_batches_from_snapshot(
     excluded_ids: set[str] = set()
     if exclude_embedded_from is not None:
         excluded_ids = await _load_embedded_ids_readonly(
-            exclude_embedded_from, repo_root=repo_root
+            exclude_embedded_from, engine=engine, repo_root=repo_root
         )
 
     selected, scanned, skipped_non_public, skipped_excluded = (
@@ -267,6 +287,7 @@ async def export_batches_from_snapshot(
             max_failures=max_failures,
             allow_fewer=allow_fewer,
             excluded_ids=excluded_ids,
+            engine=engine,
         )
     )
     if not selected:
@@ -292,6 +313,7 @@ async def export_batches_from_snapshot(
 
     index_path = (resolved_out_dir / "batches_index.json").resolve()
     index_payload: dict[str, Any] = {
+        "engine": engine,
         "total_selected": len(selected),
         "batch_size": batch_size,
         "batch_count": len(entries),
@@ -392,10 +414,31 @@ async def export_failed_manifest(
             expected_sha = res_sha
             _, row_map, ordered_ids = manifests_by_sha[expected_sha]
 
-        validated = validate_results_payload(
-            raw_payload,
-            expected_manifest_sha256=expected_sha,
-            expected_track_ids=ordered_ids,
+        res_engine: Literal["clap", "maest"] = (
+            "maest"
+            if isinstance(raw_payload, dict)
+            and raw_payload.get("format_version") == MAEST_RESULT_FORMAT_VERSION
+            else "clap"
+        )
+        res_excluded = (
+            await _load_embedded_ids_readonly(
+                exclude_embedded_from, engine=res_engine, repo_root=repo_root
+            )
+            if exclude_embedded_from is not None and res_engine == "maest"
+            else excluded_ids
+        )
+        validated: Any = (
+            validate_maest_results(
+                raw_payload,
+                expected_manifest_sha256=expected_sha,
+                expected_track_ids=ordered_ids,
+            )
+            if res_engine == "maest"
+            else validate_results_payload(
+                raw_payload,
+                expected_manifest_sha256=expected_sha,
+                expected_track_ids=ordered_ids,
+            )
         )
         for outcome in validated.outcomes:
             if outcome.status != "error":
@@ -404,7 +447,7 @@ async def export_failed_manifest(
             if outcome.track_id in seen_failed_ids:
                 continue
             seen_failed_ids.add(outcome.track_id)
-            if outcome.track_id in excluded_ids:
+            if outcome.track_id in res_excluded:
                 excluded_count += 1
                 continue
             failed_rows.append(row_map[outcome.track_id])
