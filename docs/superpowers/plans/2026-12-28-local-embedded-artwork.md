@@ -441,7 +441,7 @@ git commit -m "feat(frontend): fall back from failed remote artwork to local emb
 - Modify: `docs/superpowers/plans/2026-12-28-local-embedded-artwork.md` (check off completed steps)
 
 - [x] **Step 1: Update documentation files (Gate 5)**
-- [ ] **Step 2: Run full Gate 4 verification suite**
+- [x] **Step 2: Run full Gate 4 verification suite**
 
 Run:
 ```powershell
@@ -456,7 +456,7 @@ uv run --no-sync --directory backend pytest -m browser -q
 ```
 Expected: Every command exits `0` with zero errors/failures.
 
-- [ ] **Step 3: Commit docs and verify clean worktree**
+- [x] **Step 3: Commit docs and verify clean worktree**
 
 ```bash
 git add CODEBASE_CONTEXT.md docs/features/dj-workflow-and-frontend.md docs/README.md docs/superpowers/plans/2026-12-28-local-embedded-artwork.md
