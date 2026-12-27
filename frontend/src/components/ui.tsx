@@ -163,28 +163,59 @@ export function ConfirmActionButton({
 
 // --------------------------------------------------------------- artwork
 
+/** Build the local embedded-artwork URL matching Python ``urllib.parse.quote(..., safe="")``. */
+export function localTrackArtworkUrl(trackId: string): string {
+  const encoded = encodeURIComponent(trackId).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `/api/catalog/tracks/${encoded}/artwork`;
+}
+
 export function Artwork({
   track,
   size = 40,
   className = "",
   fluid = false,
 }: {
-  track: Pick<Track, "artwork_url" | "title" | "artist" | "id">;
+  track: Pick<Track, "artwork_url" | "title" | "artist" | "id"> & {
+    has_local_file?: boolean;
+  };
   size?: number;
   className?: string;
   fluid?: boolean;
 }) {
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const primarySrc = track.artwork_url?.trim() || null;
+  const localSrc =
+    track.has_local_file && track.id ? localTrackArtworkUrl(track.id) : null;
+  const candidates: string[] = [];
+  if (primarySrc) candidates.push(primarySrc);
+  if (localSrc && localSrc !== primarySrc) candidates.push(localSrc);
+  const candidateKey = candidates.join("\n");
+
+  const [failureState, setFailureState] = useState<{
+    key: string;
+    failed: readonly string[];
+  }>({ key: candidateKey, failed: [] });
+  const failed = failureState.key === candidateKey ? failureState.failed : [];
+  const activeSrc = candidates.find((url) => !failed.includes(url)) ?? null;
   const hue = hueOf(track.artist + track.title);
-  if (track.artwork_url && failedSrc !== track.artwork_url) {
+
+  if (activeSrc) {
     return (
       <img
-        src={track.artwork_url}
+        src={activeSrc}
         alt=""
         width={size}
         height={size}
         loading="lazy"
-        onError={() => setFailedSrc(track.artwork_url ?? null)}
+        onError={() =>
+          setFailureState((prev) => {
+            const currentFailed = prev.key === candidateKey ? prev.failed : [];
+            if (currentFailed.includes(activeSrc)) return prev;
+            return { key: candidateKey, failed: [...currentFailed, activeSrc] };
+          })
+        }
         className={`shrink-0 rounded-[3px] bg-panel-2 object-cover ${className}`}
         style={fluid ? undefined : { width: size, height: size }}
       />
